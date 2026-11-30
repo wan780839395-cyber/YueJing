@@ -101,6 +101,7 @@ struct StorySessionTheaterView: View {
     @State private var memoryPrepareTask: Task<Void, Never>?
     @State private var memoryRepairTask: Task<Void, Never>?
     @State private var forkTask: Task<Void, Never>?
+    @FocusState private var isActionFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
 
@@ -165,9 +166,10 @@ struct StorySessionTheaterView: View {
             && isRouteActive
     }
     private var canSubmitRemoteAction: Bool {
+        isRouteActive
             && model.service != nil
-            && modelConfig != nil
             && hasLoadedTurns
+            && modelConfig != nil
             && loadErrorMessage == nil
             && !isLoadingTurns
             && !isBusyWithTurn

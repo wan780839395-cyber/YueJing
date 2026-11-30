@@ -49,10 +49,19 @@ func checkStoryRecallClips() throws {
     }
     try check((try? P.parseChanges(manifest + R.marker + raw, narration: body)) == nil, "repair remains pure JSON")
     let obj = String(raw.dropFirst().dropLast())
-    for bad in ["[" + obj + "," + obj + "]", "[" + Array(repeating: obj, count: 7).joined(separator: ",") + "]",
-                raw + " trailing", raw + R.marker + raw, "[" + obj + ",]", "[{}]", "{}", "[]" + String(repeating: " ", count: 8191),
-                #"[{"entity":"阿瓷","\u0065ntity":"阿瓷","quote":"阿瓷把蓝绳系在窗上。"}]"#,
-                raw.replacingOccurrences(of: "{", with: "{\"whoKnows\":\"我\",")] {
+    var malformed: [String] = []
+    malformed.append("[\(obj),\(obj)]")
+    let seven = Array(repeating: obj, count: 7).joined(separator: ",")
+    malformed.append("[\(seven)]")
+    malformed.append(raw + " trailing")
+    malformed.append(raw + R.marker + raw)
+    malformed.append("[\(obj),]")
+    malformed.append("[{}]")
+    malformed.append("{}")
+    malformed.append("[]" + String(repeating: " ", count: 8191))
+    malformed.append(#"[{"entity":"阿瓷","\u0065ntity":"阿瓷","quote":"阿瓷把蓝绳系在窗上。"}]"#)
+    malformed.append(raw.replacingOccurrences(of: "{", with: "{\"whoKnows\":\"我\","))
+    for bad in malformed {
         try check(R.validated(bad, narration: body).isEmpty, "reject duplicate/oversize/unknown/malformed")
     }
     for forged in ["据说，" + quote, "甲说：“先等等。" + quote + "”", body + quote] {
