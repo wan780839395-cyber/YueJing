@@ -224,7 +224,41 @@ struct StorySessionTheaterView: View {
     }
     var body: some View {
         let style = resolvedStyle
-        return ZStack {
+        return withDialogsAndLifecycle(
+            withSecondarySheets(
+                withPrimarySheets(
+                    theaterStage(style: style)
+                        .tint(style.accent)
+                        .toolbarBackground(style.pageBackground.opacity(0.94), for: .navigationBar)
+                        .toolbarBackground(.visible, for: .navigationBar)
+                        .toolbarColorScheme(style.isDark ? .dark : .light, for: .navigationBar)
+                        .accessibilityIdentifier("story.session.screen")
+                )
+            )
+        )
+    }
+
+    private func theaterStage(style: StoryResolvedStyle) -> some View {
+        ZStack {
+            theaterBackdrop(style: style)
+
+            VStack(spacing: 0) {
+                theaterScrollColumn(style: style)
+                if !isImmersiveReading {
+                    theaterBottomComposer(style: style)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if isImmersiveReading {
+                    immersiveFloatingDock(style: style)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+        }
+    }
+
+    private func theaterBackdrop(style: StoryResolvedStyle) -> some View {
+        ZStack {
             style.pageBackground
                 .ignoresSafeArea()
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
@@ -245,97 +279,92 @@ struct StorySessionTheaterView: View {
 
             StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
                 .ignoresSafeArea()
+        }
+    }
 
-            VStack(spacing: 0) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 22) {
-                            bookMasthead
-                            openingReadingSection
-                            turnsSection
-                            if let suggestionState = visibleActionSuggestions {
-                                StoryActionSuggestionsStrip(
-                                    actLabel: suggestionState.scope.turnSequence > 0
-                                        ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
-                                        : "开篇后 · 行动参考",
-                                    choices: suggestionState.choices,
-                                    currentDraft: actionDraft,
-                                    blockedChoice: visibleBlockedSuggestionChoice,
-                                    isDisabled: isBusyWithTurn || isDirectingStyle,
-                                    style: style,
-                                    reduceMotion: reduceMotion,
-                                    onSelectChoice: { choice in
-                                        handleSuggestionSelected(choice, scope: suggestionState.scope)
-                                    },
-                                    onAppendBlockedChoice: { choice in
-                                        appendSuggestionToDraft(choice, scope: suggestionState.scope)
-                                    },
-                                    onDismissBlockedChoice: {
-                                        clearBlockedSuggestion()
-                                    }
-                                )
-                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    private func theaterScrollColumn(style: StoryResolvedStyle) -> some View {
+        let bottomSpacerHeight: CGFloat = isImmersiveReading
+            ? ((externalErrorMessage != nil || submitBannerMessage != nil) ? 132 : 80)
+            : 16
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    bookMasthead
+                    openingReadingSection
+                    turnsSection
+                    if let suggestionState = visibleActionSuggestions {
+                        StoryActionSuggestionsStrip(
+                            actLabel: suggestionState.scope.turnSequence > 0
+                                ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
+                                : "开篇后 · 行动参考",
+                            choices: suggestionState.choices,
+                            currentDraft: actionDraft,
+                            blockedChoice: visibleBlockedSuggestionChoice,
+                            isDisabled: isBusyWithTurn || isDirectingStyle,
+                            style: style,
+                            reduceMotion: reduceMotion,
+                            onSelectChoice: { choice in
+                                handleSuggestionSelected(choice, scope: suggestionState.scope)
+                            },
+                            onAppendBlockedChoice: { choice in
+                                appendSuggestionToDraft(choice, scope: suggestionState.scope)
+                            },
+                            onDismissBlockedChoice: {
+                                clearBlockedSuggestion()
                             }
-                            if !isImmersiveReading {
-                                footerActionsRow
-                            }
-                                .frame(height: isImmersiveReading
-                                       ? ((externalErrorMessage != nil || submitBannerMessage != nil) ? 132 : 80)
-                                       : 16)
-                                .id("story.theater.bottom")
-                        }
-                        .padding(.horizontal, LibraryAppearance.horizontalInset)
-                        .padding(.top, 10)
-                        .padding(.bottom, 16)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: turns.count) { _ in
-                        scrollToBottom(proxy: proxy)
-                    }
-                    .onChange(of: isGeneratingRemote) { generating in
-                        if generating {
-                            scrollToBottom(proxy: proxy)
-                        }
-                    }
-                }
-
-                if !isImmersiveReading {
-                    VStack(spacing: 0) {
-                        LinearGradient(
-                            colors: [style.pageBackground.opacity(0), style.pageBackground.opacity(0.92)],
-                            startPoint: .top,
-                            endPoint: .bottom
                         )
-                        .frame(height: 14)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-
-                        actionComposerBar
-                    }
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if isImmersiveReading {
-                    immersiveFloatingDock(style: style)
                         .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if !isImmersiveReading {
+                        footerActionsRow
+                    }
+                    Color.clear
+                        .frame(height: bottomSpacerHeight)
+                        .id("story.theater.bottom")
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: turns.count) { _ in
+                scrollToBottom(proxy: proxy)
+            }
+            .onChange(of: isGeneratingRemote) { generating in
+                if generating {
+                    scrollToBottom(proxy: proxy)
                 }
             }
         }
-        .tint(style.accent)
-        .toolbarBackground(style.pageBackground.opacity(0.94), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(style.isDark ? .dark : .light, for: .navigationBar)
-        .accessibilityIdentifier("story.session.screen")
-        .sheet(isPresented: $isPresentingLockedPreset) {
-            if let lockedPresetID = session.presetID {
-                StoryLockedPresetSheet(
-                    presetID: lockedPresetID,
-                    model: model,
-                    appearance: appearance
-                )
-            }
+    }
+
+    private func theaterBottomComposer(style: StoryResolvedStyle) -> some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [style.pageBackground.opacity(0), style.pageBackground.opacity(0.92)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 14)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            actionComposerBar
         }
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func withPrimarySheets<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(isPresented: $isPresentingLockedPreset) {
+                if let lockedPresetID = session.presetID {
+                    StoryLockedPresetSheet(
+                        presetID: lockedPresetID,
+                        model: model,
+                        appearance: appearance
+                    )
+                }
+            }
         .sheet(isPresented: $isPresentingModelConfig) {
             StoryModelConfigSheet(appearance: appearance) { updated in
                 modelConfig = updated
@@ -358,6 +387,10 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
+    }
+
+    private func withSecondarySheets<Content: View>(_ content: Content) -> some View {
+        content
         .sheet(isPresented: $isPresentingStyleSheet) {
             StoryStyleCompareSheet(
                 recipe: Binding(
@@ -365,6 +398,7 @@ struct StorySessionTheaterView: View {
                     set: { applyExplicitRecipe($0) }
                 ),
                 appearance: appearance,
+                hasModelConfig: modelConfig != nil,
                 isDirectingStyle: isDirectingStyle,
                 styleStatusMessage: styleFeedbackMessage,
                 onRequestAIDirect: {
@@ -436,6 +470,10 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
+    }
+
+    private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
+        content
         .confirmationDialog(
             pendingForkTarget.map { target in
                 target.afterSequence == 0 ? "从开篇后另走一路？" : "从第 \(target.afterSequence) 幕后另走一路？"
