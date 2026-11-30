@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "ReaderDomainTests/StoryGenerationTests.swift": """lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists""",
     "ReaderDomainTests/StoryPresetImportTests.swift": """localPresetImportChecksOrderAndPinsImmutableStoryVersion""",
-    "ReaderDomainTests/StoryLaunchTests.swift": """localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles""",
+    "ReaderDomainTests/StoryLaunchTests.swift": """localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles build44V13StorySurvivesV15MigrationAndReopen""",
     "ReaderDomainTests/StoryMemoryTests.swift": """committedMemoryRecoversWithoutRewritingAndReachesNextRequest""",
+    "ReaderDomainTests/StoryRelayTests.swift": """originalRelayChecksEvidenceAndChoiceScope editedActionAloneSurvivesAndRelayStaysPrivate""",
+    "ReaderDomainTests/StoryReunionTests.swift": """modelRecallClipsAreOnlySourceReferences forkedReunionGetsOnlyItsPastInConfirmedRequest""",
     "ReaderDomainTests/TXTBookSearchTests.swift": """crossWindowMatchesMapNormalizedTextToOriginalBytesInEveryEncoding overlapAndLimitUseGlobalNonOverlappingMatchesAndOneExtraWitness oversizedGraphemeIsSkippedWithoutSplittingOrHidingFollowingMatches cancelledSupersededClosedAndInexactSearchPositionsAreRejected""",
     "ReaderDomainTests/EPUBBookSearchTests.swift": """searchReportsBothChaptersAndDoesNotMoveSavedPosition literalSearchRespectsUTF16GraphemesAndLimits""",
     "YueJingHostTests/EPUBFontFilePickerTests.swift": """genericProviderItemsAreBrowsableButOnlyFontURLsAreForwarded pickerDeliversFirstSelectionOrCancellationOnlyOnce""",
@@ -63,7 +65,7 @@ FILES = {
     "YueJingHostTests/TXTBodyFontHostTests.swift": """sharedPageSpecimenRendersTheSelectedFaceAtDraftSize bodyCanvasPaintsTheWideAAndRestoresItsDefaultInk reflowAndReopenKeepScrolledTextWithSelectedAndRestoredFont""",
     "YueJingHostTests/ReaderBookmarkTests.swift": """bookmarkVisibleCaptureAndMutationsDoNotSaveProgress bookmarkQueuedCancellationAndOldDismissCannotAffectNewPanel bookmarkPreparationPreservesWindowUntilExactApplication bookmarkReflowAndOwnerReplacementRevokeCapturedAndPreparedPositions txtSearchReturnConsumesExactVisibleAnchorOnlyAfterActiveWindowApplication""",
     "YueJingHostTests/SearchReturnTests.swift": """epubSearchReturnPreservesFirstLocatorUntilConfirmedReturn""",
-    "YueJingUITests/ReadingFlowUITests.swift": """testSettingsCloseThenScrollExitAndReopenSameAndOtherBook testReaderThemeDoesNotChangeShelfEnvironment testDirectoryPagingCurrentChapterAndReentryAfterSettings testFullViewportStaysStableAndLongAndShortBookLastLinesFit testRepeatedPanelsAndAuxiliarySheetsReturnOnlyToReading testAccessibilityFontLeavesExitAndPanelControlsReachable testTypographySliderPresetsAndConfirmedRestore testTypographyAndChapterSurviveProcessRelaunch testOtherAppRoundTripRestoresCentralTapAndWindowUpdates testBookmarksPersistIsolateAndJumpAfterRelaunch testNearbyBookmarksKeepIndependentNamesAndExactJumps testBookmarksAccessibilityCloseAndConfirmedDeletion testAutoReadingToolbarStartsChangesPaceAndPauses""",
+    "YueJingUITests/ReadingFlowUITests.swift": """testSettingsCloseThenScrollExitAndReopenSameAndOtherBook testReaderThemeDoesNotChangeShelfEnvironment testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow testDirectoryPagingCurrentChapterAndReentryAfterSettings testFullViewportStaysStableAndLongAndShortBookLastLinesFit testRepeatedPanelsAndAuxiliarySheetsReturnOnlyToReading testAccessibilityFontLeavesExitAndPanelControlsReachable testTypographySliderPresetsAndConfirmedRestore testTypographyAndChapterSurviveProcessRelaunch testOtherAppRoundTripRestoresCentralTapAndWindowUpdates testBookmarksPersistIsolateAndJumpAfterRelaunch testNearbyBookmarksKeepIndependentNamesAndExactJumps testBookmarksAccessibilityCloseAndConfirmedDeletion testAutoReadingToolbarStartsChangesPaceAndPauses""",
     "YueJingCanvasTests/ReadingCanvasRenderingTests.swift": """dirtyRegionCoversTheSentinelInEveryThemeAndPreservesOutsidePixels reuseRemovesOldInkAndAccessibilityActionsWithoutResettingTheTheme fractionalResizeRerasterizesToTheSameImageAsAFreshCanvas""",
     "TXTCorePerformanceTests/TXTLargeFilePerformanceTests.swift": """automaticDecodeAndChaptersBaseline""",
     "ReaderDomainTests/EPUBLibraryTests.swift": """epubOriginalArchiveAndValidatedResourcesSurviveReopen epubWarmReopenTransfersFolderWithFreshSessionPositionAndPreferences epubOverlappingReadersUseIndependentLeasesAndSessions epubConcurrentWorkspaceTakesConsumeTheSlotOnlyOnce epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime epubWarmPackageMatchIncludesMetadataNotOnlyVersion epubFailedOrCancelledCloseNeverReturnsWorkspace epubFailureAfterWarmTakeDeletesTransferredFolderNotAnUnusedDestination epubCancelledWarmTakeAndImporterDeinitCleanTheirOwnSlot epubDuplicateKeepsProgressAndRepairsMissingArchive epubCancellationBeforeCommitLeavesNoBook epubCancellationAfterCommitReturnsReceipt epubFailedImportCleansOnlyItsWorkspace epubV6MigrationPreservesTXTProgressBookmarksAndPreferences epubCoverThumbnailBoundsAndDamagedFallback epubBooksAndTXTStayIsolated""",
@@ -92,15 +94,15 @@ FILES = {
     "YueJingHostTests/EPUBWarningStateTests.swift": """epubWarningBadChapterToNormalRetainsOnlySessionHistory epubWarningReaderChoiceAndAuthorReturnDoNotInheritFallback epubWarningSuccessfulExplicitRetryClearsCurrentFallback epubWarningReopenRejectsPreviousSessionAndResetsRuntimeHistory epubWarningRevocationRejectsQueuedReadyAndOldToken epubWarningCurrentScrollReplacesFallbackAndRearmsNotice epubWarningBookIssuesStayInDetailsWithoutCurrentChapterVerdict epubWarningSummaryDistinguishesForcedLayoutFromUserChoice epubWarningPendingRestorationDoesNotRecordFallback""",
     "YueJingHostTests/EPUBFontLoadingHostTests.swift": """epubWebKitDecodesSyntheticFontServesResourceAndMeasuresGlyphMetrics userBodyFontInOriginalLayoutRestoresAnchorAndCanFollowBookAgain deletingActiveBodyFontRestoresLiveGlyphWidthAndAnchor deletingSharedBodyFontInvalidatesOnlyMatchingBooksAcrossReimport bodyFontPreferenceAndCapabilityCannotSelectAnotherBookOrFile epubWebKitLoadsReconstructedWOFF2ThroughFontCapability epubWebKitGatesReadinessOnFontDecodingAndRebindsCapabilityAcrossEpochs epubWebKitRetriesTimedOutFontOnWarmExplicitOpenWithoutLateReflow epubWebKitRejectsInitialBadImageAndDecodeFailureBeforeRetryReady epubWebKitIsolatesFailedCondensedFaceFromNormalFace"""
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 297, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 302, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 114,
-          "YueJingUITests": 13, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
+          "YueJingUITests": 15, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 468  # Declaration identities; the Bool parameter adds one execution (469).
+TOTAL = 475  # Declaration identities; the Bool parameter adds one execution (476).
 PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
     "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 298}
-EXECUTION_TOTAL = 469
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 303}
+EXECUTION_TOTAL = 476
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

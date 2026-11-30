@@ -8,30 +8,28 @@ struct LibraryExploreContent: View {
 
     var body: some View {
         ZStack {
-            appearance.page.ignoresSafeArea()
-
             StoryAtmosphereCanvas(appearance: appearance, pulseToken: 0)
-                .opacity(appearance.isDarkSurface ? 0.78 : 0.68)
+                .opacity(appearance.isDarkSurface ? 0.72 : 0.58)
                 .ignoresSafeArea()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 24)
+                            YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28, animated: true)
                             Text("探索 · 万象书境")
-                                .font(.caption.weight(.semibold))
+                                .font(.caption.weight(.bold))
                                 .foregroundStyle(appearance.accent)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3.5)
                                 .background(appearance.accentSoft, in: Capsule())
                         }
-                        Text("探索更多故事")
+                        Text("步入万象故事")
                             .font(AppVisualStyle.pageTitleFont)
                             .foregroundStyle(appearance.foreground)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
-                        Text("把书架上的任意小说变成可交互的故事剧场；漫画聚合仍为预留入口。")
+                        Text("把书架上的任意小说化为可推演、可分支的故事剧场；漫画聚合仍为预留入口。")
                             .font(.subheadline)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -62,12 +60,21 @@ struct LibrarySettingsContent<Options: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28, animated: true)
+                        Text("中枢 · 书阁调律")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3.5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
                     Text("书斋设置")
                         .font(AppVisualStyle.pageTitleFont)
                         .foregroundStyle(appearance.foreground)
                         .accessibilityAddTraits(.isHeader)
-                    Text("调整书架外观与听书语音，查看支持的书籍格式与版本信息。")
+                    Text("切换三境外观光影与离线听书语音，查阅支持的书籍规范与本机信息。")
                         .font(.subheadline)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -80,7 +87,6 @@ struct LibrarySettingsContent<Options: View>: View {
             .padding(.top, 8)
             .padding(.bottom, LibraryAppearance.contentBottomSpacing)
         }
-        .background(appearance.page.ignoresSafeArea())
         .foregroundStyle(appearance.foreground)
     }
 }
@@ -101,8 +107,7 @@ struct LibraryManagementOptions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            ReadingTimeSummary(scope: .today)
-                .foregroundStyle(appearance.secondary)
+            readingTimeHeroBanner
             appearanceSection
             LibraryKokoroVoiceSection(appearance: appearance, canChange: canChange)
             formatsSection
@@ -110,14 +115,68 @@ struct LibraryManagementOptions: View {
         }
     }
 
+    private var readingTimeHeroBanner: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(appearance.accentSoft)
+                    .frame(width: 44, height: 44)
+                Circle()
+                    .strokeBorder(appearance.accent.opacity(0.38), style: StrokeStyle(lineWidth: 0.9, dash: [3, 4]))
+                    .frame(width: 44, height: 44)
+                Image(systemName: "hourglass")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(appearance.accent)
+            }
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("今日展卷记录")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                ReadingTimeSummary(scope: .today)
+                    .font(.system(.headline, design: .serif).weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+            }
+
+            Spacer(minLength: 0)
+
+            Circle()
+                .fill(appearance.sealAccent)
+                .frame(width: 7, height: 7)
+                .shadow(color: appearance.sealAccent.opacity(0.55), radius: 3, x: 0, y: 0)
+                .accessibilityHidden(true)
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [appearance.elevatedSurface, appearance.surface.opacity(0.92)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            YueJingSpecularCardBorder(
+                cornerRadius: LibraryAppearance.cardCornerRadius,
+                appearance: appearance,
+                accentTinted: true
+            )
+        }
+        .shadow(color: appearance.cardShadow, radius: 10, x: 0, y: 4)
+    }
+
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                sectionTitle("外观氛围")
+                sectionTitle("三境光影")
                 Spacer(minLength: 8)
                 Menu {
                     ForEach(AppAppearance.allCases, id: \.self) { option in
-                        Button { onAppearance(option) } label: {
+                        Button {
+                            StoryHaptics.selection()
+                            onAppearance(option)
+                        } label: {
                             if option == appAppearance { Label("\(option.title) · 当前", systemImage: "checkmark") }
                             else { Text(option.title) }
                         }
@@ -173,40 +232,56 @@ struct LibraryManagementOptions: View {
         let previewStyle = AppVisualStyle(appearance: option, colorScheme: systemColorScheme)
         let selected = option == appAppearance
         return Button {
-            onAppearance(option)
+            if appAppearance != option {
+                StoryHaptics.selection()
+            }
+            if reduceMotion {
+                onAppearance(option)
+            } else {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                    onAppearance(option)
+                }
+            }
         } label: {
             VStack(alignment: .leading, spacing: 10) {
-                // Live miniature palette preview of the appearance
+                // Live miniature diorama of the celestial study palette
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(previewStyle.page)
+
+                    Circle()
+                        .fill(previewStyle.accent.opacity(previewStyle.isDarkSurface ? 0.28 : 0.16))
+                        .frame(width: 46, height: 46)
+                        .blur(radius: 8)
+                        .offset(x: 42, y: -12)
+
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 5) {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
                                 .fill(previewStyle.accent)
                                 .frame(width: 14, height: 14)
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(previewStyle.foreground.opacity(0.75))
+                                .fill(previewStyle.foreground.opacity(0.78))
                                 .frame(width: 30, height: 5)
                             Spacer(minLength: 0)
                             Circle()
                                 .fill(previewStyle.sealAccent)
-                                .frame(width: 5, height: 5)
+                                .frame(width: 5.5, height: 5.5)
                         }
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(previewStyle.surface)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(previewStyle.elevatedSurface)
                             .overlay {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(previewStyle.edge, lineWidth: 0.5)
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(previewStyle.edge, lineWidth: 0.55)
                             }
                             .overlay(alignment: .leading) {
                                 HStack(spacing: 5) {
-                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
                                         .fill(previewStyle.coverSurface)
                                         .frame(width: 12, height: 16)
                                     VStack(alignment: .leading, spacing: 3) {
                                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(previewStyle.foreground.opacity(0.65))
+                                            .fill(previewStyle.foreground.opacity(0.70))
                                             .frame(width: 28, height: 3.5)
                                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                                             .fill(previewStyle.secondary.opacity(0.55))
@@ -215,27 +290,27 @@ struct LibraryManagementOptions: View {
                                 }
                                 .padding(.horizontal, 5)
                             }
-                            .frame(height: 26)
+                            .frame(height: 28)
                     }
                     .padding(7)
                 }
-                .frame(height: 58)
+                .frame(height: 62)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(previewStyle.edge.opacity(0.85), lineWidth: 0.6)
+                        .strokeBorder(previewStyle.edge.opacity(0.85), lineWidth: 0.65)
                 }
                 .accessibilityHidden(true)
 
                 HStack(alignment: .center, spacing: 4) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(option.title)
-                            .font(.subheadline.weight(selected ? .semibold : .medium))
+                            .font(.subheadline.weight(selected ? .bold : .medium))
                             .foregroundStyle(appearance.foreground)
-                        if dynamicType.isAccessibilitySize {
-                            Text(option.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(appearance.secondary)
-                        }
+                        Text(option.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(dynamicType.isAccessibilitySize ? 2 : 1)
                     }
                     Spacer(minLength: 0)
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -246,11 +321,11 @@ struct LibraryManagementOptions: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(appearance.elevatedSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay {
                 if selected {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.45 : 0.30))
+                        .fill(appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.42 : 0.28))
                         .allowsHitTesting(false)
                 }
             }
@@ -258,11 +333,11 @@ struct LibraryManagementOptions: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(
                         selected ? appearance.accent : appearance.edge.opacity(0.8),
-                        lineWidth: selected ? 1.6 : 0.75
+                        lineWidth: selected ? 1.65 : 0.75
                     )
                     .allowsHitTesting(false)
             }
-            .shadow(color: appearance.cardShadow, radius: selected ? 8 : 4, x: 0, y: 2)
+            .shadow(color: selected ? appearance.accent.opacity(appearance.isDarkSurface ? 0.22 : 0.12) : appearance.cardShadow, radius: selected ? 10 : 5, x: 0, y: 3)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -379,22 +454,20 @@ struct LibraryManagementOptions: View {
                     .accessibilityIdentifier("library.importDiagnostics")
                 }
             }
-            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .background(appearance.elevatedSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                    .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                    .allowsHitTesting(false)
+                YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
             }
-            .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+            .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
 
-            // Quiet studio colophon signature
+            // Studio colophon signature
             HStack(spacing: 12) {
-                YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 24)
+                YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28, animated: true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("阅境 · 专注本地离线阅读")
+                    Text("阅境 · 浑仪书阁")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.foreground.opacity(0.88))
-                    Text("原文件只读保留 · 零云端追踪")
+                        .foregroundStyle(appearance.foreground.opacity(0.90))
+                    Text("原文件只读保留 · 零云端追踪 · BYOK 自主可控")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                 }
@@ -402,16 +475,17 @@ struct LibraryManagementOptions: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(appearance.subtleSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.6)
+                    .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.65)
                     .allowsHitTesting(false)
             }
             .padding(.top, 4)
             .accessibilityElement(children: .combine)
         }
     }
+
     private func settingsActionRow(
         title: String,
         detail: String,
@@ -469,6 +543,7 @@ struct LibraryManagementOptions: View {
         .buttonStyle(AppControlButtonStyle(foreground: appearance.foreground, cornerRadius: 0))
         .disabled(!canChange)
     }
+
     private var rowDivider: some View {
         Rectangle()
             .fill(appearance.edge.opacity(0.65))
@@ -481,7 +556,7 @@ struct LibraryManagementOptions: View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                 .fill(appearance.accent)
-                .frame(width: 3, height: 15)
+                .frame(width: 3.5, height: 16)
                 .accessibilityHidden(true)
             Text(title)
                 .font(LibraryAppearance.sectionTitleFont)
@@ -517,9 +592,7 @@ struct LibraryLicenseView: View {
                 .padding(20)
                 .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                        .allowsHitTesting(false)
+                    YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
                 }
                 .padding(LibraryAppearance.horizontalInset)
         }

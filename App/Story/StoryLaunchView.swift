@@ -253,7 +253,8 @@ struct StoryLaunchView: View {
             }
             .accessibilityIdentifier("story.delete.cancel")
         } message: { target in
-            Text("《\(target.bookTitle)》 · \(Self.roleKindTitle(target.roleKind))「\(target.roleName)」\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合，不会删除书架中的原书或阅读书签。")
+            let forkSuffix = StorySessionTheaterView.forkBadgeLabel(for: target.forkSequence).map { " · \($0)" } ?? ""
+            Text("《\(target.bookTitle)》 · \(Self.roleKindTitle(target.roleKind))「\(target.roleName)」\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合，不会删除书架中的原书或阅读书签。")
         }
         .accessibilityIdentifier("story.screen")
         .onAppear {
@@ -346,7 +347,7 @@ struct StoryLaunchView: View {
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text("选一本已导入或新导入的小说，设定原著或原创角色并可选绑定叙事预设；配置自带密钥（BYOK）模型后，每次行动经你预览确认即可生成新剧情，记录保存在本地可随时恢复。")
+            Text("选一本已导入或新导入的小说，设定原著或原创角色并可选绑定叙事预设；配置自带密钥（BYOK）模型后，可逐次预览确认或在模型设置中开启普通续写直接发送，记录保存在本地可随时恢复。")
                 .font(.subheadline)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -581,7 +582,10 @@ struct StoryLaunchView: View {
             }
             .buttonStyle(AppControlButtonStyle(foreground: appearance.foreground, cornerRadius: LibraryAppearance.cardCornerRadius))
             .disabled(deletingSessionID != nil)
-            .accessibilityLabel("继续故事，\(item.bookTitle)，\(Self.roleKindTitle(item.roleKind))，\(item.roleName)")
+            .accessibilityLabel(
+                "继续故事，\(item.bookTitle)，\(Self.roleKindTitle(item.roleKind))，\(item.roleName)"
+                + (StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence).map { "，\($0)" } ?? "")
+            )
             .accessibilityHint("打开已保存的角色信息与书内开篇")
             .accessibilityIdentifier("story.session.item.\(item.id.uuidString)")
             .contextMenu {
@@ -678,6 +682,10 @@ struct StoryLaunchView: View {
                         .foregroundStyle(appearance.accent)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if let forkLabel = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) {
+                        forkBadge(forkLabel)
+                    }
+
                     if !item.premise.isEmpty {
                         Text(item.premise)
                             .font(.caption)
@@ -739,6 +747,9 @@ struct StoryLaunchView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
                 roleBadge(item.roleKind)
+                if let forkLabel = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) {
+                    forkBadge(forkLabel)
+                }
                 Spacer(minLength: 8)
                 Text(item.createdAt.formatted(date: .numeric, time: .shortened))
                     .font(.caption2.monospacedDigit())
@@ -1445,6 +1456,9 @@ struct StoryLaunchView: View {
             },
             onRequestDelete: {
                 requestDeleteSession(active)
+            },
+            onForkedSession: { forked in
+                handleForkedSession(forked)
             }
         )
     }
@@ -1486,6 +1500,20 @@ struct StoryLaunchView: View {
             .background(isCanon ? appearance.accentSoft : appearance.sealSoft, in: Capsule())
     }
 
+    private func forkBadge(_ label: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(appearance.accent)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(appearance.accentSoft, in: Capsule())
+    }
     private func cardBorder(_ color: Color) -> some View {
         RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
             .strokeBorder(color, lineWidth: 0.75)
@@ -1535,6 +1563,17 @@ struct StoryLaunchView: View {
                 route = .session(session)
             }
         }
+    }
+
+    private func handleForkedSession(_ forked: StorySession) {
+        guard isRouteActive, isViewActive, deletingSessionID == nil else { return }
+        pendingDeleteSession = nil
+        deleteErrorMessage = nil
+        sessions.removeAll { $0.id == forked.id }
+        sessions.insert(forked, at: 0)
+        hasLoadedSessions = true
+        loadErrorMessage = nil
+        openSession(forked)
     }
 
     private func returnToHub() {

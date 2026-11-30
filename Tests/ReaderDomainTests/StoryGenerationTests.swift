@@ -25,23 +25,23 @@ struct StoryGenerationTests {
             #expect(request.url?.absoluteString == "http://" + peer + "/v1/models")
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
         }
-        for host in ["100.64.0.0", "100.127.255.255"] {
+        // Reachability is not a subnet predicate. All these require exact HTTP approval.
+        for host in ["100.64.0.0", "100.127.255.255", "100.63.255.255", "100.128.0.0", "100.100.100.100", "127.0.0.1:2048",
+                     "127.0.0.1", "8.8.8.8", "172.15.255.255", "172.32.0.0", "192.169.0.0", "169.254.1.1",
+                     "localhost", "router.local", "[::ffff:10.0.0.1]"] {
             #expect(StoryModelVault.lanEndpointCandidate(host) == "http://" + host + "/v1/chat/completions")
         }
-        for host in ["100.63.255.255", "100.128.0.0", "100.100.100.100", "127.0.0.1:2048", "100.080.1.2"] {
-            #expect(StoryModelVault.lanEndpointCandidate(host) == nil)
-        }
+        #expect(StoryModelVault.normalizedEndpoint("100.080.1.2") == nil)
         for host in ["10.0.0.1", "172.16.0.0", "172.31.255.255", "192.168.255.254"] {
             let direct = "http://\(host)/chat/completions"
             #expect(StoryModelVault.lanEndpointCandidate(direct) == direct)
         }
-        for host in ["127.0.0.1", "8.8.8.8", "172.15.255.255", "172.32.0.0", "192.169.0.0", "169.254.1.1",
-                     "localhost", "router.local", "[::ffff:10.0.0.1]", "10.1", "167772161", "0xa.0.0.1", "010.0.0.1",
+        for host in ["10.1", "167772161", "0xa.0.0.1", "010.0.0.1", "bad-.local", "two..labels", "[abcd::oops]", "::1",
                      "10.0.0.01", "10.0.0.256", "10.0.0.1.", "10.%30.0.1", "user:pass@10.0.0.1", "10.0.0.1:080", "10.0.0.1:65536"] {
             #expect(StoryModelVault.lanEndpointCandidate("http://\(host)/v1") == nil)
         }
         for path in ["/v1?", "/v1#", "/v1/chat/completions?x=1", "/../v1", "/a/./v1", "//v1", "/%2e%2e/v1",
-                     "/a%2Fb/v1", "/a\\b/v1", "/a;b/v1", "/x y/v1", "/v1/models", "/v1//"] {
+                     "/a%2Fb/v1", "/a\\b/v1", "/a;b/v1", "/x y/v1", "/v1//"] {
             #expect(StoryModelVault.lanEndpointCandidate("http://10.0.0.1" + path) == nil)
         }
         for wrong in [base, models, chat + "/", chat.replacingOccurrences(of: "tenant-A", with: "tenant-B"),
@@ -51,6 +51,26 @@ struct StoryGenerationTests {
 
         typealias Record = StoryModelVault.Record
         let legacy = try JSONDecoder().decode(Record.self, from: Data(#"{"endpoint":"https://old.invalid/v1/chat/completions","model":"old","apiKey":"old-key"}"#.utf8))
+        let before = try legacy.validated(), fixtureBytes = Data("{}".utf8)
+        #expect(!before.directStorySend)
+        func direct(_ target: StoryModelConfiguration, _ active: Record?) throws -> URLRequest {
+            try StoryModelTransport.request(configuration: target, body: fixtureBytes, record: active, requireDirectApproval: true)
+        }
+        #expect(throws: StoryModelVaultError.self) { try direct(before, legacy) }
+        var opted = legacy
+        opted.directStorySend = true
+        let restored = try JSONDecoder().decode(Record.self, from: JSONEncoder().encode(opted))
+        let allowed = try restored.validated()
+        let directRequest = try direct(before, restored)
+        #expect(allowed.directStorySend && directRequest.httpBody == fixtureBytes)
+        #expect(throws: StoryModelVaultError.self) { try direct(allowed, legacy) } // revoked since prepare
+        #expect(throws: StoryModelVaultError.self) { try direct(allowed, nil) }
+        for mismatch in [Record(endpoint: "https://different.invalid/v1/chat/completions", model: legacy.model, apiKey: "", approvedLANEndpoint: nil, directStorySend: true),
+                         Record(endpoint: legacy.endpoint, model: "different", apiKey: "", approvedLANEndpoint: nil, directStorySend: true),
+                         Record(endpoint: "http://gateway.invalid/v1/chat/completions", model: legacy.model, apiKey: "", approvedLANEndpoint: nil, directStorySend: true)] {
+            #expect(throws: StoryModelVaultError.self) { try direct(before, mismatch) }
+        }
+        #expect(try StoryModelTransport.request(configuration: before, body: fixtureBytes, record: legacy).httpBody == fixtureBytes) // manual confirmation remains available
         #expect(try legacy.validated().endpoint.absoluteString == legacy.endpoint)
         let anonymous = Record(endpoint: chat, model: "fixture", apiKey: "", approvedLANEndpoint: chat)
         let dedicated = Record(endpoint: chat, model: "fixture", apiKey: "lan-only", approvedLANEndpoint: chat)
@@ -64,18 +84,17 @@ struct StoryGenerationTests {
             let request = try catalog(record)
             #expect(request.httpMethod == "GET" && request.url?.absoluteString == models)
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
-            #expect(!request.allowsCellularAccess && !request.httpShouldHandleCookies)
+            #expect(request.allowsCellularAccess && !request.httpShouldHandleCookies)
         }
         #expect(try catalog(dedicated).value(forHTTPHeaderField: "Authorization") == "Bearer lan-only")
         #expect(try catalog(other, key: "entered").value(forHTTPHeaderField: "Authorization") == "Bearer entered")
         #expect(throws: StoryModelVaultError.self) { try catalog(revoked) }
         #expect(throws: StoryModelVaultError.self) { try catalog(nil, key: "bad\r\nkey") }
-        #expect(throws: StoryModelVaultError.self) {
-            try StoryModelCatalog.request(endpoint: legacy.endpoint, apiKey: "", approvedLANEndpoint: nil) { anonymous }
-        }
+        let anonymousHTTPS = try StoryModelCatalog.request(endpoint: legacy.endpoint, apiKey: "", approvedLANEndpoint: nil) { dedicated }
+        #expect(anonymousHTTPS.value(forHTTPHeaderField: "Authorization") == nil)
         let lanConfig = try anonymous.validated()
         let settings = StoryModelSessionPolicy.settings(for: lanConfig.endpoint)
-        #expect(!settings.allowsCellularAccess && !settings.httpShouldSetCookies)
+        #expect(settings.allowsCellularAccess && !settings.httpShouldSetCookies)
         #expect(settings.httpCookieStorage == nil && settings.urlCredentialStorage == nil)
         #expect(settings.connectionProxyDictionary?["HTTPEnable"] as? Bool == false)
         let ids = try StoryModelCatalog.parse(Data(#"{"data":[{"id":"b"},{"id":"a"},{"id":"b"}]}"#.utf8))
@@ -110,7 +129,7 @@ struct StoryGenerationTests {
         let frozen = StoryModelConfiguration(endpoint: lanDraft.endpoint, model: lanDraft.model)
         let generation = try StoryModelTransport.request(configuration: frozen, body: lanDraft.body, record: anonymous)
         #expect(generation.url?.absoluteString == chat && generation.httpMethod == "POST" && generation.httpBody == lanDraft.body)
-        #expect(generation.value(forHTTPHeaderField: "Authorization") == nil && !generation.allowsCellularAccess)
+        #expect(generation.value(forHTTPHeaderField: "Authorization") == nil && generation.allowsCellularAccess)
         let renamed = Record(endpoint: chat, model: "changed", apiKey: "", approvedLANEndpoint: chat)
         let misbound = Record(endpoint: chat, model: "fixture", apiKey: "", approvedLANEndpoint: otherChat)
         for stale: Record? in [nil, revoked, other, renamed, misbound] {

@@ -19,6 +19,8 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let action: String
     let memoryRevision: Int
     let body: Data
+    // Set only on the post-completion copy, never on the preview/request.
+    var recallClips: [StoryRecallClip] = []
 }
 
 public enum StoryGenerationError: Error, LocalizedError {
@@ -58,7 +60,8 @@ enum StoryGenerationBuilder {
             }
             guard inserted else { throw StoryGenerationError.unsupported }
         } else {
-            messages = [.init(role: "system", content: StorySceneBrief.writerInstruction + "\n" + StoryMemoryProtocol.instruction)] + history
+            let instructions = [StorySceneBrief.writerInstruction, StoryMemoryProtocol.instruction, StoryRecallClips.instruction]
+            messages = [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
         let parameters = preset?.parameters ?? [:]
         var payload: [String: Any] = ["model": config.model, "stream": true,
@@ -96,9 +99,10 @@ extension LibraryService {
         return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action, configuration: configuration, memory: memory)
     }
 
-    public func generateStoryTurn(_ draft: StoryGenerationDraft, onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryTurn {
+    public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
+                                  onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryTurn {
         try await runConfirmedStoryGeneration(draft) { config, bytes in
-            try await StoryModelTransport.complete(configuration: config, body: bytes) { cumulative in
+            try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: requireDirectApproval) { cumulative in
                 await onPartial(draft.presetName == nil ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative)
             }
         }
@@ -118,14 +122,18 @@ extension LibraryService {
         try Task.checkCancellation()
         // A malformed, oversized sidecar must not discard otherwise complete bounded prose.
         guard raw.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
-        let response: (narration: String, changes: [StoryMemoryFact]?) = draft.presetName == nil
-            ? StoryMemoryProtocol.split(raw) : (raw, nil)
+        let response: (narration: String, memory: String?, recall: String?) = draft.presetName == nil
+            ? StoryMemoryProtocol.sections(raw) : (raw, nil, nil)
         let prose = response.narration.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prose.isEmpty else { throw StoryGenerationError.incomplete }
         guard prose.utf8.count <= 128 * 1024 else { throw StoryGenerationError.budget }
-        let turn = try await store.commitStoryGeneration(draft, text: prose)
+        let changes = response.memory.flatMap { try? StoryMemoryProtocol.parseChanges($0, narration: response.narration) }
+        var completed = draft
+        completed.recallClips = StoryRecallClips.validated(response.recall, narration: prose)
+        try Task.checkCancellation()
+        let turn = try await store.commitStoryGeneration(completed, text: prose)
         // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
-        if let changes = response.changes {
+        if let changes {
             do { try await store.applyMemory(sessionID: key, turnID: turn.id, narration: prose, changes: changes) }
             catch { return turn }
         }

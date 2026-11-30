@@ -23,36 +23,66 @@ struct LibraryHeaderView: View {
     var selectedFilter: LibraryShelfFormatFilter = .all
     var onSelectFilter: ((LibraryShelfFormatFilter) -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var filterNamespace
+
     private var showsInteractiveFilter: Bool {
         onSelectFilter != nil && (selectedFilter != .all || (txtCount > 0 && epubCount > 0))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
-                YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("阅境 · 本地书斋")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.secondary)
-                    Text(showsShelfTitle ? "书架" : "开卷，自有一境。")
-                        .font(showsShelfTitle ? LibraryAppearance.titleFont : .system(.title2, design: .serif).weight(.semibold))
+            HStack(alignment: .center, spacing: 12) {
+                YueJingBrandMark(
+                    tint: appearance.accent,
+                    sealTint: appearance.sealAccent,
+                    size: 36,
+                    animated: true
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("阅境 · 浑仪书阁")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                        Circle()
+                            .fill(appearance.sealAccent)
+                            .frame(width: 4, height: 4)
+                            .accessibilityHidden(true)
+                        Text(appearance.appAppearance.title)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                    }
+                    Text(showsShelfTitle ? "书架" : "开卷观星，自有一境。")
+                        .font(showsShelfTitle ? LibraryAppearance.titleFont : .system(.title2, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                 }
+
                 Spacer(minLength: 8)
-                Text("\(bookCount) 册")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(appearance.accentSoft, in: Capsule())
-                    .fixedSize(horizontal: true, vertical: false)
+
+                HStack(spacing: 5) {
+                    Image(systemName: "books.vertical.fill")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("\(bookCount) 册")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                }
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(appearance.accentSoft, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(appearance.accent.opacity(0.32), lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             if showsShelfTitle {
-                Text("开卷，自有一境。")
+                Text("开卷观星，自有一境。")
                     .font(.system(.subheadline, design: .serif))
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -87,6 +117,9 @@ struct LibraryHeaderView: View {
     private func filterChip(_ filter: LibraryShelfFormatFilter, count: Int) -> some View {
         let selected = selectedFilter == filter
         return Button {
+            if selectedFilter != filter {
+                StoryHaptics.selection()
+            }
             onSelectFilter?(filter)
         } label: {
             HStack(spacing: 5) {
@@ -94,20 +127,34 @@ struct LibraryHeaderView: View {
                     .font(.caption.weight(selected ? .semibold : .medium))
                 Text("\(count)")
                     .font(.caption2.monospacedDigit())
-                    .opacity(selected ? 0.9 : 0.72)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        selected ? appearance.accent.opacity(0.16) : appearance.subtleSurface.opacity(0.8),
+                        in: Capsule()
+                    )
             }
             .foregroundStyle(selected ? appearance.accent : appearance.secondary)
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 9)
             .frame(minWidth: 44, minHeight: 36)
-            .background(
-                selected ? appearance.accentSoft : appearance.surface,
-                in: Capsule()
-            )
+            .background {
+                if selected {
+                    if reduceMotion {
+                        Capsule().fill(appearance.accentSoft)
+                    } else {
+                        Capsule().fill(appearance.accentSoft)
+                            .matchedGeometryEffect(id: "shelf.filter.pill", in: filterNamespace)
+                    }
+                } else {
+                    Capsule().fill(appearance.surface.opacity(0.85))
+                }
+            }
             .overlay {
                 Capsule()
                     .strokeBorder(
-                        selected ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.75),
-                        lineWidth: selected ? 1 : 0.65
+                        selected ? appearance.accent.opacity(0.50) : appearance.edge.opacity(0.75),
+                        lineWidth: selected ? 1.0 : 0.65
                     )
                     .allowsHitTesting(false)
             }
@@ -122,15 +169,20 @@ struct LibraryHeaderView: View {
     }
 
     private func statChip(_ label: String, count: Int, tint: Color, fill: Color) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Text(label)
                 .font(.caption2.weight(.semibold))
             Text("\(count)")
                 .font(.caption2.monospacedDigit())
         }
         .foregroundStyle(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4.5)
         .background(fill, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(0.22), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
     }
 }

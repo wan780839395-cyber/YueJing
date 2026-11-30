@@ -123,14 +123,26 @@ struct ReaderFloatingToolsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(appearance.elevatedSurface)
-                .shadow(color: appearance.shadow, radius: 16, x: 0, y: 6)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            appearance.elevatedSurface,
+                            appearance.surface
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .shadow(color: appearance.shadow, radius: 18, x: 0, y: 7)
                 .overlay {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .strokeBorder(
-                            LinearGradient(colors: [topSheen, appearance.edge.opacity(0.85)],
-                                           startPoint: .top, endPoint: .bottom),
-                            lineWidth: 0.85
+                            LinearGradient(
+                                colors: [topSheen, appearance.accent.opacity(0.26), appearance.edge.opacity(0.85)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
                         )
                 }
                 .allowsHitTesting(false).accessibilityHidden(true)
@@ -208,15 +220,20 @@ struct ReaderFloatingToolsView: View {
 
     private func chapterSummary(_ context: String) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            Capsule()
-                .fill(appearance.accent)
-                .frame(width: 3, height: 24)
-                .accessibilityHidden(true)
+            VStack(spacing: 3) {
+                Circle()
+                    .fill(appearance.sealAccent)
+                    .frame(width: 4, height: 4)
+                Capsule()
+                    .fill(appearance.accent)
+                    .frame(width: 3, height: 18)
+            }
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 if !metrics.compactHeight && !dynamicType.isAccessibilitySize {
                     Text("当前章节")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(appearance.secondary)
+                        .foregroundStyle(appearance.accent)
                         .accessibilityHidden(true)
                 }
                 Text(context)
@@ -288,19 +305,19 @@ struct ReaderFloatingToolsView: View {
     }
 
     private func dockSurface<Content: View>(cornerRadius: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        let topSheen = Color.white.opacity(appearance.theme == .dark ? 0.08 : 0.65)
+        let topSheen = Color.white.opacity(appearance.theme == .dark ? 0.12 : 0.72)
         return content()
             .padding(5)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(appearance.elevatedSurface)
-                    .shadow(color: appearance.shadow, radius: 14, x: 0, y: 5)
+                    .shadow(color: appearance.shadow, radius: 16, x: 0, y: 6)
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(
-                                LinearGradient(colors: [topSheen, appearance.edge.opacity(0.85)],
-                                               startPoint: .top, endPoint: .bottom),
-                                lineWidth: 0.85
+                                LinearGradient(colors: [topSheen, appearance.accent.opacity(0.24), appearance.edge.opacity(0.85)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 0.9
                             )
                     }
                     .allowsHitTesting(false).accessibilityHidden(true)

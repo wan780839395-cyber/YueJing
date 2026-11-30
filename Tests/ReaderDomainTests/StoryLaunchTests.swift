@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import Testing
 @testable import ReaderDomain
 
@@ -53,5 +54,58 @@ struct StoryLaunchTests {
         let remainingBooks = try await reopened.books()
         #expect(Set(remaining.map(\.id)) == Set([sibling.id, original.id]))
         #expect(keptTurns == [kept] && remainingBooks == before)
+    }
+
+    @Test func build44V13StorySurvivesV15MigrationAndReopen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("library.sqlite").path
+        let opening = "第一章 河尺\n水退到第七道刻线时，堤下露出了一只铜环。"
+        let book = LibraryBook(id: String(repeating: "c", count: 64), title: "石堤水记", encodingRaw: "UTF-8",
+                               versionID: "river-v1", byteCount: opening.utf8.count, utf16Count: opening.utf16.count, addedAt: 44)
+        let session = StorySession(id: UUID(), bookID: book.id, versionID: book.versionID, bookTitle: book.title,
+                                   roleKind: .canon, roleName: "叶衡", premise: "守堤的记水员", opening: opening,
+                                   presetID: nil, createdAt: Date(timeIntervalSinceReferenceDate: 44))
+        let turns = [StoryTurn(id: UUID(), sequence: 1, action: "用篙尖挑起铜环。", narration: "篙尖下沉，环上系着一片湿木牌。"),
+                     StoryTurn(id: UUID(), sequence: 2, action: "翻过木牌。", narration: "背面刻着两行字：\n雨后，量西岸。", modelName: "fixture-model")]
+
+        // Build 44 (af5b6df) ended at v13. Write only columns its writer knew about.
+        do {
+            let old = try DatabaseQueue(path: path)
+            try LibrarySchema.migrator().migrate(old, upTo: "v13-story-model-turns")
+            try await old.write { db in
+                try book.insert(db)
+                try db.execute(sql: "INSERT INTO bookFormats(bookID, format) VALUES (?, 'txt')", arguments: [book.id])
+                try db.execute(sql: """
+                    INSERT INTO storySessions(id, bookID, versionID, bookTitle, roleKind, roleName, premise, opening, createdAt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, arguments: [session.id.uuidString, book.id, book.versionID, book.title, session.roleKind.rawValue,
+                                     session.roleName, session.premise, opening, session.createdAt.timeIntervalSinceReferenceDate])
+                for turn in turns {
+                    try db.execute(sql: """
+                        INSERT INTO storyTurns(id, sessionID, sequence, action, narration, consequence) VALUES (?, ?, ?, ?, ?, ?)
+                        """, arguments: [turn.id.uuidString, session.id.uuidString, turn.sequence, turn.action, turn.narration, "木牌已出水"])
+                    if let model = turn.modelName {
+                        try db.execute(sql: "INSERT INTO storyModelOrigins(turnID, modelName) VALUES (?, ?)", arguments: [turn.id.uuidString, model])
+                    }
+                }
+            }
+        }
+
+        // First open performs the production migration; second open must restore the same saved rows.
+        for _ in 0..<2 {
+            let store = try LibraryStore(root: root)
+            let books = try await store.books()
+            let sessions = try await store.storySessions()
+            let restored = try await store.storyTurns(sessionID: session.id)
+            #expect(books == [book])
+            #expect(sessions == [session])
+            #expect(restored == turns)
+        }
+        let check = try DatabaseQueue(path: path)
+        let applied = try await check.read { db in try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations") }
+        #expect(applied.contains("v14-story-memory"))
+        #expect(applied.contains("v15-story-forks"))
     }
 }

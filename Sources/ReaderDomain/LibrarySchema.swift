@@ -200,6 +200,24 @@ enum LibrarySchema {
                 BEGIN SELECT RAISE(ABORT,'event belongs to job'); END;
                 """)
         }
+        migrator.registerMigration("v15-story-forks") { db in
+            try db.execute(sql: """
+                -- Historical UUIDs, not owning foreign keys: keep provenance after source deletion.
+                ALTER TABLE storySessions ADD COLUMN parentSessionID TEXT;
+                ALTER TABLE storySessions ADD COLUMN forkSequence INTEGER CHECK(
+                    (parentSessionID IS NULL AND forkSequence IS NULL) OR
+                    (parentSessionID IS NOT NULL AND typeof(forkSequence)='integer' AND forkSequence BETWEEN 0 AND 64));
+                ALTER TABLE storyTurns ADD COLUMN sourceSessionID TEXT;
+                ALTER TABLE storyTurns ADD COLUMN sourceTurnID TEXT CHECK((sourceSessionID IS NULL) = (sourceTurnID IS NULL));
+
+                -- Forks copy the source job explicitly. An inherited v13 origin must not enqueue work.
+                DROP TRIGGER storyModelOrigin_enqueue;
+                CREATE TRIGGER storyModelOrigin_enqueue AFTER INSERT ON storyModelOrigins
+                WHEN EXISTS(SELECT 1 FROM storyTurns WHERE id=NEW.turnID AND sourceTurnID IS NULL)
+                BEGIN INSERT INTO storyMemoryJobs(turnID) VALUES(NEW.turnID); END;
+                """)
+            try db.execute(sql: StoryRecallClips.schemaSQL)
+        }
         return migrator
     }
 }

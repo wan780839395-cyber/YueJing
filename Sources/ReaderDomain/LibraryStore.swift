@@ -69,6 +69,14 @@ public actor LibraryStore {
         }
     }
 
+    func forkStory(sessionID: UUID, after sequence: Int, expectedCount: Int) throws -> StorySession {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                try StoryForkRows.fork(sessionID: sessionID, after: sequence, expectedCount: expectedCount, in: db)
+            }
+        }
+    }
+
     func commitStory(_ session: StorySession, for book: LibraryBook) throws {
         try queue.write { db in try StoryRows.insert(session, for: book, in: db) }
     }

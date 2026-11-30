@@ -7,6 +7,7 @@ struct StoryMemoryTests {
         try checkStoryMemoryProtocol()
         try measureNarrativeCorpus()
         try checkStoryCandidateChecks()
+        try checkPartialAuthority()
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
         let a = try await f.service.startStory(book:book, roleKind:.original, roleName:"我", premise:"")
@@ -33,6 +34,7 @@ struct StoryMemoryTests {
         #expect(pending.map(\.id) == [turn.id])
         let stale = try await service.prepareStoryGeneration(session:a, expectedCount:12, action:"推开门", configuration:cfg)
         #expect(stale.messages.contains { $0.content.contains(turn.narration) && $0.content.contains("缺口") })
+        #expect(!stale.sceneBrief.entries.contains { $0.sequence == 2 && $0.layer == .branchState })
         let repair = try await service.prepareStoryMemoryRepair(sessionID:a.id, turnID:turn.id, configuration:cfg)
         #expect(repair.messages.last?.content == turn.narration)
         await #expect(throws: (any Error).self) { try await service.runConfirmedMemoryRepair(repair) { _,_ in "not JSON" } }
@@ -85,5 +87,50 @@ struct StoryMemoryTests {
         for entry in brief.entries { #expect(!entry.reason.isEmpty && briefDraft.messages.contains { $0.content.contains(entry.text) }) }
         let otherBrief = try await fresh.prepareStoryGeneration(session:b, expectedCount:13, action:"问掌柜昨夜的客人", configuration:cfg)
         #expect(!otherBrief.sceneBrief.entries.contains { $0.layer == .characterKnowledge || $0.text.contains(promise.evidence) })
+
+        let heard = "我听阿朔说，信件藏在北门。"
+        let body = accepted + heard + "还有人转述，钟舌不见了。"
+        let mixed = try await round(fresh,b,13,body + m + "[]")
+        let reopened = LibraryService(store:try LibraryStore(root:f.managed))
+        let projection = try await reopened.prepareStoryGeneration(session:b, expectedCount:14, action:"我查信件", configuration:cfg)
+        let rows = projection.sceneBrief.entries
+        let current = rows.filter { $0.layer == .branchState }
+        #expect(current.count == 1 && current.first?.sequence == 14 && current.first?.text.contains(accepted) == true)
+        let knowledge = rows.filter { $0.layer == .characterKnowledge }
+        #expect(knowledge.count == 1 && knowledge.first?.holder == "我" && knowledge.first?.sequence == 14)
+        #expect(knowledge.first?.text.contains("我｜转述｜阿朔｜信件藏在北门：听闻未证") == true && knowledge.first?.text.contains(heard) == true)
+        #expect(rows.contains { $0.layer == .unresolved && $0.sequence == 14 })
+        #expect(rows.contains { $0.layer == .recentNarration && $0.text == body })
+        #expect(projection.messages.contains { $0.content.contains(accepted) && $0.content.contains(heard) && $0.content.contains("尚有记忆缺口") })
+        #expect(try await reopened.store.storyMemoryPending(sessionID:b.id) == [mixed])
+        let isolated = try await reopened.prepareStoryGeneration(session:a, expectedCount:15, action:"我查信件", configuration:cfg)
+        #expect(!isolated.messages.contains { $0.content.contains(heard) })
+        _ = try await round(reopened,b,14,returned + m + encoded("我", returned))
+        let newer = try await reopened.prepareStoryGeneration(session:b, expectedCount:15, action:"我查钥匙", configuration:cfg)
+        let newest = newer.sceneBrief.entries.filter { $0.layer == .branchState }
+        #expect(newest.count == 1 && newest.first?.text == "第15回合 · possession · 钥匙：我")
+        #expect(newer.sceneBrief.entries.contains { $0.layer == .unresolved && $0.sequence == 14 })
+        let stillPending = try await reopened.store.storyMemoryPending(sessionID:b.id)
+        #expect(stillPending == [mixed] && mixed.narration == body)
+    }
+
+    private func checkPartialAuthority() throws {
+        let held = StoryMemoryFact(kind:"possession",subject:"钥匙",value:"甲",evidence:"甲拿着钥匙。")
+        let f = held.evidence, doubt = "乙开始怀疑丙。", unknown = "有人转述，地图不见了。"
+        for body in [doubt + f, f + doubt, f + unknown] {
+            #expect(StoryMemoryProtocol.pendingFacts(body) == [held])
+            #expect(StoryMemoryProtocol.localProposal(body) == nil)
+            #expect(throws: (any Error).self) { try StoryMemoryFact.validate([held], narration:body) }
+        }
+        for body in [f + f + doubt, f + "乙接过钥匙。" + doubt, f + unknown + f, unknown + f,
+                     "我听阿青说，地图在北门。" + f + doubt, "甲说：门开了。" + f + doubt,
+                     "假设天黑了。" + f + doubt, "若是这样。" + f + doubt, "梦里天黑了。" + f + doubt,
+                     f + doubt + "我记错了。", f + doubt + "“还没说完", "“" + f + "”" + doubt,
+                     f + doubt + "尾句未完", f + unknown + "所以都是假的。", "风过长廊。" + f] {
+            #expect(StoryMemoryProtocol.pendingFacts(body).isEmpty)
+        }
+        for body in ["甲说，门开了。" + f, f + "我记错了。", "梦里天黑了。" + f] {
+            #expect(throws: (any Error).self) { try StoryMemoryFact.validate([held], narration:body) }
+        }
     }
 }

@@ -46,7 +46,7 @@ enum StoryMemoryRows {
         ) SELECT kind,subject,value,sequence FROM ranked WHERE n=1 ORDER BY kind,subject
         """
     private static let gapsSQL = """
-        SELECT t.sequence, CASE WHEN t.sequence < ? AND length(CAST(t.narration AS BLOB)) <= ?
+        SELECT t.sequence, CASE WHEN length(CAST(t.narration AS BLOB)) <= ?
             THEN t.narration END AS original FROM storyTurns t JOIN storyMemoryJobs j ON j.turnID=t.id
         WHERE t.sessionID=? AND j.state='pending' ORDER BY t.sequence
         """
@@ -101,27 +101,54 @@ enum StoryMemoryRows {
         guard recentStart == max(1, state.turns - 7) else { throw StoryTurnError.staleCount }
         let sectionBytes = 8 * 1024
         var entries: [StoryBriefEntry] = []; var currentBytes = 0, gapBytes = 0, quoteBytes = 0
-        let latest = try Row.fetchCursor(db, sql: latestSQL, arguments: [key])
-        while let row = try latest.next() {
-            try Task.checkCancellation()
-            let seq: Int = row["sequence"], kind: String = row["kind"], subject: String = row["subject"], value: String = row["value"]
-            let line = "第\(seq)回合 · \(kind) · \(subject)：\(value)"
-            currentBytes += 1 + line.utf8.count; guard currentBytes <= sectionBytes else { throw MemoryContextError.slots }
-            let privateKnowledge = kind == "knowledge"
-            entries.append(.init(privateKnowledge ? .characterKnowledge : .branchState, line, privateKnowledge ? "此人和此命题的最近核实记录" : "本分支此状态的最后一次有效变更", sequence: seq, holder: privateKnowledge ? subject.components(separatedBy: "｜").first : nil))
-        }
-        let pending = try Row.fetchCursor(db, sql: gapsSQL, arguments: [recentStart, sectionBytes, key])
+        // Pending facts are a pure projection of the persisted, branch-scoped original. No
+        // events or revision changes until normal whole-turn repair succeeds. ASC sequence
+        // makes replacement here independent of when (or whether) a job gets repaired.
+        // Match SQLite's binary slot identity rather than Swift String canonical equivalence.
+        // The closed kind is ASCII and cannot contain the separator.
+        func slotKey(_ kind: String, _ subject: String) -> Data { Data((kind + "\0" + subject).utf8) }
+        var partial: [Data: (seq: Int, fact: StoryMemoryFact)] = [:]
+        let pending = try Row.fetchCursor(db, sql: gapsSQL, arguments: [sectionBytes, key])
         while let row = try pending.next() {
             try Task.checkCancellation()
             let seq: Int = row["sequence"]
+            let original: String? = row["original"]
             let line: String
             if seq >= recentStart { line = "第\(seq)回合：见最近回合原文。" }
             else {
-                guard let original: String = row["original"] else { throw MemoryContextError.gaps }
+                guard let original else { throw MemoryContextError.gaps }
                 line = "第\(seq)回合原文：\n\(original)"
             }
             gapBytes += 1 + line.utf8.count; guard gapBytes <= sectionBytes else { throw MemoryContextError.gaps }
             entries.append(.init(.unresolved, line, "待整理幕：原文优先于较旧的状态", sequence: seq))
+            if let original {
+                for fact in StoryMemoryProtocol.pendingFacts(original) { partial[slotKey(fact.kind, fact.subject)] = (seq, fact) }
+            }
+        }
+        func appendCurrent(_ seq: Int, _ kind: String, _ subject: String, _ value: String, evidence: String? = nil) throws {
+            var line = "第\(seq)回合 · \(kind) · \(subject)：\(value)"
+            if let evidence { line += "（本幕仍待整理，核实原句：「\(evidence)」）" }
+            currentBytes += 1 + line.utf8.count; guard currentBytes <= sectionBytes else { throw MemoryContextError.slots }
+            let privateKnowledge = kind == "knowledge"
+            entries.append(.init(privateKnowledge ? .characterKnowledge : .branchState, line, privateKnowledge ? "此人和此命题的最近核实记录" : "本分支此状态的最后一次有效变更", sequence: seq, holder: privateKnowledge ? subject.components(separatedBy: "｜").first : nil))
+        }
+        let latest = try Row.fetchCursor(db, sql: latestSQL, arguments: [key])
+        while let row = try latest.next() {
+            try Task.checkCancellation()
+            let seq: Int = row["sequence"], kind: String = row["kind"], subject: String = row["subject"]
+            if let p = partial.removeValue(forKey: slotKey(kind, subject)), p.seq > seq {
+                try appendCurrent(p.seq, kind, subject, p.fact.value, evidence: p.fact.evidence)
+            } else {
+                try appendCurrent(seq, kind, subject, row["value"])
+            }
+        }
+        for slot in partial.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+            if let p = partial[slot] { try appendCurrent(p.seq, p.fact.kind, p.fact.subject, p.fact.value, evidence: p.fact.evidence) }
+        }
+        // Clips can exist even when there are zero verified state changes or pending jobs.
+        for ref in try StoryReunionRecall.entries(branch: key, recentStart: recentStart, action: action, in: db) {
+            let size = 1 + ref.text.utf8.count
+            if quoteBytes + size <= sectionBytes { entries.append(ref); quoteBytes += size }
         }
         if entries.isEmpty { return .init(entries: [], revision: state.revision) }
         // Illustrations only: old evidence must never overwrite the latest slot, or imply shared knowledge.

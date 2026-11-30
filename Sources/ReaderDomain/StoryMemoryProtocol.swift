@@ -15,6 +15,8 @@ public struct StoryMemoryFact: Codable, Equatable, Sendable {
 
     public static func validate(_ facts: [Self], narration: String) throws {
         guard facts.count <= 16 else { throw MemoryError.budget }
+        // A quoted block is deliberately not certified by its proven neighbour, even for [].
+        if StoryBoundedDialogue.outsideFact(narration) != nil { throw MemoryError.unsupported }
         // Index only the bounded manifest. Never search the narrative once per candidate.
         var proposed: [String: StoryMemoryFact] = [:]
         for f in facts {
@@ -104,9 +106,20 @@ private enum MemoryGrammar {
         return nil
     }
 
+    // Partial projection has a CLOSED language for the otherwise unresolved part too. A stop
+    // after arbitrary prose cannot establish that a speech, dream or condition has ended.
+    private static let doubt = try? NSRegularExpression(pattern:
+        "\\A" + who + "(?:开始|仍然|有些)?(?:怀疑|不信任)" + who + "。\\z")
+    private static let anonymousReport = try? NSRegularExpression(pattern:
+        "\\A(?:还)?有人(?:转述|转告|说)，(?:" + item + "|钟舌|《[\\p{Han}]{1,20}》)(?:不见了|失踪了|(?:藏在|放在|位于|在)" + place + ")。\\z")
+    // Veto, never proof. Unsupported prose with a framing or retraction signal cannot
+    // license other whole-manifest assertions on either side of its sentence stop.
+    private static let frameSignals = try? NSRegularExpression(pattern:
+        "说|讲述|念道|写道|问道|声称|台词|剧本|假|倘|若|要是|梦|想象|设想|其实不|不是真的|不作数|作废|收回|撤回|记错|看错|弄错|编造|虚构")
+
     // Only an entire top-level declarative sentence counts. Newlines, colons and commas are NOT
     // sentence boundaries: a wrapped report/condition cannot manufacture a new assertion.
-    static func scan(_ text: String, requireEverySentence: Bool, proposed: [String: StoryMemoryFact] = [:]) throws -> [StoryMemoryFact] {
+    static func scan(_ text: String, requireEverySentence: Bool, proposed: [String: StoryMemoryFact] = [:], partial: Bool = false) throws -> [StoryMemoryFact] {
         guard text.utf8.count <= 128 * 1024 else { throw MemoryError.budget }
         // An explicit imagined/reported scene can span several otherwise complete sentences.
         // Do not infer where that scene ends or whether a later retraction applies to it.
@@ -123,8 +136,8 @@ private enum MemoryGrammar {
         var prefixIsWhitespace = true
         var sentenceCount = 0
         var introduced = Set<String>()
-        var usedCandidate = false
         var unresolved = false
+        var reportOpen = false
         for index in text.indices {
             let c = text[index]
             if stack.last == c {
@@ -133,7 +146,7 @@ private enum MemoryGrammar {
                     standaloneSpeech = false
                     // A freestanding quoted sentence isn't evidence. Its following narration can be.
                     if "。！？!?".contains(text[text.index(before: index)]) {
-                        if requireEverySentence { throw MemoryError.unsupported }
+                        if requireEverySentence || partial { throw MemoryError.unsupported }
                         start = text.index(after: index)
                         prefixIsWhitespace = true
                     }
@@ -155,6 +168,9 @@ private enum MemoryGrammar {
             let sentence = text[start..<next].trimmingCharacters(in: .whitespacesAndNewlines)
             sentenceCount += 1
             guard sentenceCount <= 4096 else { throw MemoryError.budget }
+            // Unquoted speech has no closing delimiter. Never project subsequent assertions
+            // as narrator facts. A terminal, unidentified report below supplies no fact at all.
+            let insideReport = reportOpen
             var derived: StoryMemoryFact?
             if c == "。" {
                 if !proposed.isEmpty, sentence.hasPrefix("来人姓"), let name = CandidateProof.introduction(sentence) {
@@ -162,35 +178,54 @@ private enum MemoryGrammar {
                     introduced.insert(name)
                 }
                 derived = try fact(for: sentence)
+                if derived == nil, let sourced = StorySourcedClause.parse(sentence) {
+                    derived = sourced.fact
+                    reportOpen = sourced.speaker != nil
+                }
                 if derived == nil, !proposed.isEmpty, sentence.utf8.count <= 384,
                    let f = proposed[sentence], sentence.utf8.elementsEqual(f.evidence.utf8),
                    CandidateProof.proves(f, introduced: introduced) {
                     derived = f
-                    usedCandidate = true
                 }
             }
             if let derived {
-                if !facts.contains(derived) {
+                guard !insideReport else { throw MemoryError.unsupported }
+                if partial || !facts.contains(derived) {
                     guard slots.insert([derived.kind, derived.subject]).inserted else { throw MemoryError.duplicateSlot }
                     total += derived.kind.utf8.count + derived.subject.utf8.count + derived.value.utf8.count + sentence.utf8.count
                     guard facts.count < 16, derived.fitsFields, total <= 4096 else { throw MemoryError.budget }
                     facts.append(derived)
                 }
+            } else if partial {
+                let range = NSRange(sentence.startIndex..., in: sentence)
+                guard sentence.utf8.count <= 384 else { throw MemoryError.unsupported }
+                if anonymousReport?.firstMatch(in: sentence, range: range) != nil {
+                    guard text[next...].allSatisfy(\.isWhitespace) else { throw MemoryError.unsupported }
+                } else {
+                    guard !insideReport, doubt?.firstMatch(in: sentence, range: range) != nil else { throw MemoryError.unsupported }
+                }
+                unresolved = true
             } else if requireEverySentence {
                 throw MemoryError.unsupported
-            } else if !proposed.isEmpty && !unresolved {
-                unresolved = CandidateProof.mayOmitChange(sentence)
+            } else {
+                // An old-style possession/meeting row cannot silently close an unrelated relay gap.
+                if CandidateProof.mayOmitSource(sentence) { throw MemoryError.unsupported }
+                if !unresolved {
+                    unresolved = CandidateProof.mayOmitChange(sentence) || frameSignals == nil ||
+                        frameSignals?.firstMatch(in: sentence, range: NSRange(sentence.startIndex..., in: sentence)) != nil
+                }
             }
             start = next
             prefixIsWhitespace = true
         }
         guard stack.isEmpty else { throw MemoryError.unsupported }
-        // Don't let one valid candidate conceal an unresolved outcome elsewhere in the turn.
-        // A colon can open an unquoted report extending across multiple sentence stops.
-        if usedCandidate && (unresolved || text.contains("：") || text.contains(":") ||
-            !text[start...].allSatisfy(\.isWhitespace)) { throw MemoryError.unsupported }
-        if requireEverySentence && (facts.isEmpty || !text[start...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-            throw MemoryError.unsupported
+        if partial {
+            guard unresolved, text[start...].allSatisfy(\.isWhitespace) else { throw MemoryError.unsupported }
+        } else {
+            // Even legacy possession/meeting facts cannot certify the rest of a mixed turn.
+            if !facts.isEmpty && (unresolved || text.contains("：") || text.contains(":") ||
+                !text[start...].allSatisfy(\.isWhitespace)) { throw MemoryError.unsupported }
+            if requireEverySentence && (facts.isEmpty || !text[start...].allSatisfy(\.isWhitespace)) { throw MemoryError.unsupported }
         }
         return facts
     }
@@ -226,7 +261,13 @@ private enum CandidateProof {
 
     // These signals can veto an empty proposal, never attest a nonempty one.
     private static let signals = try? NSRegularExpression(pattern:
-        "知|晓|明白|清楚|发现|发觉|得悉|意识|认出|认得|揭开|看出|看懂|读|阅|看过|看完|翻看|翻过|秘密|内情|消息|瞒|听闻|听见|听到|目睹|在场|获悉|察觉|记得|明了|懂得|领悟|确信|坚信|深信|相信|信任|信赖|疑|猜|认为|觉得|以为|态度|喜欢|厌|爱慕|憎|恨|倾向|赞同|反对|担心|愿|决心|打算|想要|准备|答应|约|诺|兑现|履行|应允|应下|应承|答允|保证|誓|失信|食言|守信|说定|说好|许下")
+        "转述|转告|听.{1,12}说|亲眼|知|晓|明白|清楚|发现|发觉|得悉|意识|认出|认得|揭开|看出|看懂|读|阅|看过|看完|翻看|翻过|秘密|内情|消息|瞒|听闻|听见|听到|目睹|在场|获悉|察觉|记得|明了|懂得|领悟|确信|坚信|深信|相信|信任|信赖|疑|猜|认为|觉得|以为|态度|喜欢|厌|爱慕|憎|恨|倾向|赞同|反对|担心|愿|决心|打算|想要|准备|答应|约|诺|兑现|履行|应允|应下|应承|答允|保证|誓|失信|食言|守信|说定|说好|许下")
+
+    private static let sourceSignals = try? NSRegularExpression(pattern: "转述|转告|有人说|听.{1,12}说|亲眼")
+    static func mayOmitSource(_ text: String) -> Bool {
+        guard let sourceSignals else { return true }
+        return sourceSignals.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
 
     static func mayOmitChange(_ text: String) -> Bool {
         guard let signals else { return true }
@@ -300,38 +341,64 @@ public enum StoryMemoryProtocol {
     public static let marker = "\n<YJ_MEMORY_V1>\n"
     public static var instruction: String {
         """
-        同一回复先写完整正文，正文后原样输出分隔符（前后各一个 LF），再输出严格 JSON 数组，不加代码围栏、说明或第二份清单。无确切变化写 []。例如：
+        同一回复先写完整正文，正文后原样输出分隔符（前后各一个 LF），再输出严格 JSON 记忆数组，不加代码围栏、说明或第二份记忆清单。无确切变化写 []。例如：
         我从阿宁手里接过钥匙。\(marker)[{"kind":"possession","subject":"钥匙","value":"我","evidence":"我从阿宁手里接过钥匙。"}]
-        evidence 必须逐字复制本回合独立、肯定的完整叙述句（含句号）；对白、否定、假设、计划、传闻、转述或不确定的一律不记。不要为凑清单改写剧情。
+        evidence 必须逐字复制本回合独立、肯定的完整叙述句（含句号）；对白、否定、假设、计划不能作为已发生事件的证据。仅听人说，不把消息内容记为真。
         自由提议证据确立的变化，以下是字段示例，不是剧情模板。使用全角｜分槽。
         人拿着物。人接过物。人把物还给人。人把物交给人。→ possession，subject=物，value=收取人或持有人。
         我答应阿宁八月初三在南门会面。→ promise，subject=我｜阿宁｜八月初三｜南门｜会面，value=已约定。后续正文如“我履行了与阿宁八月初三在南门会面的约定。”或“我违背了与阿宁八月初三在南门会面的约定。”，同槽分别写已兑现、已失约。不可从仅仅赴约、未到或打算赴约推断结果，不更换日期或地点。
         阿宁知道钥匙在木箱中。→ knowledge，subject=阿宁｜钥匙｜在｜木箱中，value=已知；每位知情人的不同命题分槽。
+        正文明确写某人听另一人转述某命题时，只记 knowledge，subject=听者｜转述｜说者｜原命题，value=听闻未证。明确亲眼看见则用 见者｜亲见｜原命题，value=亲见。不得替换来源或给其他人添加认知。
         新的 knowledge 可写 人｜完整命题（已知），明确读完则写 人｜文书（已读），不据阅读推断内容。promise 可写 许诺人｜受诺人｜完整事项，状态仅按明示的约定、兑现或失约。不要省略事项的谓词、对象或修饰，不混淆在场人、说话人和实际知情或许诺的人。
         人名照原文，不为验证器改写剧情、换名、加括号或凑句式。不得猜代词或从态度、意图补事实。不遗漏能提议的变化，最多16条，每槽最多一条；核不实的交由待办。
         """
     }
 
     public static func split(_ text: String) -> (narration: String, changes: [StoryMemoryFact]?) {
-        guard let r = text.range(of: marker, options: .literal) else {
-            // At EOF a reserved but unfinished header is not story text. A lone LF still is.
-            let n = partialHeader(in: text)
-            return (n > 1 ? String(text.dropLast(n)) : text, nil)
-        }
-        let narration = String(text[..<r.lowerBound])
-        let tail = text[r.upperBound...]
-        guard tail.utf8.count <= 12 * 1024 else { return (narration, nil) }
-        return (narration, try? parseChanges(String(tail), narration: narration))
+        let parts = sections(text)
+        let changes = parts.memory.flatMap { try? parseChanges($0, narration: parts.narration) }
+        return (parts.narration, changes)
+    }
+
+    // Split reserved headers before interpreting either manifest. A bad/missing memory
+    // array leaves its job pending; a bad recall array cannot invalidate good memory.
+    static func sections(_ text: String) -> (narration: String, memory: String?, recall: String?) {
+        let (beforeRecall, recall) = cut(text, at: StoryRecallClips.marker, budget: 8 * 1024)
+        let (prose, memory) = cut(beforeRecall, at: marker, budget: 12 * 1024)
+        return (prose, memory, recall)
     }
 
     public static func visiblePrefix(_ cumulative: String) -> String {
-        if let r = cumulative.range(of: marker, options: .literal) { return String(cumulative[..<r.lowerBound]) }
-        return String(cumulative.dropLast(partialHeader(in: cumulative)))
+        let end = [marker, StoryRecallClips.marker].compactMap { headerStart(in: cumulative, marker: $0)?.lowerBound }.min()
+        if let end { return String(cumulative[..<end]) }
+        let n = max(partial(in: cumulative, marker: marker), partial(in: cumulative, marker: StoryRecallClips.marker))
+        return String(cumulative.dropLast(n))
     }
 
-    private static func partialHeader(in text: String) -> Int {
+    // Recognise the reserved line even when its payload/newline is malformed. At BOF a
+    // header has no preceding prose; never publish a manifest as an empty story turn.
+    private static func headerStart(in text: String, marker: String) -> Range<String.Index>? {
+        let header = marker.dropLast()
+        if text.hasPrefix(String(header.dropFirst())) {
+            return text.startIndex..<text.index(text.startIndex, offsetBy: header.count - 1)
+        }
+        return text.range(of: String(header), options: .literal)
+    }
+
+    private static func partial(in text: String, marker: String) -> Int {
+        if !text.isEmpty, marker.dropFirst().hasPrefix(text) { return text.count }
         for n in (1..<marker.count).reversed() where text.hasSuffix(String(marker.prefix(n))) { return n }
         return 0
+    }
+
+    private static func cut(_ text: String, at marker: String, budget: Int) -> (String, String?) {
+        guard let r = headerStart(in: text, marker: marker) else {
+            let n = partial(in: text, marker: marker)
+            return (n > 1 || (n == 1 && text == "<") ? String(text.dropLast(n)) : text, nil)
+        }
+        let prose = String(text[..<r.lowerBound]), tail = text[r.upperBound...]
+        guard tail.first == "\n", tail.utf8.count <= budget + 1 else { return (prose, nil) }
+        return (prose, String(tail.dropFirst()))
     }
 
     /// Offline recovery is all-or-nothing; unrecognized prose never becomes an empty proposal.
@@ -339,10 +406,18 @@ public enum StoryMemoryProtocol {
         try? MemoryGrammar.scan(narration, requireEverySentence: true)
     }
 
+    /// Read-only. Not a proposal: never pass this subset to the job completion path.
+    static func pendingFacts(_ narration: String) -> [StoryMemoryFact] {
+        if let outside = StoryBoundedDialogue.outsideFact(narration) { return [outside] }
+        return (try? MemoryGrammar.scan(narration, requireEverySentence: false, partial: true)) ?? []
+    }
+
     public static func parseChanges(_ raw: String, narration: String) throws -> [StoryMemoryFact] {
         guard raw.utf8.count <= 12 * 1024 else { throw MemoryError.budget }
         var reader = ManifestReader(bytes: Array(raw.utf8))
-        let facts = try reader.array()
+        let facts = try reader.array(keys: ["kind", "subject", "value", "evidence"], limit: 16).map {
+            StoryMemoryFact(kind: $0["kind"]!, subject: $0["subject"]!, value: $0["value"]!, evidence: $0["evidence"]!)
+        }
         try StoryMemoryFact.validate(facts, narration: narration)
         return facts
     }
@@ -350,7 +425,7 @@ public enum StoryMemoryProtocol {
 
 // Fixed-depth JSON reader: no ignored fields, duplicate keys (even escaped), trailing commas,
 // nested containers or trailing prose. Delegate JSON string escaping/Unicode to Foundation.
-private struct ManifestReader {
+struct ManifestReader {
     let bytes: [UInt8]
     var i = 0
 
@@ -376,25 +451,25 @@ private struct ManifestReader {
         throw MemoryError.format
     }
 
-    mutating func array() throws -> [StoryMemoryFact] {
+    mutating func array(keys: Set<String>, limit: Int) throws -> [[String: String]] {
         guard take(91) else { throw MemoryError.format }
-        var facts: [StoryMemoryFact] = []
+        var rows: [[String: String]] = []
         if !take(93) {
             repeat {
-                guard facts.count < 16, take(123) else { throw MemoryError.format }
+                guard rows.count < limit, take(123) else { throw MemoryError.format }
                 var fields: [String: String] = [:]
                 repeat {
                     let key = try string()
-                    guard ["kind", "subject", "value", "evidence"].contains(key), fields[key] == nil, take(58) else { throw MemoryError.format }
+                    guard keys.contains(key), fields[key] == nil, take(58) else { throw MemoryError.format }
                     fields[key] = try string()
                 } while take(44)
-                guard take(125), let k = fields["kind"], let s = fields["subject"], let v = fields["value"], let e = fields["evidence"] else { throw MemoryError.format }
-                facts.append(StoryMemoryFact(kind: k, subject: s, value: v, evidence: e))
+                guard take(125), fields.count == keys.count else { throw MemoryError.format }
+                rows.append(fields)
             } while take(44)
             guard take(93) else { throw MemoryError.format }
         }
         whitespace()
         guard i == bytes.count else { throw MemoryError.format }
-        return facts
+        return rows
     }
 }

@@ -359,19 +359,19 @@ struct ReaderScreen: View {
     }
 
     private func titleBarContent(metrics: ReaderToolMetrics, appearance: ReaderToolAppearance) -> some View {
-        let topSheen = Color.white.opacity(appearance.theme == .dark ? 0.08 : 0.65)
+        let topSheen = Color.white.opacity(appearance.theme == .dark ? 0.12 : 0.72)
         return HStack(spacing: 10) {
             Button { exitReader() } label: {
                 Group {
                     if tools.exitRequest != nil { ProgressView().tint(appearance.accent) }
-                    else { Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold)) }
+                    else { Image(systemName: "chevron.down").font(.system(size: 15, weight: .bold)) }
                 }
                 .foregroundStyle(appearance.foreground)
                 .frame(minWidth: 44, minHeight: 44)
-                .background(appearance.card.opacity(0.85), in: Circle())
+                .background(appearance.card.opacity(0.90), in: Circle())
                 .overlay {
                     Circle()
-                        .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                        .strokeBorder(appearance.accent.opacity(0.28), lineWidth: 0.7)
                         .allowsHitTesting(false)
                 }
                 .contentShape(Circle())
@@ -396,11 +396,16 @@ struct ReaderScreen: View {
                     .lineLimit(metrics.verticalButtons ? 2 : 1)
                     .accessibilityLabel("书名，\(model.title)")
                 if !metrics.compactHeight {
-                    Text("TXT · 本地阅读")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(appearance.sealAccent)
+                            .frame(width: 4, height: 4)
+                        Text("TXT · 离线精排")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                    }
+                    .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -420,16 +425,23 @@ struct ReaderScreen: View {
         .padding(.trailing, 12)
         .padding(.vertical, 6)
         .frame(minHeight: metrics.titleHeight)
-        .background(appearance.elevatedSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(
+            LinearGradient(
+                colors: [appearance.elevatedSurface, appearance.surface],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
         .overlay {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [topSheen, appearance.edge.opacity(0.85)],
-                        startPoint: .top,
-                        endPoint: .bottom
+                        colors: [topSheen, appearance.accent.opacity(0.26), appearance.edge.opacity(0.85)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.85
+                    lineWidth: 0.9
                 )
                 .allowsHitTesting(false)
         }

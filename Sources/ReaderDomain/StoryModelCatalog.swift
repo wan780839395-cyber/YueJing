@@ -2,13 +2,14 @@ import Foundation
 
 public enum StoryModelCatalog {
     enum Failure: LocalizedError {
-        case path, status(Int), format, network
+        case path, status(Int), format
         var errorDescription: String? {
             switch self {
             case .path: return "无法从此聊天地址确定模型列表，请手动填写模型名。"
+            case .status(401), .status(403): return "模型列表拒绝授权，请检查密钥和访问权限。"
+            case .status(404): return "模型列表接口不存在（HTTP 404），可手动填写模型名。"
             case .status(let code): return "模型列表返回 HTTP \(code)，仍可手动填写模型名。"
             case .format: return "列表为空、格式不兼容或超出上限，仍可手动填写模型名。"
-            case .network: return "未能连接模型列表，请检查网络与证书，或手动填写模型名。"
             }
         }
     }
@@ -43,10 +44,9 @@ public enum StoryModelCatalog {
         let target = try modelsURL(for: chat)
         var key = apiKey
         if key.isEmpty {
-            if let saved = try StoryModelVault.existingKey(endpoint: chat.absoluteString, record: read()) { key = saved }
-            else if chat.scheme != "http" { throw StoryModelVaultError.configurationChanged }
+            key = try StoryModelVault.existingKey(endpoint: chat.absoluteString, record: read()) ?? ""
         }
-        if !key.isEmpty || chat.scheme != "http" { try StoryModelVault.validateKey(key) }
+        if !key.isEmpty { try StoryModelVault.validateKey(key) }
         var request = StoryModelSessionPolicy.request(to: target, key: key)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -80,7 +80,7 @@ public enum StoryModelCatalog {
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let failure = error as? Failure { throw failure }
-            throw Failure.network
+            throw StoryModelConnectionError(error)
         }
     }
 }

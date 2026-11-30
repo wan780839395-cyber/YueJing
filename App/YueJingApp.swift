@@ -8,6 +8,8 @@ struct YueJingApp: App {
             #if DEBUG && targetEnvironment(simulator)
             if EPUBFontPickerUITestFixture.isRequested {
                 EPUBFontPickerUITestFixture()
+            } else if let defaults = ReadingUITestFixture.appearanceDefaults {
+                ContentView().defaultAppStorage(defaults)
             } else {
                 ContentView()
             }

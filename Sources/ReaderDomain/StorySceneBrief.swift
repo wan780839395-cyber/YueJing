@@ -3,13 +3,18 @@ import Foundation
 /// Sources attached locally to the exact prose used by the immutable generation draft.
 /// Book identifiers and branch UUIDs are NOT serialized into the model payload.
 public struct StoryBriefEntry: Sendable, Equatable {
-    public enum Layer: String, Sendable { case canonOpening, playerIdentity, branchState, characterKnowledge, unresolved, historicalQuote, recentAction, recentNarration, playerAction }
+    public enum Layer: String, Sendable { case canonOpening, playerIdentity, branchState, characterKnowledge, unresolved, historicalQuote, reunionQuote, recentAction, recentNarration, playerAction }
     public let layer: Layer
     public let sequence: Int?
     public let holder: String?
     public let reason: String
     public let text: String
-    init(_ layer: Layer, _ text: String, _ reason: String, sequence: Int? = nil, holder: String? = nil) {
+    /// Local evidence coordinates in this branch's immutable turn text; not serialized into the request.
+    public let sourceTurnID: UUID?
+    public let sourceUTF8Offset: Int?
+    init(_ layer: Layer, _ text: String, _ reason: String, sequence: Int? = nil, holder: String? = nil,
+         sourceTurnID: UUID? = nil, sourceUTF8Offset: Int? = nil) {
+        self.sourceTurnID = sourceTurnID; self.sourceUTF8Offset = sourceUTF8Offset
         self.layer = layer; self.text = text; self.reason = reason; self.sequence = sequence; self.holder = holder
     }
 }
@@ -18,14 +23,21 @@ struct StorySceneMemory: Sendable {
     let entries: [StoryBriefEntry]
     let revision: Int
     static let empty = Self(entries: [], revision: 0)
-    var text: String {
+    func text(for player: String) -> String {
         guard !entries.isEmpty else { return "" }
         var result = "本局已整理的现状（只约束本分支，不改写原著）："
-        let sections: [(StoryBriefEntry.Layer, String)] = [(.branchState,"本局实际状态 / 承诺"),(.characterKnowledge,"人物认知：仅限列名的知情者。其认知不是客观真相，其他在场者不自动知情。"),(.unresolved,"尚有记忆缺口；此前现状可能已改变，按幕次核对原文。"),(.historicalQuote,"历史引文：只作回忆，不是现在的状态或公共知识。")]
-        for (layer, heading) in sections {
-            let rows = entries.filter { $0.layer == layer }; guard !rows.isEmpty else { continue }
-            result += "\n" + heading + rows.map { "\n" + $0.text }.joined()
+        func add(_ title: String, _ rows: [StoryBriefEntry]) {
+            guard !rows.isEmpty else { return }
+            result += "\n" + title + rows.map { "\n" + $0.text }.joined()
         }
+        func playerHolds(_ row: StoryBriefEntry) -> Bool { row.holder == "我" || row.holder == player }
+        let knowledge = entries.filter { $0.layer == .characterKnowledge }
+        add("本局实际状态 / 承诺", entries.filter { $0.layer == .branchState })
+        add("玩家本人的认知：听闻未证只代表收到说法，不能覆盖后来亲见的记录。", knowledge.filter(playerHolds))
+        add("其他人物的执笔参考：只供写列名人物的反应，不替玩家或第三人补知情。", knowledge.filter { !playerHolds($0) })
+        add("尚有记忆缺口；此前现状可能已改变，按幕次核对原文。", entries.filter { $0.layer == .unresolved })
+        add("历史引文：只作回忆，不是现在的状态；具名认知仍受原知情范围限制。", entries.filter { $0.layer == .historicalQuote })
+        add("重逢候选引文：仅为本路线旧正文的原句。称呼相同不证明是同一人；提到事情不代表亲见、当前仍如此或玩家知道。与当前状态不同时以较新的有据记录为准。", entries.filter { $0.layer == .reunionQuote })
         return result
     }
 }
@@ -42,7 +54,7 @@ public struct StorySceneBrief: Sendable {
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
         var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
-        if !memory.entries.isEmpty { messages.append(.init(role:"user",content:memory.text)) }
+        if !memory.entries.isEmpty { messages.append(.init(role:"user",content:memory.text(for: session.roleName))) }
         for turn in turns {
             rows.append(.init(.recentAction,turn.action,"最近回合内的玩家意图，不证明成功",sequence:turn.sequence))
             rows.append(.init(.recentNarration,turn.narration,"最近回合已保存的分支正文",sequence:turn.sequence))

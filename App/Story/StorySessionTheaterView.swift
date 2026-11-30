@@ -16,6 +16,26 @@ struct StorySessionTheaterView: View {
         let paragraphs: [String]
     }
 
+    private struct ActionSuggestionScope: Equatable {
+        let sessionID: UUID
+        let turnID: UUID?
+        let turnSequence: Int
+    }
+
+    private struct ForkTarget: Identifiable, Equatable {
+        let id = UUID()
+        let sessionID: UUID
+        let afterSequence: Int
+        let expectedCount: Int
+    }
+
+    static func forkBadgeLabel(for forkSequence: Int?) -> String? {
+        guard let forkSequence else { return nil }
+        if forkSequence == 0 { return "开篇分支" }
+        if forkSequence > 0 { return "第 \(forkSequence) 幕后分支" }
+        return "故事分支"
+    }
+
     let session: StorySession
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
@@ -26,7 +46,7 @@ struct StorySessionTheaterView: View {
     let onBackToHub: () -> Void
     let onNewStory: (String) -> Void
     var onRequestDelete: (() -> Void)? = nil
-
+    var onForkedSession: ((StorySession) -> Void)? = nil
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
     @State private var isLoadingTurns = false
@@ -38,7 +58,7 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingLockedPreset = false
     @State private var isPresentingModelConfig = false
     @State private var isPresentingStyleSheet = false
-    @State private var activeRecipe: StoryVisualRecipe = .standard
+    @State private var activeRecipe: StoryVisualRecipe = StoryResolvedStyle.celestialDefaultRecipe
     @State private var pendingStyleDraft: StoryStyleDraft?
     @State private var isDirectingStyle = false
     @State private var styleFeedbackMessage: String?
@@ -58,7 +78,12 @@ struct StorySessionTheaterView: View {
     @State private var isRepairingMemory = false
     @State private var repairingMemorySequence: Int?
     @State private var memoryStatusMessage: String?
-
+    @State private var currentSuggestions: [String] = []
+    @State private var currentSuggestionScope: ActionSuggestionScope?
+    @State private var blockedSuggestionChoice: String?
+    @State private var blockedSuggestionScope: ActionSuggestionScope?
+    @State private var pendingForkTarget: ForkTarget?
+    @State private var isForkingSession = false
     @State private var isViewActive = false
     @State private var loadGeneration = UUID()
     @State private var memoryPendingGeneration = UUID()
@@ -67,6 +92,7 @@ struct StorySessionTheaterView: View {
     @State private var activeStyleID: UUID?
     @State private var activeMemoryPrepareID: UUID?
     @State private var activeMemoryRepairID: UUID?
+    @State private var activeForkID: UUID?
     @State private var loadTask: Task<Void, Never>?
     @State private var memoryPendingTask: Task<Void, Never>?
     @State private var prepareTask: Task<Void, Never>?
@@ -74,7 +100,7 @@ struct StorySessionTheaterView: View {
     @State private var styleTask: Task<Void, Never>?
     @State private var memoryPrepareTask: Task<Void, Never>?
     @State private var memoryRepairTask: Task<Void, Never>?
-    @FocusState private var isActionFocused: Bool
+    @State private var forkTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
 
@@ -94,9 +120,11 @@ struct StorySessionTheaterView: View {
         isPreparingDraft
             || isGeneratingRemote
             || isDirectingStyle
+            || isForkingSession
             || isDeletingSession
             || pendingDraft != nil
             || pendingStyleDraft != nil
+            || pendingForkTarget != nil
     }
 
     private var pendingMemoryTurnIDs: Set<UUID> {
@@ -104,7 +132,23 @@ struct StorySessionTheaterView: View {
     }
 
     private var isBusyWithTurn: Bool {
-        isPreparingDraft || isGeneratingRemote || isDeletingSession || isMemoryWorkBusy
+        isPreparingDraft || isGeneratingRemote || isForkingSession || isDeletingSession || isMemoryWorkBusy
+    }
+
+    private var canForkStory: Bool {
+        onForkedSession != nil
+            && isRouteActive
+            && isViewActive
+            && model.service != nil
+            && hasLoadedTurns
+            && !isLoadingTurns
+            && loadErrorMessage == nil
+            && !isBusyWithTurn
+            && !isDirectingStyle
+            && pendingDraft == nil
+            && pendingStyleDraft == nil
+            && pendingMemoryDraft == nil
+            && pendingForkTarget == nil
     }
 
     private var canDeleteInTheater: Bool {
@@ -113,13 +157,14 @@ struct StorySessionTheaterView: View {
             && !isGeneratingRemote
             && !isDirectingStyle
             && !isMemoryWorkBusy
+            && !isForkingSession
             && pendingDraft == nil
             && pendingStyleDraft == nil
+            && pendingForkTarget == nil
             && !isDeletingSession
             && isRouteActive
     }
     private var canSubmitRemoteAction: Bool {
-        isRouteActive
             && model.service != nil
             && modelConfig != nil
             && hasLoadedTurns
@@ -142,12 +187,59 @@ struct StorySessionTheaterView: View {
         Self.formatProse(session.opening)
     }
 
+    private var expectedActionSuggestionScope: ActionSuggestionScope? {
+        guard hasLoadedTurns, !isLoadingTurns, loadErrorMessage == nil else { return nil }
+        if let lastTurn = turns.last {
+            return ActionSuggestionScope(
+                sessionID: session.id,
+                turnID: lastTurn.id,
+                turnSequence: lastTurn.sequence
+            )
+        }
+        return ActionSuggestionScope(sessionID: session.id, turnID: nil, turnSequence: 0)
+    }
+
+    private var visibleActionSuggestions: (scope: ActionSuggestionScope, choices: [String])? {
+        guard !isGeneratingRemote,
+              let expected = expectedActionSuggestionScope,
+              currentSuggestionScope == expected,
+              !currentSuggestions.isEmpty else {
+            return nil
+        }
+        return (expected, currentSuggestions)
+    }
+
+    private var visibleBlockedSuggestionChoice: String? {
+        guard let choice = blockedSuggestionChoice,
+              let expected = expectedActionSuggestionScope,
+              blockedSuggestionScope == expected,
+              currentSuggestionScope == expected,
+              currentSuggestions.contains(choice),
+              !actionDraft.isEmpty else {
+            return nil
+        }
+        return choice
+    }
     var body: some View {
         let style = resolvedStyle
         return ZStack {
             style.pageBackground
                 .ignoresSafeArea()
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
+
+            LinearGradient(
+                colors: [
+                    style.accent.opacity(style.isDark ? 0.24 : 0.16),
+                    style.sealAccent.opacity(style.isDark ? 0.10 : 0.06),
+                    Color.clear
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
 
             StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
                 .ignoresSafeArea()
@@ -159,10 +251,32 @@ struct StorySessionTheaterView: View {
                             bookMasthead
                             openingReadingSection
                             turnsSection
+                            if let suggestionState = visibleActionSuggestions {
+                                StoryActionSuggestionsStrip(
+                                    actLabel: suggestionState.scope.turnSequence > 0
+                                        ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
+                                        : "开篇后 · 行动参考",
+                                    choices: suggestionState.choices,
+                                    currentDraft: actionDraft,
+                                    blockedChoice: visibleBlockedSuggestionChoice,
+                                    isDisabled: isBusyWithTurn || isDirectingStyle,
+                                    style: style,
+                                    reduceMotion: reduceMotion,
+                                    onSelectChoice: { choice in
+                                        handleSuggestionSelected(choice, scope: suggestionState.scope)
+                                    },
+                                    onAppendBlockedChoice: { choice in
+                                        appendSuggestionToDraft(choice, scope: suggestionState.scope)
+                                    },
+                                    onDismissBlockedChoice: {
+                                        clearBlockedSuggestion()
+                                    }
+                                )
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                            }
                             if !isImmersiveReading {
                                 footerActionsRow
                             }
-                            Color.clear
                                 .frame(height: isImmersiveReading
                                        ? ((externalErrorMessage != nil || submitBannerMessage != nil) ? 132 : 80)
                                        : 16)
@@ -206,6 +320,10 @@ struct StorySessionTheaterView: View {
                 }
             }
         }
+        .tint(style.accent)
+        .toolbarBackground(style.pageBackground.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarColorScheme(style.isDark ? .dark : .light, for: .navigationBar)
         .accessibilityIdentifier("story.session.screen")
         .sheet(isPresented: $isPresentingLockedPreset) {
             if let lockedPresetID = session.presetID {
@@ -230,7 +348,7 @@ struct StorySessionTheaterView: View {
                 appearance: appearance,
                 onConfirm: { confirmed in
                     pendingDraft = nil
-                    startRemoteGeneration(draft: confirmed)
+                    startRemoteGeneration(draft: confirmed, requireDirectApproval: false)
                 },
                 onCancel: {
                     pendingDraft = nil
@@ -240,9 +358,11 @@ struct StorySessionTheaterView: View {
         }
         .sheet(isPresented: $isPresentingStyleSheet) {
             StoryStyleCompareSheet(
-                recipe: $activeRecipe,
+                recipe: Binding(
+                    get: { activeRecipe },
+                    set: { applyExplicitRecipe($0) }
+                ),
                 appearance: appearance,
-                hasModelConfig: modelConfig != nil,
                 isDirectingStyle: isDirectingStyle,
                 styleStatusMessage: styleFeedbackMessage,
                 onRequestAIDirect: {
@@ -314,6 +434,34 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
+        .confirmationDialog(
+            pendingForkTarget.map { target in
+                target.afterSequence == 0 ? "从开篇后另走一路？" : "从第 \(target.afterSequence) 幕后另走一路？"
+            } ?? "从此处另走一路？",
+            isPresented: Binding(
+                get: { pendingForkTarget != nil },
+                set: { presented in
+                    if !presented { pendingForkTarget = nil }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingForkTarget
+        ) { target in
+            Button("创建分支并切入") {
+                confirmForkStory(target)
+            }
+            .accessibilityIdentifier("story.fork.confirm")
+            Button("取消", role: .cancel) {
+                pendingForkTarget = nil
+            }
+            .accessibilityIdentifier("story.fork.cancel")
+        } message: { target in
+            if target.afterSequence == 0 {
+                Text("将基于当前开篇创建一条新分支，不包含已有回合。\n\n当前原路与已保存内容会完整保留不变；本操作仅在本地保存，不会发起网络请求，也不会带入未发送草稿。")
+            } else {
+                Text("将保留第 1 至第 \(target.afterSequence) 幕并创建一条新分支。\n\n当前原路及后续回合会完整保留不变；本操作仅在本地保存，不会发起网络请求，也不会带入未发送草稿。")
+            }
+        }
         .onChange(of: isPresentingMemorySheet) { presented in
             if !presented {
                 highlightedMemoryTurnID = nil
@@ -327,12 +475,15 @@ struct StorySessionTheaterView: View {
         .onChange(of: activeRecipe) { _ in
             atmospherePulse &+= 1
         }
+        .onChange(of: actionDraft) { _ in
+            clearBlockedSuggestion()
+        }
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
                     toggleImmersiveReading()
                 } label: {
-                    Image(systemName: isImmersiveReading ? "rectangle.compress.vertical" : "book.pages")
+                    Image(systemName: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed")
                         .font(.body.weight(.medium))
                         .foregroundStyle(resolvedStyle.accent)
                         .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
@@ -379,10 +530,11 @@ struct StorySessionTheaterView: View {
                             Label("查看锁定预设", systemImage: "lock.doc")
                         }
                     }
+
                     if activeRecipe != .standard {
                         Button {
                             StoryHaptics.selection()
-                            activeRecipe = .standard
+                            applyExplicitRecipe(.standard)
                         } label: {
                             Label("还原默认风格", systemImage: "arrow.uturn.backward")
                         }
@@ -434,6 +586,7 @@ struct StorySessionTheaterView: View {
         }
         .onAppear {
             isViewActive = true
+            restoreRecipeForCurrentSession()
             refreshModelConfig()
             triggerLoadTurns()
         }
@@ -455,6 +608,7 @@ struct StorySessionTheaterView: View {
                 if !hasLoadedTurns && !isLoadingTurns {
                     triggerLoadTurns()
                 } else if hasLoadedTurns {
+                    refreshActionSuggestions()
                     triggerLoadPendingMemory()
                 }
             }
@@ -492,6 +646,21 @@ struct StorySessionTheaterView: View {
                                 .foregroundStyle(resolvedStyle.secondary)
                         }
                     }
+
+                    if let forkLabel = Self.forkBadgeLabel(for: session.forkSequence) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.caption2.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(forkLabel)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(resolvedStyle.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(resolvedStyle.accentSoft, in: Capsule())
+                        .accessibilityIdentifier("story.session.forkBadge")
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -513,7 +682,7 @@ struct StorySessionTheaterView: View {
             }
 
             if !isImmersiveReading {
-                // Compact utility pills: style compare / AI director, model status, locked preset
+                // Compact utility pills aligned with V1: style compare / AI director, model status, locked preset
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         styleControlPill
@@ -535,7 +704,6 @@ struct StorySessionTheaterView: View {
                 }
                 .transition(.opacity)
             }
-
             if isDirectingStyle {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -580,6 +748,22 @@ struct StorySessionTheaterView: View {
                 .background(resolvedStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityIdentifier("story.memory.repairingBanner")
             }
+
+            if isForkingSession {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(resolvedStyle.accent)
+                        .scaleEffect(0.85)
+                    Text("正在本地创建新分支，当前原路保持不变…")
+                        .font(.caption)
+                        .foregroundStyle(resolvedStyle.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(resolvedStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityIdentifier("story.fork.progressBanner")
+            }
         }
         .padding(.vertical, 6)
     }
@@ -610,30 +794,31 @@ struct StorySessionTheaterView: View {
     }
 
     private var modelStatusPill: some View {
-        Button {
+        let isDirect = modelConfig?.directStorySend == true
+        return Button {
             isActionFocused = false
             isPresentingModelConfig = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: modelConfig == nil ? "key" : "sparkles")
+                Image(systemName: modelConfig == nil ? "key" : (isDirect ? "bolt.fill" : "sparkles"))
                     .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
-                Text(modelConfig.map { $0.model } ?? "未配置模型")
+                Text(modelConfig.map { isDirect ? "\($0.model) · 直发" : $0.model } ?? "未配置模型")
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(modelConfig == nil ? appearance.sealAccent : appearance.accent)
+            .foregroundStyle(modelConfig == nil ? resolvedStyle.sealAccent : resolvedStyle.accent)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(minHeight: 34)
             .background(
-                (modelConfig == nil ? appearance.sealSoft : appearance.accentSoft),
+                (modelConfig == nil ? resolvedStyle.sealSoft : resolvedStyle.accentSoft),
                 in: Capsule()
             )
         }
         .buttonStyle(.plain)
         .disabled(isBusyWithTurn)
-        .accessibilityLabel(modelConfig == nil ? "配置自带密钥模型接口" : "管理已配置的模型接口")
+        .accessibilityLabel(modelConfig == nil ? "配置自带密钥模型接口" : (isDirect ? "管理模型接口，当前已开启直接发送" : "管理已配置的模型接口"))
         .accessibilityIdentifier("story.session.modelConfig")
     }
 
@@ -650,11 +835,11 @@ struct StorySessionTheaterView: View {
                     .font(.caption.weight(.medium).monospaced())
                     .lineLimit(1)
             }
-            .foregroundStyle(appearance.secondary)
+            .foregroundStyle(resolvedStyle.secondary)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(minHeight: 34)
-            .background(appearance.subtleSurface, in: Capsule())
+            .background(resolvedStyle.subtleSurface, in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看本局锁定的叙事预设版本")
@@ -751,8 +936,11 @@ struct StorySessionTheaterView: View {
                     .foregroundStyle(style.secondary)
                     .accessibilityIdentifier("story.session.opening")
             }
+
+            if onForkedSession != nil && hasLoadedTurns && loadErrorMessage == nil {
+                forkAnchorActionRow(afterSequence: 0, style: style)
+            }
         }
-        .padding(.horizontal, 18)
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(style.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
@@ -984,8 +1172,11 @@ struct StorySessionTheaterView: View {
                             .textSelection(.enabled)
                     }
                 }
+
+                if onForkedSession != nil && hasLoadedTurns && loadErrorMessage == nil {
+                    forkAnchorActionRow(afterSequence: turn.sequence, style: style)
+                }
             }
-            .padding(.horizontal, 18)
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(style.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
@@ -1001,6 +1192,33 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func forkAnchorActionRow(afterSequence: Int, style: StoryResolvedStyle) -> some View {
+        HStack {
+            Spacer(minLength: 0)
+            Button {
+                requestForkStory(afterSequence: afterSequence)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("从此处另走一路")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(canForkStory ? style.secondary : style.secondary.opacity(0.45))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canForkStory)
+            .accessibilityLabel(afterSequence == 0 ? "从开篇后另走一路" : "从第 \(afterSequence) 幕后另走一路")
+            .accessibilityHint("保留当前原路不变，在本地创建新分支并切入")
+            .accessibilityIdentifier(afterSequence == 0 ? "story.fork.opening" : "story.fork.turn.\(afterSequence)")
+        }
+        .padding(.top, 2)
+    }
     private func playerActionBlock(text: String, subtitle: String) -> some View {
         let style = resolvedStyle
         let cornerRadius = max(10, style.cardCornerRadius - 4)
@@ -1067,19 +1285,13 @@ struct StorySessionTheaterView: View {
                     .accessibilityIdentifier("story.immersive.cancel")
                 } else {
                     Button {
-                        if modelConfig == nil {
-                            isPresentingModelConfig = true
-                        } else {
-                            exitImmersiveAndCompose()
-                        }
+                        exitImmersiveAndCompose()
                     } label: {
                         HStack(spacing: 7) {
-                            Image(systemName: modelConfig == nil ? "key" : "pencil.and.outline")
+                            Image(systemName: "pencil.and.outline")
                                 .font(.subheadline.weight(.semibold))
                                 .accessibilityHidden(true)
-                            Text(modelConfig == nil
-                                 ? "配置模型"
-                                 : (trimmedAction.isEmpty ? "执笔行动" : "继续草稿（\(trimmedAction.count)字）"))
+                            Text(trimmedAction.isEmpty ? "执笔行动" : "继续草稿（\(trimmedAction.count)字）")
                                 .font(.subheadline.weight(.semibold))
                                 .multilineTextAlignment(.center)
                         }
@@ -1092,7 +1304,7 @@ struct StorySessionTheaterView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusyWithTurn)
-                    .accessibilityLabel(modelConfig == nil ? "配置 BYOK 模型接口" : "展开底部行动输入栏并继续输入")
+                    .accessibilityLabel("展开底部行动输入栏并继续输入")
                     .accessibilityIdentifier("story.immersive.compose")
                 }
             }
@@ -1128,6 +1340,103 @@ struct StorySessionTheaterView: View {
             }
         }
     }
+
+    private func focusComposerForDraftEdit() {
+        if isImmersiveReading {
+            exitImmersiveAndCompose()
+        } else if !isBusyWithTurn {
+            isActionFocused = true
+        }
+    }
+
+    private func clearBlockedSuggestion() {
+        blockedSuggestionChoice = nil
+        blockedSuggestionScope = nil
+    }
+
+    private func refreshActionSuggestions() {
+        guard let expected = expectedActionSuggestionScope else {
+            currentSuggestions = []
+            currentSuggestionScope = nil
+            clearBlockedSuggestion()
+            return
+        }
+        let rawChoices: [String]
+        if let lastTurn = turns.last {
+            rawChoices = StoryActionSuggestions.choices(for: lastTurn.narration, player: session.roleName)
+        } else {
+            rawChoices = StoryActionSuggestions.openingChoices(for: session)
+        }
+        let extracted = rawChoices
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        currentSuggestions = extracted
+        currentSuggestionScope = expected
+        if blockedSuggestionScope != expected
+            || blockedSuggestionChoice.map({ !extracted.contains($0) }) == true {
+            clearBlockedSuggestion()
+        }
+    }
+
+    private func handleSuggestionSelected(_ choice: String, scope: ActionSuggestionScope) {
+        guard isViewActive,
+              isRouteActive,
+              !isBusyWithTurn,
+              !isDirectingStyle,
+              !isGeneratingRemote,
+              scope == expectedActionSuggestionScope,
+              currentSuggestionScope == scope,
+              currentSuggestions.contains(choice) else { return }
+
+        applySuggestionDecision(
+            StoryDraftChoiceEdit.decide(draft: actionDraft, choice: choice, appendConfirmed: false),
+            choice: choice,
+            scope: scope
+        )
+    }
+
+    private func appendSuggestionToDraft(_ choice: String, scope: ActionSuggestionScope) {
+        guard isViewActive,
+              isRouteActive,
+              !isBusyWithTurn,
+              !isDirectingStyle,
+              !isGeneratingRemote,
+              scope == expectedActionSuggestionScope,
+              currentSuggestionScope == scope,
+              currentSuggestions.contains(choice),
+              blockedSuggestionChoice == choice,
+              blockedSuggestionScope == scope else { return }
+
+        applySuggestionDecision(
+            StoryDraftChoiceEdit.decide(draft: actionDraft, choice: choice, appendConfirmed: true),
+            choice: choice,
+            scope: scope
+        )
+    }
+
+    private func applySuggestionDecision(
+        _ decision: StoryDraftChoiceEdit,
+        choice: String,
+        scope: ActionSuggestionScope
+    ) {
+        switch decision {
+        case .fill(let updatedDraft):
+            StoryHaptics.selection()
+            clearBlockedSuggestion()
+            actionDraft = updatedDraft
+            focusComposerForDraftEdit()
+        case .focus:
+            StoryHaptics.selection()
+            clearBlockedSuggestion()
+            focusComposerForDraftEdit()
+        case .offerAppend:
+            StoryHaptics.selection()
+            blockedSuggestionChoice = choice
+            blockedSuggestionScope = scope
+        case .ignore:
+            clearBlockedSuggestion()
+        }
+    }
+
     private var footerActionsRow: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
@@ -1258,11 +1567,7 @@ struct StorySessionTheaterView: View {
             if externalErrorMessage != nil || submitBannerMessage != nil {
                 statusBanners(style: style)
             }
-            if modelConfig == nil {
-                unconfiguredModelGuideBar
-            } else {
-                configuredInputRow
-            }
+            configuredInputRow
         }
         .padding(.horizontal, LibraryAppearance.horizontalInset)
         .padding(.top, 10)
@@ -1272,37 +1577,6 @@ struct StorySessionTheaterView: View {
             Rectangle()
                 .fill(resolvedStyle.edge.opacity(0.75))
                 .frame(height: 0.5)
-        }
-    }
-
-    private var unconfiguredModelGuideBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("需要配置 BYOK 模型接口")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(resolvedStyle.foreground)
-                Text("配置后可输入行动，并在每次发送前预览确认")
-                    .font(.caption)
-                    .foregroundStyle(resolvedStyle.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 4)
-            Button {
-                isActionFocused = false
-                isPresentingModelConfig = true
-            } label: {
-                Text("去配置")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: LibraryAppearance.minimumControlHeight)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: resolvedStyle.accent,
-                cornerRadius: 14
-            ))
-            .accessibilityLabel("配置自带密钥模型接口以继续生成故事")
-            .accessibilityIdentifier("story.action.configureModel")
         }
     }
 
@@ -1337,30 +1611,68 @@ struct StorySessionTheaterView: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused)
                     .accessibilityIdentifier("story.action.input")
 
-                Button {
-                    triggerPrepareRemoteGeneration()
-                } label: {
-                    Group {
-                        if isPreparingDraft || isGeneratingRemote {
-                            ProgressView()
-                                .tint(primaryButtonForeground)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.subheadline.weight(.bold))
-                        }
+                if modelConfig == nil {
+                    Button {
+                        isActionFocused = false
+                        isPresentingModelConfig = true
+                    } label: {
+                        Text("去配置")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: LibraryAppearance.minimumControlHeight)
                     }
-                    .frame(width: 44, height: 44)
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: primaryButtonForeground,
+                        surface: resolvedStyle.accent,
+                        cornerRadius: 22
+                    ))
+                    .disabled(isBusyWithTurn)
+                    .accessibilityLabel("配置自带密钥模型接口以发送行动")
+                    .accessibilityIdentifier("story.action.configureModel")
+                } else {
+                    let isDirectSend = modelConfig?.directStorySend == true
+                    if isDirectSend {
+                        Button {
+                            triggerPrepareRemoteGeneration(forcePreview: true)
+                        } label: {
+                            Image(systemName: "eye")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 40, height: 44)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: resolvedStyle.accent,
+                            surface: resolvedStyle.accentSoft,
+                            border: resolvedStyle.accent.opacity(0.35),
+                            cornerRadius: 20
+                        ))
+                        .disabled(!canSubmitRemoteAction)
+                        .accessibilityLabel("预览本次发送清单")
+                        .accessibilityIdentifier("story.action.previewRequest")
+                    }
+                    Button {
+                        triggerPrepareRemoteGeneration(forcePreview: false)
+                    } label: {
+                        Group {
+                            if isPreparingDraft || isGeneratingRemote {
+                                ProgressView()
+                                    .tint(primaryButtonForeground)
+                            } else {
+                                Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: primaryButtonForeground,
+                        surface: resolvedStyle.accent,
+                        cornerRadius: 22
+                    ))
+                    .disabled(!canSubmitRemoteAction)
+                    .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
+                    .accessibilityIdentifier("story.action.generateRemote")
                 }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: primaryButtonForeground,
-                    surface: resolvedStyle.accent,
-                    cornerRadius: 22
-                ))
-                .disabled(!canSubmitRemoteAction)
-                .accessibilityLabel("预览请求并确认向模型发送")
-                .accessibilityIdentifier("story.action.generateRemote")
             }
-
             if trimmedAction.count >= Self.countHintThreshold || isActionTooLong {
                 Text("\(trimmedAction.count)/\(Self.maxActionLength)")
                     .font(.caption2.monospacedDigit())
@@ -1441,19 +1753,43 @@ struct StorySessionTheaterView: View {
 
     private func resetForSessionChange() {
         cancelAllAsyncWork()
+        isActionFocused = false
         turns = []
         hasLoadedTurns = false
         loadErrorMessage = nil
         submitBannerMessage = nil
         styleFeedbackMessage = nil
         pendingMemoryTurns = []
+        isPresentingLockedPreset = false
+        isPresentingModelConfig = false
+        isPresentingStyleSheet = false
         isPresentingMemorySheet = false
         highlightedMemoryTurnID = nil
         memoryStatusMessage = nil
-        activeRecipe = .standard
+        currentSuggestions = []
+        currentSuggestionScope = nil
+        clearBlockedSuggestion()
+        pendingForkTarget = nil
+        restoreRecipeForCurrentSession()
         isImmersiveReading = false
         actionDraft = ""
         isOpeningExpanded = true
+    }
+
+    private func restoreRecipeForCurrentSession() {
+        activeRecipe = StoryTheaterRecipeStore.load(sessionID: session.id)
+            ?? StoryResolvedStyle.celestialDefaultRecipe
+    }
+
+    private func applyExplicitRecipe(_ recipe: StoryVisualRecipe, animated: Bool = false) {
+        StoryTheaterRecipeStore.save(recipe, sessionID: session.id)
+        if animated && !reduceMotion {
+            withAnimation(.easeInOut(duration: 0.45)) {
+                activeRecipe = recipe
+            }
+        } else {
+            activeRecipe = recipe
+        }
     }
 
     private func cancelAllAsyncWork() {
@@ -1464,6 +1800,7 @@ struct StorySessionTheaterView: View {
         activeStyleID = nil
         activeMemoryPrepareID = nil
         activeMemoryRepairID = nil
+        activeForkID = nil
         loadTask?.cancel()
         loadTask = nil
         memoryPendingTask?.cancel()
@@ -1478,9 +1815,12 @@ struct StorySessionTheaterView: View {
         memoryPrepareTask = nil
         memoryRepairTask?.cancel()
         memoryRepairTask = nil
+        forkTask?.cancel()
+        forkTask = nil
         pendingDraft = nil
         pendingStyleDraft = nil
         pendingMemoryDraft = nil
+        pendingForkTarget = nil
         streamingActionText = ""
         streamingNarration = ""
         isLoadingTurns = false
@@ -1491,8 +1831,97 @@ struct StorySessionTheaterView: View {
         preparingMemoryTurnID = nil
         isRepairingMemory = false
         repairingMemorySequence = nil
+        isForkingSession = false
+        clearBlockedSuggestion()
     }
 
+    private func requestForkStory(afterSequence: Int) {
+        guard canForkStory else { return }
+        isActionFocused = false
+        StoryHaptics.selection()
+        pendingForkTarget = ForkTarget(
+            sessionID: session.id,
+            afterSequence: afterSequence,
+            expectedCount: turns.count
+        )
+    }
+
+    private func confirmForkStory(_ target: ForkTarget) {
+        pendingForkTarget = nil
+        guard isViewActive,
+              isRouteActive,
+              target.sessionID == session.id,
+              target.expectedCount == turns.count,
+              canForkStory,
+              let service = model.service else {
+            if target.sessionID == session.id && target.expectedCount != turns.count {
+                submitBannerMessage = "当前回合数已变化，未创建分支，原路已保留。"
+            }
+            return
+        }
+
+        let reqID = UUID()
+        activeForkID = reqID
+        isForkingSession = true
+        submitBannerMessage = nil
+        isActionFocused = false
+        clearBlockedSuggestion()
+        forkTask?.cancel()
+
+        forkTask = Task { @MainActor in
+            defer {
+                if activeForkID == reqID {
+                    isForkingSession = false
+                    activeForkID = nil
+                    forkTask = nil
+                }
+            }
+            do {
+                let forked = try await service.forkStory(
+                    sessionID: target.sessionID,
+                    after: target.afterSequence,
+                    expectedCount: target.expectedCount
+                )
+                guard !Task.isCancelled,
+                      activeForkID == reqID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == target.sessionID else { return }
+                isForkingSession = false
+                activeForkID = nil
+                forkTask = nil
+                StoryHaptics.success()
+                onForkedSession?(forked)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      activeForkID == reqID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == target.sessionID else { return }
+                if let store = model.service?.store {
+                    let refreshed = try? await store.storyTurns(sessionID: target.sessionID)
+                    guard !Task.isCancelled,
+                          activeForkID == reqID,
+                          isViewActive,
+                          isRouteActive,
+                          session.id == target.sessionID else { return }
+                    if let refreshed {
+                        let sorted = refreshed.sorted { $0.sequence < $1.sequence }
+                        if sorted.count != turns.count {
+                            turns = sorted
+                            refreshActionSuggestions()
+                            triggerLoadPendingMemory()
+                            submitBannerMessage = "存档已更新，已同步最新回合；原路已保留，请重新选择分支起点。"
+                            return
+                        }
+                    }
+                }
+                submitBannerMessage = "未能创建新分支（已保留当前原路与草稿）：\(error.localizedDescription)"
+            }
+        }
+    }
     private func openMemorySheet(highlighting turnID: UUID?) {
         isActionFocused = false
         highlightedMemoryTurnID = turnID
@@ -1682,7 +2111,7 @@ struct StorySessionTheaterView: View {
         guard let config = try? StoryModelVault.load() else {
             modelConfig = nil
             isPresentingModelConfig = true
-            submitBannerMessage = "请先配置 OpenAI 兼容模型接口（HTTPS 或已授权的局域网 HTTP），再由 AI 判定视觉风格。"
+            submitBannerMessage = "请先配置 OpenAI 兼容模型接口，再由 AI 判定视觉风格。"
             return
         }
         modelConfig = config
@@ -1720,6 +2149,7 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
+                StoryTheaterRecipeStore.save(recipe, sessionID: targetSessionID)
                 if reduceMotion {
                     activeRecipe = recipe
                 } else {
@@ -1756,17 +2186,19 @@ struct StorySessionTheaterView: View {
         isGeneratingRemote = false
         streamingActionText = ""
         streamingNarration = ""
+        clearBlockedSuggestion()
+        refreshActionSuggestions()
         if showBanner {
             submitBannerMessage = "已取消模型生成，未保存半回合，也不会自动重试。"
         }
     }
 
-    private func triggerPrepareRemoteGeneration() {
+    private func triggerPrepareRemoteGeneration(forcePreview: Bool = false) {
         guard canSubmitRemoteAction, let service = model.service else { return }
         guard let config = try? StoryModelVault.load() else {
             modelConfig = nil
             isPresentingModelConfig = true
-            submitBannerMessage = "请先配置 OpenAI 兼容模型接口（HTTPS 或已授权的局域网 HTTP）。"
+            submitBannerMessage = "请先配置 OpenAI 兼容模型接口。"
             return
         }
         modelConfig = config
@@ -1779,6 +2211,7 @@ struct StorySessionTheaterView: View {
         activePrepareID = reqID
         isPreparingDraft = true
         submitBannerMessage = nil
+        clearBlockedSuggestion()
         isActionFocused = false
         prepareTask?.cancel()
 
@@ -1802,7 +2235,20 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == currentSession.id else { return }
-                pendingDraft = draft
+
+                let latestConfig = try? StoryModelVault.load()
+                modelConfig = latestConfig
+                if !forcePreview,
+                   let latestConfig,
+                   latestConfig.directStorySend,
+                   latestConfig == config {
+                    isPreparingDraft = false
+                    activePrepareID = nil
+                    prepareTask = nil
+                    startRemoteGeneration(draft: draft, requireDirectApproval: true)
+                } else {
+                    pendingDraft = draft
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1822,7 +2268,8 @@ struct StorySessionTheaterView: View {
                         let sorted = refreshed.sorted { $0.sequence < $1.sequence }
                         if sorted.count != turns.count {
                             turns = sorted
-                            submitBannerMessage = "存档已更新，已同步最新回合；请重新发起发送前确认。"
+                            refreshActionSuggestions()
+                            submitBannerMessage = "存档已更新，已同步最新回合；请重新发送。"
                             return
                         }
                     }
@@ -1832,7 +2279,7 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func startRemoteGeneration(draft: StoryGenerationDraft) {
+    private func startRemoteGeneration(draft: StoryGenerationDraft, requireDirectApproval: Bool) {
         guard isViewActive,
               isRouteActive,
               !isGeneratingRemote,
@@ -1848,6 +2295,7 @@ struct StorySessionTheaterView: View {
         streamingActionText = trimmedAction
         streamingNarration = ""
         submitBannerMessage = nil
+        clearBlockedSuggestion()
         atmospherePulse &+= 1
         StoryHaptics.impact(.medium)
         generateTask?.cancel()
@@ -1863,7 +2311,7 @@ struct StorySessionTheaterView: View {
                 }
             }
             do {
-                let newTurn = try await service.generateStoryTurn(draft) { cumulativeText in
+                let onPartial: @Sendable (String) async -> Void = { cumulativeText in
                     await MainActor.run {
                         guard !Task.isCancelled,
                               activeGenerateID == reqID,
@@ -1873,9 +2321,20 @@ struct StorySessionTheaterView: View {
                         streamingNarration = cumulativeText
                     }
                 }
+                let newTurn: StoryTurn
+                if requireDirectApproval {
+                    newTurn = try await service.generateStoryTurn(
+                        draft,
+                        requireDirectApproval: true,
+                        onPartial: onPartial
+                    )
+                } else {
+                    newTurn = try await service.generateStoryTurn(
+                        draft,
+                        onPartial: onPartial
+                    )
+                }
                 guard !Task.isCancelled,
-                      activeGenerateID == reqID,
-                      isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
 
@@ -1892,6 +2351,7 @@ struct StorySessionTheaterView: View {
                 actionDraft = ""
                 atmospherePulse &+= 1
                 StoryHaptics.success()
+                refreshActionSuggestions()
                 triggerLoadPendingMemory()
             } catch is CancellationError {
                 return
@@ -1912,6 +2372,7 @@ struct StorySessionTheaterView: View {
                         let sorted = refreshed.sorted { $0.sequence < $1.sequence }
                         if sorted.count != turns.count {
                             turns = sorted
+                            refreshActionSuggestions()
                             submitBannerMessage = "已保存的新回合正文已同步；若本局记忆待补记，可在右上角“更多 → 本局记忆”手动处理。"
                             triggerLoadPendingMemory()
                             return
@@ -1931,6 +2392,9 @@ struct StorySessionTheaterView: View {
         loadTask?.cancel()
         isLoadingTurns = true
         loadErrorMessage = nil
+        currentSuggestions = []
+        currentSuggestionScope = nil
+        clearBlockedSuggestion()
 
         loadTask = Task { @MainActor in
             defer {
@@ -1948,6 +2412,7 @@ struct StorySessionTheaterView: View {
                       session.id == targetSessionID else { return }
                 turns = loaded.sorted { $0.sequence < $1.sequence }
                 hasLoadedTurns = true
+                refreshActionSuggestions()
                 triggerLoadPendingMemory()
             } catch {
                 guard !Task.isCancelled,

@@ -24,6 +24,17 @@ struct StoryResolvedStyle: Equatable {
             case .crimsonMist: return "赤雾暗红"
             }
         }
+
+        var swatchColor: Color {
+            switch self {
+            case .default: return Color(red: 0.56, green: 0.62, blue: 0.68)
+            case .noirBrass: return Color(red: 0.92, green: 0.72, blue: 0.34)
+            case .inkPaper: return Color(red: 0.16, green: 0.44, blue: 0.46)
+            case .deepOrbit: return Color(red: 0.24, green: 0.84, blue: 1.00)
+            case .warmAmber: return Color(red: 0.85, green: 0.46, blue: 0.22)
+            case .crimsonMist: return Color(red: 0.92, green: 0.30, blue: 0.36)
+            }
+        }
     }
 
     enum AtmosphereKind: String, CaseIterable {
@@ -261,13 +272,16 @@ struct StoryResolvedStyle: Equatable {
         }
     }
 
+    /// V1「浑仪书阁」default theater recipe used only when a session has no stored recipe yet.
+    static let celestialDefaultRecipe: StoryVisualRecipe =
+        StoryVisualRecipe(palette: "noirBrass", atmosphere: "rainFog", typography: "classicSerif") ?? .standard
+
     static let curatedPresets: [(title: String, subtitle: String, recipe: StoryVisualRecipe)] = {
-        var list: [(String, String, StoryVisualRecipe)] = [
-            ("阅境默认", "跟随系统与书架外观", .standard)
-        ]
+        var list: [(String, String, StoryVisualRecipe)] = []
         if let r = StoryVisualRecipe(palette: "noirBrass", atmosphere: "rainFog", typography: "classicSerif") {
-            list.append(("暗夜悬疑", "黄铜雾雨 · 书卷衬线", r))
+            list.append(("浑仪暗夜", "黄铜雾雨 · 书卷衬线", r))
         }
+        list.append(("跟随书架", "阅境默认 · 跟随全局外观", .standard))
         if let r = StoryVisualRecipe(palette: "inkPaper", atmosphere: "inkPetals", typography: "calligraphicHeader") {
             list.append(("东方山海", "宣纸青墨 · 重墨章名", r))
         }
@@ -282,6 +296,43 @@ struct StoryResolvedStyle: Equatable {
         }
         return list
     }()
+}
+
+/// Lightweight local UI persistence for per-session theater visual recipes.
+/// Distinguishes "no stored record" (`nil` -> V1 celestial default) from an explicit
+/// user/AI selection (including an explicit reset to `.standard`), never overwriting
+/// existing records on open.
+enum StoryTheaterRecipeStore {
+    private static let keyPrefix = "dev.yuejing.ui.storyRecipe.v1."
+
+    private struct StoredPayload: Codable {
+        let palette: String
+        let atmosphere: String
+        let typography: String
+    }
+
+    static func load(sessionID: UUID) -> StoryVisualRecipe? {
+        guard let data = UserDefaults.standard.data(forKey: keyPrefix + sessionID.uuidString),
+              let payload = try? JSONDecoder().decode(StoredPayload.self, from: data) else {
+            return nil
+        }
+        return StoryVisualRecipe(
+            palette: payload.palette,
+            atmosphere: payload.atmosphere,
+            typography: payload.typography
+        )
+    }
+
+    static func save(_ recipe: StoryVisualRecipe, sessionID: UUID) {
+        let payload = StoredPayload(
+            palette: recipe.palette,
+            atmosphere: recipe.atmosphere,
+            typography: recipe.typography
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            UserDefaults.standard.set(data, forKey: keyPrefix + sessionID.uuidString)
+        }
+    }
 }
 
 /// Multi-physics native SwiftUI Canvas driven by `StoryResolvedStyle.atmosphere`.
@@ -580,7 +631,7 @@ struct StoryStyleConfirmSheet: View {
                                 .font(.subheadline)
                                 .foregroundStyle(appearance.sealAccent)
                                 .accessibilityHidden(true)
-                            Text("明文 HTTP 提醒：本次将通过未加密的局域网 HTTP 向 \(draft.endpoint.absoluteString) 发送判型请求并接收结果，同 Wi-Fi 下其他设备可能截获内容及可选 Token。")
+                            Text("明文 HTTP 提醒：本次将通过未加密 HTTP 向 \(draft.endpoint.absoluteString) 发送判型请求并接收结果，网络路径可能读取内容与密钥（部分明文域名可能受系统 ATS 拦截）。")
                                 .font(.caption)
                                 .foregroundStyle(appearance.foreground)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -602,7 +653,7 @@ struct StoryStyleConfirmSheet: View {
                             .foregroundStyle(appearance.sealAccent)
                             .accessibilityHidden(true)
                         Text(draft.endpoint.scheme?.lowercased() == "http"
-                             ? "确认后将向已授权的局域网电脑服务发起一次真实网络请求；取消不会联网，失败将维持当前风格不变。"
+                             ? "确认后将向已授权的明文 HTTP 接口发起一次真实网络请求；取消不会联网，失败将维持当前风格不变。"
                              : "确认后将向你的 BYOK 接口发起一次真实网络请求并可能产生第三方计费；取消不会联网，失败将维持当前风格不变。")
                             .font(.caption)
                             .foregroundStyle(appearance.foreground)

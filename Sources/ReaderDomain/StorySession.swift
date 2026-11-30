@@ -15,6 +15,8 @@ public struct StorySession: Identifiable, Equatable, Sendable {
     public let opening: String
     public let presetID: String?
     public let createdAt: Date
+    public internal(set) var parentSessionID: UUID? = nil
+    public internal(set) var forkSequence: Int? = nil
 }
 
 public enum StoryLaunchError: Error, LocalizedError {
@@ -64,13 +66,19 @@ enum StoryRows {
         try Row.fetchAll(db, sql: """
             SELECT s.* FROM storySessions AS s JOIN books AS b ON b.id=s.bookID AND b.versionID=s.versionID
             ORDER BY s.createdAt DESC, s.id
-            """).map { row in
-            guard let id = UUID(uuidString: row["id"]), let kind = StoryRoleKind(rawValue: row["roleKind"]) else {
-                throw StoryLaunchError.unreadableSave
-            }
-            return StorySession(id: id, bookID: row["bookID"], versionID: row["versionID"], bookTitle: row["bookTitle"],
-                                roleKind: kind, roleName: row["roleName"], premise: row["premise"], opening: row["opening"],
-                                presetID: row["presetID"], createdAt: Date(timeIntervalSinceReferenceDate: row["createdAt"]))
+            """).map(decode)
+    }
+
+    static func decode(_ row: Row) throws -> StorySession {
+        guard let id = UUID(uuidString: row["id"]), let kind = StoryRoleKind(rawValue: row["roleKind"]) else {
+            throw StoryLaunchError.unreadableSave
         }
+        let parentKey: String? = row["parentSessionID"]
+        let parent = parentKey.flatMap(UUID.init(uuidString:))
+        guard parentKey == nil || parent != nil else { throw StoryLaunchError.unreadableSave }
+        return StorySession(id: id, bookID: row["bookID"], versionID: row["versionID"], bookTitle: row["bookTitle"],
+                            roleKind: kind, roleName: row["roleName"], premise: row["premise"], opening: row["opening"],
+                            presetID: row["presetID"], createdAt: Date(timeIntervalSinceReferenceDate: row["createdAt"]),
+                            parentSessionID: parent, forkSequence: row["forkSequence"])
     }
 }

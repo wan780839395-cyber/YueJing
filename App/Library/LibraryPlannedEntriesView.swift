@@ -18,7 +18,7 @@ struct LibraryPlannedEntriesView: View {
     }
 
     private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+        appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
     }
 
     var body: some View {
@@ -69,17 +69,15 @@ struct LibraryPlannedEntriesView: View {
                         informationButton(feature)
                     }
                 }
-                .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                .background(appearance.elevatedSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                        .allowsHitTesting(false)
+                    YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
                 }
-                .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+                .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
             }
 
             Text(features.contains(.comics)
-                 ? "AI 故事已支持选书选角、预设导入及自配 BYOK 确认后生成；漫画聚合仍为规划入口。"
+                 ? "AI 故事已支持选书选角、预设导入、本局记忆补记、幕末分支及 BYOK 确认后生成；漫画聚合仍为规划入口。"
                  : "已支持本地 TXT 与非 DRM 可重排 EPUB 2/3（含内嵌封面与文字占位回退）；支持 EPUB 本地书签，不支持固定版式、DRM、脚本及联网资源。")
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
@@ -90,31 +88,37 @@ struct LibraryPlannedEntriesView: View {
 
     private func aiStoryPortalCard(_ feature: LibraryPlannedFeature) -> some View {
         Button {
-            StoryHaptics.selection()
+            StoryHaptics.impact(.light)
             onOpenFeature(feature)
         } label: {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .center, spacing: 8) {
                     HStack(spacing: 5) {
                         Image(systemName: "sparkles")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption2.weight(.bold))
                             .accessibilityHidden(true)
-                        Text("AI 故事 · 活页书境")
-                            .font(.caption2.weight(.semibold))
+                        Text("AI 故事 · 浑仪剧场")
+                            .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 4.5)
                     .background(appearance.accentSoft, in: Capsule())
 
                     Spacer(minLength: 8)
 
-                    Text("已开放")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(appearance.sealAccent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(appearance.sealSoft, in: Capsule())
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(appearance.sealAccent)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                        Text("已开放")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(appearance.sealAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(appearance.sealSoft, in: Capsule())
                 }
 
                 Group {
@@ -123,12 +127,12 @@ struct LibraryPlannedEntriesView: View {
                             portalHeadline(feature)
                         }
                     } else {
-                        HStack(alignment: .center, spacing: 16) {
+                        HStack(alignment: .center, spacing: 18) {
                             StoryLivingSigilView(
                                 roleKind: .canon,
                                 roleName: "阅境书境",
                                 appearance: appearance,
-                                size: 62
+                                size: 68
                             )
                             portalHeadline(feature)
                             Spacer(minLength: 0)
@@ -138,82 +142,109 @@ struct LibraryPlannedEntriesView: View {
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        portalTag("真实正文开篇")
-                        portalTag("原著 / 原创角色")
-                        portalTag("预设与 BYOK")
+                        portalTag("真实正文开篇", symbol: "text.book.closed")
+                        portalTag("多幕平行分支", symbol: "arrow.triangle.branch")
+                        portalTag("书境六态光影", symbol: "wand.and.stars")
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            portalTag("真实正文开篇")
-                            portalTag("原著 / 原创角色")
+                            portalTag("真实正文开篇", symbol: "text.book.closed")
+                            portalTag("多幕平行分支", symbol: "arrow.triangle.branch")
                         }
-                        portalTag("预设与 BYOK")
+                        portalTag("书境六态光影", symbol: "wand.and.stars")
                     }
                 }
 
                 HStack(spacing: 8) {
-                    Text("进入 AI 故事剧场")
+                    Text("步入 AI 故事剧场")
                         .font(.subheadline.weight(.semibold))
                     Spacer(minLength: 8)
-                    Image(systemName: "arrow.right")
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "arrow.up.right")
+                        .font(.subheadline.weight(.bold))
                         .accessibilityHidden(true)
                 }
                 .foregroundStyle(primaryButtonForeground)
-                .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                .background(appearance.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 18)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .background(
+                    LinearGradient(
+                        colors: [appearance.accent, appearance.accent.opacity(0.85)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.36 : 0.22), radius: 10, x: 0, y: 4)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                LinearGradient(
-                    colors: [
-                        appearance.surface,
-                        appearance.surface.opacity(0.94),
-                        appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.42 : 0.52)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-            )
-            .overlay {
-                StoryShimmerBorder(cornerRadius: 24, appearance: appearance)
+            .background {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    appearance.elevatedSurface,
+                                    appearance.surface.opacity(0.95),
+                                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.45 : 0.52)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Circle()
+                        .strokeBorder(
+                            appearance.sealAccent.opacity(appearance.isDarkSurface ? 0.18 : 0.12),
+                            style: StrokeStyle(lineWidth: 0.9, dash: [6, 8])
+                        )
+                        .frame(width: 210, height: 210)
+                        .offset(x: 72, y: -76)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .allowsHitTesting(false)
             }
-            .shadow(color: appearance.cardShadow, radius: 14, x: 0, y: 6)
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                StoryShimmerBorder(cornerRadius: 26, appearance: appearance)
+            }
+            .shadow(color: appearance.shadow, radius: 18, x: 0, y: 8)
+            .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         }
-        .buttonStyle(AppControlButtonStyle(foreground: appearance.foreground, cornerRadius: 24))
-        .accessibilityLabel("\(feature.title)，支持真实正文开篇、原著与原创角色、叙事预设及 BYOK 模型生成")
+        .buttonStyle(AppControlButtonStyle(foreground: appearance.foreground, cornerRadius: 26))
+        .accessibilityLabel("\(feature.title)，支持真实正文开篇、原著与原创角色、多幕分支、叙事预设及 BYOK 模型生成")
         .accessibilityHint("进入 AI 故事列表或新建故事")
         .accessibilityIdentifier("library.planned.entry.\(feature.rawValue)")
     }
 
     private func portalHeadline(_ feature: LibraryPlannedFeature) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("从你的小说，亲身入戏")
+            Text("从藏书原典，亲历平行时空")
                 .font(.system(.title3, design: .serif).weight(.bold))
                 .foregroundStyle(appearance.foreground)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("任选书架中的 TXT / EPUB，借原著人物双目或自创身份切入原著开篇，每轮经你预览确认后推进剧情。")
+            Text("任选书架中的 TXT / EPUB，借原著人物双目或自创身份切入原著开篇；任意落定幕次均可另走一路，原路与证据完整保留。")
                 .font(.footnote)
-                .lineSpacing(3)
+                .lineSpacing(3.5)
                 .foregroundStyle(appearance.secondary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func portalTag(_ text: String) -> some View {
-        Text(text)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(appearance.foreground.opacity(0.86))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+    private func portalTag(_ text: String, symbol: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(appearance.foreground.opacity(0.88))
+        }
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 5)
+        .background(appearance.subtleSurface.opacity(0.88), in: Capsule())
     }
 
     private func moduleCard(_ feature: LibraryPlannedFeature) -> some View {
@@ -225,27 +256,16 @@ struct LibraryPlannedEntriesView: View {
         return Button {
             onOpenFeature(feature)
         } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(implemented ? appearance.accentSoft : appearance.subtleSurface)
-                        Image(systemName: feature.symbol)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(implemented ? appearance.accent : appearance.secondary)
-                    }
-                    .frame(width: 40, height: 40)
-                    .accessibilityHidden(true)
-
-                    Spacer(minLength: 0)
-
-                    Text(statusBadge)
-                        .font(.caption2.weight(.semibold))
+            HStack(alignment: .center, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(implemented ? appearance.accentSoft : appearance.subtleSurface)
+                    Image(systemName: feature.symbol)
+                        .font(.body.weight(.medium))
                         .foregroundStyle(implemented ? appearance.accent : appearance.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(implemented ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
                 }
+                .frame(width: 44, height: 44)
+                .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(feature.title)
@@ -256,17 +276,25 @@ struct LibraryPlannedEntriesView: View {
                         .foregroundStyle(appearance.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                Text(statusBadge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(implemented ? appearance.accent : appearance.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(implemented ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
+            .background(appearance.elevatedSurface.opacity(0.92), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                    .strokeBorder(
-                        implemented ? appearance.accent.opacity(0.35) : appearance.edge.opacity(0.8),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
+                YueJingSpecularCardBorder(
+                    cornerRadius: LibraryAppearance.cardCornerRadius,
+                    appearance: appearance,
+                    accentTinted: implemented
+                )
             }
             .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
             .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))

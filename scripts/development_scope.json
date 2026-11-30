@@ -4,12 +4,32 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryMemoryTests.swift",
-      "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
+      "file": "ReaderDomainTests/StoryLaunchTests.swift",
+      "name": "build44V13StorySurvivesV15MigrationAndReopen"
     },
     {
-      "file": "ReaderDomainTests/StoryGenerationTests.swift",
-      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
+      "file": "ReaderDomainTests/StoryReunionTests.swift",
+      "name": "forkedReunionGetsOnlyItsPastInConfirmedRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryRelayTests.swift",
+      "name": "editedActionAloneSurvivesAndRelayStaysPrivate"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testTypographyAndChapterSurviveProcessRelaunch"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBProgressSurvivesExitAndProcessRelaunch"
     }
   ],
   "build_timeout_seconds": 900,

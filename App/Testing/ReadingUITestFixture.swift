@@ -6,6 +6,25 @@ import ReaderDomain
 enum ReadingUITestFixture {
     static var isRequested: Bool { ProcessInfo.processInfo.environment["YUEJING_UI_TEST_SESSION"] != nil }
 
+    #if targetEnvironment(simulator)
+    // Supply only the storage domain, never the appearance. ContentView still owns its default.
+    @MainActor static let appearanceDefaults: UserDefaults? = {
+        let env = ProcessInfo.processInfo.environment
+        guard env["YUEJING_UI_TEST_V1"] == "appearance" else { return nil }
+        guard let raw = env["YUEJING_UI_TEST_SESSION"], let id = UUID(uuidString: raw),
+              let defaults = UserDefaults(suiteName: "dev.yuejing.uitest.\(id.uuidString)") else {
+            preconditionFailure("Missing isolated UI-test defaults")
+        }
+        let key = AppAppearance.storageKey
+        if env["YUEJING_UI_TEST_REOPEN"] == "1" {
+            precondition(defaults.string(forKey: key) == "mist", "Manual selection was not persisted")
+        } else {
+            precondition(defaults.object(forKey: key) == nil, "Appearance fixture must start without a key")
+        }
+        return defaults
+    }()
+    #endif
+
     static func makeService() async throws -> LibraryService {
         guard let raw = ProcessInfo.processInfo.environment["YUEJING_UI_TEST_SESSION"],
               let session = UUID(uuidString: raw) else { throw FixtureError.invalidSession }
@@ -26,9 +45,18 @@ enum ReadingUITestFixture {
             let result = try await service.prepareReadingImport(url: source, ticket: UUID(), budget: ReaderStoragePolicy.budget())
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "seedStoryPair" {
+            let books = try await service.store.books()
+            guard let book = books.first(where: { $0.title == "UITest-Short-B" }) else { throw FixtureError.missingBook }
+            for role in ["合成甲", "合成乙"] {
+                _ = try await service.startStory(book: book, roleKind: .original, roleName: role, premise: "")
+            }
+        }
+        #endif
         return service
     }
 
-    private enum FixtureError: Error { case invalidSession, unexpectedEncodingChoice }
+    private enum FixtureError: Error { case invalidSession, unexpectedEncodingChoice, missingBook }
 }
 #endif

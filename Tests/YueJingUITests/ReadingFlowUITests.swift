@@ -72,6 +72,90 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor func testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch() {
+        withFixture(v1Fixture: "appearance") { app in
+            let settings = app.buttons["library.tab.settings"]
+            let ink = app.buttons["library.appearance.option.ink"]
+            let mist = app.buttons["library.appearance.option.mist"]
+            let menu = app.buttons["library.appAppearance"]
+            let enterSettings = {
+                let book = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "UITest-Short-B")).firstMatch
+                XCTAssertTrue(book.waitForExistence(timeout: 10))
+                self.waitHittable(settings); settings.tap()
+                self.revealSetting(mist, app, in: app.scrollViews.firstMatch)
+            }
+            enterSettings()
+            XCTAssertEqual(menu.value as? String, "墨夜")
+            XCTAssertEqual(ink.value as? String, "已选择")
+            XCTAssertEqual(mist.value as? String, "未选择")
+            mist.tap()
+            XCTAssertEqual(menu.value as? String, "柔雾")
+            XCTAssertEqual(mist.value as? String, "已选择")
+
+            app.terminate(); XCTAssertEqual(app.state, .notRunning)
+            app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+            app.launch()
+            enterSettings()
+            XCTAssertEqual(menu.value as? String, "柔雾")
+            XCTAssertEqual(ink.value as? String, "未选择")
+            XCTAssertEqual(mist.value as? String, "已选择")
+        }
+    }
+
+    @MainActor func testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow() {
+        withFixture(v1Fixture: "seedStoryPair") { app in
+            let enterHub = {
+                let book = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "UITest-Short-B")).firstMatch
+                XCTAssertTrue(book.waitForExistence(timeout: 10))
+                let explore = app.buttons["library.tab.explore"]
+                self.waitHittable(explore); explore.tap()
+                let story = app.buttons["library.planned.entry.aiStory"]
+                self.revealSetting(story, app, in: app.scrollViews.firstMatch); story.tap()
+            }
+            let style = app.buttons["story.session.styleControl"]
+            let assertStyle: (String) -> Void = { expected in
+                self.waitHittable(style)
+                XCTAssertEqual(style.label, "视觉风格对照与 AI 判型，当前 \(expected)")
+            }
+            var rowIDs: [String: String] = [:]
+            let enterRole: (String) -> Void = { role in
+                let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
+                    "story.session.item.", "继续故事，UITest-Short-B，原创角色，\(role)")).element
+                XCTAssertTrue(row.waitForExistence(timeout: 10))
+                self.revealSetting(row, app, in: app.scrollViews.firstMatch)
+                if let id = rowIDs[role] { XCTAssertEqual(row.identifier, id) }
+                else { rowIDs[role] = row.identifier }
+                row.tap()
+                let header = app.descendants(matching: .any)["story.session.role"]
+                XCTAssertTrue(header.waitForExistence(timeout: 10)); XCTAssertTrue(header.label.contains(role))
+            }
+            let back = app.buttons["story.nav.back"]
+            let choose: (Int, String) -> Void = { index, title in
+                style.tap()
+                let done = app.buttons["story.style.close"]
+                self.waitHittable(done)
+                let preset = app.buttons["story.style.preset.\(index)"]
+                self.revealSetting(preset, app, in: app.scrollViews.firstMatch)
+                XCTAssertTrue(preset.label.contains(title)); preset.tap(); done.tap()
+            }
+            let celestial = "暗夜黄铜 · 斜雨微雾", orbit = "深空冷蓝 · 深空星轨"
+            enterHub()
+            enterRole("合成甲"); assertStyle(celestial); back.tap()
+            enterRole("合成乙"); assertStyle(celestial)
+            XCTAssertNotEqual(rowIDs["合成甲"], rowIDs["合成乙"])
+            choose(3, "深空科幻"); assertStyle(orbit); back.tap()
+            enterRole("合成甲"); assertStyle(celestial)
+            choose(1, "跟随书架"); assertStyle("默认风格")
+
+            app.terminate(); XCTAssertEqual(app.state, .notRunning)
+            app.launchEnvironment.removeValue(forKey: "YUEJING_UI_TEST_V1") // Never seed on reopen.
+            app.launch()
+            enterHub()
+            enterRole("合成乙"); assertStyle(orbit); back.tap()
+            enterRole("合成甲"); assertStyle("默认风格")
+        }
+    }
+
     @MainActor func testDirectoryPagingCurrentChapterAndReentryAfterSettings() {
         withFixture { app in
             open("UITest-Long-A", app); openDirectory(app)
@@ -655,13 +739,14 @@ final class ReadingFlowUITests: XCTestCase {
         waitHittable(element)
     }
 
-    @MainActor private func withFixture(largeText: Bool = false, testName: String = #function,
+    @MainActor private func withFixture(largeText: Bool = false, v1Fixture: String? = nil, testName: String = #function,
                                       _ run: (XCUIApplication) -> Void) {
         let orientation = XCUIDevice.shared.orientation
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         let session = UUID().uuidString
         app.launchEnvironment["YUEJING_UI_TEST_SESSION"] = session
+        if let v1Fixture { app.launchEnvironment["YUEJING_UI_TEST_V1"] = v1Fixture }
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         let key = Self.evidenceCase(testName)
         ReadingEntryEvidence.prepare(app, key: key, session: session)

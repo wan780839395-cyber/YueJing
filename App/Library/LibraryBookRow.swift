@@ -23,6 +23,7 @@ enum LibraryBookMetrics {
         let roundedKB = max(1, Int((value / kb).rounded()))
         return "\(roundedKB) KB"
     }
+
     static func encodingLabel(for book: LibraryBook) -> String? {
         guard book.format == .txt else { return nil }
         switch book.encodingRaw {
@@ -102,7 +103,7 @@ struct LibraryBookRow: View {
                     Text(formatBadge)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 7.5)
                         .padding(.vertical, 3)
                         .background(
                             (book.format == .epub ? appearance.accentSoft : appearance.subtleSurface),
@@ -123,8 +124,11 @@ struct LibraryBookRow: View {
                 if let date = book.lastReadAt {
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Circle()
+                                .fill(appearance.sealAccent)
+                                .frame(width: 4.5, height: 4.5)
+                                .accessibilityHidden(true)
                             Text("最近阅读")
-                            Text("·").accessibilityHidden(true)
                             Text(Date(timeIntervalSince1970: date), style: .date)
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -137,7 +141,7 @@ struct LibraryBookRow: View {
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
                 } else {
-                    Text("新加入 · 尚未阅读")
+                    Text("新卷入阁 · 尚未展读")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -146,21 +150,35 @@ struct LibraryBookRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
 
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(appearance.secondary.opacity(0.65))
-                .accessibilityHidden(true)
+            ZStack {
+                Circle()
+                    .fill(appearance.subtleSurface.opacity(0.75))
+                    .frame(width: 28, height: 28)
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(appearance.accent)
+            }
+            .accessibilityHidden(true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .background(
+            LinearGradient(
+                colors: [appearance.elevatedSurface, appearance.surface.opacity(0.95)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
+            YueJingSpecularCardBorder(
+                cornerRadius: LibraryAppearance.cardCornerRadius,
+                appearance: appearance,
+                lineWidth: 0.75
+            )
         }
-        .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+        .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 
@@ -172,7 +190,7 @@ struct LibraryBookRow: View {
                 .accessibilityHidden(true)
             Text("同名副本 · \(LibraryBookMetrics.editionSummary(for: book))")
                 .font(.caption2.weight(.medium).monospacedDigit())
-                .foregroundStyle(appearance.foreground.opacity(0.82))
+                .foregroundStyle(appearance.foreground.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 8)
@@ -181,7 +199,7 @@ struct LibraryBookRow: View {
     }
 }
 
-/// Spotlight folio card for the top book on the shelf (most recently read or newly added).
+/// Spotlight folio stage card for the lead book on the shelf (most recently read or newly added).
 @MainActor
 struct LibraryHeroBookCard: View {
     let book: LibraryBook
@@ -201,20 +219,36 @@ struct LibraryHeroBookCard: View {
     private var volumeText: String? { LibraryBookMetrics.volumeLabel(for: book) }
     private var hasBeenRead: Bool { book.lastReadAt != nil }
 
+    private var primaryCTAForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 7) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(hasBeenRead ? appearance.sealAccent : appearance.accent)
-                    .frame(width: 3, height: 13)
-                Text(hasBeenRead ? "案头续读" : "新卷入斋")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(hasBeenRead ? appearance.sealAccent : appearance.accent)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: hasBeenRead ? "bookmark.fill" : "sparkles")
+                        .font(.caption2.weight(.semibold))
+                    Text(hasBeenRead ? "案头正读" : "新卷登阁")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(hasBeenRead ? appearance.sealAccent : appearance.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    (hasBeenRead ? appearance.sealSoft : appearance.accentSoft),
+                    in: Capsule()
+                )
+
                 Spacer(minLength: 8)
+
                 if let volumeText {
                     Text(volumeText)
-                        .font(.caption.monospacedDigit())
+                        .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(appearance.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(appearance.subtleSurface.opacity(0.8), in: Capsule())
                 }
             }
             .accessibilityHidden(true)
@@ -222,72 +256,84 @@ struct LibraryHeroBookCard: View {
             Group {
                 if dynamicType.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 14) {
-                        coverView
+                        coverStageView
                         detailsColumn
                     }
                 } else {
-                    HStack(alignment: .top, spacing: 18) {
-                        coverView
+                    HStack(alignment: .center, spacing: 20) {
+                        coverStageView
                         detailsColumn
                     }
                 }
             }
         }
-        .padding(18)
+        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             ZStack(alignment: .topTrailing) {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [appearance.elevatedSurface, appearance.surface],
+                            colors: [
+                                appearance.elevatedSurface,
+                                appearance.surface,
+                                appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.30 : 0.38)
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
-                // Whisper-quiet editorial aura in the upper-right corner
+
+                // Decorative astrolabe ring & dual radial aura
+                Circle()
+                    .strokeBorder(
+                        (hasBeenRead ? appearance.sealAccent : appearance.accent)
+                            .opacity(appearance.isDarkSurface ? 0.16 : 0.11),
+                        style: StrokeStyle(lineWidth: 0.85, dash: [5, 7])
+                    )
+                    .frame(width: 196, height: 196)
+                    .offset(x: 68, y: -64)
+
                 RadialGradient(
                     colors: [
-                        (hasBeenRead ? appearance.sealAccent : appearance.accent).opacity(appearance.isDarkSurface ? 0.11 : 0.065),
+                        (hasBeenRead ? appearance.sealAccent : appearance.accent)
+                            .opacity(appearance.isDarkSurface ? 0.20 : 0.11),
                         Color.clear
                     ],
                     center: .topTrailing,
-                    startRadius: 8,
-                    endRadius: 170
+                    startRadius: 6,
+                    endRadius: 190
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             }
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .allowsHitTesting(false)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(appearance.isDarkSurface ? 0.10 : 0.75),
-                            appearance.edge.opacity(0.85)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.85
-                )
-                .allowsHitTesting(false)
+            StoryShimmerBorder(cornerRadius: 26, appearance: appearance)
         }
-        .shadow(color: appearance.shadow, radius: 15, x: 0, y: 6)
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .shadow(color: appearance.shadow, radius: 18, x: 0, y: 8)
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
-    private var coverView: some View {
-        LibraryBookCoverView(
-            book: book,
-            appearance: appearance,
-            size: CGSize(width: LibraryAppearance.heroCoverWidth, height: LibraryAppearance.heroCoverHeight),
-            coverLoader: coverLoader,
-            onCoverResolved: { image in
-                resolvedCoverKey = image == nil ? nil : coverKey
-            }
-        )
+    private var coverStageView: some View {
+        ZStack(alignment: .bottom) {
+            Ellipse()
+                .fill(appearance.accent.opacity(appearance.isDarkSurface ? 0.22 : 0.14))
+                .frame(width: LibraryAppearance.heroCoverWidth + 14, height: 14)
+                .blur(radius: 6)
+                .offset(y: 6)
+                .accessibilityHidden(true)
+
+            LibraryBookCoverView(
+                book: book,
+                appearance: appearance,
+                size: CGSize(width: LibraryAppearance.heroCoverWidth, height: LibraryAppearance.heroCoverHeight),
+                coverLoader: coverLoader,
+                onCoverResolved: { image in
+                    resolvedCoverKey = image == nil ? nil : coverKey
+                }
+            )
+        }
     }
 
     private var detailsColumn: some View {
@@ -299,15 +345,17 @@ struct LibraryHeroBookCard: View {
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(formatBadge)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(
-                    book.format == .epub ? appearance.accentSoft : appearance.subtleSurface,
-                    in: Capsule()
-                )
+            HStack(spacing: 6) {
+                Text(formatBadge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        book.format == .epub ? appearance.accentSoft : appearance.subtleSurface,
+                        in: Capsule()
+                    )
+            }
 
             if showsEditionDetails {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -317,7 +365,7 @@ struct LibraryHeroBookCard: View {
                         .accessibilityHidden(true)
                     Text("同名副本 · \(LibraryBookMetrics.editionSummary(for: book))")
                         .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(appearance.foreground.opacity(0.82))
+                        .foregroundStyle(appearance.foreground.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 8)
@@ -334,30 +382,38 @@ struct LibraryHeroBookCard: View {
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("新加入 · 尚未阅读")
+                Text("新卷入阁 · 尚未展读")
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 6) {
-                Text(hasBeenRead ? "继续阅读" : "启卷阅读")
+            HStack(spacing: 7) {
+                Text(hasBeenRead ? "继续展卷" : "立即启卷")
                     .font(.subheadline.weight(.semibold))
                 Image(systemName: "arrow.right")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.bold))
             }
-            .foregroundStyle(appearance.accent)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .background(appearance.accentSoft, in: Capsule())
-            .padding(.top, 2)
+            .foregroundStyle(primaryCTAForeground)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8.5)
+            .background(
+                LinearGradient(
+                    colors: [appearance.accent, appearance.accent.opacity(0.86)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
+            .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.34 : 0.22), radius: 8, x: 0, y: 3)
+            .padding(.top, 3)
             .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// Editorial 2-column gallery card for the shelf collection.
+/// Editorial 2-column gallery showcase card for the shelf collection.
 @MainActor
 struct LibraryBookGridCard: View {
     let book: LibraryBook
@@ -374,21 +430,36 @@ struct LibraryBookGridCard: View {
         return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
     }
     private var volumeText: String? { LibraryBookMetrics.volumeLabel(for: book) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(appearance.subtleSurface.opacity(0.75))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                appearance.subtleSurface.opacity(0.88),
+                                appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.28 : 0.34)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.55)
+                    }
+
                 LibraryBookCoverView(
                     book: book,
                     appearance: appearance,
-                    size: CGSize(width: 72, height: 102),
+                    size: CGSize(width: 76, height: 108),
                     coverLoader: coverLoader,
                     onCoverResolved: { image in
                         resolvedCoverKey = image == nil ? nil : coverKey
                     }
                 )
-                .padding(.vertical, 14)
+                .padding(.vertical, 15)
             }
             .frame(maxWidth: .infinity)
             .accessibilityHidden(true)
@@ -430,6 +501,10 @@ struct LibraryBookGridCard: View {
 
                 if let date = book.lastReadAt {
                     HStack(spacing: 4) {
+                        Circle()
+                            .fill(appearance.sealAccent)
+                            .frame(width: 4, height: 4)
+                            .accessibilityHidden(true)
                         Text("最近阅读")
                         Text(Date(timeIntervalSince1970: date), style: .date)
                     }
@@ -437,7 +512,7 @@ struct LibraryBookGridCard: View {
                     .foregroundStyle(appearance.secondary)
                     .lineLimit(1)
                 } else {
-                    Text("新加入 · 尚未阅读")
+                    Text("新卷入阁 · 尚未展读")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .lineLimit(1)
@@ -447,13 +522,22 @@ struct LibraryBookGridCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .background(
+            LinearGradient(
+                colors: [appearance.elevatedSurface, appearance.surface],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
+            YueJingSpecularCardBorder(
+                cornerRadius: LibraryAppearance.cardCornerRadius,
+                appearance: appearance,
+                lineWidth: 0.8
+            )
         }
-        .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+        .shadow(color: appearance.cardShadow, radius: 9, x: 0, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 }

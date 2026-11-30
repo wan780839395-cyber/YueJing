@@ -7,7 +7,7 @@ struct ContentView: View {
     @StateObject private var model: LibraryViewModel
     @StateObject private var readerRoutes = BookReadingRouteOwner()
     @State private var plannedNavigation = LibraryPlannedNavigation()
-    @AppStorage(AppAppearance.storageKey) private var appAppearanceRawValue = AppAppearance.defaultAppearance.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appAppearanceRawValue = AppAppearance.ink.rawValue
     @AppStorage(DeveloperMode.storageKey) private var developerMode = false
     @State private var selectedSection: LibrarySection = .shelf
     @State private var shelfQuery = LibraryShelfQuery()

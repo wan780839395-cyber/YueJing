@@ -34,6 +34,10 @@ enum StoryGenerationRows {
         try db.execute(sql: """
             INSERT INTO storyModelOrigins(turnID,modelName) VALUES(?,?)
             """, arguments: [t.id.uuidString, d.model])
+        for clip in d.recallClips {
+            try db.execute(sql: "INSERT INTO storyRecallClips(turnID,entity,quote,byteStart) VALUES(?,?,?,?)",
+                           arguments: [t.id.uuidString, clip.entity, clip.quote, clip.byteStart])
+        }
         try Task.checkCancellation()
         return t
     }

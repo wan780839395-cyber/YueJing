@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A fine-press clothbound typographic placeholder, not an extracted or downloaded cover.
+/// A fine-press clothbound & gilded-lacquer typographic placeholder, not an extracted or downloaded cover.
 @MainActor
 struct LibraryCoverPlaceholder: View {
     let title: String
@@ -10,32 +10,34 @@ struct LibraryCoverPlaceholder: View {
 
     private struct ClothTone {
         let lightFill: UInt32
+        let lightDeep: UInt32
         let lightInk: UInt32
         let lightAccent: UInt32
         let darkFill: UInt32
+        let darkDeep: UInt32
         let darkInk: UInt32
         let darkAccent: UInt32
     }
 
     private static let clothTones: [ClothTone] = [
-        // 松烟青 Pine Celadon
-        ClothTone(lightFill: 0xD7E2DA, lightInk: 0x1F352B, lightAccent: 0x356854,
-                  darkFill: 0x263830, darkInk: 0xDCEAE2, darkAccent: 0x86C0A8),
-        // 黛青 Indigo Slate
-        ClothTone(lightFill: 0xD8E1EB, lightInk: 0x1F2E40, lightAccent: 0x325A82,
-                  darkFill: 0x253242, darkInk: 0xDCE6F2, darkAccent: 0x8BB8DF),
-        // 赭石 Terracotta Clay
-        ClothTone(lightFill: 0xEADCD2, lightInk: 0x42261C, lightAccent: 0x9F513D,
-                  darkFill: 0x3D2B25, darkInk: 0xF0DFD5, darkAccent: 0xD88B76),
-        // 琥珀 Warm Ochre
-        ClothTone(lightFill: 0xEAE2CC, lightInk: 0x3D3019, lightAccent: 0x8F6D31,
-                  darkFill: 0x3B3424, darkInk: 0xEFE7D1, darkAccent: 0xCFAF6C),
-        // 暮梅 Muted Plum
-        ClothTone(lightFill: 0xE5DAE2, lightInk: 0x392434, lightAccent: 0x7A4B6E,
-                  darkFill: 0x362834, darkInk: 0xEBE0E8, darkAccent: 0xC494B8),
-        // 苔石 Moss Stone
-        ClothTone(lightFill: 0xE2E0D5, lightInk: 0x2E3127, lightAccent: 0x5F684A,
-                  darkFill: 0x30332A, darkInk: 0xE7E6DC, darkAccent: 0xAAB491)
+        // 松烟冷玉 Pine Jade
+        ClothTone(lightFill: 0xD5E4DC, lightDeep: 0xBED5C9, lightInk: 0x163026, lightAccent: 0x26634D,
+                  darkFill: 0x1D332B, darkDeep: 0x13231D, darkInk: 0xE2F0E9, darkAccent: 0x7ED1B2),
+        // 天青星蓝 Astral Indigo
+        ClothTone(lightFill: 0xD4E1EF, lightDeep: 0xBCCFE5, lightInk: 0x15283C, lightAccent: 0x245785,
+                  darkFill: 0x1B2B3D, darkDeep: 0x121D2B, darkInk: 0xE0ECF8, darkAccent: 0x7DC0F5),
+        // 朱砂陶泥 Cinnabar Clay
+        ClothTone(lightFill: 0xEDD9CF, lightDeep: 0xDEC2B4, lightInk: 0x3D1F16, lightAccent: 0xA64B35,
+                  darkFill: 0x38231E, darkDeep: 0x261613, darkInk: 0xF5E3DA, darkAccent: 0xE58872),
+        // 鎏金古缃 Gilded Ochre
+        ClothTone(lightFill: 0xEDE2C7, lightDeep: 0xDFCFA9, lightInk: 0x382B13, lightAccent: 0x916B26,
+                  darkFill: 0x362E1D, darkDeep: 0x241E12, darkInk: 0xF4ECD4, darkAccent: 0xDBB668),
+        // 紫檀烟霞 Rosewood Mist
+        ClothTone(lightFill: 0xE6D8E4, lightDeep: 0xD4C0D1, lightInk: 0x341E30, lightAccent: 0x7C456F,
+                  darkFill: 0x322230, darkDeep: 0x211520, darkInk: 0xEFE3ED, darkAccent: 0xCB96BF),
+        // 苍苔墨石 Obsidian Moss
+        ClothTone(lightFill: 0xE1E0D4, lightDeep: 0xCFD0BF, lightInk: 0x272B20, lightAccent: 0x566340,
+                  darkFill: 0x292E23, darkDeep: 0x1B1F17, darkInk: 0xEAE9DF, darkAccent: 0xACB88E)
     ]
 
     private var tone: ClothTone {
@@ -48,6 +50,10 @@ struct LibraryCoverPlaceholder: View {
 
     private var fillColor: Color {
         rgb(appearance.isDarkSurface ? tone.darkFill : tone.lightFill)
+    }
+
+    private var deepColor: Color {
+        rgb(appearance.isDarkSurface ? tone.darkDeep : tone.lightDeep)
     }
 
     private var inkColor: Color {
@@ -70,68 +76,74 @@ struct LibraryCoverPlaceholder: View {
     var body: some View {
         let isLarge = size.width >= 72
         ZStack(alignment: .leading) {
-            // Clothbound base
+            // Rich duo-tone clothbound base
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [fillColor, fillColor.opacity(appearance.isDarkSurface ? 0.88 : 0.94)],
+                        colors: [fillColor, deepColor],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
 
-            // Subtle book spine band & crease
+            // Subtle celestial ring watermark in upper trailing corner
+            Circle()
+                .strokeBorder(accentColor.opacity(appearance.isDarkSurface ? 0.22 : 0.16), lineWidth: 0.65)
+                .frame(width: size.width * 0.72, height: size.width * 0.72)
+                .offset(x: size.width * 0.42, y: -size.height * 0.26)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+
+            // Book spine band & foil crease
             HStack(spacing: 0) {
                 Rectangle()
-                    .fill(accentColor.opacity(appearance.isDarkSurface ? 0.24 : 0.16))
-                    .frame(width: max(5, size.width * 0.10))
+                    .fill(accentColor.opacity(appearance.isDarkSurface ? 0.28 : 0.18))
+                    .frame(width: max(5, size.width * 0.11))
                 Rectangle()
-                    .fill(inkColor.opacity(0.14))
+                    .fill(inkColor.opacity(0.18))
                     .frame(width: 0.75)
                 Rectangle()
-                    .fill(Color.white.opacity(appearance.isDarkSurface ? 0.08 : 0.45))
+                    .fill(Color.white.opacity(appearance.isDarkSurface ? 0.12 : 0.55))
                     .frame(width: 0.75)
                 Spacer(minLength: 0)
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
-            // Delicate inner binding frame
+            // Gilded inner frame
             RoundedRectangle(cornerRadius: max(3, cornerRadius - 3), style: .continuous)
-                .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.6)
+                .strokeBorder(accentColor.opacity(0.34), lineWidth: 0.65)
                 .padding(.top, isLarge ? 7 : 5)
                 .padding(.bottom, isLarge ? 7 : 5)
                 .padding(.trailing, isLarge ? 6 : 4)
                 .padding(.leading, max(9, size.width * 0.16))
 
-            // Subtle traditional stitched binding notches along the spine
+            // Traditional stitched binding notches along the spine
             if isLarge {
                 VStack(spacing: size.height * 0.19) {
                     ForEach(0..<3, id: \.self) { _ in
                         Capsule()
-                            .fill(inkColor.opacity(appearance.isDarkSurface ? 0.34 : 0.22))
-                            .frame(width: max(4, size.width * 0.065), height: 1.2)
+                            .fill(inkColor.opacity(appearance.isDarkSurface ? 0.42 : 0.26))
+                            .frame(width: max(4, size.width * 0.07), height: 1.25)
                     }
                 }
                 .padding(.leading, max(2, size.width * 0.03))
             }
 
-            // Traditional title cartouche with serif centerpiece glyph & miniature seal chop
+            // Illuminated title cartouche with serif centerpiece glyph & cinnabar seal chop
             VStack(spacing: isLarge ? 6 : 3) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.22 : 0.76))
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(accentColor.opacity(0.32), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.28 : 0.84))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(accentColor.opacity(0.38), lineWidth: 0.6)
                     Text(leadingGlyph)
-                        // Decorative artwork glyph; the real book title uses Dynamic Type in the row/card.
-                        .font(.system(size: max(18, size.width * 0.34), weight: .semibold, design: .serif))
+                        .font(.system(size: max(18, size.width * 0.34), weight: .bold, design: .serif))
                         .foregroundStyle(inkColor)
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if isLarge {
-                        Circle()
-                            .fill(appearance.sealAccent.opacity(0.82))
-                            .frame(width: 4.5, height: 4.5)
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(appearance.sealAccent.opacity(0.88))
+                            .frame(width: 5, height: 5)
                             .padding(3.5)
                     }
                 }
@@ -139,15 +151,15 @@ struct LibraryCoverPlaceholder: View {
 
                 if let formatLabel, isLarge {
                     Text(formatLabel)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .tracking(0.8)
                         .foregroundStyle(accentColor)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 2)
-                        .background(accentColor.opacity(0.12), in: Capsule())
+                        .background(accentColor.opacity(0.15), in: Capsule())
                 } else {
                     Rectangle()
-                        .fill(accentColor.opacity(0.38))
+                        .fill(accentColor.opacity(0.45))
                         .frame(width: size.width * 0.28, height: 1)
                 }
             }
@@ -158,30 +170,39 @@ struct LibraryCoverPlaceholder: View {
             HStack {
                 Spacer(minLength: 0)
                 Rectangle()
-                    .fill(Color.white.opacity(appearance.isDarkSurface ? 0.08 : 0.55))
+                    .fill(Color.white.opacity(appearance.isDarkSurface ? 0.12 : 0.62))
                     .frame(width: 1.2)
                     .padding(.vertical, 3)
             }
 
-            // Crisp outer hairline border
+            // Specular outer rim
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(inkColor.opacity(appearance.isDarkSurface ? 0.24 : 0.14), lineWidth: 0.6)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(appearance.isDarkSurface ? 0.22 : 0.65),
+                            inkColor.opacity(appearance.isDarkSurface ? 0.28 : 0.16)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.7
+                )
         }
         .frame(width: size.width, height: size.height)
         .background(alignment: .trailing) {
             if isLarge {
-                // Tactile stacked-pages fore-edge lip peeking slightly behind hardcover board
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(appearance.isDarkSurface ? Color.white.opacity(0.12) : Color(red: 0.96, green: 0.94, blue: 0.89))
+                    .fill(appearance.isDarkSurface ? Color.white.opacity(0.14) : Color(red: 0.96, green: 0.94, blue: 0.89))
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.5)
                     }
                     .padding(.vertical, 3)
-                    .offset(x: 2.5)
+                    .offset(x: 3.0)
             }
         }
-        .shadow(color: appearance.shadow, radius: isLarge ? 8 : 4, x: 0, y: isLarge ? 4 : 2)
+        .shadow(color: appearance.shadow, radius: isLarge ? 10 : 4, x: 0, y: isLarge ? 5 : 2)
         .accessibilityHidden(true)
     }
 

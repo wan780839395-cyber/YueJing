@@ -32,6 +32,7 @@ struct LibraryShelfContent: View {
     @FocusState private var searching: Bool
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var layoutNamespace
 
     private var layoutMode: ShelfLayoutMode {
         if dynamicType.isAccessibilitySize { return .list }
@@ -40,7 +41,6 @@ struct LibraryShelfContent: View {
 
     private var txtCount: Int { books.filter { $0.format == .txt }.count }
     private var epubCount: Int { books.filter { $0.format == .epub }.count }
-
 
     var body: some View {
         let visibleBooks = query.results(in: books)
@@ -55,8 +55,13 @@ struct LibraryShelfContent: View {
                     epubCount: epubCount,
                     selectedFilter: query.format,
                     onSelectFilter: { chosen in
-                        if reduceMotion { query.format = chosen }
-                        else { withAnimation(ReaderMotion.selectionFeedback) { query.format = chosen } }
+                        if reduceMotion {
+                            query.format = chosen
+                        } else {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
+                                query.format = chosen
+                            }
+                        }
                     }
                 )
                 if !serviceUnavailable && (!books.isEmpty || query.isFiltering) { titleSearch }
@@ -103,7 +108,7 @@ struct LibraryShelfContent: View {
             .padding(.top, 8)
             .padding(.bottom, LibraryAppearance.contentBottomSpacing)
         }
-        .background(appearance.page.ignoresSafeArea())
+        .scrollDismissesKeyboard(.interactively)
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: notice != nil)
@@ -151,14 +156,18 @@ struct LibraryShelfContent: View {
     }
 
     private var titleSearch: some View {
-        HStack(spacing: 10) {
+        let active = searching || !query.title.isEmpty
+        return HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle((searching || !query.title.isEmpty) ? appearance.accent : appearance.secondary)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(active ? appearance.accent : appearance.secondary)
                 .accessibilityHidden(true)
-            TextField("搜索书名", text: $query.title)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .focused($searching).submitLabel(.search).onSubmit { searching = false }
+            TextField("搜索藏书书名…", text: $query.title)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($searching)
+                .submitLabel(.search)
+                .onSubmit { searching = false }
                 .accessibilityIdentifier("library.shelf.search")
             if !query.title.isEmpty {
                 Button { query.title = "" } label: {
@@ -173,17 +182,23 @@ struct LibraryShelfContent: View {
         }
         .padding(.leading, 14)
         .padding(.trailing, query.title.isEmpty ? 12 : 4)
-        .frame(minHeight: 46)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(minHeight: 48)
+        .background(appearance.elevatedSurface.opacity(0.92), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    (searching || !query.title.isEmpty) ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.85),
-                    lineWidth: searching ? 1.1 : 0.75
+                    active ? appearance.accent.opacity(0.65) : appearance.edge.opacity(0.8),
+                    lineWidth: active ? 1.15 : 0.75
                 )
                 .allowsHitTesting(false)
         }
-        .shadow(color: appearance.cardShadow, radius: 4, x: 0, y: 1)
+        .shadow(
+            color: active ? appearance.accent.opacity(appearance.isDarkSurface ? 0.18 : 0.08) : appearance.cardShadow,
+            radius: active ? 8 : 5,
+            x: 0,
+            y: 2
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: active)
     }
 
     private var noMatchesCard: some View {
@@ -231,11 +246,9 @@ struct LibraryShelfContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                .allowsHitTesting(false)
+            YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
         }
-        .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+        .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
         .accessibilityIdentifier("library.shelf.noMatches")
     }
 
@@ -259,7 +272,7 @@ struct LibraryShelfContent: View {
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(appearance.accent)
-                        .frame(width: 3, height: 15)
+                        .frame(width: 3.5, height: 16)
                         .accessibilityHidden(true)
                     Text("匹配结果")
                         .font(LibraryAppearance.sectionTitleFont)
@@ -329,32 +342,39 @@ struct LibraryShelfContent: View {
             : ""
         return "\(duplicateWarning)当前副本：\(identity)。\n将删除这本 \(book.format.rawValue.uppercased()) 在阅境中的副本、阅读进度、书签及关联本地故事存档。不会删除“文件”中的原件或共享字体。"
     }
+
     private func bookButton<Label: View>(_ book: LibraryBook, @ViewBuilder label: () -> Label) -> some View {
-        Button { searching = false; onOpenBook(book) } label: { label() }
-            .buttonStyle(ShelfCardButtonStyle())
-            .accessibilityElement(children: .combine)
-            .accessibilityHint("打开正文，恢复已保存的阅读位置")
-            .contextMenu {
-                if let onStartStory {
-                    Button {
-                        searching = false
-                        onStartStory(book)
-                    } label: {
-                        SwiftUI.Label("从本书开启 AI 故事", systemImage: "sparkles")
-                    }
-                    .accessibilityIdentifier("library.book.startStory.\(book.id)")
+        Button {
+            searching = false
+            StoryHaptics.selection()
+            onOpenBook(book)
+        } label: {
+            label()
+        }
+        .buttonStyle(ShelfCardButtonStyle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("打开正文，恢复已保存的阅读位置")
+        .contextMenu {
+            if let onStartStory {
+                Button {
+                    searching = false
+                    onStartStory(book)
+                } label: {
+                    SwiftUI.Label("从本书开启 AI 故事", systemImage: "sparkles")
                 }
-                Button(role: .destructive) { requestDeletion(book) } label: {
-                    SwiftUI.Label("删除书籍", systemImage: "trash")
-                }
+                .accessibilityIdentifier("library.book.startStory.\(book.id)")
             }
-            .accessibilityAction(named: Text("从本书开启 AI 故事")) {
-                guard canManageBooks, let onStartStory else { return }
-                searching = false
-                onStartStory(book)
+            Button(role: .destructive) { requestDeletion(book) } label: {
+                SwiftUI.Label("删除书籍", systemImage: "trash")
             }
-            .accessibilityAction(named: Text("删除书籍")) { requestDeletion(book) }
-            .disabled(!canManageBooks)
+        }
+        .accessibilityAction(named: Text("从本书开启 AI 故事")) {
+            guard canManageBooks, let onStartStory else { return }
+            searching = false
+            onStartStory(book)
+        }
+        .accessibilityAction(named: Text("删除书籍")) { requestDeletion(book) }
+        .disabled(!canManageBooks)
     }
 
     private func requestDeletion(_ book: LibraryBook) {
@@ -368,16 +388,16 @@ struct LibraryShelfContent: View {
             HStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(appearance.accent)
-                    .frame(width: 3, height: 15)
+                    .frame(width: 3.5, height: 16)
                     .accessibilityHidden(true)
-                Text("藏书阁")
+                Text("藏书万卷")
                     .font(LibraryAppearance.sectionTitleFont)
                     .foregroundStyle(appearance.foreground)
                     .accessibilityAddTraits(.isHeader)
                 Text("\(count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(appearance.secondary)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 7.5)
                     .padding(.vertical, 2.5)
                     .background(appearance.subtleSurface, in: Capsule())
             }
@@ -395,10 +415,10 @@ struct LibraryShelfContent: View {
             layoutToggleButton(mode: .list, label: "编目视图", symbol: "list.bullet")
         }
         .padding(3)
-        .background(appearance.subtleSurface, in: Capsule())
+        .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
         .overlay {
             Capsule()
-                .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.6)
                 .allowsHitTesting(false)
         }
     }
@@ -406,7 +426,16 @@ struct LibraryShelfContent: View {
     private func layoutToggleButton(mode: ShelfLayoutMode, label: String, symbol: String) -> some View {
         let selected = layoutMode == mode
         return Button {
-            layoutRawValue = mode.rawValue
+            if layoutRawValue != mode.rawValue {
+                StoryHaptics.selection()
+            }
+            if reduceMotion {
+                layoutRawValue = mode.rawValue
+            } else {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                    layoutRawValue = mode.rawValue
+                }
+            }
         } label: {
             Image(systemName: symbol)
                 .font(.caption.weight(.semibold))
@@ -414,8 +443,14 @@ struct LibraryShelfContent: View {
                 .frame(minWidth: 44, minHeight: 34)
                 .background {
                     if selected {
-                        Capsule().fill(appearance.elevatedSurface)
-                            .shadow(color: appearance.cardShadow, radius: 3, x: 0, y: 1)
+                        if reduceMotion {
+                            Capsule().fill(appearance.elevatedSurface)
+                                .shadow(color: appearance.cardShadow, radius: 3, x: 0, y: 1)
+                        } else {
+                            Capsule().fill(appearance.elevatedSurface)
+                                .shadow(color: appearance.cardShadow, radius: 3, x: 0, y: 1)
+                                .matchedGeometryEffect(id: "shelf.layout.toggle", in: layoutNamespace)
+                        }
                     }
                 }
                 .contentShape(Capsule())
@@ -436,7 +471,7 @@ struct LibraryShelfContent: View {
                     .tint(appearance.accent)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("装帧准备中")
+                    Text("装帧入阁中")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.accent)
                     Text(importPresentation.title)
@@ -469,13 +504,11 @@ struct LibraryShelfContent: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .background(appearance.elevatedSurface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.85)
-                .allowsHitTesting(false)
+            StoryShimmerBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
         }
-        .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
+        .shadow(color: appearance.cardShadow, radius: 10, x: 0, y: 4)
     }
 
     private var activeImportStep: Int {
@@ -497,7 +530,7 @@ struct LibraryShelfContent: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Capsule()
                         .fill(reached ? tint : appearance.edge.opacity(0.45))
-                        .frame(height: 3)
+                        .frame(height: 3.5)
                     if !dynamicType.isAccessibilitySize {
                         Text(label)
                             .font(.caption2.weight(index == activeIndex ? .semibold : .regular))
@@ -511,14 +544,15 @@ struct LibraryShelfContent: View {
         .padding(.vertical, 2)
         .accessibilityHidden(true)
     }
+
     private var emptyStudyCard: some View {
-        VStack(alignment: .center, spacing: 18) {
+        VStack(alignment: .center, spacing: 20) {
             EmptyStudyArtwork(appearance: appearance)
                 .padding(.top, 8)
 
             VStack(spacing: 8) {
-                Text("把第一本书放进阅境")
-                    .font(.system(.title3, design: .serif).weight(.semibold))
+                Text("把第一卷书放入浑仪书阁")
+                    .font(.system(.title3, design: .serif).weight(.bold))
                     .foregroundStyle(appearance.foreground)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -532,17 +566,21 @@ struct LibraryShelfContent: View {
             }
 
             if let onImport {
-                Button(action: onImport) {
+                Button {
+                    StoryHaptics.selection()
+                    onImport()
+                } label: {
                     Label("从文件导入书籍", systemImage: "plus.circle.fill")
                         .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 22)
-                        .frame(minHeight: 48)
+                        .padding(.horizontal, 24)
+                        .frame(minHeight: 50)
                 }
                 .buttonStyle(AppControlButtonStyle(
-                    foreground: appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white,
+                    foreground: appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white,
                     surface: appearance.accent,
-                    cornerRadius: 24
+                    cornerRadius: 25
                 ))
+                .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.34 : 0.20), radius: 12, x: 0, y: 5)
                 .disabled(!canImport)
                 .accessibilityHint("打开系统文件选择器，支持 TXT 与非 DRM 可重排 EPUB")
                 .accessibilityIdentifier("library.empty.import")
@@ -550,28 +588,33 @@ struct LibraryShelfContent: View {
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    capabilityPill("TXT 编码识别", symbol: "doc.plaintext")
+                    capabilityPill("TXT 严格解码", symbol: "doc.plaintext")
                     capabilityPill("EPUB 原版重排", symbol: "book")
-                    capabilityPill("离线本地保存", symbol: "lock.shield")
+                    capabilityPill("AI 活页剧场", symbol: "sparkles")
                 }
                 VStack(spacing: 6) {
-                    capabilityPill("TXT 编码识别", symbol: "doc.plaintext")
+                    capabilityPill("TXT 严格解码", symbol: "doc.plaintext")
                     capabilityPill("EPUB 原版重排", symbol: "book")
-                    capabilityPill("离线本地保存", symbol: "lock.shield")
+                    capabilityPill("AI 活页剧场", symbol: "sparkles")
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 26)
+        .padding(.vertical, 28)
         .frame(maxWidth: .infinity)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(
+            LinearGradient(
+                colors: [appearance.elevatedSurface, appearance.surface.opacity(0.95)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                .allowsHitTesting(false)
+            StoryShimmerBorder(cornerRadius: 26, appearance: appearance)
         }
-        .shadow(color: appearance.cardShadow, radius: 10, x: 0, y: 4)
+        .shadow(color: appearance.shadow, radius: 16, x: 0, y: 6)
     }
 
     private func capabilityPill(_ text: String, symbol: String) -> some View {
@@ -579,8 +622,8 @@ struct LibraryShelfContent: View {
             .font(.caption2.weight(.medium))
             .foregroundStyle(appearance.secondary)
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(appearance.subtleSurface, in: Capsule())
+            .padding(.vertical, 5.5)
+            .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
     }
 
     private var serviceUnavailableCard: some View {
@@ -609,85 +652,106 @@ struct LibraryShelfContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge, lineWidth: 0.75)
-                .allowsHitTesting(false)
+            YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
         }
     }
 }
 
-/// Subtle tactile press response for shelf cards; respects Reduce Motion.
+/// Tactile 3D folio press response for shelf cards; respects Reduce Motion.
 @MainActor
 private struct ShelfCardButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1.0)
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+        let active = configuration.isPressed && !reduceMotion
+        return configuration.label
+            .scaleEffect(active ? 0.978 : 1.0)
+            .rotation3DEffect(
+                .degrees(active ? 1.8 : 0),
+                axis: (x: 1, y: -0.4, z: 0),
+                perspective: 0.65
+            )
+            .opacity(configuration.isPressed ? 0.94 : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.74), value: configuration.isPressed)
     }
 }
 
-/// Minimalist open-folio & sunlit study arch artwork for the empty bookshelf.
+/// Celestial astrolabe & illuminated folio artwork for the empty bookshelf.
 @MainActor
 private struct EmptyStudyArtwork: View {
     let appearance: LibraryAppearance
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var spinning = false
 
     var body: some View {
         ZStack {
-            // Soft sunlit arch backdrop
+            // Outer orbital ring
+            Circle()
+                .strokeBorder(
+                    appearance.accent.opacity(0.24),
+                    style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 7])
+                )
+                .frame(width: 116, height: 116)
+                .rotationEffect(.degrees(spinning && !reduceMotion ? 360 : 0))
+
+            // Arch backdrop
             RoundedRectangle(cornerRadius: 44, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [appearance.accentSoft, appearance.subtleSurface.opacity(0.45)],
-                        startPoint: .top,
-                        endPoint: .bottom
+                        colors: [appearance.accentSoft, appearance.sealSoft.opacity(0.55)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
                 )
                 .frame(width: 88, height: 102)
             RoundedRectangle(cornerRadius: 44, style: .continuous)
-                .strokeBorder(appearance.accent.opacity(0.24), lineWidth: 0.8)
+                .strokeBorder(appearance.accent.opacity(0.32), lineWidth: 0.9)
                 .frame(width: 88, height: 102)
 
             // Open folio pages
             Path { path in
-                // Left page
-                path.move(to: CGPoint(x: 18, y: 40))
-                path.addQuadCurve(to: CGPoint(x: 44, y: 46), control: CGPoint(x: 32, y: 38))
-                path.addLine(to: CGPoint(x: 44, y: 74))
-                path.addQuadCurve(to: CGPoint(x: 18, y: 68), control: CGPoint(x: 32, y: 66))
+                path.move(to: CGPoint(x: 18, y: 42))
+                path.addQuadCurve(to: CGPoint(x: 44, y: 48), control: CGPoint(x: 32, y: 40))
+                path.addLine(to: CGPoint(x: 44, y: 76))
+                path.addQuadCurve(to: CGPoint(x: 18, y: 70), control: CGPoint(x: 32, y: 68))
                 path.closeSubpath()
-                // Right page
-                path.move(to: CGPoint(x: 44, y: 46))
-                path.addQuadCurve(to: CGPoint(x: 70, y: 40), control: CGPoint(x: 56, y: 38))
-                path.addLine(to: CGPoint(x: 70, y: 68))
-                path.addQuadCurve(to: CGPoint(x: 44, y: 74), control: CGPoint(x: 56, y: 66))
+
+                path.move(to: CGPoint(x: 44, y: 48))
+                path.addQuadCurve(to: CGPoint(x: 70, y: 42), control: CGPoint(x: 56, y: 40))
+                path.addLine(to: CGPoint(x: 70, y: 70))
+                path.addQuadCurve(to: CGPoint(x: 44, y: 76), control: CGPoint(x: 56, y: 68))
                 path.closeSubpath()
             }
             .fill(appearance.elevatedSurface)
             .frame(width: 88, height: 102)
 
             Path { path in
-                path.move(to: CGPoint(x: 18, y: 40))
-                path.addQuadCurve(to: CGPoint(x: 44, y: 46), control: CGPoint(x: 32, y: 38))
-                path.addQuadCurve(to: CGPoint(x: 70, y: 40), control: CGPoint(x: 56, y: 38))
-                path.addLine(to: CGPoint(x: 70, y: 68))
-                path.addQuadCurve(to: CGPoint(x: 44, y: 74), control: CGPoint(x: 56, y: 66))
-                path.addQuadCurve(to: CGPoint(x: 18, y: 68), control: CGPoint(x: 32, y: 66))
+                path.move(to: CGPoint(x: 18, y: 42))
+                path.addQuadCurve(to: CGPoint(x: 44, y: 48), control: CGPoint(x: 32, y: 40))
+                path.addQuadCurve(to: CGPoint(x: 70, y: 42), control: CGPoint(x: 56, y: 40))
+                path.addLine(to: CGPoint(x: 70, y: 70))
+                path.addQuadCurve(to: CGPoint(x: 44, y: 76), control: CGPoint(x: 56, y: 68))
+                path.addQuadCurve(to: CGPoint(x: 18, y: 70), control: CGPoint(x: 32, y: 68))
                 path.closeSubpath()
-                path.move(to: CGPoint(x: 44, y: 46))
-                path.addLine(to: CGPoint(x: 44, y: 74))
+                path.move(to: CGPoint(x: 44, y: 48))
+                path.addLine(to: CGPoint(x: 44, y: 76))
             }
-            .stroke(appearance.accent, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+            .stroke(appearance.accent, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
             .frame(width: 88, height: 102)
 
-            // Red-seal sun dot above folio
+            // Zenith seal star
             Circle()
                 .fill(appearance.sealAccent)
-                .frame(width: 8, height: 8)
+                .frame(width: 9, height: 9)
+                .shadow(color: appearance.sealAccent.opacity(0.55), radius: 4, x: 0, y: 0)
                 .offset(y: -25)
         }
         .accessibilityHidden(true)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.linear(duration: 32).repeatForever(autoreverses: false)) {
+                spinning = true
+            }
+        }
     }
 }

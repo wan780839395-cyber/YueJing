@@ -13,49 +13,78 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
     let settings: Settings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @Namespace private var dockNamespace
+
+    private var sectionIndex: Int {
+        switch section {
+        case .shelf: return 0
+        case .explore: return 1
+        case .settings: return 2
+        }
+    }
 
     var body: some View {
-        rootContent
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                floatingTabDock
-                    .padding(.horizontal, LibraryAppearance.horizontalInset)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
-                    .frame(maxWidth: .infinity)
-                    .background {
-                        LinearGradient(
-                            colors: [
-                                appearance.page.opacity(0),
-                                appearance.page.opacity(0.84),
-                                appearance.page.opacity(0.96)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .ignoresSafeArea(.container, edges: .bottom)
-                        .allowsHitTesting(false)
-                    }
-                    .allowsHitTesting(!drawerPresented && canNavigate)
-                    .accessibilityHidden(drawerPresented)
-            }
-            .allowsHitTesting(!drawerPresented)
-            .accessibilityHidden(drawerPresented)
-            .background(appearance.page.ignoresSafeArea())
+        ZStack {
+            appearance.page.ignoresSafeArea()
+
+            YueJingCelestialBackdrop(
+                appearance: appearance,
+                intensity: 1.0,
+                activeSectionIndex: sectionIndex
+            )
+            .ignoresSafeArea()
+
+            rootContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            floatingTabDock
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity)
+                .background {
+                    LinearGradient(
+                        colors: [
+                            appearance.page.opacity(0),
+                            appearance.page.opacity(0.82),
+                            appearance.page.opacity(0.97)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .allowsHitTesting(false)
+                }
+                .allowsHitTesting(!drawerPresented && canNavigate)
+                .accessibilityHidden(drawerPresented)
+        }
+        .allowsHitTesting(!drawerPresented)
+        .accessibilityHidden(drawerPresented)
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                Button { drawerPresented = true } label: {
-                    Label("菜单", systemImage: "line.3.horizontal")
-                        .labelStyle(.iconOnly)
-                        .font(AppVisualStyle.actionFont).imageScale(.medium)
-                        .foregroundStyle(appearance.foreground)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Button {
+                    StoryHaptics.selection()
+                    drawerPresented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.body.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.foreground)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .buttonStyle(AppControlButtonStyle(foreground: appearance.foreground, cornerRadius: 12))
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: appearance.foreground,
+                    surface: appearance.surface.opacity(0.75),
+                    border: appearance.edge.opacity(0.65),
+                    cornerRadius: 14
+                ))
                 .disabled(!canNavigate || drawerPresented)
+                .accessibilityLabel("菜单")
                 .accessibilityHidden(drawerPresented)
                 .accessibilityFocused($focusedControl, equals: "library.menu")
                 .accessibilityIdentifier("library.sidebar.open")
@@ -64,25 +93,45 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
     }
 
     @ViewBuilder private var rootContent: some View {
-        switch section {
-        case .shelf: shelf
-        case .explore: explore
-        case .settings: settings
+        Group {
+            switch section {
+            case .shelf:
+                shelf
+                    .transition(reduceMotion ? .opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 6)),
+                        removal: .opacity
+                    ))
+            case .explore:
+                explore
+                    .transition(reduceMotion ? .opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 6)),
+                        removal: .opacity
+                    ))
+            case .settings:
+                settings
+                    .transition(reduceMotion ? .opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 6)),
+                        removal: .opacity
+                    ))
+            }
         }
     }
 
     private var floatingTabDock: some View {
-        let topSheen = Color.white.opacity(appearance.isDarkSurface ? 0.10 : 0.72)
+        let topSheen = Color.white.opacity(appearance.isDarkSurface ? 0.18 : 0.85)
         return HStack(spacing: 4) {
             ForEach(LibrarySection.allCases, id: \.self) { item in
                 let selected = section == item
                 let iconName = selected ? item.selectedSymbol : item.symbol
                 Button {
                     guard canNavigate, !drawerPresented else { return }
+                    if section != item {
+                        StoryHaptics.selection()
+                    }
                     if reduceMotion {
                         section = item
                     } else {
-                        withAnimation(ReaderMotion.tabSwitch) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
                             section = item
                         }
                     }
@@ -101,6 +150,7 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                             HStack(spacing: 6) {
                                 Image(systemName: iconName)
                                     .font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .scaleEffect(selected && !reduceMotion ? 1.06 : 1.0)
                                     .accessibilityHidden(true)
                                 Text(item.title)
                                     .font(.subheadline.weight(selected ? .semibold : .medium))
@@ -114,13 +164,15 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                     .frame(maxWidth: .infinity, minHeight: 46)
                     .background {
                         if selected {
-                            Capsule()
-                                .fill(appearance.accentSoft)
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(appearance.accent.opacity(0.24), lineWidth: 0.65)
+                            Group {
+                                if reduceMotion {
+                                    selectedPillSurface
+                                } else {
+                                    selectedPillSurface
+                                        .matchedGeometryEffect(id: "library.dock.activePill", in: dockNamespace)
                                 }
-                                .allowsHitTesting(false)
+                            }
+                            .allowsHitTesting(false)
                         }
                     }
                     .contentShape(Capsule())
@@ -135,7 +187,24 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
         }
         .padding(5)
         .frame(maxWidth: 420)
-        .background(appearance.elevatedSurface, in: Capsule())
+        .background {
+            Capsule()
+                .fill(appearance.elevatedSurface.opacity(appearance.isDarkSurface ? 0.94 : 0.96))
+                .overlay {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    appearance.accent.opacity(appearance.isDarkSurface ? 0.08 : 0.04),
+                                    Color.clear,
+                                    appearance.sealAccent.opacity(appearance.isDarkSurface ? 0.06 : 0.03)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+        }
         .overlay {
             Capsule()
                 .strokeBorder(
@@ -144,12 +213,41 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.85
+                    lineWidth: 0.9
                 )
                 .allowsHitTesting(false)
         }
-        .shadow(color: appearance.shadow, radius: 16, x: 0, y: 6)
+        .shadow(color: appearance.shadow, radius: 18, x: 0, y: 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("library.dock")
+    }
+
+    private var selectedPillSurface: some View {
+        Capsule()
+            .fill(
+                LinearGradient(
+                    colors: [
+                        appearance.accentSoft,
+                        appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.65 : 0.78)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                appearance.accent.opacity(0.45),
+                                appearance.sealAccent.opacity(0.20)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.8
+                    )
+            }
+            .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.22 : 0.10), radius: 8, x: 0, y: 2)
     }
 }

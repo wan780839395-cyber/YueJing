@@ -3,8 +3,8 @@ import ReaderDomain
 import SwiftUI
 
 /// Native iOS 16.6 SwiftUI BYOK model configuration sheet.
-/// Reads/writes only via `StoryModelVault` static synchronous APIs; supports HTTPS by default
-/// and explicit single-address LAN HTTP authorization; never stores or logs keys after save.
+/// Reads/writes only via `StoryModelVault` static synchronous APIs; normalizes HTTP/HTTPS endpoints
+/// via `StoryModelVault.normalizedEndpoint(_:)` with explicit per-address HTTP confirmation.
 @MainActor
 struct StoryModelConfigSheet: View {
     let appearance: LibraryAppearance
@@ -13,12 +13,14 @@ struct StoryModelConfigSheet: View {
     @State private var existingConfig: StoryModelConfiguration?
     @State private var endpointText: String = ""
     @State private var programmaticEndpointSnapshot: String?
-    @State private var approvedLANEndpoint: String?
+    @State private var programmaticModelSnapshot: String?
+    @State private var approvedHTTPEndpoint: String?
     @State private var modelNameText: String = ""
     @State private var apiKeyText: String = ""
+    @State private var directStorySendEnabled = false
     @State private var feedbackMessage: (isError: Bool, text: String)?
     @State private var isConfirmingClear = false
-    @State private var showLANHelp = false
+    @State private var showEndpointHelp = false
     @State private var fetchedModels: [String] = []
     @State private var modelFilterText: String = ""
     @State private var isFetchingModels = false
@@ -53,63 +55,51 @@ struct StoryModelConfigSheet: View {
         apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isEndpointHTTPS: Bool {
-        guard let url = URL(string: trimmedEndpoint),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https",
-              let host = url.host,
-              !host.isEmpty else {
-            return false
+    private static func isPlaintextHTTPURL(_ value: String) -> Bool {
+        URL(string: value)?.scheme?.lowercased() == "http"
+    }
+
+    private var normalizedEndpoint: String? {
+        guard !trimmedEndpoint.isEmpty else { return nil }
+        return StoryModelVault.normalizedEndpoint(trimmedEndpoint)
+    }
+
+    private var isEndpointPlaintextHTTP: Bool {
+        guard let normalized = normalizedEndpoint else { return false }
+        return Self.isPlaintextHTTPURL(normalized)
+    }
+
+    private var isLoopbackInput: Bool {
+        let lower = trimmedEndpoint.lowercased()
+        if let host = URL(string: lower)?.host {
+            return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
         }
-        return true
+        return lower.hasPrefix("127.0.0.1") || lower.hasPrefix("localhost") || lower.hasPrefix("[::1]")
     }
 
-    private var lanCandidateEndpoint: String? {
-        guard !isEndpointHTTPS, !trimmedEndpoint.isEmpty else { return nil }
-        return StoryModelVault.lanEndpointCandidate(trimmedEndpoint)
-    }
-
-    private var isEndpointLANHTTP: Bool {
-        lanCandidateEndpoint != nil
-    }
-
-    private var isEndpointValidFormat: Bool {
-        isEndpointHTTPS || isEndpointLANHTTP
-    }
-
-    private var isLoopbackHTTPInput: Bool {
-        guard !isEndpointHTTPS,
-              let url = URL(string: trimmedEndpoint),
-              url.scheme?.lowercased() == "http",
-              let host = url.host?.lowercased() else {
-            return false
-        }
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
-    }
-
-    private var effectiveEndpoint: String {
-        lanCandidateEndpoint ?? trimmedEndpoint
-    }
-
-    private var savedNormalizedLANEndpoint: String? {
+    private var savedPlaintextHTTPEndpoint: String? {
         guard let saved = existingConfig?.endpoint.absoluteString,
-              StoryModelVault.lanEndpointCandidate(saved) == saved else {
+              Self.isPlaintextHTTPURL(saved) else {
             return nil
         }
         return saved
     }
 
-    private var currentApprovedLANEndpoint: String? {
-        guard let candidate = lanCandidateEndpoint,
-              approvedLANEndpoint == candidate else {
+    private var currentApprovedHTTPEndpoint: String? {
+        guard let normalized = normalizedEndpoint,
+              Self.isPlaintextHTTPURL(normalized),
+              approvedHTTPEndpoint == normalized else {
             return nil
         }
-        return candidate
+        return normalized
     }
 
     private var matchesSavedEndpointExactly: Bool {
-        guard let saved = existingConfig?.endpoint.absoluteString else { return false }
-        return effectiveEndpoint == saved
+        guard let saved = existingConfig?.endpoint.absoluteString,
+              let normalized = normalizedEndpoint else {
+            return false
+        }
+        return normalized == saved
     }
 
     private var canKeepSavedKey: Bool {
@@ -117,31 +107,25 @@ struct StoryModelConfigSheet: View {
     }
 
     private var resolvedCatalogURL: URL? {
-        if isEndpointHTTPS {
-            return try? StoryModelCatalog.url(endpoint: trimmedEndpoint, approvedLANEndpoint: nil)
+        guard let normalized = normalizedEndpoint else { return nil }
+        if isEndpointPlaintextHTTP {
+            guard let approved = currentApprovedHTTPEndpoint else { return nil }
+            return try? StoryModelCatalog.url(endpoint: normalized, approvedLANEndpoint: approved)
         }
-        if let approved = currentApprovedLANEndpoint {
-            return try? StoryModelCatalog.url(endpoint: approved, approvedLANEndpoint: approved)
-        }
-        return nil
+        return try? StoryModelCatalog.url(endpoint: normalized, approvedLANEndpoint: nil)
     }
 
-    private var canFetchModels: Bool {
-        guard resolvedCatalogURL != nil, !isFetchingModels else { return false }
-        if isEndpointLANHTTP {
-            return currentApprovedLANEndpoint != nil
-        }
-        return !trimmedKey.isEmpty || matchesSavedEndpointExactly
+    private var isFetchReady: Bool {
+        resolvedCatalogURL != nil && !isFetchingModels
     }
 
     private var canSave: Bool {
-        guard !trimmedModel.isEmpty else { return false }
-        if isEndpointLANHTTP {
-            return currentApprovedLANEndpoint != nil
+        guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty else { return false }
+        if Self.isPlaintextHTTPURL(normalized) {
+            return currentApprovedHTTPEndpoint == normalized
         }
-        return isEndpointHTTPS && (!trimmedKey.isEmpty || canKeepSavedKey)
+        return true
     }
-
     private var filteredModels: [String] {
         let q = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return fetchedModels }
@@ -152,7 +136,7 @@ struct StoryModelConfigSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("OpenAI 兼容接口 · 仅确认后联网，可能产生服务商计费")
+                    Text("OpenAI 兼容接口 · 仅在你触发时联网，可能产生服务商计费")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -160,7 +144,7 @@ struct StoryModelConfigSheet: View {
                         activeConfigCard(existingConfig)
                     }
                     formCard
-
+                    directStorySendCard
                     if let feedbackMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -225,7 +209,7 @@ struct StoryModelConfigSheet: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清除接口地址、模型、密钥，并撤销已保存的明文 HTTP 授权；已有故事记录不受影响。")
+            Text("将清除接口地址、模型、密钥，并撤销已保存的明文 HTTP 与直接发送授权；已有故事记录不受影响。")
         }
         .onAppear {
             isViewActive = true
@@ -241,12 +225,25 @@ struct StoryModelConfigSheet: View {
                 return
             }
             programmaticEndpointSnapshot = nil
-            approvedLANEndpoint = nil
+            approvedHTTPEndpoint = nil
+            if directStorySendEnabled {
+                directStorySendEnabled = false
+            }
             if !apiKeyText.isEmpty {
                 apiKeyText = ""
             }
             cancelModelFetch(clearResults: true)
             catalogFeedback = nil
+        }
+        .onChange(of: modelNameText) { newValue in
+            if programmaticModelSnapshot == newValue {
+                programmaticModelSnapshot = nil
+                return
+            }
+            programmaticModelSnapshot = nil
+            if directStorySendEnabled {
+                directStorySendEnabled = false
+            }
         }
         .onChange(of: apiKeyText) { _ in
             cancelModelFetch(clearResults: true)
@@ -256,11 +253,11 @@ struct StoryModelConfigSheet: View {
     }
 
     private func activeConfigCard(_ config: StoryModelConfiguration) -> some View {
-        let isSavedLAN = config.endpoint.scheme?.lowercased() == "http"
+        let isSavedHTTP = config.endpoint.scheme?.lowercased() == "http"
         return VStack(alignment: .leading, spacing: 5) {
-            Text(isSavedLAN ? "已保存 · 私网 / Tailscale 明文 HTTP" : "已保存配置（密钥不回显）")
+            Text(isSavedHTTP ? "已保存 · 明文 HTTP" : "已保存配置（密钥不回显）")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isSavedLAN ? appearance.sealAccent : appearance.accent)
+                .foregroundStyle(isSavedHTTP ? appearance.sealAccent : appearance.accent)
             Text(config.endpoint.absoluteString)
                 .font(.caption.monospaced())
                 .foregroundStyle(appearance.foreground)
@@ -268,11 +265,21 @@ struct StoryModelConfigSheet: View {
             Text("模型 · \(config.model)")
                 .font(.caption.monospaced())
                 .foregroundStyle(appearance.secondary)
+            HStack(spacing: 6) {
+                Image(systemName: config.directStorySend ? "bolt.fill" : "eye")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
+                    .accessibilityHidden(true)
+                Text(config.directStorySend ? "普通故事续写：已授权直接发送（可随时关闭）" : "普通故事续写：发送前预览确认")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
+            }
+            .padding(.top, 2)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            (isSavedLAN ? appearance.sealSoft : appearance.accentSoft).opacity(0.72),
+            (isSavedHTTP ? appearance.sealSoft : appearance.accentSoft).opacity(0.72),
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .accessibilityIdentifier("story.model.savedSummary")
@@ -286,12 +293,12 @@ struct StoryModelConfigSheet: View {
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 4)
                     Button {
-                        showLANHelp.toggle()
+                        showEndpointHelp.toggle()
                     } label: {
                         HStack(spacing: 4) {
-                            Text("局域网 / Tailscale 说明")
+                            Text("地址格式说明")
                                 .font(.caption2.weight(.medium))
-                            Image(systemName: showLANHelp ? "chevron.up" : "chevron.down")
+                            Image(systemName: showEndpointHelp ? "chevron.up" : "chevron.down")
                                 .font(.caption2.weight(.semibold))
                         }
                         .foregroundStyle(appearance.secondary)
@@ -300,7 +307,7 @@ struct StoryModelConfigSheet: View {
                     .accessibilityIdentifier("story.model.lanHelpToggle")
                 }
 
-                TextField("https://.../v1/chat/completions", text: $endpointText)
+                TextField("如 api.example.com/v1 或 http://host:port/v1", text: $endpointText)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -313,32 +320,45 @@ struct StoryModelConfigSheet: View {
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(
-                                (!trimmedEndpoint.isEmpty && !isEndpointValidFormat) ? appearance.sealAccent : appearance.edge.opacity(0.85),
+                                (!trimmedEndpoint.isEmpty && normalizedEndpoint == nil) ? appearance.sealAccent : appearance.edge.opacity(0.85),
                                 lineWidth: 0.85
                             )
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.model.endpoint")
 
-                if showLANHelp {
-                    Text("支持局域网私网或 Tailscale（100.64.0.0/10）IPv4，示例：http://100.80.1.2:2048/v1（在电脑运行 tailscale ip -4 获取，勿填手机 localhost）。仅凭 IP 不代表隧道在线，使用前请先连接 Tailscale。")
+                if showEndpointHelp {
+                    Text("支持 HTTP/HTTPS 域名、IPv4/IPv6、MagicDNS 与常用基址（无协议时自动补全并显示实际 URL）。127.0.0.1 / localhost 指手机本机；明文 HTTP 需逐地址确认，且系统 ATS 可能拦截部分明文域名。")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("story.model.lanHint")
                 }
 
-                if !trimmedEndpoint.isEmpty && !isEndpointValidFormat {
-                    Text(isLoopbackHTTPInput
-                         ? "127.0.0.1 / localhost 是手机本机地址，请改填电脑私网 IPv4 或 tailscale ip -4（如 http://100.80.1.2:2048/v1）。"
-                         : "请填写完整 HTTPS 地址，或带端口的局域网私网 / Tailscale（100.64.0.0/10）IPv4 HTTP 地址（/v1 或聊天路径）。")
+                if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
+                    Text(isLoopbackInput
+                         ? "127.0.0.1 / localhost 是手机本机地址，请改填目标服务地址。"
+                         : "地址格式无效，请输入域名或 IP（可省略协议或 /chat/completions 后缀）。")
                         .font(.caption)
                         .foregroundStyle(appearance.sealAccent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let lanCandidate = lanCandidateEndpoint {
-                    lanApprovalCard(normalizedURL: lanCandidate)
+                if let normalized = normalizedEndpoint {
+                    if isEndpointPlaintextHTTP {
+                        httpApprovalCard(normalizedURL: normalized)
+                    } else if normalized != trimmedEndpoint {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("实际请求地址")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.secondary)
+                            Text(normalized)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(appearance.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("story.model.normalizedURL")
+                    }
                 }
             }
 
@@ -362,8 +382,7 @@ struct StoryModelConfigSheet: View {
                             Label("获取列表", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption.weight(.semibold))
                         }
-                        .foregroundStyle(canFetchModels ? appearance.accent : appearance.secondary.opacity(0.5))
-                        .disabled(!canFetchModels)
+                        .foregroundStyle(isFetchReady ? appearance.accent : appearance.secondary)
                         .accessibilityLabel("主动获取当前接口的模型列表")
                         .accessibilityIdentifier("story.model.fetchModels")
                     }
@@ -435,12 +454,12 @@ struct StoryModelConfigSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(isEndpointLANHTTP ? "访问 Token（可留空）" : "API Key")
+                Text("API Key / Token（可留空）")
                     .font(.subheadline.weight(.medium))
                 SecureField(
                     matchesSavedEndpointExactly
                         ? "留空沿用当前地址已存密钥"
-                        : (isEndpointLANHTTP ? "可留空（无认证），仅用于当前地址" : "输入 API Key"),
+                        : "可留空（不发送 Authorization）",
                     text: $apiKeyText
                 )
                     .textInputAutocapitalization(.never)
@@ -458,10 +477,10 @@ struct StoryModelConfigSheet: View {
                     }
                     .accessibilityIdentifier("story.model.apiKey")
 
-                if isEndpointLANHTTP {
+                if normalizedEndpoint != nil {
                     Text(matchesSavedEndpointExactly
-                         ? "留空沿用已存设置；修改地址会清空已输入 Token。"
-                         : "新建私网 / Tailscale HTTP 地址可留空，不沿用其他地址密钥。")
+                         ? "留空沿用当前地址已存设置；修改地址会清空已输入密钥。"
+                         : "新地址留空不发送 Authorization，不沿用其他地址密钥。")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -508,9 +527,9 @@ struct StoryModelConfigSheet: View {
         .accessibilityIdentifier("story.model.clear")
     }
 
-    private func lanApprovalCard(normalizedURL: String) -> some View {
-        let isApproved = approvedLANEndpoint == normalizedURL
-        let isPersistedForSameURL = savedNormalizedLANEndpoint == normalizedURL
+    private func httpApprovalCard(normalizedURL: String) -> some View {
+        let isApproved = approvedHTTPEndpoint == normalizedURL
+        let isPersistedForSameURL = savedPlaintextHTTPEndpoint == normalizedURL
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: isApproved ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
@@ -519,8 +538,8 @@ struct StoryModelConfigSheet: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(isApproved
-                         ? (isPersistedForSameURL ? "已复用同址保存的 HTTP 授权" : "已授权此私网 / Tailscale 明文 HTTP 地址")
-                         : "需确认私网 / Tailscale 明文 HTTP 风险")
+                         ? (isPersistedForSameURL ? "已复用同址保存的明文 HTTP 授权" : "已授权此明文 HTTP 地址")
+                         : "需确认明文 HTTP 风险")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
@@ -532,7 +551,7 @@ struct StoryModelConfigSheet: View {
                 }
             }
 
-            Text("明文 HTTP 不加密，网络路径可能读取内容与 Token；仅凭 IP 不代表 Tailscale 隧道在线，请先确认连接。仅授权以上精确地址，改址自动重置。")
+            Text("明文 HTTP 不加密，路径可能读取内容与密钥；系统 ATS 可能拦截部分明文域名，不保证任意明文均可连通。仅授权以上精确地址，改址自动重置。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -558,7 +577,7 @@ struct StoryModelConfigSheet: View {
                     Button {
                         cancelModelFetch(clearResults: true)
                         catalogFeedback = nil
-                        approvedLANEndpoint = nil
+                        approvedHTTPEndpoint = nil
                     } label: {
                         Text("取消本次授权")
                             .font(.caption.weight(.semibold))
@@ -575,7 +594,8 @@ struct StoryModelConfigSheet: View {
             } else {
                 Button {
                     StoryHaptics.selection()
-                    approvedLANEndpoint = normalizedURL
+                    approvedHTTPEndpoint = normalizedURL
+                    catalogFeedback = nil
                 } label: {
                     Text("确认明文风险并授权此地址")
                         .font(.caption.weight(.semibold))
@@ -627,19 +647,80 @@ struct StoryModelConfigSheet: View {
             if let loaded {
                 let savedURL = loaded.endpoint.absoluteString
                 setEndpointProgrammatically(savedURL)
-                modelNameText = loaded.model
-                if StoryModelVault.lanEndpointCandidate(savedURL) == savedURL {
-                    approvedLANEndpoint = savedURL
-                } else {
-                    approvedLANEndpoint = nil
-                }
+                setModelProgrammatically(loaded.model)
+                approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
+                directStorySendEnabled = loaded.directStorySend
             } else {
-                approvedLANEndpoint = nil
+                approvedHTTPEndpoint = nil
+                directStorySendEnabled = false
             }
             apiKeyText = ""
         } catch {
             feedbackMessage = (true, "读取本地模型配置失败：\(error.localizedDescription)")
         }
+    }
+
+    private func setModelProgrammatically(_ value: String) {
+        if modelNameText == value {
+            programmaticModelSnapshot = nil
+        } else {
+            programmaticModelSnapshot = value
+            modelNameText = value
+        }
+    }
+
+    private var directStorySendCard: some View {
+        let targetURL = normalizedEndpoint ?? "请先填写有效接口地址"
+        let targetModel = trimmedModel.isEmpty ? "请先填写模型名" : trimmedModel
+        let isTargetReady = canSave
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $directStorySendEnabled) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: directStorySendEnabled ? "bolt.circle.fill" : "bolt.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(directStorySendEnabled ? appearance.accent : appearance.secondary)
+                            .accessibilityHidden(true)
+                        Text("普通故事续写直接发送")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                    }
+                    Text("保存后，在剧场手动点击「发送」时跳过逐次预览弹窗，直接向当前目标发起续写请求。")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .disabled(!isTargetReady)
+            .accessibilityIdentifier("story.model.directSendToggle")
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("授权目标：\(targetModel) · \(targetURL)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(appearance.foreground.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("适用范围：仅限普通故事续写（跨局有效，可随时关闭；不含 AI 风格判型与本局记忆补记）。编辑地址或模型会自动关闭本开关，不继承旧授权。请求由你的服务商计费，剧场仍保留主动预览请求入口。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    directStorySendEnabled ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.8),
+                    lineWidth: directStorySendEnabled ? 1.1 : 0.75
+                )
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.model.directSendCard")
     }
 
     private var fetchedModelsPickerBlock: some View {
@@ -716,12 +797,53 @@ struct StoryModelConfigSheet: View {
         }
     }
 
+    private static func formatCatalogFailure(_ error: Error, isHTTP: Bool) -> String {
+        let desc = error.localizedDescription
+        if desc.contains("HTTP 401") || desc.contains("HTTP 403") {
+            return "认证失败（\(desc)），请检查或填写密钥，仍可手填模型名。"
+        }
+        if desc.contains("HTTP 404") || desc.contains("HTTP 405") || desc.contains("HTTP 501") {
+            return "服务器可能未实现模型列表接口（\(desc)），可直接手填模型名。"
+        }
+        if desc.contains("格式") || desc.contains("列表为空") || desc.contains("无法从此") {
+            return "服务器未返回兼容模型列表（\(desc)），可直接手填模型名。"
+        }
+        if desc.contains("未能连接") || desc.contains("网络") {
+            return isHTTP
+                ? "接口不可达（服务未开启、网络不通或明文域名被系统 ATS 拦截），可手填模型名。"
+                : "接口不可达（网络不通或证书异常），请检查地址后重试，也可手填模型名。"
+        }
+        return "获取列表失败（仍可手填模型名）：\(desc)"
+    }
+
     private func triggerFetchModels() {
         focusedField = nil
-        guard isViewActive, canFetchModels else { return }
-        let requestedEndpoint = effectiveEndpoint
+        guard isViewActive, !isFetchingModels else { return }
+        guard !trimmedEndpoint.isEmpty else {
+            catalogFeedback = (true, "请先填写接口地址。")
+            return
+        }
+        guard let requestedEndpoint = normalizedEndpoint else {
+            catalogFeedback = (
+                true,
+                isLoopbackInput
+                    ? "127.0.0.1 / localhost 指手机本机，请改填目标服务地址。"
+                    : "接口地址格式无效，请检查后再获取，或直接手填模型名。"
+            )
+            return
+        }
+        let isHTTP = Self.isPlaintextHTTPURL(requestedEndpoint)
+        let requestedApprovedHTTP = currentApprovedHTTPEndpoint
+        if isHTTP && requestedApprovedHTTP == nil {
+            catalogFeedback = (true, "请先在上方确认明文 HTTP 风险并授权该精确地址，再点击获取列表。")
+            return
+        }
+        guard resolvedCatalogURL != nil else {
+            catalogFeedback = (true, "无法从此地址推导 /models 接口，请直接手填模型名。")
+            return
+        }
+
         let requestedKey = trimmedKey
-        let requestedApprovedLAN = currentApprovedLANEndpoint
         let requestID = UUID()
 
         activeFetchID = requestID
@@ -743,14 +865,14 @@ struct StoryModelConfigSheet: View {
                 let models = try await StoryModelCatalog.fetch(
                     endpoint: requestedEndpoint,
                     apiKey: requestedKey,
-                    approvedLANEndpoint: requestedApprovedLAN
+                    approvedLANEndpoint: requestedApprovedHTTP
                 )
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
-                      effectiveEndpoint == requestedEndpoint,
+                      normalizedEndpoint == requestedEndpoint,
                       trimmedKey == requestedKey,
-                      currentApprovedLANEndpoint == requestedApprovedLAN else {
+                      currentApprovedHTTPEndpoint == requestedApprovedHTTP else {
                     return
                 }
                 fetchedModels = models
@@ -765,34 +887,36 @@ struct StoryModelConfigSheet: View {
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
-                      effectiveEndpoint == requestedEndpoint,
+                      normalizedEndpoint == requestedEndpoint,
                       trimmedKey == requestedKey,
-                      currentApprovedLANEndpoint == requestedApprovedLAN else {
+                      currentApprovedHTTPEndpoint == requestedApprovedHTTP else {
                     return
                 }
-                catalogFeedback = (true, "获取模型列表失败（可继续手动填写）：\(error.localizedDescription)")
+                catalogFeedback = (true, Self.formatCatalogFailure(error, isHTTP: isHTTP))
             }
         }
     }
 
     private func saveConfiguration() {
         focusedField = nil
-        guard canSave else { return }
-        let targetEndpoint = effectiveEndpoint
-        let approvedLAN = currentApprovedLANEndpoint
+        guard canSave, let targetEndpoint = normalizedEndpoint else { return }
+        let approvedHTTP = currentApprovedHTTPEndpoint
+        let allowDirectSend = directStorySendEnabled
         do {
             if canKeepSavedKey {
                 try StoryModelVault.saveKeepingKey(
                     endpoint: targetEndpoint,
                     model: trimmedModel,
-                    approvedLANEndpoint: approvedLAN
+                    approvedLANEndpoint: approvedHTTP,
+                    directStorySend: allowDirectSend
                 )
             } else {
                 try StoryModelVault.save(
                     endpoint: targetEndpoint,
                     model: trimmedModel,
                     apiKey: trimmedKey,
-                    approvedLANEndpoint: approvedLAN
+                    approvedLANEndpoint: approvedHTTP,
+                    directStorySend: allowDirectSend
                 )
             }
             let reloaded = try StoryModelVault.load()
@@ -800,16 +924,20 @@ struct StoryModelConfigSheet: View {
             if let reloaded {
                 let savedURL = reloaded.endpoint.absoluteString
                 setEndpointProgrammatically(savedURL)
-                approvedLANEndpoint = (StoryModelVault.lanEndpointCandidate(savedURL) == savedURL) ? savedURL : nil
+                setModelProgrammatically(reloaded.model)
+                approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
+                directStorySendEnabled = reloaded.directStorySend
             } else {
-                approvedLANEndpoint = nil
+                approvedHTTPEndpoint = nil
+                directStorySendEnabled = false
             }
             apiKeyText = ""
+            let directNote = (reloaded?.directStorySend == true) ? "已开启普通续写直接发送。" : "发送前将预览确认。"
             feedbackMessage = (
                 false,
-                approvedLAN != nil
-                    ? "已保存明文 HTTP 配置（仅限此精确地址）。"
-                    : "已保存模型配置。"
+                approvedHTTP != nil
+                    ? "已保存明文 HTTP 配置（仅限此精确地址）；\(directNote)"
+                    : "已保存模型配置；\(directNote)"
             )
             onSaved(reloaded)
         } catch {
@@ -824,11 +952,12 @@ struct StoryModelConfigSheet: View {
         do {
             try StoryModelVault.clear()
             existingConfig = nil
-            approvedLANEndpoint = nil
+            approvedHTTPEndpoint = nil
+            directStorySendEnabled = false
             setEndpointProgrammatically("")
-            modelNameText = ""
+            setModelProgrammatically("")
             apiKeyText = ""
-            feedbackMessage = (false, "已删除配置并撤销明文 HTTP 授权。")
+            feedbackMessage = (false, "已删除配置并撤销明文 HTTP 与直接发送授权。")
             onSaved(nil)
         } catch {
             feedbackMessage = (true, "删除配置失败：\(error.localizedDescription)")
@@ -900,7 +1029,7 @@ struct StoryGenerationConfirmSheet: View {
 
     private var targetSummaryCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(isPlaintextHTTP ? "即将向已授权的私网 / Tailscale HTTP 接口发送本局上下文" : "即将向你配置的远端接口发送本局上下文")
+            Text(isPlaintextHTTP ? "即将向已授权的明文 HTTP 接口发送本局上下文" : "即将向你配置的接口发送本局上下文")
                 .font(.subheadline.weight(.semibold))
             infoRow(label: "完整端点", value: draft.endpoint.absoluteString, monospaced: true)
             infoRow(label: "目标模型", value: draft.model, monospaced: true)
@@ -932,7 +1061,7 @@ struct StoryGenerationConfirmSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
-            Text("明文 HTTP 提醒：本次将通过未加密 HTTP 向 \(draft.endpoint.absoluteString) 发送本局上下文并接收回复；仅凭 IP 不代表 Tailscale 隧道在线，请确认网络与电脑服务可信后再发送。")
+            Text("明文 HTTP 提醒：本次将通过未加密 HTTP 向 \(draft.endpoint.absoluteString) 发送本局上下文并接收回复，网络路径可能读取内容与密钥（部分明文域名可能受系统 ATS 拦截）。")
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
@@ -955,7 +1084,7 @@ struct StoryGenerationConfirmSheet: View {
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
             Text(isPlaintextHTTP
-                 ? "确认后将向已授权的私网 / Tailscale 电脑服务发起真实网络请求。生成中途取消或断流不会保存半回合，也不会自动重试。"
+                 ? "确认后将向已授权的明文 HTTP 接口发起真实网络请求。生成中途取消或断流不会保存半回合，也不会自动重试。"
                  : "确认后将发起真实网络请求并可能产生第三方模型服务计费。生成中途取消或断流不会保存半回合，也不会自动重试。")
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
