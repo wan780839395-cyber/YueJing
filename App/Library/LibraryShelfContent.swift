@@ -51,7 +51,7 @@ struct LibraryShelfContent: View {
                 LibraryHeaderView(
                     bookCount: books.count,
                     appearance: appearance,
-                    showsShelfTitle: false,
+                    showsShelfTitle: true,
                     txtCount: txtCount,
                     epubCount: epubCount,
                     selectedFilter: query.format,
@@ -63,7 +63,9 @@ struct LibraryShelfContent: View {
                                 query.format = chosen
                             }
                         }
-                    }
+                    },
+                    canImport: canImport,
+                    onImport: onImport
                 )
 
                 if let notice {
@@ -661,16 +663,9 @@ private struct ShelfCardButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let active = configuration.isPressed && !reduceMotion
         return configuration.label
-            .scaleEffect(active ? 0.978 : 1.0)
-            .rotation3DEffect(
-                .degrees(active ? 1.8 : 0),
-                axis: (x: 1, y: -0.4, z: 0),
-                perspective: 0.65
-            )
-            .opacity(configuration.isPressed ? 0.94 : 1.0)
-            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.74), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 

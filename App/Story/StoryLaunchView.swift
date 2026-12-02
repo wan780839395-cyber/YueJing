@@ -56,6 +56,7 @@ struct StoryLaunchView: View {
     @State private var activeDeleteRequestID: UUID?
     @State private var deleteTask: Task<Void, Never>?
     @State private var hubAtmospherePulse = 0
+    @State private var sessionNavigationRecipe: StoryVisualRecipe?
 
     @FocusState private var focusedField: FocusField?
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -107,9 +108,38 @@ struct StoryLaunchView: View {
         }
     }
 
+    private var activeTheaterStyle: StoryResolvedStyle? {
+        guard case .session(let active) = route else { return nil }
+        let recipe = sessionNavigationRecipe
+            ?? StoryTheaterRecipeStore.load(sessionID: active.id)
+            ?? StoryResolvedStyle.celestialDefaultRecipe
+        return StoryResolvedStyle.resolve(recipe: recipe, base: appearance)
+    }
+
+    private var navigationBarBackgroundColor: Color {
+        if let theaterStyle = activeTheaterStyle {
+            return theaterStyle.pageBackground
+        }
+        return appearance.page
+    }
+
+    private var navigationBarColorScheme: ColorScheme {
+        if let theaterStyle = activeTheaterStyle {
+            return theaterStyle.isDark ? .dark : .light
+        }
+        return appearance.controlColorScheme
+    }
+
+    private var navigationLeadingAccent: Color {
+        if let theaterStyle = activeTheaterStyle {
+            return theaterStyle.accent
+        }
+        return appearance.accent
+    }
+
     var body: some View {
         ZStack {
-            appearance.page.ignoresSafeArea()
+            (activeTheaterStyle?.pageBackground ?? appearance.page).ignoresSafeArea()
 
             if case .session = route {
                 EmptyView()
@@ -134,16 +164,16 @@ struct StoryLaunchView: View {
             ))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(appearance.foreground)
-        .tint(appearance.accent)
+        .foregroundStyle(activeTheaterStyle?.foreground ?? appearance.foreground)
+        .tint(activeTheaterStyle?.accent ?? appearance.accent)
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(route != .hub)
-        .toolbarBackground(appearance.page, for: .navigationBar)
+        .toolbarBackground(navigationBarBackgroundColor, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+        .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
         .toolbar {
-            if route != .hub {
+            if route == .setup {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         returnToHub()
@@ -155,12 +185,12 @@ struct StoryLaunchView: View {
                             Text("故事列表")
                                 .font(AppVisualStyle.actionFont)
                         }
-                        .foregroundStyle(appearance.accent)
+                        .foregroundStyle(navigationLeadingAccent)
                         .padding(.horizontal, 6)
                         .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(AppControlButtonStyle(foreground: appearance.accent, cornerRadius: 12))
+                    .buttonStyle(AppControlButtonStyle(foreground: navigationLeadingAccent, cornerRadius: 12))
                     .accessibilityLabel("返回故事列表")
                     .accessibilityIdentifier("story.nav.back")
                 }
@@ -1459,6 +1489,11 @@ struct StoryLaunchView: View {
             },
             onForkedSession: { forked in
                 handleForkedSession(forked)
+            },
+            onResolvedRecipeChange: { recipe in
+                if case .session(let current) = route, current.id == active.id {
+                    sessionNavigationRecipe = recipe
+                }
             }
         )
     }
@@ -1547,6 +1582,7 @@ struct StoryLaunchView: View {
         startErrorMessage = nil
         importStatusBanner = nil
         pendingImportTicket = nil
+        sessionNavigationRecipe = nil
         route = .setup
     }
 
@@ -1556,6 +1592,8 @@ struct StoryLaunchView: View {
         cancelActiveStart()
         pendingImportTicket = nil
         hubAtmospherePulse &+= 1
+        sessionNavigationRecipe = StoryTheaterRecipeStore.load(sessionID: session.id)
+            ?? StoryResolvedStyle.celestialDefaultRecipe
         if reduceMotion {
             route = .session(session)
         } else {
@@ -1582,6 +1620,7 @@ struct StoryLaunchView: View {
         pendingImportTicket = nil
         importStatusBanner = nil
         startErrorMessage = nil
+        sessionNavigationRecipe = nil
         route = .hub
         triggerReloadSessions()
     }
@@ -1701,6 +1740,8 @@ struct StoryLaunchView: View {
                 sessions.insert(created, at: 0)
                 hasLoadedSessions = true
                 loadErrorMessage = nil
+                sessionNavigationRecipe = StoryTheaterRecipeStore.load(sessionID: created.id)
+                    ?? StoryResolvedStyle.celestialDefaultRecipe
                 route = .session(created)
             } catch is CancellationError {
                 return
@@ -1764,6 +1805,7 @@ struct StoryLaunchView: View {
                 }
 
                 if case .session(let active) = route, active.id == target.id {
+                    sessionNavigationRecipe = nil
                     route = .hub
                 }
                 StoryHaptics.success()

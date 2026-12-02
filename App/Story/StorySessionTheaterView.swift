@@ -47,6 +47,7 @@ struct StorySessionTheaterView: View {
     let onNewStory: (String) -> Void
     var onRequestDelete: (() -> Void)? = nil
     var onForkedSession: ((StorySession) -> Void)? = nil
+    var onResolvedRecipeChange: ((StoryVisualRecipe) -> Void)? = nil
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
     @State private var isLoadingTurns = false
@@ -229,8 +230,8 @@ struct StorySessionTheaterView: View {
                 withPrimarySheets(
                     theaterStage(style: style)
                         .tint(style.accent)
-                        .toolbarBackground(style.pageBackground.opacity(0.92), for: .navigationBar)
-                        .toolbarBackground(.automatic, for: .navigationBar)
+                        .toolbarBackground(style.pageBackground, for: .navigationBar)
+                        .toolbarBackground(.visible, for: .navigationBar)
                         .toolbarColorScheme(style.isDark ? .dark : .light, for: .navigationBar)
                         .accessibilityIdentifier("story.session.screen")
                 )
@@ -512,13 +513,35 @@ struct StorySessionTheaterView: View {
                 pendingMemoryDraft = nil
             }
         }
-        .onChange(of: activeRecipe) { _ in
+        .onChange(of: activeRecipe) { recipe in
             atmospherePulse &+= 1
+            onResolvedRecipeChange?(recipe)
         }
         .onChange(of: actionDraft) { _ in
             clearBlockedSuggestion()
         }
         .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button {
+                    isActionFocused = false
+                    onBackToHub()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("故事列表")
+                            .font(AppVisualStyle.actionFont)
+                    }
+                    .foregroundStyle(resolvedStyle.accent)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(AppControlButtonStyle(foreground: resolvedStyle.accent, cornerRadius: 12))
+                .accessibilityLabel("返回故事列表")
+                .accessibilityIdentifier("story.nav.back")
+            }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
                     toggleImmersiveReading()
@@ -1839,8 +1862,10 @@ struct StorySessionTheaterView: View {
     }
 
     private func restoreRecipeForCurrentSession() {
-        activeRecipe = StoryTheaterRecipeStore.load(sessionID: session.id)
+        let resolved = StoryTheaterRecipeStore.load(sessionID: session.id)
             ?? StoryResolvedStyle.celestialDefaultRecipe
+        activeRecipe = resolved
+        onResolvedRecipeChange?(resolved)
     }
 
     private func applyExplicitRecipe(_ recipe: StoryVisualRecipe, animated: Bool = false) {

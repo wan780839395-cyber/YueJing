@@ -583,6 +583,24 @@ final class ReaderViewController: UIViewController, UITableViewDataSource, UITab
         return true
     }
 
+    /// A manual screen step follows the same visible-anchor, settle and window-extension path as a drag.
+    func stepReadingScreen(_ direction: ReaderVolumePaging.Direction, windowID: UUID) {
+        guard window?.id == windowID, interactionContext.active, viewIfLoaded?.window != nil,
+              !interacting, !table.isTracking, !restoring, table.bounds.height > 0 else { return }
+        let inset = table.adjustedContentInset
+        let lower = -inset.top
+        let upper = max(lower, table.contentSize.height - table.bounds.height + inset.bottom)
+        let distance = max(1, (table.bounds.height - inset.top - inset.bottom) * 0.9)
+        let y = table.contentOffset.y
+        let next = min(upper, max(lower, y + (direction == .next ? distance : -distance)))
+        onUserScrollBegan?()
+        onToolsInteraction?(.scrollingBegan)
+        userInputSinceRestore = true
+        autoReadOffset = nil
+        table.setContentOffset(CGPoint(x: table.contentOffset.x, y: next), animated: false)
+        endedScrolling()
+    }
+
     func advanceAutoReading(by distance: CGFloat) -> AutoReadStep {
         guard interactionContext.active, viewIfLoaded?.window != nil, !interacting, !table.isTracking,
               !restoring, table.bounds.height > 0, distance.isFinite, distance > 0,

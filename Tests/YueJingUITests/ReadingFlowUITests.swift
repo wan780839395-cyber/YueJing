@@ -29,10 +29,20 @@ final class ReadingFlowUITests: XCTestCase {
 
     @MainActor func testSettingsCloseThenScrollExitAndReopenSameAndOtherBook() {
         withFixture { app in
+            let shelfImport = app.scrollViews.buttons["导入书籍"].firstMatch
+            XCTAssertTrue(shelfImport.waitForExistence(timeout: 10))
             open("UITest-Long-A", app)
             openSettings(app)
             app.buttons["reader.font.increase"].tap()
             XCTAssertTrue(app.staticTexts["reader.font.value"].label.contains("21"))
+            let scroll = app.scrollViews["reader.settings.scroll"]
+            let preview = scroll.descendants(matching: .any)["reader.typography.preview"].firstMatch
+            XCTAssertTrue(preview.exists)
+            let previewY = preview.frame.minY
+            let volume = scroll.switches["reader.settings.volumePaging"].firstMatch
+            revealSetting(volume, app, in: scroll)
+            XCTAssertTrue(!preview.exists || preview.frame.minY < previewY - 1)
+            XCTAssertTrue(volume.isEnabled)
             closePanel(app)
             Self.captureEvidence(app, testName: name, stage: "probe-baseline", includeExitReadiness: true)
             let before = visibleCanvases(app)

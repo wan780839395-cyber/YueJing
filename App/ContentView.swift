@@ -64,7 +64,10 @@ struct ContentView: View {
         ZStack {
             managementStack
                 .environment(\.isReaderMounted, isReaderMounted)
-                .opacity(isReaderMounted ? 0 : 1)
+                .modifier(LibraryManagementTransitionModifier(controller: folioController,
+                    isReaderMounted: isReaderMounted, hasCompetingSystemModal: hasCompetingSystemModal))
+                .zIndex(folioController.rendersManagementAboveReader(isReaderMounted: isReaderMounted,
+                    hasCompetingSystemModal: hasCompetingSystemModal) ? 15 : 0)
                 .allowsHitTesting(!isReaderMounted)
                 .accessibilityHidden(isReaderMounted)
 
@@ -80,20 +83,30 @@ struct ContentView: View {
                     appearance: appearance,
                     coverLoader: model.coverLoader
                 )
+                .ignoresSafeArea()
                 .transition(.identity)
                 .zIndex(20)
             }
         }
-        .coordinateSpace(name: LibraryFolioCoordinateSpace.name)
         .background {
             GeometryReader { proxy in
                 Color.clear
-                    .onAppear { folioController.viewportSize = proxy.size }
+                    .onAppear {
+                        folioController.viewportSize = proxy.size
+                        folioController.safeAreaTop = proxy.safeAreaInsets.top
+                        folioController.safeAreaBottom = proxy.safeAreaInsets.bottom
+                    }
                     .onChange(of: proxy.size) { newSize in
                         folioController.viewportSize = newSize
                     }
+                    .onChange(of: proxy.safeAreaInsets) { insets in
+                        folioController.safeAreaTop = insets.top
+                        folioController.safeAreaBottom = insets.bottom
+                    }
             }
+            .ignoresSafeArea()
         }
+        .coordinateSpace(name: LibraryFolioCoordinateSpace.name)
         .onPreferenceChange(LibraryCoverAnchorsPreferenceKey.self) { anchors in
             folioController.updateAnchors(anchors)
         }
@@ -159,17 +172,14 @@ struct ContentView: View {
                 ),
                 settings: LibrarySettingsContent(appearance: appearance, options: managementOptions())
             )
-            .navigationTitle(selectedSection.title)
+            .navigationTitle(selectedSection == .shelf ? "" : selectedSection.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(
+                (selectedSection == .shelf && !plannedNavigation.isActive && informationRoute == nil) ? .hidden : .visible,
+                for: .navigationBar
+            )
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
-            .toolbar {
-                if selectedSection == .shelf {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        importToolbarButton
-                    }
-                }
-            }
             .navigationDestination(isPresented: plannedFeaturePresentation) {
                 switch plannedNavigation.displayedFeature {
                 case .aiStory:
@@ -204,38 +214,6 @@ struct ContentView: View {
             if ReadingUITestFixture.isRequested || EPUBUITestFixture.isRequested { ReadingUITestSchemeProbe() }
             #endif
         }
-    }
-
-    private var importToolbarButton: some View {
-        Button {
-            folioController.cancelImmediately()
-            model.beginFileSelection()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "plus")
-                    .font(.caption.weight(.bold))
-                Text("导入")
-                    .font(.footnote.weight(.semibold))
-            }
-            .foregroundStyle(appearance.foreground)
-            .fixedSize(horizontal: true, vertical: true)
-            .padding(.horizontal, 12)
-            .frame(minWidth: 44, minHeight: 36)
-            .background {
-                Capsule()
-                    .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.56 : 0.68))
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
-                    }
-            }
-            .frame(minHeight: LibraryAppearance.minimumControlHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("导入书籍")
-        .disabled(!model.canBeginFileSelection || !canChangeManagement)
-        .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
     }
 
     @ViewBuilder

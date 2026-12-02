@@ -29,6 +29,14 @@ final class EPUBFlowUITests: XCTestCase {
             openEPUB("EPUBTest-Illustrated-A", expectedMarker: "EPUB_CH1_START", stage: "open-smoke", app)
             XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "epub.opening.feedback").firstMatch.exists)
             XCTAssertEqual(Self.parseCanvasValue(readerCanvas(app).value as? String ?? "")["path"], "OEBPS/text/ch1.xhtml")
+            openSettings(app)
+            let scroll = app.scrollViews["reader.settings.scroll"]
+            let preview = scroll.descendants(matching: .any)["reader.typography.preview"].firstMatch
+            XCTAssertTrue(preview.waitForExistence(timeout: 5))
+            selectSettingsGroup("more", app)
+            let volume = revealSetting("reader.settings.volumePaging", in: app.switches, app)
+            XCTAssertTrue(volume.isEnabled)
+            closePanel(app)
             exitReader(app, shelfBook: "EPUBTest-Illustrated-A")
         }
     }

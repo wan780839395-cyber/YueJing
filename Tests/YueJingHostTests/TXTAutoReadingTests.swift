@@ -132,6 +132,52 @@ struct TXTAutoReadingTests {
         }
     }
 
+    @Test func volumeInputStepsTheCurrentWindowAndPersistsVisibleAnchor() async throws {
+        #expect(ReaderVolumePaging.direction(from: 0.5, to: 0.6) == .previous)
+        #expect(ReaderVolumePaging.direction(from: 0.5, to: 0.4) == .next)
+        for value in [Float(0), 1, .nan, .infinity] {
+            #expect(ReaderVolumePaging.direction(from: value, to: value) == nil)
+        }
+        #expect(ReaderVolumePaging.direction(from: -1, to: 0.5) == nil)
+        #expect(ReaderVolumePaging.direction(from: 0.5, to: 2) == nil)
+        try await withReader { model, controller, table, service, book in
+            let window = try #require(controller.window)
+            let start = table.contentOffset.y
+            controller.stepReadingScreen(.next, windowID: UUID())
+            #expect(table.contentOffset.y == start)
+            controller.stepReadingScreen(.next, windowID: window.id)
+            let moved = table.contentOffset.y
+            #expect(moved > start && moved - start <= table.bounds.height)
+            controller.stepReadingScreen(.previous, windowID: window.id)
+            #expect(abs(table.contentOffset.y - start) < 1)
+            controller.stepReadingScreen(.next, windowID: window.id)
+            let visible = try #require(controller.visibleNavigationAnchor())
+            #expect(visible.rawByteOffset > window.anchor.rawByteOffset)
+            try #require(await model.close())
+            let reopened = try await service.openReader(id: book.id, budget: ReaderStoragePolicy.budget())
+            #expect(reopened.reading.anchor == visible)
+            try await reopened.close()
+        }
+    }
+
+    @Test func folioReturnTracksRestingCoverAndIgnoresExpiredFlight() throws {
+        let book = LibraryBook(id: "folio-test", title: "Fixture", encodingRaw: "UTF-8", versionID: "v1", byteCount: 96, utf16Count: 96)
+        let folio = LibraryFolioTransitionController()
+        folio.viewportSize = CGSize(width: 390, height: 844)
+        let first = LibraryCoverAnchorSnapshot(bookID: book.id, versionID: book.versionID, role: .hero, frame: CGRect(x: 20, y: 180, width: 100, height: 140))
+        let moved = LibraryCoverAnchorSnapshot(bookID: book.id, versionID: book.versionID, role: .hero, frame: first.frame.offsetBy(dx: 8, dy: -50))
+        folio.updateAnchors([book.id: first]); folio.recordOpen(book: book, wasUnfilteredNonLead: false, reduceMotion: false, voiceOver: false)
+        guard case .spring(let opening) = folio.phase else { Issue.record("Opening did not use visible cover"); return }
+        folio.recordSavedExit(bookID: book.id, fallbackBook: book, isOnShelfTab: true, reduceMotion: false, voiceOver: false)
+        folio.updateAnchors([book.id: moved]); folio.settleIfMatching(sessionID: opening.sessionID)
+        guard case .spring(let closing) = folio.phase else { Issue.record("Stale completion removed returning cover"); return }
+        #expect(closing.anchor == moved && closing.target == 0)
+        folio.updateAnchors([:]); #expect(folio.ghostedCoverKey == nil)
+        folio.recordOpen(book: book, wasUnfilteredNonLead: false, reduceMotion: true, voiceOver: false)
+        guard case .fade = folio.phase else { Issue.record("Reduce Motion must not fly a cover"); return }
+        folio.cancelImmediately()
+    }
+
     private func apply(_ window: ReadingWindow, _ model: ReaderViewModel, _ controller: ReaderViewController) {
         controller.apply(window, userNavigation: false)
         model.viewport.applied(controller)

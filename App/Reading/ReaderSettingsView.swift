@@ -13,12 +13,12 @@ struct ReaderSettingsView: View {
     let selectBodyFont: @MainActor (EPUBUserFont?) -> Void
     @State private var draft: ReaderPreferences
     @AppStorage(DeveloperMode.storageKey) private var developerMode = false
+    @AppStorage(ReaderVolumePaging.preferenceKey) private var volumePaging = false
     @State private var showDiagnostics = false
     @State private var showRestore = false
     @State private var previewFontRevision = 0
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.dynamicTypeSize) private var dynamicType
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var closeFocused: Bool
     init(
@@ -43,63 +43,46 @@ struct ReaderSettingsView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let pinPreview = proxy.size.height >= 580
-                && !dynamicType.isAccessibilitySize
-                && verticalSizeClass != .compact
-            VStack(spacing: 10) {
-                ReaderPanelHeader(title: "阅读设置", appearance: appearance) {
-                    Button(action: finish) {
-                        Text("完成").font(ReaderVisualStyle.panelActionFont.weight(.semibold))
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .frame(minWidth: ReaderVisualStyle.panelActionMinimumWidth,
-                                   minHeight: ReaderVisualStyle.minimumControlHeight)
-                    }
-                    .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent, role: .primary))
-                    .disabled(!isActive())
-                    .accessibilityFocused($closeFocused)
-                    .accessibilityIdentifier("reader.panel.close")
+        VStack(spacing: 10) {
+            ReaderPanelHeader(title: "阅读设置", appearance: appearance) {
+                Button(action: finish) {
+                    Text("完成").font(ReaderVisualStyle.panelActionFont.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(minWidth: ReaderVisualStyle.panelActionMinimumWidth,
+                               minHeight: ReaderVisualStyle.minimumControlHeight)
                 }
-                if pinPreview {
-                    VStack(spacing: 8) {
-                        typographyPreview(compactPinned: true)
-                            .padding(.horizontal, ReaderVisualStyle.panelHorizontalInset)
-                        Rectangle()
-                            .fill(appearance.edge.opacity(0.45))
-                            .frame(height: ReaderVisualStyle.panelDividerHeight)
-                            .accessibilityHidden(true)
-                    }
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !pinPreview {
-                            typographyPreview(compactPinned: false)
-                        }
-                        typographySection
-                        themeSection
-                        presetsSection
-                        EPUBUserFontPicker(
-                            selectedID: selectedBodyFontID,
-                            isActive: isActive,
-                            select: handleBodyFontSelection,
-                            appearance: appearance,
-                            context: .txt,
-                            showsSpecimen: false
-                        )
-                        moreSection
-                        ReadingTimeSummary(scope: .currentBook)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                    .padding(.horizontal, ReaderVisualStyle.panelHorizontalInset)
-                    .padding(.top, 4)
-                    .padding(.bottom, 26)
-                }
-                .accessibilityIdentifier("reader.settings.scroll")
+                .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent, role: .primary))
+                .disabled(!isActive())
+                .accessibilityFocused($closeFocused)
+                .accessibilityIdentifier("reader.panel.close")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    typographyPreview
+                    typographySection
+                    themeSection
+                    presetsSection
+                    EPUBUserFontPicker(
+                        selectedID: selectedBodyFontID,
+                        isActive: isActive,
+                        select: handleBodyFontSelection,
+                        appearance: appearance,
+                        context: .txt,
+                        showsSpecimen: false
+                    )
+                    moreSection
+                    ReadingTimeSummary(scope: .currentBook)
+                        .foregroundStyle(appearance.secondary)
+                }
+                .padding(.horizontal, ReaderVisualStyle.panelHorizontalInset)
+                .padding(.top, 4)
+                .padding(.bottom, 26)
+            }
+            .accessibilityIdentifier("reader.settings.scroll")
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
         .background(appearance.surface)
@@ -130,14 +113,14 @@ struct ReaderSettingsView: View {
         .onDisappear { draft = preferences.validated }
     }
 
-    private func typographyPreview(compactPinned: Bool) -> some View {
+    private var typographyPreview: some View {
         ReaderTypographyPreview(
             preferences: draft,
             appearance: appearance,
             selectedFontID: selectedBodyFontID,
             context: .txt,
             fontReloadRevision: previewFontRevision,
-            compactPinned: compactPinned,
+            compactPinned: false,
             isActive: isActive
         )
     }
@@ -269,8 +252,56 @@ struct ReaderSettingsView: View {
         .accessibilityIdentifier("reader.typography.restore")
     }
 
+    private var volumePagingBinding: Binding<Bool> {
+        Binding(
+            get: { volumePaging },
+            set: { proposed in
+                guard isActive() else { return }
+                volumePaging = proposed
+            }
+        )
+    }
+
+    private var volumePagingRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: volumePagingBinding) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("音量键翻页")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("音量＋上一屏、音量－下一屏")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .disabled(!isActive())
+            .frame(minHeight: ReaderVisualStyle.minimumControlHeight)
+            .accessibilityLabel("音量键翻页")
+            .accessibilityHint("音量加键翻至上一屏，音量减键翻至下一屏")
+            .accessibilityIdentifier("reader.settings.volumePaging")
+
+            Text("系统音量会随之改变；到系统音量边界后继续按同向音量键无事件。听书或自动阅读进行时不响应翻页。")
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(appearance.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.7), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+    }
+
     private var moreSection: some View {
         VStack(alignment: .leading, spacing: 10) {
+            ReaderSettingsSection(title: "阅读行为", detail: "与 EPUB 阅读共享，保留当前文本位置", appearance: appearance) {
+                volumePagingRow
+            }
+
             Rectangle()
                 .fill(appearance.edge.opacity(0.6))
                 .frame(height: 0.5)

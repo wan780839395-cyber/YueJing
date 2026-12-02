@@ -292,6 +292,13 @@ struct EPUBReaderScreen: View {
             model.revokeSpeech()
             await model.load()
         }
+        .modifier(ReaderVolumePagingInput(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
+            isSceneActive && model.presentationToken != nil && model.acceptsCanvasTouch && model.message == nil,
+            speech: model.speech, automatic: model.autoRead) { direction in
+            guard tools.canInteract, tools.panel == nil, isSceneActive, model.presentationToken != nil,
+                  model.acceptsCanvasTouch, model.message == nil, !model.speech.isActive, !model.autoRead.isRunning else { return }
+            manualPage(direction == .next ? .next : .previous)
+        })
         .modifier(ReadingTimeTracking(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
             model.acceptsCanvasTouch && model.message == nil))
         .onDisappear { autoAfterSpeech = nil; stopAutoRead() } // Route owner, not disappearance, closes speech.

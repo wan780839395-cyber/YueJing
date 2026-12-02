@@ -3,15 +3,29 @@
   "scope": "development-targeted",
   "branch": "dev/workflow-optimization",
   "cases": [
-    {"file":"ReaderDomainTests/LibraryWorkflowTests.swift","name":"sessionSequenceAndVersionGuardRejectLateOrMismatchedWrites"},
-    {"file":"ReaderDomainTests/EPUBLibraryTests.swift","name":"epubDuplicateKeepsProgressAndRepairsMissingArchive"},
-    {"file":"YueJingEPUBUITests/EPUBFlowUITests.swift","name":"testShelfTitleSearchPreservesFilterAcrossReadCancelAndDelete"},
-    {"file":"YueJingEPUBUITests/EPUBFlowUITests.swift","name":"testEPUBShelfCoverAndDirectoryCrossChapterNavigation"},
-    {"file":"YueJingUITests/ReadingFlowUITests.swift","name":"testTypographyAndChapterSurviveProcessRelaunch"},
-    {"file":"YueJingUITests/ReadingFlowUITests.swift","name":"testV1ShelfRoutesAndStoryDraftWithoutSending"}
+    {
+      "file": "YueJingHostTests/TXTAutoReadingTests.swift",
+      "name": "volumeInputStepsTheCurrentWindowAndPersistsVisibleAnchor"
+    },
+    {
+      "file": "YueJingHostTests/TXTAutoReadingTests.swift",
+      "name": "folioReturnTracksRestingCoverAndIgnoresExpiredFlight"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testSettingsCloseThenScrollExitAndReopenSameAndOtherBook"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBFirstContentVisibleSmoke"
+    }
   ],
-  "build_timeout_seconds":900,
-  "test_timeout_seconds":480,
-  "case_timeout_seconds":180,
-  "total_timeout_seconds":3000
+  "build_timeout_seconds": 900,
+  "test_timeout_seconds": 480,
+  "case_timeout_seconds": 180,
+  "total_timeout_seconds": 3000
 }

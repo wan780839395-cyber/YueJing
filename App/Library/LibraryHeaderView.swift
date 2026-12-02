@@ -22,7 +22,8 @@ struct LibraryHeaderView: View {
     var epubCount: Int = 0
     var selectedFilter: LibraryShelfFormatFilter = .all
     var onSelectFilter: ((LibraryShelfFormatFilter) -> Void)? = nil
-
+    var canImport: Bool = false
+    var onImport: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var filterNamespace
 
@@ -32,6 +33,10 @@ struct LibraryHeaderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
+            if showsShelfTitle || onImport != nil {
+                shelfTopRow
+            }
+
             HStack(alignment: .center, spacing: 10) {
                 YueJingBrandMark(
                     tint: appearance.accent,
@@ -95,6 +100,49 @@ struct LibraryHeaderView: View {
         .foregroundStyle(appearance.foreground)
         .padding(.top, 6)
         .padding(.bottom, 4)
+    }
+
+    private var shelfTopRow: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if showsShelfTitle {
+                Text("书架")
+                    .font(.system(.title2, design: .serif).weight(.bold))
+                    .foregroundStyle(appearance.foreground)
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            Spacer(minLength: 8)
+
+            if let onImport {
+                Button(action: onImport) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                        Text("导入")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.foreground)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 36)
+                    .background {
+                        Capsule()
+                            .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.56 : 0.68))
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
+                            }
+                    }
+                    .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("导入书籍")
+                .disabled(!canImport)
+                .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
+            }
+        }
+        .padding(.bottom, 2)
     }
 
     private func filterChip(_ filter: LibraryShelfFormatFilter, count: Int) -> some View {
