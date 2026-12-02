@@ -478,8 +478,8 @@ final class EPUBFlowUITests: XCTestCase {
             let row = shelfRow(titled: title, app)
             for action in ["取消", "删除"] {
                 row.press(forDuration: 1)
-                let menu = app.buttons["删除书籍"].firstMatch
-                waitHittable(menu, expectedID: "删除书籍"); menu.tap()
+                let menu = app.buttons.matching(NSPredicate(format: "label == %@ AND enabled == YES", "删除书籍")).firstMatch
+                XCTAssertTrue(menu.waitForExistence(timeout: 10)); XCTAssertTrue(menu.isHittable); menu.tap()
                 let alert = app.alerts.firstMatch
                 XCTAssertTrue(alert.staticTexts["删除《\(title)》？"].waitForExistence(timeout: 5))
                 alert.buttons[action].tap()
