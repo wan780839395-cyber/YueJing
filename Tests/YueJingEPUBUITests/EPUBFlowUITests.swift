@@ -940,6 +940,12 @@ final class EPUBFlowUITests: XCTestCase {
         revealToolsIfHidden(for: "reader.tools.settings", app)
         selectReadingMode("上下滚动", rawValue: "scroll", app)
         XCTAssertEqual(Self.parseCanvasValue(canvas.value as? String ?? "")["path"], "OEBPS/text/ch2.xhtml")
+        // closePanel deliberately leaves the dock open. Its play button covers the old drag origin.
+        let dock = app.buttons["reader.tools.settings"]
+        if dock.exists {
+            view.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            waitFor { !dock.exists && !app.buttons["reader.autoRead.play"].exists }
+        }
         // A fast flick can legitimately carry the viewport past the chapter heading.
         // Cross once with a measured drag, holding at the end to remove inertial overshoot.
         let heading = view.staticTexts.matching(NSPredicate(format: "label == %@", "第三章 EPUB_CH3_START")).firstMatch
