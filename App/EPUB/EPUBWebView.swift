@@ -781,6 +781,11 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
     func expireReadiness(for token: EPUBNavigationToken) {
         guard activeRequest?.token == token, readyToken != token || pendingPresentationToken == token else { return }
         lastReadinessFailure = "就绪截止阶段：\(readinessPhase.rawValue)；邻章任务：\(windowInFlight)；运动中：\(nativeScrollActive)。预算未延长，原记录保留。"
+        #if DEBUG && targetEnvironment(simulator)
+        if EPUBUITestFixture.isRequested {
+            print("EPUB_FIXTURE_DEADLINE phase=\(debugReadinessPhase) nav=\(debugNavigationOutcome) configure=\(debugConfigureOutcome) locator=\(debugLastLocatorKind) pending=\(pendingPresentationToken == token)")
+        }
+        #endif
         failReadiness(for: token, error: URLError(.timedOut))
     }
 

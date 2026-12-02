@@ -357,10 +357,11 @@ struct StoryShimmerBorder: View {
     let appearance: LibraryAppearance
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isReaderMounted) private var isReaderMounted
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if reduceMotion || isReaderMounted {
                 staticStroke
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in

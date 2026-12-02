@@ -2474,6 +2474,8 @@ struct StorySessionTheaterView: View {
                       session.id == targetSessionID else { return }
                 turns = loaded.sorted { $0.sequence < $1.sequence }
                 hasLoadedTurns = true
+                isLoadingTurns = false
+                loadTask = nil
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
             } catch {

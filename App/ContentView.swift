@@ -63,6 +63,8 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             managementStack
+                .environment(\.isReaderMounted, isReaderMounted)
+                .opacity(isReaderMounted ? 0 : 1)
                 .allowsHitTesting(!isReaderMounted)
                 .accessibilityHidden(isReaderMounted)
 

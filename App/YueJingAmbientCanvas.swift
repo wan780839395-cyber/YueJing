@@ -1,5 +1,16 @@
 import SwiftUI
 
+private struct ReaderMountedEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var isReaderMounted: Bool {
+        get { self[ReaderMountedEnvironmentKey.self] }
+        set { self[ReaderMountedEnvironmentKey.self] = newValue }
+    }
+}
+
 /// Ambient celestial-astrolabe & ink-aurora backdrop used across YueJing's shelf, explore, and settings surfaces.
 /// Uses explicit Double/CGFloat separation for fast Swift 6 / Xcode 16.4 type-checking,
 /// caps frame rate to 24fps when active, and renders a zero-cost static composition under Reduce Motion.
@@ -10,6 +21,11 @@ struct YueJingCelestialBackdrop: View {
     var activeSectionIndex: Int = 0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isReaderMounted) private var isReaderMounted
+
+    private var prefersStaticBackdrop: Bool {
+        reduceMotion || isReaderMounted
+    }
 
     private struct StarNode {
         let x: Double
@@ -38,7 +54,7 @@ struct YueJingCelestialBackdrop: View {
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if prefersStaticBackdrop {
                 Canvas { context, size in
                     drawBackdrop(in: context, size: size, time: 0, animated: false)
                 }
@@ -53,7 +69,7 @@ struct YueJingCelestialBackdrop: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: activeSectionIndex)
+        .animation(prefersStaticBackdrop ? nil : .easeInOut(duration: 0.55), value: activeSectionIndex)
     }
 
     private func drawBackdrop(in context: GraphicsContext, size: CGSize, time: Double, animated: Bool) {

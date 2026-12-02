@@ -172,11 +172,13 @@ final class ReadingFlowUITests: XCTestCase {
                 "story.session.item.", "青禾")).element
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             revealSetting(row, app, in: app.scrollViews.firstMatch); row.tap()
-            let choice = app.buttons["story.suggestions.choice.0"]
-            revealSetting(choice, app, in: app.scrollViews.firstMatch); choice.tap()
-            let draft = app.descendants(matching: .any)["story.action.input"].firstMatch
+            let expected = "问阿宁：你是亲眼看见的，还是听别人说的？"
+            let draft = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "写下你的行动或台词…")).element
             XCTAssertTrue(draft.waitForExistence(timeout: 5))
-            XCTAssertEqual(draft.value as? String, "问阿宁：你是亲眼看见的，还是听别人说的？")
+            XCTAssertNotEqual(draft.value as? String, expected)
+            let choice = app.buttons.matching(NSPredicate(format: "label == %@", "行动建议 1：" + expected)).element
+            revealSetting(choice, app, in: app.scrollViews.firstMatch); choice.tap()
+            XCTAssertEqual(draft.value as? String, expected)
             XCTAssertFalse(app.descendants(matching: .any)["story.turn.narration.1"].exists)
             XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
         }

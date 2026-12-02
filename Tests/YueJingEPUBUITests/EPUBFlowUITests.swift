@@ -552,18 +552,14 @@ final class EPUBFlowUITests: XCTestCase {
         waitHittable(row, expectedID: "shelf row: \(title)", timeout: 20, stage: stage)
         row.tap()
         let deadline = Date().addingTimeInterval(20)
-        let view = viewport(app)
-        let canvas = readerCanvas(app)
-        let visiblePredicate = NSPredicate { _, _ in
-            guard view.exists, canvas.exists else { return false }
-            return canvas.label.contains(expectedMarker)
+        let chapter = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@",
+            "reader.text.canvas", expectedMarker)).firstMatch
+        let visible = chapter.waitForExistence(timeout: max(0.1, deadline.timeIntervalSinceNow))
+        if !visible {
+            let timeoutAlert = app.alerts.staticTexts["章节加载未能及时完成，可重试打开；原书与已保存位置保留。"].exists
+            XCTFail("EPUB content missing at \(stage): \(expectedMarker); app readiness timeout: \(timeoutAlert)")
+            return
         }
-        let ready = XCTNSPredicateExpectation(predicate: visiblePredicate, object: nil)
-        XCTAssertEqual(
-            waitForPredicates([ready], timeout: max(0.1, deadline.timeIntervalSinceNow)),
-            .completed,
-            "Expected EPUB chapter content must be visible in the WebKit reader"
-        )
         XCTAssertEqual(app.webViews.matching(identifier: "reader.viewport").count, 1,
                        "The EPUB reader must install exactly one interactive WebView")
         Self.captureEvidence(app, testName: name, stage: stage, expectedBook: title)
