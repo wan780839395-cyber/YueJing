@@ -156,6 +156,32 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor func testV1ShelfRoutesAndStoryDraftWithoutSending() {
+        withFixture(v1Fixture: "folioDraft") { app in
+            let shelf = app.buttons["library.tab.shelf"]
+            waitHittable(shelf)
+            XCTAssertFalse(app.buttons["library.sidebar.open"].exists)
+            waitHittable(app.buttons["导入书籍"])
+            let settings = app.buttons["library.tab.settings"]
+            waitHittable(settings); settings.tap()
+            let explore = app.buttons["library.tab.explore"]
+            waitHittable(explore); explore.tap()
+            let story = app.buttons["library.planned.entry.aiStory"]
+            revealSetting(story, app, in: app.scrollViews.firstMatch); story.tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                "story.session.item.", "青禾")).element
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealSetting(row, app, in: app.scrollViews.firstMatch); row.tap()
+            let choice = app.buttons["story.suggestions.choice.0"]
+            revealSetting(choice, app, in: app.scrollViews.firstMatch); choice.tap()
+            let draft = app.descendants(matching: .any)["story.action.input"].firstMatch
+            XCTAssertTrue(draft.waitForExistence(timeout: 5))
+            XCTAssertEqual(draft.value as? String, "问阿宁：你是亲眼看见的，还是听别人说的？")
+            XCTAssertFalse(app.descendants(matching: .any)["story.turn.narration.1"].exists)
+            XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
+        }
+    }
+
     @MainActor func testDirectoryPagingCurrentChapterAndReentryAfterSettings() {
         withFixture { app in
             open("UITest-Long-A", app); openDirectory(app)

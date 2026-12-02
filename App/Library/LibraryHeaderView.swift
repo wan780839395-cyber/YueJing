@@ -31,20 +31,20 @@ struct LibraryHeaderView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center, spacing: 10) {
                 YueJingBrandMark(
                     tint: appearance.accent,
                     sealTint: appearance.sealAccent,
-                    size: 36,
-                    animated: true
+                    size: 28,
+                    animated: false
                 )
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
                         Text("阅境 · 浑仪书阁")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent.opacity(0.86))
                         Circle()
                             .fill(appearance.sealAccent)
                             .frame(width: 4, height: 4)
@@ -53,8 +53,9 @@ struct LibraryHeaderView: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(appearance.secondary)
                     }
-                    Text(showsShelfTitle ? "书架" : "开卷观星，自有一境。")
-                        .font(showsShelfTitle ? LibraryAppearance.titleFont : .system(.title2, design: .serif).weight(.bold))
+
+                    Text("开卷观星，自有一境。")
+                        .font(.system(.title3, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
@@ -62,30 +63,12 @@ struct LibraryHeaderView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 5) {
-                    Image(systemName: "books.vertical.fill")
-                        .font(.caption2.weight(.semibold))
-                        .accessibilityHidden(true)
-                    Text("\(bookCount) 册")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                }
-                .foregroundStyle(appearance.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(appearance.accentSoft, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(appearance.accent.opacity(0.32), lineWidth: 0.7)
-                        .allowsHitTesting(false)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if showsShelfTitle {
-                Text("开卷观星，自有一境。")
-                    .font(.system(.subheadline, design: .serif))
+                Text("\(bookCount) 册")
+                    .font(.footnote.weight(.medium).monospacedDigit())
                     .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if showsInteractiveFilter {

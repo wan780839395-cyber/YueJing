@@ -85,6 +85,28 @@ public actor LibraryStore {
         try queue.read { db in try LibraryBook.fetchAll(db, sql: "SELECT * FROM books ORDER BY COALESCE(lastReadAt, addedAt) DESC, id") }
     }
 
+    /// Decorative shelf phase, never a restore coordinate. Do not acquire a reader/session.
+    public func shelfReadingFraction(for requested: LibraryBook) throws -> Double? {
+        let readyRoot = epubReadyURL()
+        return try queue.read { db in
+            guard let book = try LibraryBook.fetchOne(db, key: requested.id), book.versionID == requested.versionID,
+                  book.addedAt == requested.addedAt, book.format == requested.format else { return nil }
+            switch book.format {
+            case .txt:
+                guard book.byteCount > 0, let row = try ProgressRow.fetchOne(db, key: book.id),
+                      let anchor = row.anchor(matching: book) else { return nil }
+                return Double(anchor.rawByteOffset) / Double(book.byteCount)
+            case .epub:
+                guard let row = try Self.epubProgressRow(db, bookID: book.id) else { return nil }
+                let package = try Self.epubSnapshot(in: db, book: book, readyRoot: readyRoot, reusing: nil).package
+                guard let position = try Self.checkedEPUBProgress(row, in: package), package.spine.count > 1,
+                      let chapter = package.spine.firstIndex(of: position.path) else { return nil }
+                // Reading-order phase, not page/word percentage; single-spine stays unmarked.
+                return Double(chapter) / Double(package.spine.count)
+            }
+        }
+    }
+
     public func book(id: String) throws -> LibraryBook? {
         try queue.read { db in try LibraryBook.fetchOne(db, key: id) }
     }
@@ -632,17 +654,22 @@ extension LibraryStore {
         guard let book = try book(id: bookID), book.format == .epub else { throw LibraryError.missingBook }
         let readyRoot = epubReadyURL()
         return try queue.read { db in
-            guard let metadata = try Data.fetchOne(db, sql: "SELECT metadata FROM epubPackages WHERE bookID=?", arguments: [bookID]) else {
-                throw EPUBError.corruptResource
-            }
-            let snapshot = try EPUBMetadataSnapshot(metadata: metadata, reusing: reusing, readyRoot: readyRoot)
-            let package = snapshot.package
-            guard package.sourceSHA256 == bookID, package.versionID == book.versionID,
-                  package.parserVersion == EPUBFormat.parserVersion else { throw EPUBError.corruptResource }
-            let directory = try String.fetchOne(db, sql: "SELECT directory FROM epubReadyVersions WHERE bookID=?", arguments: [bookID])
-            guard directory == package.ready?.directory else { throw EPUBError.corruptResource }
-            return snapshot
+            try Self.epubSnapshot(in: db, book: book, readyRoot: readyRoot, reusing: reusing)
         }
+    }
+
+    private static func epubSnapshot(in db: Database, book: LibraryBook, readyRoot: URL,
+                                     reusing: EPUBMetadataSnapshot.Decoded?) throws -> EPUBMetadataSnapshot {
+        guard let metadata = try Data.fetchOne(db, sql: "SELECT metadata FROM epubPackages WHERE bookID=?", arguments: [book.id]) else {
+            throw EPUBError.corruptResource
+        }
+        let snapshot = try EPUBMetadataSnapshot(metadata: metadata, reusing: reusing, readyRoot: readyRoot)
+        let package = snapshot.package
+        guard package.sourceSHA256 == book.id, package.versionID == book.versionID,
+              package.parserVersion == EPUBFormat.parserVersion else { throw EPUBError.corruptResource }
+        let directory = try String.fetchOne(db, sql: "SELECT directory FROM epubReadyVersions WHERE bookID=?", arguments: [book.id])
+        guard directory == package.ready?.directory else { throw EPUBError.corruptResource }
+        return snapshot
     }
 
     func commitEPUB(ticket: UUID, proposed: LibraryBook, package: EPUBPackage, cover: Data?) throws -> ImportReceipt {

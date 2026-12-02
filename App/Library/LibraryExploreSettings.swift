@@ -14,27 +14,24 @@ struct LibraryExploreContent: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28, animated: true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 6) {
+                            YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 22, animated: false)
                             Text("探索 · 万象书境")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(appearance.accent)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3.5)
-                                .background(appearance.accentSoft, in: Capsule())
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.accent.opacity(0.84))
                         }
                         Text("步入万象故事")
-                            .font(AppVisualStyle.pageTitleFont)
+                            .font(.system(.title2, design: .serif).weight(.bold))
                             .foregroundStyle(appearance.foreground)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                         Text("把书架上的任意小说化为可推演、可分支的故事剧场；漫画聚合仍为预留入口。")
-                            .font(.subheadline)
+                            .font(.footnote)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, 6)
+                    .padding(.top, 4)
 
                     LibraryPlannedEntriesView(
                         appearance: appearance,
@@ -44,8 +41,8 @@ struct LibraryExploreContent: View {
                     )
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
-                .padding(.top, 8)
-                .padding(.bottom, LibraryAppearance.contentBottomSpacing)
+                .padding(.top, 6)
+                .padding(.bottom, LibraryAppearance.contentBottomSpacing + 28)
             }
         }
         .foregroundStyle(appearance.foreground)
@@ -60,32 +57,29 @@ struct LibrarySettingsContent<Options: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 28, animated: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
+                        YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 22, animated: false)
                         Text("中枢 · 书阁调律")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3.5)
-                            .background(appearance.accentSoft, in: Capsule())
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.accent.opacity(0.84))
                     }
                     Text("书斋设置")
-                        .font(AppVisualStyle.pageTitleFont)
+                        .font(.system(.title2, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .accessibilityAddTraits(.isHeader)
                     Text("切换三境外观光影与离线听书语音，查阅支持的书籍规范与本机信息。")
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, 6)
+                .padding(.top, 4)
 
                 options
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 8)
-            .padding(.bottom, LibraryAppearance.contentBottomSpacing)
+            .padding(.top, 6)
+            .padding(.bottom, LibraryAppearance.contentBottomSpacing + 28)
         }
         .foregroundStyle(appearance.foreground)
     }

@@ -1,27 +1,37 @@
-import SwiftUI
 import ReaderDomain
+import SwiftUI
 import UIKit
 
 @MainActor
 struct ContentView: View {
     @StateObject private var model: LibraryViewModel
     @StateObject private var readerRoutes = BookReadingRouteOwner()
+    @StateObject private var folioController = LibraryFolioTransitionController()
     @State private var plannedNavigation = LibraryPlannedNavigation()
     @AppStorage(AppAppearance.storageKey) private var appAppearanceRawValue = AppAppearance.ink.rawValue
     @AppStorage(DeveloperMode.storageKey) private var developerMode = false
     @State private var selectedSection: LibrarySection = .shelf
     @State private var shelfQuery = LibraryShelfQuery()
-    @State private var drawerPresented = false
     @State private var informationRoute: LibraryInformationRoute?
     @State private var displayedInformation: LibraryInformationPage = .diagnostics
-    @State private var storyPreselectedBookID: String?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AccessibilityFocusState private var focusedLibraryControl: String?
 
     private var appAppearance: AppAppearance { AppAppearance.restored(from: appAppearanceRawValue) }
     private var appearance: LibraryAppearance {
         LibraryAppearance(colorScheme: colorScheme, appAppearance: appAppearance)
     }
+    private var isReaderMounted: Bool { readerRoutes.presentation != nil }
+
+    private var hasCompetingSystemModal: Bool {
+        !model.canPresentLibraryFeedback
+            || model.encodingChoice != nil
+            || (model.canPresentLibraryFeedback && model.message != nil)
+    }
+
     /// New static destinations must not compete with import or reading presentation.
     private var canOpenPlannedFeatures: Bool {
         model.service != nil && model.canPresentLibraryFeedback && !model.importing && !model.deletingBook
@@ -32,7 +42,7 @@ struct ContentView: View {
     private var canNavigateManagement: Bool {
         canOpenPlannedFeatures && !plannedNavigation.isActive && informationRoute == nil
     }
-    private var canChangeManagement: Bool { canNavigateManagement && !drawerPresented }
+    private var canChangeManagement: Bool { canNavigateManagement }
 
     init() {
         _model = StateObject(wrappedValue: LibraryViewModel(makeService: Self.makeLibraryService))
@@ -51,99 +61,57 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            LibraryNavigationShell(section: sectionSelection, drawerPresented: drawerPresentation,
-                canNavigate: canNavigateManagement, appearance: appearance, focusedControl: $focusedLibraryControl,
-                shelf: shelfContent,
-                explore: LibraryExploreContent(appearance: appearance, canOpenFeatures: canChangeManagement,
-                                               onOpenFeature: openPlannedFeature),
-                settings: LibrarySettingsContent(appearance: appearance, options: managementOptions()))
-            .navigationTitle(selectedSection.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(appearance.page, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
-            .toolbar {
-                if selectedSection == .shelf {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button { model.beginFileSelection() } label: {
-                            Label("导入", systemImage: "plus")
-                                .labelStyle(.titleAndIcon)
-                                .font(AppVisualStyle.actionFont.weight(.semibold))
-                                .imageScale(.medium)
-                                .foregroundStyle(appearance.accent)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 14)
-                                .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
-                                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                        }
-                        .buttonStyle(AppControlButtonStyle(
-                            foreground: appearance.accent,
-                            surface: appearance.accentSoft,
-                            border: appearance.accent.opacity(0.28),
-                            cornerRadius: 22
-                        ))
-                        .accessibilityLabel("导入书籍")
-                        .disabled(!model.canBeginFileSelection || !canChangeManagement)
-                        .accessibilityHidden(drawerPresented)
-                        .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
-                    }
-                }
+        ZStack {
+            managementStack
+                .allowsHitTesting(!isReaderMounted)
+                .accessibilityHidden(isReaderMounted)
+
+            if let route = readerRoutes.presentation {
+                mountedReaderView(for: route)
+                    .transition(.identity)
+                    .zIndex(10)
             }
-            .navigationDestination(isPresented: plannedFeaturePresentation) {
-                switch plannedNavigation.displayedFeature {
-                case .aiStory:
-                    StoryLaunchView(
-                        model: model,
-                        appearance: appearance,
-                        isRouteActive: plannedNavigation.activeRoute?.feature == .aiStory,
-                        preselectedBookID: storyPreselectedBookID
-                    )
-                default:
-                    LibraryPlannedFeatureView(feature: plannedNavigation.displayedFeature, appearance: appearance)
-                }
-            }
-            .navigationDestination(isPresented: informationPresentation) {
-                switch displayedInformation {
-                case .diagnostics:
-                    if developerMode {
-                        ReaderDiagnosticsView(importState: model.importDiagnostics,
-                                              importSummary: model.processingSummary, libraryAppearance: appearance)
-                    }
-                case .license:
-                    LibraryLicenseView(appearance: appearance)
-                }
+
+            if folioController.isActive && !hasCompetingSystemModal {
+                LibraryFolioTransitionOverlay(
+                    controller: folioController,
+                    appearance: appearance,
+                    coverLoader: model.coverLoader
+                )
+                .transition(.identity)
+                .zIndex(20)
             }
         }
-        .overlay(alignment: .leading) {
-            LibrarySidebarView(section: selectedSection, presented: drawerPresentation,
-                canNavigate: canNavigateManagement, appearance: appearance,
-                onSection: selectDrawerSection,
-                focusedControl: $focusedLibraryControl)
+        .coordinateSpace(name: LibraryFolioCoordinateSpace.name)
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { folioController.viewportSize = proxy.size }
+                    .onChange(of: proxy.size) { newSize in
+                        folioController.viewportSize = newSize
+                    }
+            }
+        }
+        .onPreferenceChange(LibraryCoverAnchorsPreferenceKey.self) { anchors in
+            folioController.updateAnchors(anchors)
         }
         .onChange(of: developerMode) { enabled in
             if !enabled, informationRoute?.page == .diagnostics { informationRoute = nil }
         }
-        .onChange(of: drawerPresented) { open in
-            focusedLibraryControl = open ? "library.close" : "library.menu"
-        }
-        .accessibilityIdentifier("library.screen")
-        .overlay(alignment: .topLeading) {
-            #if DEBUG
-            if ReadingUITestFixture.isRequested || EPUBUITestFixture.isRequested { ReadingUITestSchemeProbe() }
-            #endif
-        }
-        .fullScreenCover(item: readerPresentation) { route in
-            Group {
-                switch route.content {
-                case .txt(let txtRoute):
-                    ReaderScreen(model: txtRoute.model, routeID: txtRoute.id) { readerRoutes.finishExit(txtRoute.id) }
-                case .epub(let epubModel):
-                    EPUBReaderScreen(model: epubModel, routeID: route.id) { readerRoutes.finishExit(route.id) }
-                }
+        .onChange(of: selectedSection) { _ in
+            if !isReaderMounted {
+                folioController.cancelImmediately()
             }
-            .id(route.id)
-            .environment(\.readingTimeBook, route.bookID)
+        }
+        .onChange(of: hasCompetingSystemModal) { competing in
+            if competing {
+                folioController.cancelImmediately()
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                folioController.cancelImmediately()
+            }
         }
         .task { await model.start() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -173,6 +141,119 @@ struct ContentView: View {
         } message: { Text(model.message ?? "") }
     }
 
+    private var managementStack: some View {
+        NavigationStack {
+            LibraryNavigationShell(
+                section: sectionSelection,
+                drawerPresented: .constant(false),
+                canNavigate: canNavigateManagement,
+                appearance: appearance,
+                focusedControl: $focusedLibraryControl,
+                shelf: shelfContent,
+                explore: LibraryExploreContent(
+                    appearance: appearance,
+                    canOpenFeatures: canChangeManagement,
+                    onOpenFeature: openPlannedFeature
+                ),
+                settings: LibrarySettingsContent(appearance: appearance, options: managementOptions())
+            )
+            .navigationTitle(selectedSection.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .toolbar {
+                if selectedSection == .shelf {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        importToolbarButton
+                    }
+                }
+            }
+            .navigationDestination(isPresented: plannedFeaturePresentation) {
+                switch plannedNavigation.displayedFeature {
+                case .aiStory:
+                    StoryLaunchView(
+                        model: model,
+                        appearance: appearance,
+                        isRouteActive: plannedNavigation.activeRoute?.feature == .aiStory,
+                        preselectedBookID: nil
+                    )
+                default:
+                    LibraryPlannedFeatureView(feature: plannedNavigation.displayedFeature, appearance: appearance)
+                }
+            }
+            .navigationDestination(isPresented: informationPresentation) {
+                switch displayedInformation {
+                case .diagnostics:
+                    if developerMode {
+                        ReaderDiagnosticsView(
+                            importState: model.importDiagnostics,
+                            importSummary: model.processingSummary,
+                            libraryAppearance: appearance
+                        )
+                    }
+                case .license:
+                    LibraryLicenseView(appearance: appearance)
+                }
+            }
+        }
+        .accessibilityIdentifier("library.screen")
+        .overlay(alignment: .topLeading) {
+            #if DEBUG
+            if ReadingUITestFixture.isRequested || EPUBUITestFixture.isRequested { ReadingUITestSchemeProbe() }
+            #endif
+        }
+    }
+
+    private var importToolbarButton: some View {
+        Button {
+            folioController.cancelImmediately()
+            model.beginFileSelection()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.bold))
+                Text("导入")
+                    .font(.footnote.weight(.semibold))
+            }
+            .foregroundStyle(appearance.foreground)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 44, minHeight: 36)
+            .background {
+                Capsule()
+                    .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.56 : 0.68))
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
+                    }
+            }
+            .frame(minHeight: LibraryAppearance.minimumControlHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("导入书籍")
+        .disabled(!model.canBeginFileSelection || !canChangeManagement)
+        .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
+    }
+
+    @ViewBuilder
+    private func mountedReaderView(for route: BookReadingRoute) -> some View {
+        Group {
+            switch route.content {
+            case .txt(let txtRoute):
+                ReaderScreen(model: txtRoute.model, routeID: txtRoute.id) {
+                    handleSavedReaderExit(routeID: txtRoute.id, bookID: route.bookID)
+                }
+            case .epub(let epubModel):
+                EPUBReaderScreen(model: epubModel, routeID: route.id) {
+                    handleSavedReaderExit(routeID: route.id, bookID: route.bookID)
+                }
+            }
+        }
+        .id(route.id)
+        .environment(\.readingTimeBook, route.bookID)
+    }
+
     private var shelfContent: some View {
         LibraryShelfContent(
             books: model.books,
@@ -182,31 +263,75 @@ struct ContentView: View {
             serviceUnavailable: model.service == nil,
             appearance: appearance,
             coverLoader: model.coverLoader,
+            heroShelfFraction: { book in
+                model.heroShelfFraction(for: book)
+            },
+            ghostedCoverKey: folioController.ghostedCoverKey,
             canImport: model.canBeginFileSelection && canChangeManagement,
             query: $shelfQuery,
             canManageBooks: canChangeManagement,
             onDeleteBook: { book in
                 guard selectedSection == .shelf, canChangeManagement else { return }
+                folioController.cancelImmediately()
                 model.deleteBook(book)
             },
             onOpenBook: { book in
-                guard canChangeManagement else { return }
-                if let service = model.service { readerRoutes.open(book: book, service: service) }
+                openBookFromShelf(book, wasUnfilteredNonLead: false)
             },
-            onStartStory: { book in
-                openStoryForBook(book)
+            onOpenBookFromShelf: { book, wasUnfilteredNonLead in
+                openBookFromShelf(book, wasUnfilteredNonLead: wasUnfilteredNonLead)
             },
             onDismissNotice: { model.notice = nil },
             onCancelImport: { Task { await model.cancelImport() } },
             onRetry: { Task { await model.start() } },
-            onImport: { model.beginFileSelection() }
+            onImport: {
+                folioController.cancelImmediately()
+                model.beginFileSelection()
+            }
         )
     }
 
+    private func openBookFromShelf(_ book: LibraryBook, wasUnfilteredNonLead: Bool) {
+        guard canChangeManagement, let service = model.service else { return }
+        readerRoutes.open(book: book, service: service)
+        guard readerRoutes.presentation?.bookID == book.id else { return }
+        if !hasCompetingSystemModal {
+            folioController.recordOpen(
+                book: book,
+                wasUnfilteredNonLead: wasUnfilteredNonLead,
+                reduceMotion: reduceMotion,
+                voiceOver: voiceOver
+            )
+        }
+    }
+
+    private func handleSavedReaderExit(routeID: UUID, bookID: String) {
+        guard readerRoutes.presentation?.id == routeID else { return }
+        let fallbackBook = model.books.first(where: { $0.id == bookID })
+        if hasCompetingSystemModal {
+            folioController.cancelImmediately()
+        } else {
+            folioController.recordSavedExit(
+                bookID: bookID,
+                fallbackBook: fallbackBook,
+                isOnShelfTab: selectedSection == .shelf && !plannedNavigation.isActive && informationRoute == nil,
+                reduceMotion: reduceMotion,
+                voiceOver: voiceOver
+            )
+        }
+        readerRoutes.finishExit(routeID)
+    }
+
     private func managementOptions() -> some View {
-        LibraryManagementOptions(appearance: appearance, appAppearance: appAppearance,
-            developerMode: $developerMode, canChange: canChangeManagement, onAppearance: chooseAppearance,
-            onOpenFeature: openPlannedFeature, onInformation: openInformation)
+        LibraryManagementOptions(
+            appearance: appearance,
+            appAppearance: appAppearance,
+            developerMode: $developerMode,
+            canChange: canChangeManagement,
+            onAppearance: chooseAppearance,
+            onOpenFeature: openPlannedFeature,
+            onInformation: openInformation
+        )
     }
 
     private func chooseAppearance(_ option: AppAppearance) {
@@ -221,23 +346,9 @@ struct ContentView: View {
         })
     }
 
-    private var drawerPresentation: Binding<Bool> {
-        Binding(get: { drawerPresented }, set: { open in
-            if open {
-                guard canChangeManagement else { return }
-            }
-            drawerPresented = open
-        })
-    }
-
-    private func selectDrawerSection(_ section: LibrarySection) {
-        guard drawerPresented, canNavigateManagement else { return }
-        selectedSection = section
-        drawerPresented = false
-    }
-
     private func openInformation(_ page: LibraryInformationPage) {
         guard canChangeManagement, page != .diagnostics || developerMode else { return }
+        folioController.cancelImmediately()
         displayedInformation = page
         informationRoute = LibraryInformationRoute(page: page)
     }
@@ -250,35 +361,17 @@ struct ContentView: View {
         })
     }
 
-    private var readerPresentation: Binding<BookReadingRoute?> {
-        let expected = readerRoutes.presentation
-        return Binding(get: { readerRoutes.presentation }, set: { value in
-            guard value == nil, let expected else { return }
-            readerRoutes.presentationEnded(expected)
-        })
-    }
-
     private func openPlannedFeature(_ feature: LibraryPlannedFeature) {
         guard canChangeManagement else { return }
-        storyPreselectedBookID = nil
+        folioController.cancelImmediately()
         _ = plannedNavigation.begin(feature, allowed: canOpenPlannedFeatures)
-    }
-
-    private func openStoryForBook(_ book: LibraryBook) {
-        guard selectedSection == .shelf, canChangeManagement, canOpenPlannedFeatures else { return }
-        storyPreselectedBookID = book.id
-        if !plannedNavigation.begin(.aiStory, allowed: canOpenPlannedFeatures) {
-            storyPreselectedBookID = nil
-        }
     }
 
     private var plannedFeaturePresentation: Binding<Bool> {
         let expectedID = plannedNavigation.activeRoute?.id
         return Binding(get: { plannedNavigation.isActive }, set: { isPresented in
             guard !isPresented, let expectedID else { return }
-            if plannedNavigation.end(id: expectedID) {
-                storyPreselectedBookID = nil
-            }
+            _ = plannedNavigation.end(id: expectedID)
         })
     }
 }

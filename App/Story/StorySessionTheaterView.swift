@@ -229,8 +229,8 @@ struct StorySessionTheaterView: View {
                 withPrimarySheets(
                     theaterStage(style: style)
                         .tint(style.accent)
-                        .toolbarBackground(style.pageBackground.opacity(0.94), for: .navigationBar)
-                        .toolbarBackground(.visible, for: .navigationBar)
+                        .toolbarBackground(style.pageBackground.opacity(0.92), for: .navigationBar)
+                        .toolbarBackground(.automatic, for: .navigationBar)
                         .toolbarColorScheme(style.isDark ? .dark : .light, for: .navigationBar)
                         .accessibilityIdentifier("story.session.screen")
                 )
@@ -265,8 +265,8 @@ struct StorySessionTheaterView: View {
 
             LinearGradient(
                 colors: [
-                    style.accent.opacity(style.isDark ? 0.24 : 0.16),
-                    style.sealAccent.opacity(style.isDark ? 0.10 : 0.06),
+                    style.accent.opacity(style.isDark ? 0.14 : 0.09),
+                    style.sealAccent.opacity(style.isDark ? 0.06 : 0.04),
                     Color.clear
                 ],
                 startPoint: .topLeading,
@@ -894,17 +894,16 @@ struct StorySessionTheaterView: View {
         let style = resolvedStyle
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 8) {
-                Text("本书原文")
+                Label("本书原文", systemImage: "book.closed")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.accent)
+                    .foregroundStyle(style.secondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3.5)
-                    .background(style.accentSoft, in: Capsule())
+                    .background(style.surface.opacity(0.85), in: Capsule())
 
                 Text(session.createdAt.formatted(date: .numeric, time: .shortened))
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(style.secondary)
-
+                    .foregroundStyle(style.secondary.opacity(0.72))
                 Spacer(minLength: 8)
 
                 if !turns.isEmpty || !isOpeningExpanded {
@@ -981,12 +980,13 @@ struct StorySessionTheaterView: View {
                 forkAnchorActionRow(afterSequence: 0, style: style)
             }
         }
-        .padding(.vertical, 20)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(style.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
+        .background(style.subtleSurface.opacity(0.86), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
-                .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.7)
+                .strokeBorder(style.edge.opacity(0.82), lineWidth: 0.8)
                 .allowsHitTesting(false)
         }
     }
@@ -1159,17 +1159,17 @@ struct StorySessionTheaterView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Text(isRemoteModel
-                         ? "AI 生成 · \(remoteModel!) · 第 \(turn.sequence) 幕"
-                         : "历史离线记录 · 第 \(turn.sequence) 幕")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isRemoteModel ? style.accent : style.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(
-                            isRemoteModel ? style.accentSoft : style.subtleSurface,
-                            in: Capsule()
-                        )
+                    HStack(spacing: 4) {
+                        Image(systemName: isRemoteModel ? "sparkles" : "archivebox")
+                            .font(.system(size: 10, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text(isRemoteModel
+                             ? "AI 演绎 · \(remoteModel!) · 第 \(turn.sequence) 幕"
+                             : "历史离线记录 · 第 \(turn.sequence) 幕")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(style.secondary)
                     Spacer(minLength: 4)
                     if isMemoryPending {
                         Button {
@@ -1217,13 +1217,14 @@ struct StorySessionTheaterView: View {
                     forkAnchorActionRow(afterSequence: turn.sequence, style: style)
                 }
             }
+            .padding(.horizontal, 18)
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(style.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
+            .background(style.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
                     .strokeBorder(
-                        isRemoteModel ? style.accent.opacity(0.32) : style.edge.opacity(0.75),
+                        isRemoteModel ? style.accent.opacity(0.26) : style.edge.opacity(0.75),
                         lineWidth: 0.75
                     )
                     .allowsHitTesting(false)
@@ -1233,36 +1234,47 @@ struct StorySessionTheaterView: View {
     }
 
     private func forkAnchorActionRow(afterSequence: Int, style: StoryResolvedStyle) -> some View {
-        HStack {
-            Spacer(minLength: 0)
-            Button {
-                requestForkStory(afterSequence: afterSequence)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption2.weight(.semibold))
-                        .accessibilityHidden(true)
-                    Text("从此处另走一路")
-                        .font(.caption2.weight(.medium))
+        VStack(spacing: 8) {
+            Rectangle()
+                .fill(style.edge.opacity(0.45))
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
+
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    requestForkStory(afterSequence: afterSequence)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("从此处另走一路")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(canForkStory ? style.accent : style.secondary.opacity(0.45))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: 30)
+                    .background(
+                        (canForkStory ? style.accentSoft.opacity(0.7) : style.subtleSurface.opacity(0.5)),
+                        in: Capsule()
+                    )
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(canForkStory ? style.secondary : style.secondary.opacity(0.45))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(minHeight: 30)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .disabled(!canForkStory)
+                .accessibilityLabel(afterSequence == 0 ? "从开篇后另走一路" : "从第 \(afterSequence) 幕后另走一路")
+                .accessibilityHint("保留当前原路不变，在本地创建新分支并切入")
+                .accessibilityIdentifier(afterSequence == 0 ? "story.fork.opening" : "story.fork.turn.\(afterSequence)")
             }
-            .buttonStyle(.plain)
-            .disabled(!canForkStory)
-            .accessibilityLabel(afterSequence == 0 ? "从开篇后另走一路" : "从第 \(afterSequence) 幕后另走一路")
-            .accessibilityHint("保留当前原路不变，在本地创建新分支并切入")
-            .accessibilityIdentifier(afterSequence == 0 ? "story.fork.opening" : "story.fork.turn.\(afterSequence)")
         }
-        .padding(.top, 2)
+        .padding(.top, 4)
     }
     private func playerActionBlock(text: String, subtitle: String) -> some View {
         let style = resolvedStyle
         let cornerRadius = max(10, style.cardCornerRadius - 4)
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "pencil.line")
                     .font(.caption2.weight(.semibold))
@@ -1271,6 +1283,10 @@ struct StorySessionTheaterView: View {
                 Text(subtitle)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.accent)
+                Spacer(minLength: 4)
+                Text("你的行动")
+                    .font(.caption2)
+                    .foregroundStyle(style.secondary.opacity(0.75))
             }
             Text(text)
                 .font(style.proseFont)
@@ -1623,7 +1639,13 @@ struct StorySessionTheaterView: View {
     private var configuredInputRow: some View {
         VStack(alignment: .trailing, spacing: 4) {
             HStack(alignment: .bottom, spacing: 10) {
-                TextField("写下你的行动或台词…", text: $actionDraft, axis: .vertical)
+                TextField(
+                    "写下你的行动或台词…",
+                    text: $actionDraft,
+                    prompt: Text("写下你的行动或台词…")
+                        .foregroundColor(resolvedStyle.secondary.opacity(0.9)),
+                    axis: .vertical
+                )
                     .font(.subheadline)
                     .foregroundStyle(resolvedStyle.foreground)
                     .lineLimit(1...4)

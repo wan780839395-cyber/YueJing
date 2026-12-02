@@ -12,6 +12,12 @@ struct StoryImportEvent: Equatable {
 final class LibraryViewModel: ObservableObject {
     @Published private(set) var service: LibraryService?
     @Published private(set) var books: [LibraryBook] = []
+    @Published private var heroPosition: (book: LibraryBook, fraction: Double)?
+
+    func heroShelfFraction(for book: LibraryBook) -> Double? {
+        guard let heroPosition, heroPosition.book == book else { return nil }
+        return heroPosition.fraction
+    }
     @Published private(set) var importing = false
     @Published private(set) var deletingBook = false
     @Published var encodingChoice: EncodingChoice?
@@ -48,8 +54,24 @@ final class LibraryViewModel: ObservableObject {
         guard let service else { return }
         reloadGeneration = UUID()
         let generation = reloadGeneration
-        do { let result = try await service.store.books(); if generation == reloadGeneration { books = result } }
-        catch { message = "读取书架失败：\(ImportSafeFailure(error).summary)" }
+        do {
+            let result = try await service.store.books()
+            guard generation == reloadGeneration else { return }
+            heroPosition = nil
+            books = result
+            await updateHeroPosition(generation: generation, service: service)
+        } catch {
+            guard generation == reloadGeneration else { return }
+            heroPosition = nil
+            message = "读取书架失败：\(ImportSafeFailure(error).summary)"
+        }
+    }
+
+    private func updateHeroPosition(generation: UUID, service: LibraryService) async {
+        guard let lead = books.first, lead.lastReadAt != nil else { return }
+        let fraction = try? await service.store.shelfReadingFraction(for: lead)
+        guard generation == reloadGeneration, books.first == lead, let fraction else { return }
+        heroPosition = (lead, fraction)
     }
 
     var canPresentLibraryFeedback: Bool { fileSelection?.dismissalConfirmed ?? true }
@@ -67,6 +89,8 @@ final class LibraryViewModel: ObservableObject {
                 // Discard any older shelf snapshot still in flight.
                 reloadGeneration = UUID()
                 books.removeAll { $0.id == book.id }
+                heroPosition = nil
+                await updateHeroPosition(generation: reloadGeneration, service: service)
                 EPUBUserFontPreference.set(nil, bookID: book.format == .txt ? "txt." + book.id : book.id)
                 notice = nil
             } catch LibraryError.bookInUse {

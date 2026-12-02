@@ -53,6 +53,14 @@ enum ReadingUITestFixture {
                 _ = try await service.startStory(book: book, roleKind: .original, roleName: role, premise: "")
             }
         }
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "folioDraft" {
+            let url = inputs.appendingPathComponent("UITest-Folio.txt")
+            let excerpt = "我叫青禾。我听阿宁说，钥匙在桌上。"
+            try (Data([0xEF, 0xBB, 0xBF]) + Data(excerpt.utf8)).write(to: url, options: .atomic)
+            let result = try await service.prepareReadingImport(url: url, ticket: UUID(), budget: ReaderStoragePolicy.budget())
+            guard case .completed(let receipt) = result else { throw FixtureError.unexpectedEncodingChoice }
+            _ = try await service.startStory(book: receipt.book, roleKind: .canon, roleName: "青禾", premise: "")
+        }
         #endif
         return service
     }

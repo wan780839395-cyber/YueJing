@@ -74,10 +74,17 @@ struct LibraryWorkflowTests {
         let store = try LibraryStore(root: root)
         let book = try await install(Data("abcdefghijklmnop\n".utf8), store: store)
         let first = try await store.beginReading(bookID: book.id, versionID: book.versionID)
+        let beforeSave = try await store.shelfReadingFraction(for: book)
+        #expect(beforeSave == nil) // Opening alone is not progress.
         let a = ReadingAnchor(bookID: book.id, versionID: book.versionID, rawByteOffset: 6)
         let older = ReadingAnchor(bookID: book.id, versionID: book.versionID, rawByteOffset: 2)
         #expect(try await store.saveProgress(session: first.session, anchor: a, sequence: 2))
         #expect(try await store.saveProgress(session: first.session, anchor: older, sequence: 1) == false)
+        let beforePeek = try await store.book(id: book.id)
+        let shelfFraction = try await store.shelfReadingFraction(for: book)
+        let afterPeek = try await store.book(id: book.id)
+        #expect(shelfFraction == Double(6) / Double(book.byteCount))
+        #expect(beforePeek == afterPeek) // Read time, active session and order are unchanged.
         let second = try await store.beginReading(bookID: book.id, versionID: book.versionID)
         #expect(second.anchor == a)
         #expect(try await store.saveProgress(session: first.session, anchor: older, sequence: 999) == false)

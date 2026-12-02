@@ -372,11 +372,18 @@ struct EPUBLibraryTests {
     @Test func epubDuplicateKeepsProgressAndRepairsMissingArchive() async throws {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let source = try f.archive(), first = try await f.install(source)
+        let unread = try await f.store.shelfReadingFraction(for: first.book)
+        #expect(unread == nil)
         let reader = try await f.service.openEPUB(id: first.book.id)
-        let position = try EPUBLibraryFixture.position(reader, offset: 1)
+        let position = try EPUBLibraryFixture.position(reader, path: "OPS/two.xhtml", offset: 1)
         let token = try await reader.beginNavigation(path: position.path)
         #expect(try await reader.markReady(token))
         try await reader.close(position: position, sequence: 1, token: token, preferences: reader.preferences)
+        let beforePeek = try await f.store.book(id: first.book.id)
+        let chapterFraction = try await f.store.shelfReadingFraction(for: first.book)
+        let afterPeek = try await f.store.book(id: first.book.id)
+        #expect(chapterFraction == 0.5) // Second of two spine entries, not a page percentage.
+        #expect(beforePeek == afterPeek)
         try FileManager.default.removeItem(at: await f.store.epubFileURL(bookID: first.book.id))
         let duplicate = try await f.install(source)
         #expect(duplicate.duplicate && duplicate.book.id == first.book.id)

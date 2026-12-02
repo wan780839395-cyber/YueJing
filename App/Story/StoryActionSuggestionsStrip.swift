@@ -66,12 +66,11 @@ struct StoryActionSuggestionsStrip: View {
                                 .accessibilityHidden(true)
 
                             Text(choice)
-                                .font(style.proseFont)
+                                .font(.subheadline)
                                 .lineSpacing(4)
                                 .foregroundStyle(style.foreground.opacity(0.94))
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
-
                             Spacer(minLength: 6)
 
                             Image(systemName: isCurrentDraft ? "checkmark.circle.fill" : "pencil.line")
@@ -80,11 +79,11 @@ struct StoryActionSuggestionsStrip: View {
                                 .padding(.top, 4)
                                 .accessibilityHidden(true)
                         }
-                        .padding(.horizontal, 13)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 11)
                         .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
                         .background(
-                            (isCurrentDraft ? style.accentSoft.opacity(0.75) : style.surface.opacity(0.86)),
+                            (isCurrentDraft ? style.accentSoft.opacity(0.78) : style.surface.opacity(0.9)),
                             in: RoundedRectangle(cornerRadius: rowRadius, style: .continuous)
                         )
                         .overlay {

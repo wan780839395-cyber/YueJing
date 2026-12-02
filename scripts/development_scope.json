@@ -3,25 +3,15 @@
   "scope": "development-targeted",
   "branch": "dev/workflow-optimization",
   "cases": [
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testTypographyAndChapterSurviveProcessRelaunch"
-    },
-    {
-      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
-      "name": "testEPUBProgressSurvivesExitAndProcessRelaunch"
-    }
+    {"file":"ReaderDomainTests/LibraryWorkflowTests.swift","name":"sessionSequenceAndVersionGuardRejectLateOrMismatchedWrites"},
+    {"file":"ReaderDomainTests/EPUBLibraryTests.swift","name":"epubDuplicateKeepsProgressAndRepairsMissingArchive"},
+    {"file":"YueJingEPUBUITests/EPUBFlowUITests.swift","name":"testShelfTitleSearchPreservesFilterAcrossReadCancelAndDelete"},
+    {"file":"YueJingEPUBUITests/EPUBFlowUITests.swift","name":"testEPUBShelfCoverAndDirectoryCrossChapterNavigation"},
+    {"file":"YueJingUITests/ReadingFlowUITests.swift","name":"testTypographyAndChapterSurviveProcessRelaunch"},
+    {"file":"YueJingUITests/ReadingFlowUITests.swift","name":"testV1ShelfRoutesAndStoryDraftWithoutSending"}
   ],
-  "build_timeout_seconds": 900,
-  "test_timeout_seconds": 480,
-  "case_timeout_seconds": 180,
-  "total_timeout_seconds": 3000
+  "build_timeout_seconds":900,
+  "test_timeout_seconds":480,
+  "case_timeout_seconds":180,
+  "total_timeout_seconds":3000
 }

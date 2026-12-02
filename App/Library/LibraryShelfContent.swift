@@ -16,17 +16,18 @@ struct LibraryShelfContent: View {
     let serviceUnavailable: Bool
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
+    var heroShelfFraction: ((LibraryBook) -> Double?)? = nil
+    var ghostedCoverKey: String? = nil
     var canImport: Bool = true
     @Binding var query: LibraryShelfQuery
     let canManageBooks: Bool
     let onDeleteBook: (LibraryBook) -> Void
     let onOpenBook: (LibraryBook) -> Void
-    var onStartStory: ((LibraryBook) -> Void)? = nil
+    var onOpenBookFromShelf: ((LibraryBook, Bool) -> Void)? = nil
     let onDismissNotice: () -> Void
     let onCancelImport: () -> Void
     let onRetry: () -> Void
     var onImport: (() -> Void)? = nil
-
     @AppStorage("dev.yuejing.ui.shelfLayout.v1") private var layoutRawValue: String = ShelfLayoutMode.gallery.rawValue
     @State private var pendingDeletion: LibraryBook?
     @FocusState private var searching: Bool
@@ -46,7 +47,7 @@ struct LibraryShelfContent: View {
         let visibleBooks = query.results(in: books)
         let titleCounts = Dictionary(grouping: books, by: \.title).mapValues(\.count)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 LibraryHeaderView(
                     bookCount: books.count,
                     appearance: appearance,
@@ -64,7 +65,6 @@ struct LibraryShelfContent: View {
                         }
                     }
                 )
-                if !serviceUnavailable && (!books.isEmpty || query.isFiltering) { titleSearch }
 
                 if let notice {
                     LibraryNoticeBanner(notice: notice, appearance: appearance, dismiss: onDismissNotice)
@@ -75,6 +75,24 @@ struct LibraryShelfContent: View {
                     importingCard
                 }
 
+                if !serviceUnavailable && (!books.isEmpty || query.isFiltering) {
+                    titleSearch
+
+                    if !query.isFiltering, let leadBook = visibleBooks.first {
+                        bookButton(leadBook, wasUnfilteredNonLead: false) {
+                            LibraryHeroBookCard(
+                                book: leadBook,
+                                appearance: appearance,
+                                coverLoader: coverLoader,
+                                showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
+                                heroFraction: heroShelfFraction?(leadBook),
+                                ghostedCoverKey: ghostedCoverKey
+                            )
+                        }
+                        .id(leadBook.id + ":" + leadBook.versionID)
+                    }
+                }
+
                 if serviceUnavailable {
                     serviceUnavailableCard
                 } else if visibleBooks.isEmpty && query.isFiltering {
@@ -83,30 +101,19 @@ struct LibraryShelfContent: View {
                     emptyStudyCard
                 } else if query.isFiltering {
                     searchResultsHeader(count: visibleBooks.count)
-                    shelfCollection(visibleBooks, titleCounts: titleCounts)
+                    let leadFilteredID = visibleBooks.first?.id
+                    shelfCollection(visibleBooks, titleCounts: titleCounts) { $0.id != leadFilteredID }
                 } else {
-                    if let leadBook = visibleBooks.first {
-                        bookButton(leadBook) {
-                            LibraryHeroBookCard(
-                                book: leadBook,
-                                appearance: appearance,
-                                coverLoader: coverLoader,
-                                showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1
-                            )
-                        }
-                        .id(leadBook.id + ":" + leadBook.versionID)
-                    }
-
                     let restBooks = Array(visibleBooks.dropFirst())
                     if !restBooks.isEmpty {
                         collectionHeader(count: restBooks.count)
-                        shelfCollection(restBooks, titleCounts: titleCounts)
+                        shelfCollection(restBooks, titleCounts: titleCounts) { _ in true }
                     }
                 }
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 8)
-            .padding(.bottom, LibraryAppearance.contentBottomSpacing)
+            .padding(.top, 6)
+            .padding(.bottom, LibraryAppearance.contentBottomSpacing + 28)
         }
         .scrollDismissesKeyboard(.interactively)
         .foregroundStyle(appearance.foreground)
@@ -121,7 +128,11 @@ struct LibraryShelfContent: View {
     }
 
     @ViewBuilder
-    private func shelfCollection(_ items: [LibraryBook], titleCounts: [String: Int]) -> some View {
+    private func shelfCollection(
+        _ items: [LibraryBook],
+        titleCounts: [String: Int],
+        reordersOnSave: @escaping (LibraryBook) -> Bool
+    ) -> some View {
         if layoutMode == .gallery {
             let columns = [
                 GridItem(.flexible(), spacing: 14, alignment: .top),
@@ -129,12 +140,13 @@ struct LibraryShelfContent: View {
             ]
             LazyVGrid(columns: columns, spacing: 14) {
                 ForEach(items) { book in
-                    bookButton(book) {
+                    bookButton(book, wasUnfilteredNonLead: reordersOnSave(book)) {
                         LibraryBookGridCard(
                             book: book,
                             appearance: appearance,
                             coverLoader: coverLoader,
-                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1
+                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1,
+                            ghostedCoverKey: ghostedCoverKey
                         )
                     }
                 }
@@ -142,12 +154,13 @@ struct LibraryShelfContent: View {
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(items) { book in
-                    bookButton(book) {
+                    bookButton(book, wasUnfilteredNonLead: reordersOnSave(book)) {
                         LibraryBookRow(
                             book: book,
                             appearance: appearance,
                             coverLoader: coverLoader,
-                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1
+                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1,
+                            ghostedCoverKey: ghostedCoverKey
                         )
                     }
                 }
@@ -182,22 +195,16 @@ struct LibraryShelfContent: View {
         }
         .padding(.leading, 14)
         .padding(.trailing, query.title.isEmpty ? 12 : 4)
-        .frame(minHeight: 48)
-        .background(appearance.elevatedSurface.opacity(0.92), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(minHeight: 46)
+        .background(appearance.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
-                    active ? appearance.accent.opacity(0.65) : appearance.edge.opacity(0.8),
-                    lineWidth: active ? 1.15 : 0.75
+                    active ? appearance.accent.opacity(0.65) : appearance.edge.opacity(0.75),
+                    lineWidth: active ? 1.1 : 0.7
                 )
                 .allowsHitTesting(false)
         }
-        .shadow(
-            color: active ? appearance.accent.opacity(appearance.isDarkSurface ? 0.18 : 0.08) : appearance.cardShadow,
-            radius: active ? 8 : 5,
-            x: 0,
-            y: 2
-        )
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: active)
     }
 
@@ -327,9 +334,6 @@ struct LibraryShelfContent: View {
         if let encoding = LibraryBookMetrics.encodingLabel(for: book) {
             facts.append(encoding)
         }
-        if let volume = LibraryBookMetrics.volumeLabel(for: book) {
-            facts.append(volume)
-        }
         facts.append("入架 " + LibraryBookMetrics.shortTimestamp(book.addedAt))
         if let lastReadAt = book.lastReadAt {
             facts.append("最近阅读 " + LibraryBookMetrics.shortDate(lastReadAt))
@@ -343,11 +347,19 @@ struct LibraryShelfContent: View {
         return "\(duplicateWarning)当前副本：\(identity)。\n将删除这本 \(book.format.rawValue.uppercased()) 在阅境中的副本、阅读进度、书签及关联本地故事存档。不会删除“文件”中的原件或共享字体。"
     }
 
-    private func bookButton<Label: View>(_ book: LibraryBook, @ViewBuilder label: () -> Label) -> some View {
+    private func bookButton<Label: View>(
+        _ book: LibraryBook,
+        wasUnfilteredNonLead: Bool,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
         Button {
             searching = false
             StoryHaptics.selection()
-            onOpenBook(book)
+            if let onOpenBookFromShelf {
+                onOpenBookFromShelf(book, wasUnfilteredNonLead)
+            } else {
+                onOpenBook(book)
+            }
         } label: {
             label()
         }
@@ -355,23 +367,9 @@ struct LibraryShelfContent: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("打开正文，恢复已保存的阅读位置")
         .contextMenu {
-            if let onStartStory {
-                Button {
-                    searching = false
-                    onStartStory(book)
-                } label: {
-                    SwiftUI.Label("从本书开启 AI 故事", systemImage: "sparkles")
-                }
-                .accessibilityIdentifier("library.book.startStory.\(book.id)")
-            }
             Button(role: .destructive) { requestDeletion(book) } label: {
                 SwiftUI.Label("删除书籍", systemImage: "trash")
             }
-        }
-        .accessibilityAction(named: Text("从本书开启 AI 故事")) {
-            guard canManageBooks, let onStartStory else { return }
-            searching = false
-            onStartStory(book)
         }
         .accessibilityAction(named: Text("删除书籍")) { requestDeletion(book) }
         .disabled(!canManageBooks)

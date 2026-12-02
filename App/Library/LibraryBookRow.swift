@@ -47,9 +47,6 @@ enum LibraryBookMetrics {
         if let encoding = encodingLabel(for: book) {
             parts.append(encoding)
         }
-        if let volume = volumeLabel(for: book) {
-            parts.append(volume)
-        }
         parts.append("入架 " + shortTimestamp(book.addedAt))
         return parts.joined(separator: " · ")
     }
@@ -71,6 +68,7 @@ struct LibraryBookRow: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
+    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
 
     private var coverKey: String { book.id + ":" + book.versionID }
@@ -80,7 +78,6 @@ struct LibraryBookRow: View {
         let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
         return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
     }
-    private var volumeText: String? { LibraryBookMetrics.volumeLabel(for: book) }
 
     var body: some View {
         HStack(alignment: .center, spacing: 15) {
@@ -92,6 +89,7 @@ struct LibraryBookRow: View {
                     resolvedCoverKey = image == nil ? nil : coverKey
                 }
             )
+            .libraryFolioSourceCover(book: book, role: .list, ghostedBookKey: ghostedCoverKey)
             VStack(alignment: .leading, spacing: 7) {
                 Text(book.title)
                     .font(LibraryAppearance.bookTitleFont)
@@ -109,12 +107,6 @@ struct LibraryBookRow: View {
                             (book.format == .epub ? appearance.accentSoft : appearance.subtleSurface),
                             in: Capsule()
                         )
-                    if let volumeText {
-                        Text(volumeText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
 
                 if showsEditionDetails {
@@ -206,6 +198,8 @@ struct LibraryHeroBookCard: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
+    var heroFraction: Double? = nil
+    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
     @Environment(\.dynamicTypeSize) private var dynamicType
 
@@ -216,8 +210,8 @@ struct LibraryHeroBookCard: View {
         let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
         return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
     }
-    private var volumeText: String? { LibraryBookMetrics.volumeLabel(for: book) }
     private var hasBeenRead: Bool { book.lastReadAt != nil }
+    private var moonTier: LibraryMoonPhaseTier? { LibraryMoonPhaseTier(fraction: heroFraction) }
 
     private var primaryCTAForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
@@ -242,17 +236,12 @@ struct LibraryHeroBookCard: View {
 
                 Spacer(minLength: 8)
 
-                if let volumeText {
-                    Text(volumeText)
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(appearance.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(appearance.subtleSurface.opacity(0.8), in: Capsule())
+                if let moonTier {
+                    LibraryArmillaryMoonView(tier: moonTier, appearance: appearance, size: 30)
+                        .padding(.vertical, -2)
                 }
             }
             .accessibilityHidden(true)
-
             Group {
                 if dynamicType.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 14) {
@@ -284,25 +273,15 @@ struct LibraryHeroBookCard: View {
                         )
                     )
 
-                // Decorative astrolabe ring & dual radial aura
-                Circle()
-                    .strokeBorder(
-                        (hasBeenRead ? appearance.sealAccent : appearance.accent)
-                            .opacity(appearance.isDarkSurface ? 0.16 : 0.11),
-                        style: StrokeStyle(lineWidth: 0.85, dash: [5, 7])
-                    )
-                    .frame(width: 196, height: 196)
-                    .offset(x: 68, y: -64)
-
                 RadialGradient(
                     colors: [
                         (hasBeenRead ? appearance.sealAccent : appearance.accent)
-                            .opacity(appearance.isDarkSurface ? 0.20 : 0.11),
+                            .opacity(appearance.isDarkSurface ? 0.14 : 0.08),
                         Color.clear
                     ],
                     center: .topTrailing,
                     startRadius: 6,
-                    endRadius: 190
+                    endRadius: 170
                 )
             }
             .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
@@ -333,6 +312,7 @@ struct LibraryHeroBookCard: View {
                     resolvedCoverKey = image == nil ? nil : coverKey
                 }
             )
+            .libraryFolioSourceCover(book: book, role: .hero, ghostedBookKey: ghostedCoverKey)
         }
     }
 
@@ -410,6 +390,7 @@ struct LibraryHeroBookCard: View {
             .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityValue(moonTier?.accessibilitySummary ?? "")
     }
 }
 
@@ -420,6 +401,7 @@ struct LibraryBookGridCard: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
+    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
 
     private var coverKey: String { book.id + ":" + book.versionID }
@@ -429,8 +411,6 @@ struct LibraryBookGridCard: View {
         let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
         return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
     }
-    private var volumeText: String? { LibraryBookMetrics.volumeLabel(for: book) }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
@@ -459,6 +439,7 @@ struct LibraryBookGridCard: View {
                         resolvedCoverKey = image == nil ? nil : coverKey
                     }
                 )
+                .libraryFolioSourceCover(book: book, role: .grid, ghostedBookKey: ghostedCoverKey)
                 .padding(.vertical, 15)
             }
             .frame(maxWidth: .infinity)
@@ -477,18 +458,7 @@ struct LibraryBookGridCard: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
                         .lineLimit(1)
-                    if let volumeText, !showsEditionDetails {
-                        Text("·")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary.opacity(0.65))
-                            .accessibilityHidden(true)
-                        Text(volumeText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(1)
-                    }
                 }
-
                 if showsEditionDetails {
                     Text("同名 · \(LibraryBookMetrics.editionSummary(for: book))")
                         .font(.caption2.weight(.medium).monospacedDigit())

@@ -192,13 +192,15 @@ struct LibraryPlannedEntriesView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                    Circle()
-                        .strokeBorder(
-                            appearance.sealAccent.opacity(appearance.isDarkSurface ? 0.18 : 0.12),
-                            style: StrokeStyle(lineWidth: 0.9, dash: [6, 8])
-                        )
-                        .frame(width: 210, height: 210)
-                        .offset(x: 72, y: -76)
+                    RadialGradient(
+                        colors: [
+                            appearance.sealAccent.opacity(appearance.isDarkSurface ? 0.14 : 0.08),
+                            Color.clear
+                        ],
+                        center: .topTrailing,
+                        startRadius: 8,
+                        endRadius: 170
+                    )
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
                 .allowsHitTesting(false)
