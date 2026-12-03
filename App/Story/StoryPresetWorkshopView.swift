@@ -1,7 +1,6 @@
 import Foundation
 import ReaderDomain
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Native iOS 16.6 SwiftUI workshop for importing, inspecting, and optionally selecting
 /// SillyTavern Chat Completion JSON narrative presets inside AI Story.
@@ -20,7 +19,7 @@ struct StoryPresetWorkshopView: View {
     @State private var presets: [StoryPresetSummary] = []
     @State private var isLoading = false
     @State private var loadErrorMessage: String?
-    @State private var isPresentingImporter = false
+    @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isImporting = false
     @State private var importFeedback: (isError: Bool, message: String)?
     @State private var inspectingVersion: StoryPresetVersion?
@@ -49,7 +48,7 @@ struct StoryPresetWorkshopView: View {
     }
 
     private var canImportPreset: Bool {
-        model.service != nil && !isImporting && !isLoadingDetail
+        model.service != nil && !isImporting && !isLoadingDetail && !pickerHandoff.isPresenting
     }
 
     var body: some View {
@@ -108,20 +107,23 @@ struct StoryPresetWorkshopView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $isPresentingImporter,
-            allowedContentTypes: [.json],
-            allowsMultipleSelection: false
-        ) { result in
-            handleFileImportResult(result)
+        .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
+            pickerHandoff.handleSheetDismissed()
+        }) { attempt in
+            StoryDocumentFilePicker(
+                attempt: attempt,
+                coordinator: pickerHandoff.coordinator(for: attempt)
+            )
         }
         .onAppear {
             isViewActive = true
             triggerLoadPresets()
         }
         .onDisappear {
+            guard !pickerHandoff.isPresenting else { return }
             isViewActive = false
             cancelAllTasks()
+            pickerHandoff.reset()
         }
         .accessibilityIdentifier("story.preset.workshop")
     }
@@ -171,7 +173,9 @@ struct StoryPresetWorkshopView: View {
     private var importActionCard: some View {
         Button {
             importFeedback = nil
-            isPresentingImporter = true
+            pickerHandoff.present(kind: .presetJSON, allowedExtensions: ["json"]) { _, outcome in
+                handlePresetPickerOutcome(outcome)
+            }
         } label: {
             HStack(spacing: 12) {
                 ZStack {
@@ -538,19 +542,17 @@ struct StoryPresetWorkshopView: View {
         }
     }
 
-    private func handleFileImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else {
-                // User cancelled or returned empty selection
-                return
-            }
+    private func handlePresetPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        isViewActive = true
+        switch outcome {
+        case .selected(let url):
             triggerImportPreset(from: url)
-        case .failure(let error):
-            if (error as NSError).code == NSUserCancelledError {
-                return
-            }
-            importFeedback = (true, "未能打开所选文件：\(error.localizedDescription)")
+        case .unsupported:
+            importFeedback = (true, "请选择 .json 格式的叙事预设文件。")
+        case .unavailable:
+            importFeedback = (true, "未能取得可读取的预设文件，请先在“文件”中下载到本地后重试。")
+        case .cancelled:
+            break
         }
     }
 

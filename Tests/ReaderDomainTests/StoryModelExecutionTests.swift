@@ -457,6 +457,64 @@ struct StoryModelExecutionTests {
         #expect(!dynamic.spec.enabled && !dynamic.unmappedFeatures.isEmpty && dynamic.spec.rules.isEmpty)
     }
 
+    @Test func remoteRepositoryMapsManifestAndRelativeScript() async throws {
+        let repo = "https://github.com/example/weather"
+        let raw = "https://raw.githubusercontent.com/example/weather/"
+        let manifests = [raw + "main/manifest.json", raw + "master/manifest.json"]
+        for input in [repo, repo + ".git"] {
+            let candidates = try StoryTavernRemoteInstaller.resolveURLCandidates(from: input)
+            #expect(candidates.map(\.absoluteString) == manifests)
+        }
+        let result = try await StoryTavernRemoteInstaller.install(from: repo) { url in
+            switch url.absoluteString {
+            case manifests[0]: throw URLError(.fileDoesNotExist)
+            case manifests[1]:
+                return Data(#"{"name":"weather","display_name":"天气","version":"1.2.3","requires":["host"],"js":"./src/plugin.js"}"#.utf8)
+            case raw + "master/src/plugin.js": return Data("document.querySelector('main');".utf8)
+            default: throw URLError(.badURL)
+            }
+        }
+        #expect(result.sourceURL == manifests[1] && result.isManifestPlugin)
+        #expect(result.spec.name == "天气" && result.version == "1.2.3")
+        #expect(!result.spec.enabled)
+        #expect(result.unmappedFeatures == ["document.querySelector", "requires", "unsupported script syntax"])
+    }
+
+    @Test func remoteDeclarativeJSONDefaultsToEnabled() async throws {
+        let source = "https://example.invalid/weather.json"
+        let result = try await StoryTavernRemoteInstaller.install(from: source) { url in
+            #expect(url.absoluteString == source)
+            return Data(#"{"id":"weather","name":"天气","tools":[],"rules":[]}"#.utf8)
+        }
+        #expect(result.spec.id == "weather" && result.spec.enabled)
+        #expect(result.sourceURL == source && !result.isManifestPlugin)
+        #expect(result.version == nil && result.unmappedFeatures.isEmpty)
+    }
+
+    @Test func remoteBundledScriptSkipsMappingButEnforcesDownloadLimit() async throws {
+        let source = "https://github.com/example/weather/tree/release"
+        for size in [512 * 1024, 512 * 1024 + 1, 4 * 1024 * 1024 + 1] {
+            let fetch: StoryTavernRemoteInstaller.Fetch = { url in
+                switch url.absoluteString {
+                case "https://raw.githubusercontent.com/example/weather/release/manifest.json":
+                    return Data(#"{"name":"weather","js":"dist/host/plugin.js"}"#.utf8)
+                case "https://raw.githubusercontent.com/example/weather/release/dist/host/plugin.js":
+                    return Data(repeating: 32, count: size)
+                default: throw URLError(.badURL)
+                }
+            }
+            if size > 4 * 1024 * 1024 {
+                await #expect(throws: URLError(.dataLengthExceedsMaximum)) {
+                    try await StoryTavernRemoteInstaller.install(from: source, fetch: fetch)
+                }
+            } else {
+                let result = try await StoryTavernRemoteInstaller.install(from: source, fetch: fetch)
+                #expect(result.spec.name == "weather" && !result.spec.enabled)
+                #expect(result.unmappedFeatures == (size == 512 * 1024 ? [] : ["bundled script (>512 KiB)"]))
+            }
+        }
+    }
+
     @Test func strictMissingHandlerAbortsWithoutReceiptOrLeakingWritesIntoRetry() async throws {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book

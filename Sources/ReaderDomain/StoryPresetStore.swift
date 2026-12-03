@@ -6,7 +6,7 @@ public enum StoryPresetStorageError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidFile: return "请选择可读取的 JSON 文件，不要选择目录或链接。"
-        case .tooLarge: return "预设超过 2 MiB，未导入。"
+        case .tooLarge: return "预设超过 8 MiB，未导入。"
         case .unavailable: return "找不到这个预设版本。"
         case .blocked: return "这个预设有未支持的设置，不能用于新故事。"
         case .storage: return "预设未能读取或保存，请重试。"

@@ -4,72 +4,12 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
     },
     {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "presetPlaceholdersDoNotChangeRequestBody"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "absolutePresetEntriesUseOriginalHistorySlots"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "independentWorldInfoImportsConstantKeywordAndDisabledEntries"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "worldInfoProbabilityUsesOneRollPerMatchingEntry"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "characterCardImportsOnlyGroupedWorldInfoFromEitherEnvelope"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "quickRepliesImportLiteralAssignmentsAndEditableDrafts"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "northGateReferencesRespectScanWindowPositionsAndSharedBudget"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "displayRulesNeverRewriteSavedNarrationOrPromptHistory"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "sqliteTavernReopenRestoresScopedRulesAndCommittedVariables"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "vectorMemoryRanksByCosineWithoutCrossingBranches"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "recurringAnalysisPersistsOnlyCommittedBranchLoreAndSummary"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "toolRejectionHasDistinctSafeChannelError"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "replyOptionsBecomeAtMostFourEditableSuggestions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit"
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "presetExtractsRegexScriptsWithoutExecutingThem"
     },
     {
       "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
@@ -82,6 +22,18 @@
     {
       "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
       "name": "tavernMapperReportsUnmappedHostDependencies"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteRepositoryMapsManifestAndRelativeScript"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteDeclarativeJSONDefaultsToEnabled"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteBundledScriptSkipsMappingButEnforcesDownloadLimit"
     },
     {
       "file": "YueJingHostTests/TXTAutoReadingTests.swift",

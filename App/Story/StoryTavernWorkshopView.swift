@@ -1,7 +1,7 @@
 import Foundation
 import ReaderDomain
 import SwiftUI
-import UniformTypeIdentifiers
+import UIKit
 
 /// Persisted user preference for background recurring story analysis (`StoryRecurringTaskPlugin`).
 /// Defaults to disabled so no extra model request is ever sent without explicit opt-in.
@@ -169,10 +169,9 @@ struct StoryTavernWorkshopView: View {
     @State private var feedbackMessage: String?
 
     @State private var isPresentingWorldBookEditor = false
-    @State private var isPresentingWorldBookImporter = false
     @State private var isPresentingRegexEditor = false
     @State private var isPresentingQuickActionEditor = false
-    @State private var isPresentingQuickRepliesImporter = false
+    @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var loadTask: Task<Void, Never>?
     @State private var worldBookImportTask: Task<Void, Never>?
     @State private var groupToggleTask: Task<Void, Never>?
@@ -279,27 +278,13 @@ struct StoryTavernWorkshopView: View {
                 addQuickAction(action)
             }
         }
-        .background {
-            ZStack {
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isPresentingWorldBookImporter,
-                        allowedContentTypes: [.json],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleWorldBookImport(result)
-                    }
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isPresentingQuickRepliesImporter,
-                        allowedContentTypes: [.json],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleQuickRepliesImport(result)
-                    }
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
+            pickerHandoff.handleSheetDismissed()
+        }) { attempt in
+            StoryDocumentFilePicker(
+                attempt: attempt,
+                coordinator: pickerHandoff.coordinator(for: attempt)
+            )
         }
         .onAppear {
             worldBookGroupMap = StoryWorldBookGroupSettings.loadMap()
@@ -307,6 +292,7 @@ struct StoryTavernWorkshopView: View {
             triggerReload()
         }
         .onDisappear {
+            guard !pickerHandoff.isPresenting else { return }
             loadTask?.cancel()
             loadTask = nil
             worldBookImportTask?.cancel()
@@ -661,7 +647,9 @@ struct StoryTavernWorkshopView: View {
         Button {
             feedbackMessage = nil
             errorMessage = nil
-            isPresentingWorldBookImporter = true
+            pickerHandoff.present(kind: .worldBookJSON, allowedExtensions: ["json"]) { _, outcome in
+                handleWorldBookPickerOutcome(outcome)
+            }
         } label: {
             HStack(spacing: 6) {
                 if isImportingWorldBook {
@@ -685,7 +673,7 @@ struct StoryTavernWorkshopView: View {
             border: appearance.accent.opacity(0.28),
             cornerRadius: 12
         ))
-        .disabled(isImportingWorldBook || togglingWorldBookGroup != nil || model.service == nil)
+        .disabled(isImportingWorldBook || togglingWorldBookGroup != nil || model.service == nil || pickerHandoff.isPresenting)
         .accessibilityIdentifier("story.tavern.worldbook.importJson")
     }
 
@@ -937,7 +925,9 @@ struct StoryTavernWorkshopView: View {
         Button {
             feedbackMessage = nil
             errorMessage = nil
-            isPresentingQuickRepliesImporter = true
+            pickerHandoff.present(kind: .quickRepliesJSON, allowedExtensions: ["json"]) { _, outcome in
+                handleQuickRepliesPickerOutcome(outcome)
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "square.and.arrow.down")
@@ -956,6 +946,7 @@ struct StoryTavernWorkshopView: View {
             border: appearance.accent.opacity(0.28),
             cornerRadius: 12
         ))
+        .disabled(pickerHandoff.isPresenting)
         .accessibilityIdentifier("story.tavern.quickActions.importJson")
     }
 
@@ -1275,13 +1266,17 @@ struct StoryTavernWorkshopView: View {
         }
     }
 
-    private func handleWorldBookImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure:
+    private func handleWorldBookPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        switch outcome {
+        case .cancelled:
+            return
+        case .unsupported:
             feedbackMessage = nil
-            errorMessage = "无法读取所选世界书文件，请重试。"
-        case .success(let urls):
-            guard let url = urls.first else { return }
+            errorMessage = "请选择 .json 格式的世界书文件。"
+        case .unavailable:
+            feedbackMessage = nil
+            errorMessage = "未能取得可读取的世界书文件，请先在“文件”中下载到本地后重试。"
+        case .selected(let url):
             guard let service = model.service else {
                 feedbackMessage = nil
                 errorMessage = "本地存储尚未就绪，请稍后再试。"
@@ -1289,14 +1284,8 @@ struct StoryTavernWorkshopView: View {
             }
 
             let data: Data
-            let accessed = url.startAccessingSecurityScopedResource()
             do {
-                defer {
-                    if accessed {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-                data = try Data(contentsOf: url)
+                data = try StoryDocumentFilePicker.readData(from: url)
             } catch {
                 feedbackMessage = nil
                 errorMessage = "读取世界书文件失败：\(error.localizedDescription)"
@@ -1398,23 +1387,20 @@ struct StoryTavernWorkshopView: View {
         }
     }
 
-    private func handleQuickRepliesImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure:
+    private func handleQuickRepliesPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        switch outcome {
+        case .cancelled:
+            return
+        case .unsupported:
             feedbackMessage = nil
-            errorMessage = "无法读取所选 Quick Replies 文件，请重试。"
-        case .success(let urls):
-            guard let url = urls.first else { return }
-
+            errorMessage = "请选择 .json 格式的 Quick Replies 文件。"
+        case .unavailable:
+            feedbackMessage = nil
+            errorMessage = "未能取得可读取的 Quick Replies 文件，请先在“文件”中下载到本地后重试。"
+        case .selected(let url):
             let data: Data
-            let accessed = url.startAccessingSecurityScopedResource()
             do {
-                defer {
-                    if accessed {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-                data = try Data(contentsOf: url)
+                data = try StoryDocumentFilePicker.readData(from: url)
             } catch {
                 feedbackMessage = nil
                 errorMessage = "读取 Quick Replies 文件失败：\(error.localizedDescription)"
@@ -1516,13 +1502,16 @@ struct StoryPluginListView: View {
     private struct UnmappedPluginAlert: Identifiable {
         let id = UUID()
         let pluginName: String
+        let version: String?
         let features: [String]
         let mappedRuleCount: Int
+        let includeXiaoBaiXHint: Bool
     }
 
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = StoryDeclarativePluginSettings.loadAll()
-    @State private var isPresentingPluginImporter = false
-    @State private var isPresentingScriptMapperImporter = false
+    @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
+    @State private var isPresentingRemoteInstallSheet = false
+    @State private var pendingUnmappedAlert: UnmappedPluginAlert?
     @State private var unmappedPluginAlert: UnmappedPluginAlert?
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
@@ -1646,27 +1635,23 @@ struct StoryPluginListView: View {
         .onAppear {
             importedPlugins = StoryDeclarativePluginSettings.loadAll()
         }
-        .background {
-            ZStack {
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isPresentingPluginImporter,
-                        allowedContentTypes: [.json],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handlePluginImport(result)
-                    }
-                Color.clear
-                    .fileImporter(
-                        isPresented: $isPresentingScriptMapperImporter,
-                        allowedContentTypes: [.javaScript, .plainText],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleScriptPluginMapping(result)
-                    }
+        .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
+            pickerHandoff.handleSheetDismissed()
+        }) { attempt in
+            StoryDocumentFilePicker(
+                attempt: attempt,
+                coordinator: pickerHandoff.coordinator(for: attempt)
+            )
+        }
+        .sheet(isPresented: $isPresentingRemoteInstallSheet, onDismiss: {
+            if let pending = pendingUnmappedAlert {
+                pendingUnmappedAlert = nil
+                unmappedPluginAlert = pending
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        }) {
+            StoryRemotePluginInstallSheet(appearance: appearance) { result in
+                handleRemotePluginInstalled(result)
+            }
         }
         .alert(
             "部分脚本能力无法静态映射",
@@ -1691,15 +1676,19 @@ struct StoryPluginListView: View {
         VStack(alignment: .leading, spacing: 8) {
             sectionHeader("第三方插件规则")
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    importPluginJsonButton
-                    mapPluginScriptButton
-                    Spacer(minLength: 0)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    importPluginJsonButton
-                    mapPluginScriptButton
+            VStack(alignment: .leading, spacing: 8) {
+                installFromURLButton
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        importPluginJsonButton
+                        mapPluginScriptButton
+                        Spacer(minLength: 0)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        importPluginJsonButton
+                        mapPluginScriptButton
+                    }
                 }
             }
 
@@ -1725,7 +1714,7 @@ struct StoryPluginListView: View {
                             Text("尚未导入第三方插件规则")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(appearance.foreground)
-                            Text("支持导入 .json 声明式规则，或静态映射 .js 脚本（仅保存在本机，不执行 JS）")
+                            Text("支持通过 URL 安装扩展、导入 .json 声明式规则，或静态映射 .js 脚本（仅保存在本机，不执行 JS）")
                                 .font(.caption)
                                 .foregroundStyle(appearance.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1734,6 +1723,7 @@ struct StoryPluginListView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
                     ForEach(Array(importedPlugins.enumerated()), id: \.element.id) { index, plugin in
                         if index > 0 {
                             insetDivider
@@ -1750,11 +1740,44 @@ struct StoryPluginListView: View {
         }
     }
 
+    private var installFromURLButton: some View {
+        Button {
+            importErrorMessage = nil
+            importFeedbackMessage = nil
+            isPresentingRemoteInstallSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "link.badge.plus")
+                    .font(.footnote.weight(.semibold))
+                Text("通过 URL 安装扩展")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.75)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.accent,
+            surface: appearance.accentSoft,
+            border: appearance.accent.opacity(0.28),
+            cornerRadius: 12
+        ))
+        .disabled(pickerHandoff.isPresenting)
+        .accessibilityIdentifier("story.tavern.plugins.installUrl")
+    }
+
     private var importPluginJsonButton: some View {
         Button {
             importErrorMessage = nil
             importFeedbackMessage = nil
-            isPresentingPluginImporter = true
+            pickerHandoff.present(kind: .pluginRuleJSON, allowedExtensions: ["json"]) { _, outcome in
+                handlePluginRulePickerOutcome(outcome)
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.down")
@@ -1763,13 +1786,18 @@ struct StoryPluginListView: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(appearance.accent)
+            .foregroundStyle(appearance.foreground)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(minHeight: 32)
-            .background(appearance.accentSoft, in: Capsule())
+            .background(appearance.surface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.6)
+            }
         }
         .buttonStyle(.plain)
+        .disabled(pickerHandoff.isPresenting)
         .accessibilityIdentifier("story.tavern.plugins.importJson")
     }
 
@@ -1777,7 +1805,9 @@ struct StoryPluginListView: View {
         Button {
             importErrorMessage = nil
             importFeedbackMessage = nil
-            isPresentingScriptMapperImporter = true
+            pickerHandoff.present(kind: .pluginScript, allowedExtensions: ["js", "mjs", "txt", "json"]) { _, outcome in
+                handlePluginScriptPickerOutcome(outcome)
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "chevron.left.forwardslash.chevron.right")
@@ -1797,6 +1827,7 @@ struct StoryPluginListView: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(pickerHandoff.isPresenting)
         .accessibilityIdentifier("story.tavern.plugins.mapScript")
     }
 
@@ -1872,22 +1903,20 @@ struct StoryPluginListView: View {
         )
     }
 
-    private func handlePluginImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure:
+    private func handlePluginRulePickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        switch outcome {
+        case .cancelled:
+            return
+        case .unsupported:
             importFeedbackMessage = nil
-            importErrorMessage = "无法读取所选文件，请重试。"
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
+            importErrorMessage = "请选择 .json 格式的声明式插件规则文件。"
+        case .unavailable:
+            importFeedbackMessage = nil
+            importErrorMessage = "未能取得可读取的插件规则文件，请先在“文件”中下载到本地后重试。"
+        case .selected(let url):
             do {
-                let data = try Data(contentsOf: url)
-                let spec = try JSONDecoder().decode(StoryDeclarativePluginSpec.self, from: data)
+                let data = try StoryDocumentFilePicker.readData(from: url)
+                let spec = try decodeDeclarativePluginSpec(from: data)
                 let trimmedID = spec.id.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedName = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedID.isEmpty, !trimmedName.isEmpty else {
@@ -1895,39 +1924,50 @@ struct StoryPluginListView: View {
                     importErrorMessage = "插件规则缺少有效的 id 或名称。"
                     return
                 }
-                if let existingIndex = importedPlugins.firstIndex(where: { $0.id == spec.id }) {
-                    importedPlugins[existingIndex] = spec
-                } else {
-                    importedPlugins.append(spec)
-                }
-                StoryDeclarativePluginSettings.saveAll(importedPlugins)
+                upsertImportedPlugin(spec)
                 importErrorMessage = nil
-                importFeedbackMessage = "已导入「\(spec.name)」"
+                importFeedbackMessage = "已导入「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
+                StoryHaptics.success()
             } catch is DecodingError {
                 importFeedbackMessage = nil
-                importErrorMessage = "JSON 解析失败，请确认文件符合插件规则格式。"
+                importErrorMessage = "JSON 解析失败，请确认文件符合声明式插件规则格式。"
             } catch {
                 importFeedbackMessage = nil
-                importErrorMessage = "读取插件规则文件失败。"
+                importErrorMessage = "读取插件规则文件失败：\(error.localizedDescription)"
             }
         }
     }
 
-    private func handleScriptPluginMapping(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure:
-            importFeedbackMessage = nil
-            importErrorMessage = "无法读取所选脚本文件，请重试。"
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
-                }
+    private func decodeDeclarativePluginSpec(from data: Data) throws -> StoryDeclarativePluginSpec {
+        let decoder = JSONDecoder()
+        do {
+            return try decoder.decode(StoryDeclarativePluginSpec.self, from: data)
+        } catch let initialError {
+            guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  object["id"] != nil,
+                  object["rules"] != nil,
+                  object["enabled"] == nil else {
+                throw initialError
             }
+            object["enabled"] = true
+            let patched = try JSONSerialization.data(withJSONObject: object)
+            return try decoder.decode(StoryDeclarativePluginSpec.self, from: patched)
+        }
+    }
+
+    private func handlePluginScriptPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        switch outcome {
+        case .cancelled:
+            return
+        case .unsupported:
+            importFeedbackMessage = nil
+            importErrorMessage = "请选择 .js、.mjs、.txt 或 .json 格式的插件脚本文件。"
+        case .unavailable:
+            importFeedbackMessage = nil
+            importErrorMessage = "未能取得可读取的插件脚本文件，请先在“文件”中下载到本地后重试。"
+        case .selected(let url):
             do {
-                let data = try Data(contentsOf: url)
+                let data = try StoryDocumentFilePicker.readData(from: url)
                 guard let text = String(data: data, encoding: .utf8) else {
                     importFeedbackMessage = nil
                     importErrorMessage = "仅支持 UTF-8 编码的插件脚本文件。"
@@ -1935,12 +1975,7 @@ struct StoryPluginListView: View {
                 }
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 let spec = mapping.spec
-                if let existingIndex = importedPlugins.firstIndex(where: { $0.id == spec.id }) {
-                    importedPlugins[existingIndex] = spec
-                } else {
-                    importedPlugins.append(spec)
-                }
-                StoryDeclarativePluginSettings.saveAll(importedPlugins)
+                upsertImportedPlugin(spec)
                 importErrorMessage = nil
                 if mapping.unmappedFeatures.isEmpty {
                     importFeedbackMessage = "已静态映射「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
@@ -1949,8 +1984,10 @@ struct StoryPluginListView: View {
                     importFeedbackMessage = "已存入「\(spec.name)」（默认停用，含 \(mapping.unmappedFeatures.count) 项未映射宿主依赖）"
                     unmappedPluginAlert = UnmappedPluginAlert(
                         pluginName: spec.name,
+                        version: nil,
                         features: mapping.unmappedFeatures,
-                        mappedRuleCount: spec.rules.count
+                        mappedRuleCount: spec.rules.count,
+                        includeXiaoBaiXHint: true
                     )
                 }
             } catch {
@@ -1960,15 +1997,75 @@ struct StoryPluginListView: View {
         }
     }
 
+    private func handleRemotePluginInstalled(_ result: StoryTavernRemoteInstallResult) {
+        let spec = result.spec
+        upsertImportedPlugin(spec)
+        importErrorMessage = nil
+
+        let normalizedVersion: String? = {
+            guard let raw = result.version?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let sourceHost = URL(string: result.sourceURL)?.host
+
+        if result.unmappedFeatures.isEmpty {
+            var meta: [String] = []
+            if let normalizedVersion {
+                meta.append("版本 \(normalizedVersion)")
+            } else if result.isManifestPlugin {
+                meta.append("manifest 扩展")
+            } else if result.sourceURL.lowercased().hasSuffix(".json") {
+                meta.append("声明式 JSON")
+            } else {
+                meta.append("静态映射脚本")
+            }
+            if let sourceHost, !sourceHost.isEmpty {
+                meta.append("来源 \(sourceHost)")
+            }
+            meta.append("\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则")
+            importFeedbackMessage = "已安装「\(spec.name)」（\(meta.joined(separator: " · "))）"
+            StoryHaptics.success()
+        } else {
+            let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
+            importFeedbackMessage = "已安装「\(spec.name)」\(versionTag)（默认停用，含 \(result.unmappedFeatures.count) 项未映射宿主依赖）"
+            pendingUnmappedAlert = UnmappedPluginAlert(
+                pluginName: spec.name,
+                version: normalizedVersion,
+                features: result.unmappedFeatures,
+                mappedRuleCount: spec.rules.count,
+                includeXiaoBaiXHint: true
+            )
+        }
+    }
+
+    private func upsertImportedPlugin(_ spec: StoryDeclarativePluginSpec) {
+        if let existingIndex = importedPlugins.firstIndex(where: { $0.id == spec.id }) {
+            importedPlugins[existingIndex] = spec
+        } else {
+            importedPlugins.append(spec)
+        }
+        StoryDeclarativePluginSettings.saveAll(importedPlugins)
+    }
+
     private func unmappedAlertMessage(for info: UnmappedPluginAlert) -> String {
+        let versionSuffix = info.version.map { "（v\($0)）" } ?? ""
         let items = info.features
             .map { "• \(localizedUnmappedFeature($0))" }
             .joined(separator: "\n")
-        return "「\(info.pluginName)」已保存至列表并默认停用（已映射 \(info.mappedRuleCount) 条声明式规则）。以下宿主依赖无法静态映射且不会执行：\n\n\(items)"
+        var message = "「\(info.pluginName)」\(versionSuffix)已保存至列表并默认停用（已映射 \(info.mappedRuleCount) 条声明式规则）。以下宿主依赖无法静态映射且不会执行：\n\n\(items)"
+        if info.includeXiaoBaiXHint {
+            message += "\n\n提示：阅境内置的「小白X 兼容套件」已直接提供分支变量、循环分析与工具调用能力，无需运行酒馆前端脚本。"
+        }
+        return message
     }
 
     private func localizedUnmappedFeature(_ raw: String) -> String {
         switch raw {
+        case "bundled script (>512 KiB)":
+            return "脚本为打包产物且超过 512 KB，无法静态拆分执行"
         case "/xbgen":
             return "/xbgen（酒馆前端生成命令）"
         case "generate_interceptor":
@@ -1981,6 +2078,16 @@ struct StoryPluginListView: View {
             return "不支持的脚本控制流或动态语法"
         case "script size limit":
             return "脚本体积超过 512 KB 上限"
+        case "invalid manifest":
+            return "manifest.json 格式无效"
+        case "unsupported JSON fields":
+            return "包含暂不支持的 JSON 字段"
+        case "invalid tools block":
+            return "tools 工具定义结构无效"
+        case "unsupported tool declaration":
+            return "包含不支持的工具声明格式"
+        case "invalid, duplicate or excessive tool declaration":
+            return "存在无效、重复或超限的工具声明"
         case "ambiguous command binding":
             return "命令与工具绑定关系不明确"
         case "requires", "dependencies":
@@ -2728,5 +2835,290 @@ private struct StoryQuickActionEditorSheet: View {
         )
         onSave(action)
         dismiss()
+    }
+}
+
+// MARK: - Remote Plugin Install Sheet
+
+@MainActor
+private struct StoryRemotePluginInstallSheet: View {
+    let appearance: LibraryAppearance
+    let onInstalled: (StoryTavernRemoteInstallResult) -> Void
+
+    @State private var urlText = ""
+    @State private var isInstalling = false
+    @State private var errorMessage: String?
+    @State private var installGeneration = UUID()
+    @State private var installTask: Task<Void, Never>?
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var trimmedURL: String {
+        urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canInstall: Bool {
+        !trimmedURL.isEmpty && !isInstalling
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center) {
+                            Text("扩展地址")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.secondary)
+
+                            Spacer(minLength: 8)
+
+                            if !urlText.isEmpty && !isInstalling {
+                                Button("清空") {
+                                    urlText = ""
+                                    errorMessage = nil
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.secondary)
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                pasteFromClipboard()
+                            } label: {
+                                Label("粘贴", systemImage: "doc.on.clipboard")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isInstalling)
+                            .accessibilityIdentifier("story.tavern.plugins.remoteInstall.paste")
+                        }
+
+                        TextField("https://github.com/RT15548/LittleWhiteBox", text: $urlText)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(appearance.foreground)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .submitLabel(.go)
+                            .disabled(isInstalling)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(appearance.subtleSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            }
+                            .onSubmit {
+                                if canInstall {
+                                    startInstall()
+                                }
+                            }
+                            .accessibilityIdentifier("story.tavern.plugins.remoteInstall.urlField")
+
+                        Text("支持粘贴 GitHub 仓库地址（如 https://github.com/RT15548/LittleWhiteBox）、分支路径，或 .json / .js 直链。下载后仅静态解析并映射为本地声明式规则，绝不执行远端 JavaScript。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+
+                    if let errorMessage {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(appearance.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(appearance.sealAccent.opacity(0.35), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("story.tavern.plugins.remoteInstall.error")
+                    }
+
+                    if isInstalling {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .tint(appearance.accent)
+                            Text("正在拉取扩展描述并静态映射…")
+                                .font(.footnote)
+                                .foregroundStyle(appearance.secondary)
+                            Spacer(minLength: 8)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("story.tavern.plugins.remoteInstall.progress")
+                    }
+
+                    if isInstalling {
+                        Button {
+                            cancelInstall()
+                        } label: {
+                            Text("取消安装")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.sealAccent,
+                            surface: appearance.sealSoft,
+                            border: appearance.sealAccent.opacity(0.32),
+                            cornerRadius: 12
+                        ))
+                        .accessibilityIdentifier("story.tavern.plugins.remoteInstall.cancelTask")
+                    } else {
+                        Button {
+                            startInstall()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(.footnote.weight(.semibold))
+                                Text("拉取并安装")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: primaryButtonForeground,
+                            surface: appearance.accent,
+                            cornerRadius: 12
+                        ))
+                        .disabled(!canInstall)
+                        .opacity(canInstall ? 1.0 : 0.5)
+                        .accessibilityIdentifier("story.tavern.plugins.remoteInstall.submit")
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
+            .navigationTitle("通过 URL 安装扩展")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        cancelInstall()
+                        dismiss()
+                    }
+                    .font(AppVisualStyle.actionFont)
+                    .foregroundStyle(appearance.secondary)
+                    .accessibilityIdentifier("story.tavern.plugins.remoteInstall.close")
+                }
+            }
+        }
+        .onDisappear {
+            cancelInstall()
+        }
+        .accessibilityIdentifier("story.tavern.plugins.remoteInstall.sheet")
+    }
+
+    private func pasteFromClipboard() {
+        guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty else {
+            errorMessage = "剪贴板中没有可用的文本链接。"
+            return
+        }
+        urlText = pasted
+        errorMessage = nil
+    }
+
+    private func cancelInstall() {
+        installGeneration = UUID()
+        installTask?.cancel()
+        installTask = nil
+        isInstalling = false
+    }
+
+    private func startInstall() {
+        let targetURL = trimmedURL
+        guard !targetURL.isEmpty, !isInstalling else { return }
+        let generation = UUID()
+        installGeneration = generation
+        installTask?.cancel()
+        isInstalling = true
+        errorMessage = nil
+
+        installTask = Task { @MainActor in
+            defer {
+                if installGeneration == generation {
+                    isInstalling = false
+                    installTask = nil
+                }
+            }
+            do {
+                let result = try await StoryTavernRemoteInstaller.install(from: targetURL)
+                guard !Task.isCancelled, installGeneration == generation else { return }
+                onInstalled(result)
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch {
+                guard !Task.isCancelled, installGeneration == generation else { return }
+                errorMessage = localizedInstallError(error)
+            }
+        }
+    }
+
+    private func localizedInstallError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .badURL, .unsupportedURL:
+                return "链接格式不受支持，请输入有效的 http/https GitHub 仓库地址或 .json / .js 直链。"
+            case .dataLengthExceedsMaximum:
+                return "远端文件超过 4 MB 体积上限，已中止安装。"
+            case .badServerResponse, .fileDoesNotExist:
+                return "远端返回异常或未找到 manifest.json，请检查仓库地址、分支名或文件路径。"
+            case .cannotDecodeContentData:
+                return "远端文件不是有效的 UTF-8 文本，无法静态解析。"
+            case .timedOut:
+                return "网络请求超时，请检查网络连接后重试。"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "当前网络不可用，请联网后重试。"
+            default:
+                return "下载扩展失败：\(urlError.localizedDescription)"
+            }
+        }
+        if error is DecodingError {
+            return "未能识别远端文件格式，请确认指向声明式插件 JSON 或酒馆扩展 manifest.json。"
+        }
+        return "安装失败：\(error.localizedDescription)"
     }
 }
