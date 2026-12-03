@@ -21,6 +21,9 @@ enum StoryGenerationRows {
             """, arguments: [s.id.uuidString, s.bookID, s.versionID, s.presetID, d.expectedCount]) else {
             throw StoryTurnError.staleCount
         }
+        // The prologue is editable: a confirmed preview must not silently use superseded context.
+        let opening = try String.fetchOne(db, sql: "SELECT customOpening FROM storySessions WHERE id=?", arguments: [s.id.uuidString])
+        guard opening == s.customOpening else { throw StoryTurnError.staleCount }
         try StoryMemoryRows.checkMemoryRevision(sessionID: s.id, revision: d.memoryRevision, in: db)
     }
 

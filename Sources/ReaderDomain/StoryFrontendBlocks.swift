@@ -1,0 +1,143 @@
+import Foundation
+
+public enum StoryProseSegment: Equatable, Sendable {
+    case prose(String), html(String)
+}
+
+/// Classification only: an HTML segment is untrusted content, not permission to execute it.
+public enum StoryFrontendBlockParser {
+    private static let fence = try! NSRegularExpression(pattern: #"(?ms)^[ \t]*(`{3,})([^`\r\n]*)\r?\n(.*?)^\h*\1\h*(?=\r?$)"#)
+    private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b)"#
+    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>"#)
+
+    /// floor and latestFloor use the same numbering. nil/nonpositive depth renders all floors.
+    public static func shouldRender(floor: Int, latestFloor: Int, recentFloors: Int?) -> Bool {
+        guard floor >= 0, floor <= latestFloor else { return false }
+        guard let recentFloors, recentFloors > 0 else { return true }
+        return latestFloor - floor < recentFloors
+    }
+
+    public static func split(_ text: String) -> [StoryProseSegment] {
+        var segments: [StoryProseSegment] = []
+        func prose(_ s: String) {
+            guard !s.isEmpty else { return }
+            if case .prose(let previous)? = segments.last { segments[segments.count-1] = .prose(previous + s) }
+            else { segments.append(.prose(s)) }
+        }
+        func standalone(_ s: String) {
+            let source = s as NSString
+            var cursor = 0, search = 0
+            while let open = start.firstMatch(in: s, range: NSRange(location: search, length: source.length-search)) {
+                let tag = source.substring(with: open.range(at: 1))
+                let ends = try! NSRegularExpression(pattern: "(?i)<(/?)\(tag)\\b[^>]*>")
+                search = NSMaxRange(open.range)
+                var depth = 1, end: Int?
+                var next = search
+                if source.substring(with: open.range).hasSuffix("/>") { end = next }
+                while end == nil, let token = ends.firstMatch(in: s, range: NSRange(location: next, length: source.length-next)) {
+                    next = NSMaxRange(token.range)
+                    if token.range(at: 1).length > 0 { depth -= 1 }
+                    else if !source.substring(with: token.range).hasSuffix("/>") { depth += 1 }
+                    if depth == 0 { end = next }
+                }
+                guard let end else { continue }
+                prose(source.substring(with: NSRange(location: cursor, length: open.range.location-cursor)))
+                segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location))))
+                cursor = end; search = end
+            }
+            prose(source.substring(from: cursor))
+        }
+        let source = text as NSString
+        var cursor = 0
+        for m in fence.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            standalone(source.substring(with: NSRange(location: cursor, length: m.range.location-cursor)))
+            let language = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()
+            let body = source.substring(with: m.range(at: 3))
+            if language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
+            else { prose(source.substring(with: m.range)) }
+            cursor = NSMaxRange(m.range)
+        }
+        standalone(source.substring(from: cursor))
+        return segments
+    }
+}
+
+public enum StoryImmersiveTemplateRenderer {
+    /// Flat YAML scalars, fenced/XML JSON objects, [name]...[/name], then caller-supplied
+    /// field patterns (first capture). Later formats override earlier ones.
+    public static func extract(_ text: String, patterns: [String: String] = [:]) -> [String: String] {
+        let source = text as NSString
+        var fields: [String: String] = [:]
+        func matches(_ pattern: String, _ visit: (NSTextCheckingResult) -> Void) {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+            for m in re.matches(in: text, range: NSRange(location: 0, length: source.length)) { visit(m) }
+        }
+        matches(#"(?m)^\h*([^:\s<>\[\]{}]+):\h+([^\r\n]+)$"#) { m in
+            let value = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            fields[source.substring(with: m.range(at: 1))] = (StoryVariablePath.json(value) as? String) ?? value
+        }
+        func mergeJSON(_ range: NSRange) {
+            guard let object = StoryVariablePath.json(source.substring(with: range)) as? [String: Any] else { return }
+            for (key, value) in object { fields[key] = StoryVariablePath.text(value) }
+        }
+        matches(#"(?is)```(?:json)?\h*\r?\n(.*?)```"#) { mergeJSON($0.range(at: 1)) }
+        matches(#"(?s)<([\w:.-]+)(?:\s+[^>]*)?>\s*(\{.*?\})\s*</\1>"#) { mergeJSON($0.range(at: 2)) }
+        matches(#"(?s)\[([^\[\]/]+)\](.*?)\[/\1\]"#) { fields[source.substring(with: $0.range(at: 1))] = source.substring(with: $0.range(at: 2)) }
+        for (key, pattern) in patterns {
+            matches(pattern) { m in
+                let range = m.numberOfRanges > 1 ? m.range(at: 1) : m.range
+                if range.location != NSNotFound { fields[key] = source.substring(with: range) }
+            }
+        }
+        return fields
+    }
+
+    /// Literal, nonrecursive substitution. The result retains the trust level of the inputs.
+    public static func render(_ template: String, variables: [String: String]) -> String {
+        let re = try! NSRegularExpression(pattern: #"\[\[([^\[\]]+)\]\]"#)
+        let source = template as NSString
+        var end = 0, result = ""
+        for m in re.matches(in: template, range: NSRange(location: 0, length: source.length)) {
+            result += source.substring(with: NSRange(location: end, length: m.range.location-end))
+            result += StoryVariablePath.read(source.substring(with: m.range(at: 1)), in: variables) ?? ""
+            end = NSMaxRange(m.range)
+        }
+        return result + source.substring(from: end)
+    }
+}
+
+public enum StorySTscriptCommand: Equatable, Sendable {
+    case send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
+}
+
+/// Parse one bridge message into data; no evaluation, network, submission or DB access.
+public enum StorySTscriptCommandParser {
+    public static func parse(_ script: String) -> StorySTscriptCommand? {
+        let words = script.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard let verb = words.first else { return nil }
+        let args = words.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch verb.lowercased() {
+        case "/send": return .send(args)
+        case "/echo": return .echo(args)
+        case "/trigger": return .trigger(args)
+        case "/getvar", "/xbgetvar":
+            let key = args.hasPrefix("key=") ? String(args.dropFirst(4)) : args
+            return key.isEmpty ? nil : .getVariable(key)
+        case "/setvar", "/xbsetvar", "/sendas":
+            let asName = verb.lowercased() == "/sendas"
+            let prefix = asName ? "name=" : "key="
+            let rest = args.hasPrefix(prefix) ? args.dropFirst(prefix.count) : args[...]
+            let key: Substring, tail: Substring
+            if let q = rest.first, q == "\"" || q == "'" {
+                guard let close = rest.dropFirst().firstIndex(of: q) else { return nil }
+                key = rest[rest.index(after: rest.startIndex)..<close]; tail = rest[rest.index(after: close)...]
+            } else {
+                key = rest.prefix { !$0.isWhitespace }; tail = rest.dropFirst(key.count)
+            }
+            guard !key.isEmpty, tail.first?.isWhitespace == true else { return nil }
+            let value = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return asName ? .sendAs(name: String(key), text: value) : .setVariable(key: String(key), value: value)
+        default: return nil
+        }
+    }
+}

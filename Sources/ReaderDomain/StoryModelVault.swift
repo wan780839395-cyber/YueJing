@@ -2,15 +2,51 @@ import Darwin
 import Foundation
 import Security
 
+public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
+    public var streamEnabled = true
+    public var firstTokenTimeoutSeconds: Double = 60 {
+        didSet { firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds) }
+    }
+    public var totalTimeoutSeconds: Double = 180 {
+        didSet { totalTimeoutSeconds = max(10, totalTimeoutSeconds) }
+    }
+    public var contextTurnLimit: Int?
+    public var defaultTemperature: Double?
+    public var defaultTopP: Double?
+    public var defaultMaxTokens: Int?
+    public var defaultFrequencyPenalty: Double?
+    public var defaultPresencePenalty: Double?
+
+    public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 60, totalTimeoutSeconds: Double = 180,
+                contextTurnLimit: Int? = nil, defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
+                defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil) {
+        self.streamEnabled = streamEnabled
+        self.firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds)
+        self.totalTimeoutSeconds = max(10, totalTimeoutSeconds)
+        self.contextTurnLimit = contextTurnLimit
+        self.defaultTemperature = defaultTemperature; self.defaultTopP = defaultTopP
+        self.defaultMaxTokens = defaultMaxTokens; self.defaultFrequencyPenalty = defaultFrequencyPenalty
+        self.defaultPresencePenalty = defaultPresencePenalty
+    }
+    public static let `default` = Self()
+
+    func recentCount(_ count: Int) -> Int {
+        guard let contextTurnLimit, contextTurnLimit > 0 else { return count }
+        return min(contextTurnLimit, count)
+    }
+}
+
 public struct StoryModelConfiguration: Equatable, Sendable {
     public let endpoint: URL
     public let model: String
     public internal(set) var directStorySend: Bool = false
+    public var runtime: StoryModelRuntimeSettings = .default
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.endpoint.absoluteString.utf8.elementsEqual(rhs.endpoint.absoluteString.utf8)
             && lhs.model.utf8.elementsEqual(rhs.model.utf8)
             && lhs.directStorySend == rhs.directStorySend
+            && lhs.runtime == rhs.runtime
     }
 }
 
@@ -45,6 +81,7 @@ public enum StoryModelVault {
         let approvedLANEndpoint: String?
         // Optional for backwards decoding: absence of consent is never consent.
         var directStorySend: Bool? = nil
+        var runtime: StoryModelRuntimeSettings? = nil
 
         func validated() throws -> StoryModelConfiguration {
             // Older HTTPS records bound the key to a literal POST path, even /v1.
@@ -53,6 +90,7 @@ public enum StoryModelVault {
             if !apiKey.isEmpty { try StoryModelVault.validateKey(apiKey) }
             var config = try StoryModelVault.configuration(url: url, model: model)
             config.directStorySend = directStorySend == true
+            config.runtime = runtime ?? .default
             return config
         }
     }
@@ -211,15 +249,29 @@ public enum StoryModelVault {
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, directStorySend: Bool = false) throws {
+        try saveKeepingKey(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint,
+                          directStorySend: directStorySend, runtime: nil)
+    }
+
+    public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil,
+                                      directStorySend: Bool = false, runtime: StoryModelRuntimeSettings?) throws {
         let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint)
-        guard let key = try existingKey(endpoint: config.endpoint.absoluteString, record: read()) else { throw StoryModelVaultError.configurationChanged }
-        try save(endpoint: endpoint, model: model, apiKey: key, approvedLANEndpoint: approvedLANEndpoint, directStorySend: directStorySend)
+        let record = try read()
+        guard let key = try existingKey(endpoint: config.endpoint.absoluteString, record: record) else { throw StoryModelVaultError.configurationChanged }
+        try save(endpoint: endpoint, model: model, apiKey: key, approvedLANEndpoint: approvedLANEndpoint,
+                 directStorySend: directStorySend, runtime: runtime ?? record?.runtime ?? .default)
     }
 
     public static func save(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String? = nil, directStorySend: Bool = false) throws {
+        try save(endpoint: endpoint, model: model, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
+                 directStorySend: directStorySend, runtime: .default)
+    }
+
+    public static func save(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String? = nil,
+                            directStorySend: Bool = false, runtime: StoryModelRuntimeSettings) throws {
         let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint)
         let record = Record(endpoint: config.endpoint.absoluteString, model: model, apiKey: apiKey,
-                            approvedLANEndpoint: config.endpoint.scheme == "http" ? approvedLANEndpoint : nil, directStorySend: directStorySend)
+                            approvedLANEndpoint: config.endpoint.scheme == "http" ? approvedLANEndpoint : nil, directStorySend: directStorySend, runtime: runtime)
         _ = try record.validated()
         guard let data = try? JSONEncoder().encode(record) else { throw StoryModelVaultError.unavailable }
         let values: [String: Any] = [kSecValueData as String: data,

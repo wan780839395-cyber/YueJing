@@ -74,6 +74,7 @@ enum StoryModelTransport {
         let key = try StoryModelVault.credential(for: configuration, record: record, requireDirectApproval: requireDirectApproval)
         var request = StoryModelSessionPolicy.request(to: configuration.endpoint, key: key)
         request.httpMethod = "POST"
+        request.timeoutInterval = max(5, configuration.runtime.firstTokenTimeoutSeconds)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         request.httpBody = body
@@ -132,8 +133,8 @@ enum StoryModelTransport {
         try Task.checkCancellation()
         let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.read(), requireDirectApproval: requireDirectApproval)
         let settings = StoryModelSessionPolicy.settings(for: configuration.endpoint)
-        settings.timeoutIntervalForRequest = 45
-        settings.timeoutIntervalForResource = 120
+        settings.timeoutIntervalForRequest = max(5, configuration.runtime.firstTokenTimeoutSeconds)
+        settings.timeoutIntervalForResource = max(10, configuration.runtime.totalTimeoutSeconds)
         let session = URLSession(configuration: settings, delegate: StoryModelSessionPolicy(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {

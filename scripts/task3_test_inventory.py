@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Each file belongs to exactly one execution group. Names are frozen review input.
 FILES = {
     "ReaderDomainTests/StoryGenerationTests.swift": """lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists""",
+    "ReaderDomainTests/StoryImmersiveTests.swift": """runtimeRecordFreezesSamplingAndExplicitHistoryWindow deletingPresetKeepsBranchAndTurnAcrossReopen littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState frontendBlocksTemplatesAndBridgeStayDataOnly immersiveOpeningRoundTripsAndRemainsDistinctFromCanon""",
     "ReaderDomainTests/StoryModelExecutionTests.swift": """vectorMemoryDefaultsToNoLookup vectorMemoryRanksByCosineWithoutCrossingBranches embeddingRequestsKeepCredentialsBoundToSelectedEndpoint recurringAnalysisPersistsOnlyCommittedBranchLoreAndSummary recurringAnalysisUsesCustomSystemPrompt streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest toolRejectionHasDistinctSafeChannelError replyOptionsPreserveAllEditableSuggestions defaultToolCallsReturnOnlyCurrentBranchData declaredConfirmationToolsContinueAcrossRounds externalToolReceiptsContinueOnlyForDeclaredCalls registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch tavernMapperExecutesStaticVariableTool tavernMapperReportsUnmappedHostDependencies remoteRepositoryMapsManifestAndRelativeScript remoteDeclarativeJSONDefaultsToEnabled remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop strictMissingHandlerAbortsWithoutReceiptOrLeakingWritesIntoRetry""",
     "ReaderDomainTests/StoryTavernCoreTests.swift": """presetMacrosFreezeLiteralBranchValuesIntoRequest presetPlaceholdersDoNotChangeRequestBody nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions absolutePresetEntriesUseOriginalHistorySlots independentWorldInfoImportsConstantKeywordAndDisabledEntries arrayWorldInfoPreservesAliasesAndDeclarationOrder recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries worldInfoProbabilityUsesOneRollPerMatchingEntry characterCardImportsOnlyGroupedWorldInfoFromEitherEnvelope quickRepliesImportLiteralAssignmentsAndEditableDrafts quickActionsRoundTripDraftsAndVariableUpdates northGateReferencesRespectScanWindowPositionsAndSharedBudget displayRulesNeverRewriteSavedNarrationOrPromptHistory copperKeyDebitRequiresCommitAndStaysInItsBranch boundPresetRegexFiltersHistoryAndDisplayWithExplicitOverrides taggedVariablesRequireCommitAndRoundTripOnlyTheirBranch recurringSummaryRunsOnlyOnEnabledCommitIntervals sqliteTavernReopenRestoresScopedRulesAndCommittedVariables""",
     "ReaderDomainTests/StoryPresetImportTests.swift": """localPresetImportChecksOrderAndPinsImmutableStoryVersion presetExtractsRegexScriptsWithoutExecutingThem editedPresetEntriesRoundTripWithoutResetOnReimport""",
@@ -96,15 +97,15 @@ FILES = {
     "YueJingHostTests/EPUBWarningStateTests.swift": """epubWarningBadChapterToNormalRetainsOnlySessionHistory epubWarningReaderChoiceAndAuthorReturnDoNotInheritFallback epubWarningSuccessfulExplicitRetryClearsCurrentFallback epubWarningReopenRejectsPreviousSessionAndResetsRuntimeHistory epubWarningRevocationRejectsQueuedReadyAndOldToken epubWarningCurrentScrollReplacesFallbackAndRearmsNotice epubWarningBookIssuesStayInDetailsWithoutCurrentChapterVerdict epubWarningSummaryDistinguishesForcedLayoutFromUserChoice epubWarningPendingRestorationDoesNotRecordFallback""",
     "YueJingHostTests/EPUBFontLoadingHostTests.swift": """epubWebKitDecodesSyntheticFontServesResourceAndMeasuresGlyphMetrics userBodyFontInOriginalLayoutRestoresAnchorAndCanFollowBookAgain deletingActiveBodyFontRestoresLiveGlyphWidthAndAnchor deletingSharedBodyFontInvalidatesOnlyMatchingBooksAcrossReimport bodyFontPreferenceAndCapabilityCannotSelectAnotherBookOrFile epubWebKitLoadsReconstructedWOFF2ThroughFontCapability epubWebKitGatesReadinessOnFontDecodingAndRebindsCapabilityAcrossEpochs epubWebKitRetriesTimedOutFontOnWarmExplicitOpenWithoutLateReflow epubWebKitRejectsInitialBadImageAndDecodeFailureBeforeRetryReady epubWebKitIsolatesFailedCondensedFaceFromNormalFace"""
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 341, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 346, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 115,
           "YueJingUITests": 16, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 516  # Declaration identities; the Bool parameter adds one execution (517).
+TOTAL = 521  # Declaration identities; the Bool parameter adds one execution (522).
 PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
     "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 342}
-EXECUTION_TOTAL = 517
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 347}
+EXECUTION_TOTAL = 522
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

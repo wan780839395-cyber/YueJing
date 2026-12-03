@@ -64,6 +64,13 @@ extension LibraryService {
 }
 
 enum StoryPresetRows {
+    static func delete(_ id: String, in db: Database) throws {
+        try Task.checkCancellation()
+        try db.execute(sql: "UPDATE storySessions SET presetID = NULL WHERE presetID = ?", arguments: [id])
+        try db.execute(sql: "DELETE FROM storyPresetVersions WHERE id = ?", arguments: [id])
+        guard db.changesCount == 1 else { throw StoryPresetStorageError.unavailable }
+    }
+
     static func list(_ db: Database) throws -> [StoryPresetSummary] {
         try Row.fetchAll(db, sql: "SELECT id,name,canSelect FROM storyPresetVersions ORDER BY importedAt DESC,id").map {
             StoryPresetSummary(id: $0["id"], name: $0["name"], canSelect: $0["canSelect"])

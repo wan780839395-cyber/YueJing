@@ -55,6 +55,11 @@ public struct StorySceneBrief: Sendable {
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
         var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
+        if let opening = session.customOpening, !opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let source = "本局序幕（分支开场白，非原著引文）"
+            rows.append(.init(.branchState, opening, source))
+            messages.append(.init(role: "user", content: source + "：\n" + opening))
+        }
         if !memory.entries.isEmpty { messages.append(.init(role:"user",content:memory.text(for: session.roleName))) }
         for turn in turns {
             rows.append(.init(.recentAction,turn.action,"最近回合内的玩家意图，不证明成功",sequence:turn.sequence))

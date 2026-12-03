@@ -110,6 +110,7 @@ struct StoryLaunchTests {
         #expect(applied.contains("v14-story-memory"))
         #expect(applied.contains("v15-story-forks"))
         #expect(applied.contains("v19-remove-story-caps"))
+        #expect(applied.contains("v20-immersive-opening"))
         let upgraded = try LibraryStore(root: root)
         for count in turns.count..<64 {
             _ = try await upgraded.playStoryTurn(sessionID: session.id, expectedCount: count, action: "继续")

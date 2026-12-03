@@ -1,0 +1,1226 @@
+import Foundation
+import ReaderDomain
+import SwiftUI
+import UIKit
+import WebKit
+
+// MARK: - STscript Bridge Request
+
+struct StorySTscriptBridgeRequest: Equatable, Sendable {
+    let command: StorySTscriptCommand
+    let rawCommand: String
+    let userTriggered: Bool
+}
+
+// MARK: - Branch Variable Dot-Path & Template Pattern Helpers
+
+enum StoryBranchVariableAccessor {
+    static func read(_ path: String, in variables: [String: String]) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = variables[trimmed] {
+            return direct
+        }
+        let keys = trimmed.components(separatedBy: ".")
+        guard keys.count > 1,
+              let rootKey = keys.first,
+              let rootRaw = variables[rootKey],
+              var node = parseJSONFragment(rootRaw) else {
+            return nil
+        }
+        for key in keys.dropFirst() {
+            if let array = node as? [Any], let index = Int(key), array.indices.contains(index) {
+                node = array[index]
+            } else if let dict = node as? [String: Any], let next = dict[key] {
+                node = next
+            } else {
+                return nil
+            }
+        }
+        return stringifyJSONValue(node)
+    }
+
+    static func write(_ value: String, at path: String, in variables: inout [String: String]) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let keys = trimmed.components(separatedBy: ".")
+        guard keys.count > 1,
+              let rootKey = keys.first,
+              !keys.contains(where: { $0.isEmpty }) else {
+            variables[trimmed] = value
+            return
+        }
+
+        let rootExisting = variables[rootKey].flatMap(parseJSONFragment)
+        var trail: [(Any?, String)] = []
+        var cursor: Any? = rootExisting
+        for key in keys.dropFirst() {
+            trail.append((cursor, key))
+            if let array = cursor as? [Any], let index = Int(key), array.indices.contains(index) {
+                cursor = array[index]
+            } else {
+                cursor = (cursor as? [String: Any])?[key]
+            }
+        }
+
+        var updated: Any = parseJSONFragment(value) ?? value
+        for (parent, key) in trail.reversed() {
+            if var array = parent as? [Any], let index = Int(key), array.indices.contains(index) {
+                array[index] = updated
+                updated = array
+            } else {
+                var object = parent as? [String: Any] ?? [:]
+                object[key] = updated
+                updated = object
+            }
+        }
+
+        if let encoded = stringifyJSONValue(updated) {
+            variables[rootKey] = encoded
+        } else {
+            variables[trimmed] = value
+        }
+    }
+
+    static func parseTemplatePatterns(_ raw: String) -> [String: String] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var patterns: [String: String] = [:]
+        for line in normalized.components(separatedBy: "\n") {
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty,
+                  let separator = trimmedLine.firstIndex(of: "=") else {
+                continue
+            }
+            let key = trimmedLine[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
+            let pattern = trimmedLine[trimmedLine.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !pattern.isEmpty else { continue }
+            patterns[key] = pattern
+        }
+        return patterns
+    }
+
+    private static func parseJSONFragment(_ text: String) -> Any? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+    }
+
+    private static func stringifyJSONValue(_ value: Any) -> String? {
+        if let string = value as? String {
+            return string
+        }
+        guard JSONSerialization.isValidJSONObject(value) || value is NSNumber || value is NSNull else {
+            return String(describing: value)
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys]) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+// MARK: - CSS Theme Tokens & Sandboxed Document Builder
+
+struct StoryHTMLStyleTokens: Equatable {
+    let isDark: Bool
+    let pageHex: String
+    let surfaceHex: String
+    let subtleSurfaceHex: String
+    let foregroundHex: String
+    let secondaryHex: String
+    let accentHex: String
+    let accentSoftRGBA: String
+    let sealHex: String
+    let edgeRGBA: String
+    let fontStack: String
+
+    @MainActor
+    init(style: StoryResolvedStyle) {
+        self.isDark = style.isDark
+        let traits = UITraitCollection(userInterfaceStyle: style.isDark ? .dark : .light)
+        self.pageHex = Self.cssColor(style.pageBackground, traits: traits, fallback: style.isDark ? "#0b121a" : "#f7f5f0")
+        self.surfaceHex = Self.cssColor(style.surface, traits: traits, fallback: style.isDark ? "#15212d" : "#ffffff")
+        self.subtleSurfaceHex = Self.cssColor(style.subtleSurface, traits: traits, fallback: style.isDark ? "#1e2d3b" : "#ede9e0")
+        self.foregroundHex = Self.cssColor(style.foreground, traits: traits, fallback: style.isDark ? "#f1efe9" : "#1b2226")
+        self.secondaryHex = Self.cssColor(style.secondary, traits: traits, fallback: style.isDark ? "#b9bec0" : "#546065")
+        self.accentHex = Self.cssColor(style.accent, traits: traits, fallback: style.isDark ? "#e5b75e" : "#be3b2b")
+        self.accentSoftRGBA = Self.cssColor(style.accentSoft, traits: traits, fallback: style.isDark ? "rgba(229,183,94,0.18)" : "rgba(190,59,43,0.13)")
+        self.sealHex = Self.cssColor(style.sealAccent, traits: traits, fallback: style.isDark ? "#7baab7" : "#2c646e")
+        self.edgeRGBA = Self.cssColor(style.edge, traits: traits, fallback: style.isDark ? "rgba(229,183,94,0.32)" : "rgba(44,100,110,0.28)")
+        switch style.typography {
+        case .classicSerif, .calligraphicHeader:
+            self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
+        case .editorialSans:
+            self.fontStack = "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+        }
+    }
+
+    @MainActor
+    private static func cssColor(_ color: Color, traits: UITraitCollection, fallback: String) -> String {
+        let resolved = UIColor(color).resolvedColor(with: traits)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return formatCSS(r: r, g: g, b: b, a: a)
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            return formatCSS(r: white, g: white, b: white, a: a)
+        }
+        if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+           let converted = resolved.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let components = converted.components,
+           components.count >= 3 {
+            let alpha = components.count >= 4 ? components[3] : 1.0
+            return formatCSS(r: components[0], g: components[1], b: components[2], a: alpha)
+        }
+        return fallback
+    }
+
+    private static func formatCSS(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) -> String {
+        let ri = Int((min(max(r, 0), 1) * 255).rounded())
+        let gi = Int((min(max(g, 0), 1) * 255).rounded())
+        let bi = Int((min(max(b, 0), 1) * 255).rounded())
+        let clampedA = min(max(a, 0), 1)
+        if clampedA >= 0.995 {
+            return String(format: "#%02x%02x%02x", ri, gi, bi)
+        }
+        return String(format: "rgba(%d,%d,%d,%.3f)", ri, gi, bi, clampedA)
+    }
+}
+
+enum StoryHTMLDocumentBuilder {
+    private static let headOpenRegex = try! NSRegularExpression(pattern: "(?i)<head\\b[^>]*>")
+    private static let htmlOpenRegex = try! NSRegularExpression(pattern: "(?i)<html\\b[^>]*>")
+
+    static func wrap(html: String, tokens: StoryHTMLStyleTokens) -> String {
+        let injectionHead = headPreamble(tokens: tokens)
+        let nsHTML = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+
+        if let headMatch = headOpenRegex.firstMatch(in: html, range: fullRange) {
+            let insertAt = NSMaxRange(headMatch.range)
+            let prefix = nsHTML.substring(to: insertAt)
+            let suffix = nsHTML.substring(from: insertAt)
+            return prefix + "\n" + injectionHead + "\n" + suffix
+        }
+
+        if let htmlMatch = htmlOpenRegex.firstMatch(in: html, range: fullRange) {
+            let insertAt = NSMaxRange(htmlMatch.range)
+            let prefix = nsHTML.substring(to: insertAt)
+            let suffix = nsHTML.substring(from: insertAt)
+            return prefix + "\n<head>\n" + injectionHead + "\n</head>\n" + suffix
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html lang="zh-Hans">
+        <head>
+        <meta charset="utf-8">
+        \(injectionHead)
+        </head>
+        <body>
+        <div id="__yj_root">
+        \(html)
+        </div>
+        </body>
+        </html>
+        """
+    }
+
+    private static func headPreamble(tokens: StoryHTMLStyleTokens) -> String {
+        let scheme = tokens.isDark ? "dark" : "light"
+        return """
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+        <style id="__yj_base_css">
+        @layer yj-base {
+          :root {
+            color-scheme: \(scheme);
+            --yj-bg: \(tokens.pageHex);
+            --yj-surface: \(tokens.surfaceHex);
+            --yj-subtle: \(tokens.subtleSurfaceHex);
+            --yj-fg: \(tokens.foregroundHex);
+            --yj-secondary: \(tokens.secondaryHex);
+            --yj-accent: \(tokens.accentHex);
+            --yj-accent-soft: \(tokens.accentSoftRGBA);
+            --yj-seal: \(tokens.sealHex);
+            --yj-edge: \(tokens.edgeRGBA);
+          }
+          *, *::before, *::after {
+            box-sizing: border-box;
+          }
+          html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: auto;
+            min-height: 0;
+            background: transparent;
+            color: var(--yj-fg);
+            font-family: \(tokens.fontStack);
+            font-size: 15px;
+            line-height: 1.65;
+            -webkit-text-size-adjust: 100%;
+            overflow-wrap: break-word;
+            word-break: break-word;
+          }
+          #__yj_root {
+            width: 100%;
+            padding: 12px 14px;
+          }
+          h1, h2, h3, h4, h5, h6 {
+            color: var(--yj-fg);
+            margin: 0.4em 0 0.5em;
+            line-height: 1.35;
+          }
+          p {
+            margin: 0 0 0.7em;
+          }
+          p:last-child {
+            margin-bottom: 0;
+          }
+          img, svg, canvas {
+            max-width: 100%;
+            height: auto;
+          }
+          table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.92em;
+            margin: 0.5em 0;
+          }
+          th, td {
+            padding: 6px 8px;
+            border: 1px solid var(--yj-edge);
+            text-align: left;
+            vertical-align: top;
+          }
+          th {
+            background: var(--yj-subtle);
+            color: var(--yj-fg);
+            font-weight: 600;
+          }
+          pre, code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.88em;
+          }
+          pre {
+            overflow-x: auto;
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: var(--yj-subtle);
+            border: 1px solid var(--yj-edge);
+          }
+          hr {
+            border: 0;
+            border-top: 1px solid var(--yj-edge);
+            margin: 10px 0;
+          }
+          a {
+            color: var(--yj-accent);
+            text-decoration: none;
+          }
+          button, input[type="button"], input[type="submit"], [role="button"] {
+            font: inherit;
+            font-size: 0.92em;
+            font-weight: 600;
+            color: var(--yj-accent);
+            background: var(--yj-accent-soft);
+            border: 1px solid var(--yj-edge);
+            border-radius: 10px;
+            padding: 6px 12px;
+            min-height: 34px;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+          }
+          button:active, [role="button"]:active {
+            opacity: 0.78;
+          }
+          details {
+            border: 1px solid var(--yj-edge);
+            border-radius: 10px;
+            padding: 8px 10px;
+            background: var(--yj-subtle);
+          }
+          summary {
+            cursor: pointer;
+            font-weight: 600;
+            color: var(--yj-fg);
+          }
+        }
+        </style>
+        """
+    }
+
+    static let heightObserverUserScript: String = """
+    (function() {
+      if (window.__yjHeightInstalled) return;
+      window.__yjHeightInstalled = true;
+      var scheduled = false;
+      var lastSent = -1;
+      function measure() {
+        scheduled = false;
+        var root = document.getElementById('__yj_root');
+        var h = 0;
+        if (root) {
+          var rect = root.getBoundingClientRect();
+          h = Math.max(root.scrollHeight || 0, Math.ceil(rect.height || 0));
+        } else if (document.body) {
+          h = Math.max(document.body.scrollHeight || 0, document.body.offsetHeight || 0);
+        } else if (document.documentElement) {
+          h = document.documentElement.scrollHeight || 0;
+        }
+        if (isFinite(h) && h > 0) {
+          var rounded = Math.ceil(h);
+          if (Math.abs(rounded - lastSent) >= 1) {
+            lastSent = rounded;
+            try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
+          }
+        }
+      }
+      function schedule() {
+        if (!scheduled) {
+          scheduled = true;
+          requestAnimationFrame(measure);
+        }
+      }
+      window.__yjMeasureHeight = schedule;
+      if (typeof ResizeObserver !== 'undefined') {
+        try {
+          var ro = new ResizeObserver(schedule);
+          var target = document.getElementById('__yj_root') || document.body || document.documentElement;
+          if (target) ro.observe(target);
+        } catch (_) {}
+      }
+      if (typeof MutationObserver !== 'undefined' && document.body) {
+        try {
+          var mo = new MutationObserver(schedule);
+          mo.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+        } catch (_) {}
+      }
+      window.addEventListener('load', schedule);
+      window.addEventListener('resize', schedule);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(schedule).catch(function() {});
+      }
+      schedule();
+      setTimeout(schedule, 120);
+      setTimeout(schedule, 360);
+    })();
+    """
+
+    static func stscriptBridgeUserScript(enabled: Bool) -> String {
+        guard enabled else {
+            return """
+            (function() {
+              var noop = function() { return Promise.resolve(''); };
+              window.STscript = noop;
+              window.stscript = noop;
+              window.triggerSlash = noop;
+            })();
+            """
+        }
+        return """
+        (function() {
+          if (window.__yjSTscriptInstalled) return;
+          window.__yjSTscriptInstalled = true;
+          var nextId = 1;
+          var pending = Object.create(null);
+          var lastUserActionTs = 0;
+          function markUserAction() { lastUserActionTs = Date.now(); }
+          ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown'].forEach(function(evt) {
+            document.addEventListener(evt, markUserAction, true);
+          });
+          window.__yjResolveSTscript = function(id, value, error) {
+            var entry = pending[id];
+            if (!entry) return;
+            delete pending[id];
+            if (error) {
+              entry.reject(new Error(String(error)));
+            } else {
+              entry.resolve(value == null ? '' : String(value));
+            }
+          };
+          function invokeSTscript(command) {
+            var text = (command == null) ? '' : String(command).trim();
+            if (!text) return Promise.resolve('');
+            var id = nextId++;
+            var activated = false;
+            try {
+              if (navigator.userActivation && navigator.userActivation.isActive) {
+                activated = true;
+              }
+            } catch (_) {}
+            if (!activated && (Date.now() - lastUserActionTs) < 1500) {
+              activated = true;
+            }
+            return new Promise(function(resolve, reject) {
+              pending[id] = { resolve: resolve, reject: reject };
+              try {
+                window.webkit.messageHandlers.yjSTscript.postMessage({
+                  id: id,
+                  command: text,
+                  userTriggered: activated
+                });
+              } catch (_) {
+                delete pending[id];
+                resolve('');
+              }
+            });
+          }
+          window.STscript = invokeSTscript;
+          window.stscript = invokeSTscript;
+          window.triggerSlash = invokeSTscript;
+        })();
+        """
+    }
+}
+
+// MARK: - Sandboxed WKWebView Representable
+
+@MainActor
+private final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var coordinator: StorySandboxedWKWebView.Coordinator?
+
+    init(coordinator: StorySandboxedWKWebView.Coordinator) {
+        self.coordinator = coordinator
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        coordinator?.handleScriptMessage(message)
+    }
+}
+
+@MainActor
+private struct StorySandboxedWKWebView: UIViewRepresentable {
+    let html: String
+    let tokens: StoryHTMLStyleTokens
+    let interactiveBridgeEnabled: Bool
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let onHeightChange: @MainActor (CGFloat) -> Void
+    let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+
+    static let heightMessageName = "yjHeight"
+    static let stscriptMessageName = "yjSTscript"
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            interactiveBridgeEnabled: interactiveBridgeEnabled,
+            minHeight: minHeight,
+            maxHeight: maxHeight,
+            onHeightChange: onHeightChange,
+            onBridgeCommand: onBridgeCommand
+        )
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.allowsInlineMediaPlayback = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let proxy = StoryWeakScriptMessageProxy(coordinator: context.coordinator)
+        config.userContentController.add(proxy, name: Self.heightMessageName)
+        config.userContentController.add(proxy, name: Self.stscriptMessageName)
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.bounces = false
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.showsHorizontalScrollIndicator = false
+
+        context.coordinator.webView = webView
+        context.coordinator.loadIfNeeded(
+            html: html,
+            tokens: tokens,
+            interactiveBridgeEnabled: interactiveBridgeEnabled,
+            in: webView
+        )
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.webView = uiView
+        coordinator.interactiveBridgeEnabled = interactiveBridgeEnabled
+        coordinator.minHeight = minHeight
+        coordinator.maxHeight = maxHeight
+        coordinator.onHeightChange = onHeightChange
+        coordinator.onBridgeCommand = onBridgeCommand
+        coordinator.loadIfNeeded(
+            html: html,
+            tokens: tokens,
+            interactiveBridgeEnabled: interactiveBridgeEnabled,
+            in: uiView
+        )
+        coordinator.syncScrollCapability(in: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(webView: uiView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        weak var webView: WKWebView?
+        var interactiveBridgeEnabled: Bool
+        var minHeight: CGFloat
+        var maxHeight: CGFloat
+        var onHeightChange: @MainActor (CGFloat) -> Void
+        var onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+
+        private var lastLoadedHTML: String?
+        private var lastTokens: StoryHTMLStyleTokens?
+        private var lastBridgeEnabled: Bool?
+        private(set) var latestMeasuredHeight: CGFloat = 0
+        private var activeTasks: [UUID: Task<Void, Never>] = [:]
+        private var isTornDown = false
+
+        init(
+            interactiveBridgeEnabled: Bool,
+            minHeight: CGFloat,
+            maxHeight: CGFloat,
+            onHeightChange: @escaping @MainActor (CGFloat) -> Void,
+            onBridgeCommand: @escaping @MainActor (StorySTscriptBridgeRequest) async -> String
+        ) {
+            self.interactiveBridgeEnabled = interactiveBridgeEnabled
+            self.minHeight = minHeight
+            self.maxHeight = maxHeight
+            self.onHeightChange = onHeightChange
+            self.onBridgeCommand = onBridgeCommand
+        }
+
+        func loadIfNeeded(
+            html: String,
+            tokens: StoryHTMLStyleTokens,
+            interactiveBridgeEnabled: Bool,
+            in webView: WKWebView
+        ) {
+            guard lastLoadedHTML != html
+                    || lastTokens != tokens
+                    || lastBridgeEnabled != interactiveBridgeEnabled else {
+                return
+            }
+            lastLoadedHTML = html
+            lastTokens = tokens
+            lastBridgeEnabled = interactiveBridgeEnabled
+            latestMeasuredHeight = 0
+
+            let controller = webView.configuration.userContentController
+            controller.removeAllUserScripts()
+            controller.addUserScript(
+                WKUserScript(
+                    source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(enabled: interactiveBridgeEnabled),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                )
+            )
+            controller.addUserScript(
+                WKUserScript(
+                    source: StoryHTMLDocumentBuilder.heightObserverUserScript,
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+
+            let wrapped = StoryHTMLDocumentBuilder.wrap(html: html, tokens: tokens)
+            webView.loadHTMLString(wrapped, baseURL: nil)
+        }
+
+        func syncScrollCapability(in webView: WKWebView) {
+            let needsInternalScroll = latestMeasuredHeight > maxHeight + 1
+            if webView.scrollView.isScrollEnabled != needsInternalScroll {
+                webView.scrollView.isScrollEnabled = needsInternalScroll
+            }
+        }
+
+        func teardown(webView: WKWebView) {
+            isTornDown = true
+            for task in activeTasks.values {
+                task.cancel()
+            }
+            activeTasks.removeAll()
+            let controller = webView.configuration.userContentController
+            controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.heightMessageName)
+            controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.stscriptMessageName)
+            controller.removeAllUserScripts()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            webView.stopLoading()
+            self.webView = nil
+        }
+
+        func handleScriptMessage(_ message: WKScriptMessage) {
+            guard !isTornDown else { return }
+
+            if message.name == StorySandboxedWKWebView.heightMessageName {
+                let measured: CGFloat?
+                if let number = message.body as? NSNumber {
+                    measured = CGFloat(number.doubleValue)
+                } else if let doubleVal = message.body as? Double {
+                    measured = CGFloat(doubleVal)
+                } else {
+                    measured = nil
+                }
+                guard let height = measured, height.isFinite, height > 0 else { return }
+                let clamped = max(minHeight, height)
+                guard abs(clamped - latestMeasuredHeight) >= 1.0 else { return }
+                latestMeasuredHeight = clamped
+                if let webView {
+                    syncScrollCapability(in: webView)
+                }
+                onHeightChange(clamped)
+                return
+            }
+
+            if message.name == StorySandboxedWKWebView.stscriptMessageName {
+                guard let dict = message.body as? [String: Any],
+                      let reqIDNumber = dict["id"] as? NSNumber,
+                      let rawCommand = dict["command"] as? String else {
+                    return
+                }
+                let reqID = reqIDNumber.intValue
+                let userTriggered = (dict["userTriggered"] as? Bool) ?? false
+
+                guard interactiveBridgeEnabled,
+                      let parsed = StorySTscriptCommandParser.parse(rawCommand) else {
+                    resolveSTscript(id: reqID, value: "")
+                    return
+                }
+
+                let request = StorySTscriptBridgeRequest(
+                    command: parsed,
+                    rawCommand: rawCommand,
+                    userTriggered: userTriggered
+                )
+                let taskID = UUID()
+                let handler = onBridgeCommand
+                let task = Task { @MainActor [weak self] in
+                    defer { self?.activeTasks.removeValue(forKey: taskID) }
+                    let response = await handler(request)
+                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    self.resolveSTscript(id: reqID, value: response)
+                }
+                activeTasks[taskID] = task
+            }
+        }
+
+        private func resolveSTscript(id: Int, value: String) {
+            guard !isTornDown, let webView else { return }
+            let encoded = Self.jsStringLiteral(value)
+            let script = "window.__yjResolveSTscript && window.__yjResolveSTscript(\(id), \(encoded), null);"
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+
+        private static func jsStringLiteral(_ value: String) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+                  let arrayString = String(data: data, encoding: .utf8) else {
+                return "\"\""
+            }
+            let safe = arrayString
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            return "(\(safe))[0]"
+        }
+
+        // MARK: - WKNavigationDelegate (Local Sandbox Only)
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            guard navigationAction.targetFrame?.isMainFrame == true,
+                  navigationAction.navigationType == .other,
+                  let url = navigationAction.request.url,
+                  url.scheme?.lowercased() == "about" else {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !isTornDown else { return }
+            webView.evaluateJavaScript("window.__yjMeasureHeight && window.__yjMeasureHeight();", completionHandler: nil)
+        }
+
+        // MARK: - WKUIDelegate (Block Popups & Hanging Dialogs)
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable () -> Void
+        ) {
+            completionHandler()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            completionHandler(false)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+}
+
+// MARK: - Public Inline Frontend Block Card
+
+/// Sandboxed inline HTML renderer card for XiaoBaiX frontend blocks & immersive templates.
+/// Styled in the restrained 「浑仪书阁」 visual system with a one-tap 「渲染 / 源码」 toggle.
+@MainActor
+struct StoryHTMLBlockWebView: View {
+    let html: String
+    let style: StoryResolvedStyle
+    let interactiveBridgeEnabled: Bool
+    var badgeTitle: String = "前端视图"
+    var badgeIcon: String = "rectangle.3.group"
+    var minHeight: CGFloat = 80
+    var maxHeight: CGFloat = 680
+    var accessibilityID: String? = nil
+    let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+
+    @State private var showSource = false
+    @State private var measuredHeight: CGFloat = 112
+    @State private var hasMeasured = false
+    @State private var didCopySource = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var cardCornerRadius: CGFloat {
+        max(12, style.cardCornerRadius - 4)
+    }
+
+    private var effectiveWebHeight: CGFloat {
+        max(minHeight, min(measuredHeight, maxHeight))
+    }
+
+    private var requiresInternalScroll: Bool {
+        measuredHeight > maxHeight + 1
+    }
+
+    var body: some View {
+        let tokens = StoryHTMLStyleTokens(style: style)
+        VStack(alignment: .leading, spacing: 0) {
+            headerBar
+
+            Rectangle()
+                .fill(style.edge.opacity(0.45))
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
+
+            if showSource {
+                sourceView
+            } else {
+                renderedWebSection(tokens: tokens)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            style.pageBackground.opacity(style.isDark ? 0.56 : 0.72),
+            in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.68), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+        .accessibilityIdentifier(accessibilityID ?? "story.htmlBlock.card")
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: badgeIcon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(style.accent)
+                    .accessibilityHidden(true)
+                Text(badgeTitle)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(style.secondary)
+                    .lineLimit(1)
+                if interactiveBridgeEnabled {
+                    Circle()
+                        .fill(style.accent.opacity(0.75))
+                        .frame(width: 4, height: 4)
+                        .accessibilityHidden(true)
+                    Text("可交互")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(style.secondary.opacity(0.84))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if showSource {
+                Button {
+                    copySourceToPasteboard()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: didCopySource ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(didCopySource ? "已复制" : "复制")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(didCopySource ? style.accent : style.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: 26)
+                    .background(style.subtleSurface.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制 HTML 源码")
+                .accessibilityIdentifier("story.htmlBlock.copySource")
+            }
+
+            modeToggleControl
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(style.subtleSurface.opacity(style.isDark ? 0.54 : 0.62))
+    }
+
+    private var modeToggleControl: some View {
+        HStack(spacing: 2) {
+            modeOptionButton(title: "渲染", selected: !showSource) {
+                setShowSource(false)
+            }
+            .accessibilityIdentifier("story.htmlBlock.mode.render")
+
+            modeOptionButton(title: "源码", selected: showSource) {
+                setShowSource(true)
+            }
+            .accessibilityIdentifier("story.htmlBlock.mode.source")
+        }
+        .padding(2)
+        .background(style.pageBackground.opacity(style.isDark ? 0.6 : 0.78), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(style.edge.opacity(0.55), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func modeOptionButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? style.accent : style.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .frame(minHeight: 24)
+                .background(selected ? style.accentSoft : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func renderedWebSection(tokens: StoryHTMLStyleTokens) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                StorySandboxedWKWebView(
+                    html: html,
+                    tokens: tokens,
+                    interactiveBridgeEnabled: interactiveBridgeEnabled,
+                    minHeight: minHeight,
+                    maxHeight: maxHeight,
+                    onHeightChange: { newHeight in
+                        if reduceMotion || !hasMeasured {
+                            measuredHeight = newHeight
+                            hasMeasured = true
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                measuredHeight = newHeight
+                            }
+                            hasMeasured = true
+                        }
+                    },
+                    onBridgeCommand: onBridgeCommand
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: effectiveWebHeight)
+
+                if !hasMeasured {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .tint(style.accent)
+                            .scaleEffect(0.75)
+                        Text("正在排版前端视图…")
+                            .font(.caption2)
+                            .foregroundStyle(style.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .allowsHitTesting(false)
+                }
+            }
+
+            if requiresInternalScroll {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.and.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("内容较长，可在卡片内上下滑动")
+                        .font(.caption2)
+                }
+                .foregroundStyle(style.secondary.opacity(0.78))
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 5)
+                .background(style.subtleSurface.opacity(style.isDark ? 0.45 : 0.55))
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(style.edge.opacity(0.4))
+                        .frame(height: 0.5)
+                }
+            }
+        }
+    }
+
+    private var sourceView: some View {
+        ScrollView {
+            Text(html)
+                .font(.system(.caption2, design: .monospaced))
+                .lineSpacing(3.5)
+                .foregroundStyle(style.foreground.opacity(0.92))
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+        }
+        .frame(minHeight: minHeight, maxHeight: min(maxHeight, 360))
+        .background(style.subtleSurface.opacity(style.isDark ? 0.36 : 0.48))
+        .accessibilityIdentifier("story.htmlBlock.sourceText")
+    }
+
+    private func setShowSource(_ value: Bool) {
+        guard showSource != value else { return }
+        StoryHaptics.selection()
+        if reduceMotion {
+            showSource = value
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                showSource = value
+            }
+        }
+    }
+
+    private func copySourceToPasteboard() {
+        UIPasteboard.general.string = html
+        StoryHaptics.selection()
+        didCopySource = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            didCopySource = false
+        }
+    }
+}
+
+// MARK: - Turn Narration Subview (Keeps Type Checking Fast)
+
+@MainActor
+struct StoryTurnNarrationContentView: View {
+    let renderedNarration: String
+    let turnSequence: Int
+    let latestFloor: Int
+    let style: StoryResolvedStyle
+    let blockRenderEnabled: Bool
+    let floorLimit: Int
+    let interactiveBridgeEnabled: Bool
+    let immersiveTemplateEnabled: Bool
+    let immersiveTemplateHTML: String
+    let immersiveTemplatePattern: String
+    let branchVariables: [String: String]
+    let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+
+    var body: some View {
+        let canRenderFloor = StoryFrontendBlockParser.shouldRender(
+            floor: turnSequence,
+            latestFloor: latestFloor,
+            recentFloors: floorLimit
+        )
+        let trimmedTemplate = immersiveTemplateHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if immersiveTemplateEnabled && !trimmedTemplate.isEmpty && canRenderFloor {
+            immersiveTemplateBlock(template: trimmedTemplate)
+        } else if blockRenderEnabled && canRenderFloor {
+            segmentedContentBlock
+        } else {
+            StoryFormattedProseView(text: renderedNarration, style: style)
+        }
+    }
+
+    private func immersiveTemplateBlock(template: String) -> some View {
+        let patterns = StoryBranchVariableAccessor.parseTemplatePatterns(immersiveTemplatePattern)
+        let extracted = StoryImmersiveTemplateRenderer.extract(renderedNarration, patterns: patterns)
+        var variables = branchVariables
+        variables.merge(extracted) { _, extractedValue in extractedValue }
+        let html = StoryImmersiveTemplateRenderer.render(template, variables: variables)
+        return StoryHTMLBlockWebView(
+            html: html,
+            style: style,
+            interactiveBridgeEnabled: interactiveBridgeEnabled,
+            badgeTitle: "沉浸模板",
+            badgeIcon: "sparkles.rectangle.stack",
+            accessibilityID: "story.turn.template.\(turnSequence)",
+            onBridgeCommand: onBridgeCommand
+        )
+    }
+
+    @ViewBuilder
+    private var segmentedContentBlock: some View {
+        let segments = StoryFrontendBlockParser.split(renderedNarration)
+        let hasHTMLSegment = segments.contains { segment in
+            if case .html = segment { return true }
+            return false
+        }
+
+        if !hasHTMLSegment {
+            StoryFormattedProseView(text: renderedNarration, style: style)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+                    segmentView(segment, index: idx)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func segmentView(_ segment: StoryProseSegment, index: Int) -> some View {
+        switch segment {
+        case .prose(let proseText):
+            let trimmed = proseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                StoryFormattedProseView(text: trimmed, style: style)
+            }
+        case .html(let htmlFragment):
+            StoryHTMLBlockWebView(
+                html: htmlFragment,
+                style: style,
+                interactiveBridgeEnabled: interactiveBridgeEnabled,
+                badgeTitle: "前端视图",
+                badgeIcon: "rectangle.3.group",
+                accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                onBridgeCommand: onBridgeCommand
+            )
+        }
+    }
+}
+
+// MARK: - Shared Editorial Prose Renderer
+
+@MainActor
+struct StoryFormattedProseView: View {
+    let text: String
+    let style: StoryResolvedStyle
+
+    private struct FormattedBlock {
+        let chapterHeading: String?
+        let paragraphs: [String]
+    }
+
+    var body: some View {
+        let formatted = Self.parse(text)
+        VStack(alignment: .leading, spacing: 13) {
+            if let heading = formatted.chapterHeading {
+                Text(heading)
+                    .font(style.chapterHeadingFont)
+                    .foregroundStyle(style.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(Array(formatted.paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                Text(paragraph)
+                    .font(style.proseFont)
+                    .lineSpacing(style.proseLineSpacing)
+                    .foregroundStyle(style.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private static func parse(_ raw: String) -> FormattedBlock {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        let lines = normalized
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !lines.isEmpty else {
+            return FormattedBlock(chapterHeading: nil, paragraphs: [raw])
+        }
+
+        if lines.count >= 2, looksLikeChapterHeading(lines[0]) {
+            return FormattedBlock(
+                chapterHeading: lines[0],
+                paragraphs: Array(lines.dropFirst())
+            )
+        }
+        return FormattedBlock(chapterHeading: nil, paragraphs: lines)
+    }
+
+    private static func looksLikeChapterHeading(_ line: String) -> Bool {
+        let count = line.count
+        guard count >= 2, count <= 36 else { return false }
+        if line.hasSuffix("。") || line.hasSuffix("！") || line.hasSuffix("？")
+            || line.hasSuffix("”") || line.hasSuffix("」") || line.hasSuffix("\"") {
+            return false
+        }
+        if line.hasPrefix("第") && (line.contains("章") || line.contains("回") || line.contains("节") || line.contains("卷")) {
+            return true
+        }
+        if line.hasPrefix("序章") || line.hasPrefix("楔子") || line.hasPrefix("尾声") || line.hasPrefix("引子") {
+            return true
+        }
+        let lower = line.lowercased()
+        if lower.hasPrefix("chapter ") || lower.hasPrefix("prologue") {
+            return true
+        }
+        return count <= 18 && !line.contains("，") && !line.contains("。")
+    }
+}

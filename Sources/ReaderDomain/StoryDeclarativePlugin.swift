@@ -57,6 +57,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard Set(names).count == names.count else { throw StoryGenerationError.unsupported }
         tools = try spec.tools.map { tool in
             let binding = bindings.removeValue(forKey: tool.name)
+            if binding == nil, let native = StoryPluginHost.xbTool(tool.name) { return native }
             let schema: [String: Any] = ["type": "object", "properties": tool.arguments.mapValues { ["type": "string", "description": $0] },
                                          "required": tool.arguments.keys.sorted(), "additionalProperties": false]
             return StoryModelTool(name: tool.name, description: tool.description, parameters: try JSONSerialization.data(withJSONObject: schema)) { data, state in

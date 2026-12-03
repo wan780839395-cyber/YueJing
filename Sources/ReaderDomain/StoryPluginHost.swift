@@ -53,6 +53,7 @@ public struct StoryPluginContext: Sendable {
     // Model-controlled variables are separate from trusted native plugin state (`values`).
     fileprivate(set) var macroVariables: [String: String] = [:]
     var pendingVariables: [String: String] = [:]
+    var removedVariables: Set<String> = []
     fileprivate var workers: [@Sendable () async -> StorySummaryDraft?] = []
     fileprivate var modelAnalysis: (@Sendable (Int, String?) async -> StorySummaryDraft?)?
 }
@@ -89,13 +90,15 @@ public struct StoryBranchToolState: Sendable {
     let originals: [String: StoryWorldBookRecord]
     private(set) var entryUpdates: [String: StoryWorldBookRecord] = [:]
     private let inheritedKeys: Set<String>
+    let inheritedEntries: [StoryWorldBook.Entry]
 
     init(sessionID: UUID, variables: [String: String], inherited: StoryWorldBook, records: [StoryWorldBookRecord]) {
         self.sessionID = sessionID
         self.variables = variables
         originals = Dictionary(uniqueKeysWithValues: records.filter { $0.sessionID == sessionID.uuidString }.map { ($0.id, $0) })
-        inheritedKeys = Set((inherited.entries + records.filter { $0.sessionID == nil }.map(\.entry))
-            .filter(inherited.isEnabled).flatMap(\.keywords).filter { !$0.isEmpty })
+        inheritedEntries = (inherited.entries + records.filter { $0.sessionID == nil }.map(\.entry))
+            .filter { ($0.sessionID == nil || $0.sessionID == sessionID) && inherited.isEnabled($0) }
+        inheritedKeys = Set(inheritedEntries.flatMap(\.keywords).filter { !$0.isEmpty })
     }
 
     public var worldBookKeys: [String] {
@@ -150,6 +153,47 @@ public enum StoryToolExecutionError: LocalizedError, Equatable {
 struct StoryPluginHost: Sendable {
     private var branches: [UUID: [String: String]] = [:]
     fileprivate var analyses: [UUID: [Task<StorySummaryDraft?, Never>]] = [:]
+
+    static let xbDeclarations: [StoryDeclarativePluginSpec.Tool] = [
+        .init(name: "xb_get_var", description: "读取分支变量（点号路径）。", arguments: ["key": "变量路径"]),
+        .init(name: "xb_set_var", description: "设置分支变量（点号路径）。", arguments: ["key": "变量路径", "value": "新值"]),
+        .init(name: "xb_list_worldbook", description: "读取分支可用的世界书。", arguments: [:]),
+        .init(name: "xb_upsert_worldbook", description: "创建或更新分支世界书条目。", arguments: ["content": "条目正文"])
+    ]
+
+    static func xbTool(_ name: String) -> StoryModelTool? {
+        guard let decl = xbDeclarations.first(where: { $0.name == name }) else { return nil }
+        var props: [String: Any] = decl.arguments.mapValues { ["type": "string", "description": $0] }
+        if name == "xb_set_var" { props["value"] = ["description": "JSON 值"] }
+        if name == "xb_upsert_worldbook" {
+            props["id"] = ["type": "string"]; props["keywords"] = ["type": "array", "items": ["type": "string"]]
+        }
+        let schema: [String: Any] = ["type": "object", "properties": props, "required": decl.arguments.keys.sorted()]
+        return StoryModelTool(name: name, description: decl.description, parameters: try! JSONSerialization.data(withJSONObject: schema)) { args, state in
+            guard let fields = try JSONSerialization.jsonObject(with: args) as? [String: Any] else { throw StoryModelTransportError.malformed }
+            switch name {
+            case "xb_list_worldbook":
+                var rows: [[String: Any]] = state.inheritedEntries.map { ["content": $0.content, "keywords": $0.keywords] }
+                for row in state.originals.merging(state.entryUpdates, uniquingKeysWith: { _, new in new }).values.sorted(by: { $0.id < $1.id }) {
+                    rows.append(["id": row.id, "content": row.content, "keywords": row.keywords])
+                }
+                return try JSONSerialization.data(withJSONObject: rows)
+            case "xb_upsert_worldbook":
+                guard let content = fields["content"] as? String else { throw StoryModelTransportError.malformed }
+                let row = try state.upsertWorldBookEntry(id: fields["id"] as? String, content: content, keywords: fields["keywords"] as? [String])
+                return try JSONEncoder().encode(["id": row.id, "content": row.content])
+            default:
+                guard let key = fields["key"] as? String else { throw StoryModelTransportError.malformed }
+                if name == "xb_set_var" {
+                    var variables = state.variables
+                    guard let value = fields["value"], let root = StoryVariablePath.write(value, at: key, in: &variables),
+                          let encoded = variables[root] else { throw StoryModelTransportError.malformed }
+                    try state.setVariable(key: root, value: encoded)
+                }
+                return try JSONEncoder().encode(["value": StoryVariablePath.read(key, in: state.variables) ?? ""])
+            }
+        }
+    }
 
     static func branchTools() -> [StoryModelTool] {
         let empty = #"{"type":"object","properties":{},"additionalProperties":false}"#
@@ -258,15 +302,7 @@ public struct StoryVariablePlugin: StoryNativePlugin {
     }
 
     public func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
-        var rest = narration[...]
-        while let start = rest.range(of: "<YJ_VARS>") {
-            rest = rest[start.upperBound...]
-            guard let end = rest.range(of: "</YJ_VARS>") else { break }
-            let block = rest[..<end.lowerBound]
-            rest = rest[end.upperBound...]
-            guard let updates = try? JSONDecoder().decode([String: String].self, from: Data(block.utf8)) else { continue }
-            context.pendingVariables.merge(updates) { _, new in new }
-        }
+        StoryReplyVariables.stage(narration, context: &context)
     }
 }
 

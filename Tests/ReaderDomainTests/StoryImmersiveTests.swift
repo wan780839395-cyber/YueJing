@@ -1,0 +1,140 @@
+import Foundation
+import Testing
+@testable import ReaderDomain
+
+struct StoryImmersiveTests {
+    private let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+    private let presetJSON = #"{"temperature":0.4,"prompts":[{"identifier":"main","role":"system","content":"保持节奏。"},{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}"#
+
+    @Test func runtimeRecordFreezesSamplingAndExplicitHistoryWindow() throws {
+        var record = StoryModelVault.Record(endpoint: config.endpoint.absoluteString, model: config.model, apiKey: "", approvedLANEndpoint: nil)
+        func restored() throws -> StoryModelConfiguration {
+            try JSONDecoder().decode(StoryModelVault.Record.self, from: JSONEncoder().encode(record)).validated()
+        }
+        #expect(try restored().runtime == .default)
+        var settings = StoryModelRuntimeSettings()
+        settings.streamEnabled = false; settings.firstTokenTimeoutSeconds = 17; settings.totalTimeoutSeconds = 430
+        settings.defaultTemperature = 0.8; settings.defaultTopP = 0.9; settings.contextTurnLimit = 2
+        settings.defaultMaxTokens = 2400; settings.defaultFrequencyPenalty = 0.1; settings.defaultPresencePenalty = -0.2
+        record.runtime = settings
+        var saved = try restored()
+        #expect(saved.runtime == settings)
+        let p = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "节奏")
+        let s = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "原书", roleKind: .original,
+                             roleName: "来客", premise: "", opening: "山路", presetID: p.summary.id, createdAt: Date())
+        let turns = (1...11).map { StoryTurn(id: UUID(), sequence: $0, action: "走", narration: "第\($0)步") }
+        func prepare() throws -> StoryGenerationDraft {
+            try StoryGenerationBuilder.prepare(session: s, turns: turns, preset: p, action: "停", configuration: saved)
+        }
+        let d = try prepare()
+        let request = try StoryModelTransport.request(configuration: saved, body: d.body, record: record)
+        #expect(request.timeoutInterval == settings.firstTokenTimeoutSeconds)
+        let bytes = try #require(request.httpBody)
+        let json = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        #expect(json["stream"] as? Bool == false && json["temperature"] as? Double == 0.4 && json["top_p"] as? Double == 0.9)
+        #expect(json["max_tokens"] as? Int == 2400 && json["presence_penalty"] as? Double == -0.2 && json["frequency_penalty"] as? Double == 0.1)
+        #expect(d.omittedTurns == 9 && d.messages.suffix(5).map(\.content) == ["走", "第10步", "走", "第11步", "停"])
+        for limit: Int? in [nil, 0, -1] {
+            saved.runtime.contextTurnLimit = limit
+            #expect(try prepare().omittedTurns == 0)
+        }
+    }
+
+    @Test func deletingPresetKeepsBranchAndTurnAcrossReopen() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let p = try await f.service.store.saveStoryPreset(StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "节奏"))
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .canon, roleName: "甲", premise: "", presetID: p.summary.id)
+        let turn = try await f.service.store.playStoryTurn(sessionID: s.id, expectedCount: 0, action: "出门")
+        try await f.service.deleteStoryPreset(id: p.summary.id)
+        let fresh = try LibraryStore(root: f.managed)
+        let session = try #require(try await fresh.storySessions().first { $0.id == s.id })
+        #expect(session.presetID == nil && session.opening == s.opening)
+        #expect(try await fresh.storyTurns(sessionID: s.id) == [turn])
+        #expect(try await fresh.storyPresets().isEmpty)
+        do { try await f.service.deleteStoryPreset(id: p.summary.id); Issue.record("Missing preset was reported as deleted") }
+        catch StoryPresetStorageError.unavailable { }
+    }
+
+    @Test func littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "")
+        let result = try await StoryTavernRemoteInstaller.install(from: "https://github.com/example/LittleWhiteBox") { url in
+            Data((url.pathExtension == "json" ? #"{"js":"dist.js"}"# : "window.alert('host');").utf8)
+        }
+        #expect(Set(result.spec.tools.map(\.name)) == ["xb_get_var", "xb_set_var", "xb_list_worldbook", "xb_upsert_worldbook"])
+        #expect(result.spec.rules.count == 3 && result.spec.enabled)
+        let d = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "进门", configuration: config,
+            tavern: .init(declarativePlugins: [result.spec]))
+        _ = try await f.service.runConfirmedStoryGeneration(d, analysisCompletion: { _, _ in "" }) { _, _, tools in
+            func call(_ name: String, _ json: String) async throws -> String {
+                let tool = try #require(tools.first { $0.name == name })
+                return try await tool.handle(Data(json.utf8))
+            }
+            _ = try await call("xb_set_var", #"{"key":"hero.hp","value":5}"#)
+            let value = try await call("xb_get_var", #"{"key":"hero.hp"}"#)
+            #expect(try JSONDecoder().decode([String: String].self, from: Data(value.utf8))["value"] == "5")
+            _ = try await call("xb_upsert_worldbook", #"{"content":"南门","keywords":["门"]}"#)
+            let list = try await call("xb_list_worldbook", "{}")
+            #expect(list.contains("南门"))
+            return #"进城。<plot-log>[{"op":"bump","path":"hero.hp","value":2},{"op":"push","key":"bag","value":"信"},{"op":"set","key":"old","value":1},{"op":"del","key":"old"}]</plot-log><state>{"town":{"name":"河口"}}</state>"#
+        }
+        let vars = try await f.service.exportStoryVariables(sessionID: s.id).values
+        #expect(vars["old"] == nil)
+        var bytes = StoryBuffer.maxBytes
+        let text = try StoryMacroExpander.expand("{{xbgetvar::hero.hp}}|{{getvar::town.name}}|{{getglobalvar::bag.0}}|{{xbgetvar::missing}}|{{var::missing}}|{{roll:3d1}}|{{random::x::x}}",
+            user: "甲", character: "乙", variables: vars, remainingBytes: &bytes)
+        #expect(text == "7|河口|信||{{var::missing}}|3|x")
+    }
+
+    @Test func frontendBlocksTemplatesAndBridgeStayDataOnly() {
+        let card = "<div><div>嵌套</div></div>"
+        #expect(StoryFrontendBlockParser.split("前\n```html\n<script>x()</script>\n```\n\(card)\n后") ==
+                [.prose("前\n"), .html("<script>x()</script>\n"), .prose("\n"), .html(card), .prose("\n后")])
+        #expect(StoryFrontendBlockParser.split("```\n<table></table>\n```") == [.html("<table></table>\n")])
+        #expect(!StoryFrontendBlockParser.shouldRender(floor: 2, latestFloor: 4, recentFloors: 2))
+        #expect(StoryFrontendBlockParser.shouldRender(floor: 3, latestFloor: 4, recentFloors: 2))
+        let data = StoryImmersiveTemplateRenderer.extract("[名]甲[/名]\n```json\n{\"季\":\"春\"}\n```\n<card>{\"风\":2}</card>\n门: 开\n地点=城南", patterns: ["地": "地点=(.*)"])
+        #expect(StoryImmersiveTemplateRenderer.render("[[名]] [[季]] [[风]] [[门]] [[地]]", variables: data) == "甲 春 2 开 城南")
+        let examples: [(String, StorySTscriptCommand)] = [("/send 进门", .send("进门")), ("/sendas name=\"阿 甲\" 风起", .sendAs(name: "阿 甲", text: "风起")),
+            ("/setvar key=门 开", .setVariable(key: "门", value: "开")), ("/xbsetvar a.b c", .setVariable(key: "a.b", value: "c")),
+            ("/getvar a", .getVariable("a")), ("/xbgetvar a.b", .getVariable("a.b")), ("/echo x", .echo("x")), ("/trigger", .trigger(""))]
+        for (text, cmd) in examples { #expect(StorySTscriptCommandParser.parse(text) == cmd) }
+        #expect(StorySTscriptCommandParser.parse("/unknown") == nil)
+    }
+
+    @Test func immersiveOpeningRoundTripsAndRemainsDistinctFromCanon() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let profile = StoryCharacterProfile(identity: "邮差", personality: "果断", background: "山城", entryHook: "递来一封信")
+        let p = try await f.service.store.saveStoryPreset(StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "节奏"))
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "", presetID: p.summary.id, profile: profile, customOpening: "旧序幕")
+        typealias G = StoryImmersiveOpeningGenerator
+        let offline = G.composeOfflineOpening(session: s)
+        #expect(offline.contains(s.opening) && offline.contains(profile.entryHook))
+        var cfg = config
+        for stream in [false, true] {
+            cfg.runtime.streamEnabled = stream
+            let draft = try G.prepareOpeningDraft(session: s, configuration: cfg, preset: p)
+            let online = try await G.generateOpening(draft, completion: { _, bytes in
+                let payload = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                #expect(payload["stream"] as? Bool == stream)
+                #expect(draft.messages.contains { $0.content == "保持节奏。" })
+                let prompt = draft.messages.map(\.content).joined()
+                #expect(prompt.contains(s.opening) && prompt.contains(profile.background) && !prompt.contains("旧序幕"))
+                return "一封信滑进门缝。"
+            })
+            let updated = try await f.service.updateStoryOpening(sessionID: s.id, customOpening: online)
+            #expect(updated.customOpening == online && updated.opening == s.opening)
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        let saved = try #require(try await reopened.storySessions().first { $0.id == s.id })
+        #expect(saved.profile == profile && saved.customOpening == "一封信滑进门缝。")
+        let brief = StorySceneBrief(session: saved, turns: [], memory: .empty, action: "捡信")
+        #expect(brief.entries.contains { $0.layer == .canonOpening && $0.text == s.opening })
+        #expect(brief.history.contains { $0.content.contains("非原著引文") && $0.content.contains("一封信滑进门缝。") })
+        let child = try await f.service.forkStory(sessionID: s.id, after: 0, expectedCount: 0)
+        #expect(child.profile == profile && child.customOpening == saved.customOpening)
+    }
+}

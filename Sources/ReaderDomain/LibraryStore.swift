@@ -60,6 +60,20 @@ public actor LibraryStore {
         try StoryPresetRows.protect { try queue.write { db in try StoryPresetRows.update(version, in: db) } }
     }
 
+    func deleteStoryPreset(id: String) throws {
+        try StoryPresetRows.protect { try queue.write { db in try StoryPresetRows.delete(id, in: db) } }
+    }
+
+    func updateStoryOpening(sessionID: UUID, customOpening: String?) throws -> StorySession {
+        try queue.write { db in
+            try db.execute(sql: "UPDATE storySessions SET customOpening=? WHERE id=?", arguments: [customOpening, sessionID.uuidString])
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?", arguments: [sessionID.uuidString]) else {
+                throw StoryTurnError.unavailableSession
+            }
+            return try StoryRows.decode(row)
+        }
+    }
+
     public func storySessions() throws -> [StorySession] {
         try queue.read { db in try StoryRows.list(in: db) }
     }
@@ -1130,14 +1144,15 @@ extension LibraryStore {
     }
 
     func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String, variableUpdates: [String: String],
-                               toolState: StoryBranchToolState) throws -> StoryTurn {
+                               toolState: StoryBranchToolState, removedVariables: Set<String> = []) throws -> StoryTurn {
         try StoryTurnError.protect {
             try queue.write { db in
                 let turn = try StoryGenerationRows.commit(draft, text: text, in: db)
-                if !variableUpdates.isEmpty {
+                if !variableUpdates.isEmpty || !removedVariables.isEmpty {
                     // A snapshot import may have occurred since preview: merge into the current row.
                     let current = try Self.variables(draft.session.id, in: db)
-                    let values = current.values.merging(variableUpdates) { _, update in update }
+                    var values = current.values.merging(variableUpdates) { _, update in update }
+                    for key in removedVariables { values.removeValue(forKey: key) }
                     try Self.saveVariables(.init(sessionID: current.sessionID, values: values), in: db)
                 }
                 for row in toolState.entryUpdates.values {

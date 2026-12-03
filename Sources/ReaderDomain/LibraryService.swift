@@ -11,6 +11,11 @@ public struct OpenedBook: Sendable {
 
 public actor LibraryService {
     public nonisolated let store: LibraryStore
+
+    public func deleteStoryPreset(id: String) async throws {
+        try await store.deleteStoryPreset(id: id)
+    }
+
     private let processor = TXTProcessor()
     private let derivedStorage = DerivedBookStorage()
     private let epubImporter = EPUBImportService()

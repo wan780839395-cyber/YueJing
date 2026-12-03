@@ -14,7 +14,12 @@ struct StoryLaunchView: View {
 
     private enum FocusField: Hashable {
         case roleName
+        case identity
+        case personality
+        case background
+        case entryHook
         case premise
+        case customOpening
     }
 
     @ObservedObject var model: LibraryViewModel
@@ -32,8 +37,19 @@ struct StoryLaunchView: View {
     @State private var selectedBookID: String?
     @State private var roleKind: StoryRoleKind = .canon
     @State private var roleName: String = ""
+    @State private var profileIdentity: String = ""
+    @State private var profilePersonality: String = ""
+    @State private var profileBackground: String = ""
+    @State private var profileEntryHook: String = ""
     @State private var premise: String = ""
     @State private var selectedPreset: StoryPresetSummary?
+    @State private var customOpeningText: String = ""
+    @State private var isGeneratingOpening = false
+    @State private var openingGenerationError: String?
+    @State private var openingStatusMessage: String?
+    @State private var activeOpeningRequestID: UUID?
+    @State private var openingTask: Task<Void, Never>?
+    @State private var modelConfig: StoryModelConfiguration?
     @State private var isPresentingPresetManage = false
     @State private var isPresentingPresetPicker = false
     @State private var isPresentingModelConfig = false
@@ -69,8 +85,58 @@ struct StoryLaunchView: View {
         roleName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var trimmedIdentity: String {
+        profileIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedPersonality: String {
+        profilePersonality.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedBackground: String {
+        profileBackground.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedEntryHook: String {
+        profileEntryHook.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var trimmedPremise: String {
         premise.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedCustomOpening: String {
+        customOpeningText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var composedProfile: StoryCharacterProfile? {
+        let profile = StoryCharacterProfile(
+            identity: trimmedIdentity,
+            personality: trimmedPersonality,
+            background: trimmedBackground,
+            entryHook: trimmedEntryHook
+        )
+        let hasAnyField = !profile.identity.isEmpty
+            || !profile.personality.isEmpty
+            || !profile.background.isEmpty
+            || !profile.entryHook.isEmpty
+        return hasAnyField ? profile : nil
+    }
+
+    private var composedPremiseSummary: String {
+        var parts: [String] = []
+        if !trimmedIdentity.isEmpty { parts.append("身份：\(trimmedIdentity)") }
+        if !trimmedPersonality.isEmpty { parts.append("性格：\(trimmedPersonality)") }
+        if !trimmedBackground.isEmpty { parts.append("来历：\(trimmedBackground)") }
+        if !trimmedEntryHook.isEmpty { parts.append("入场：\(trimmedEntryHook)") }
+        if !trimmedPremise.isEmpty { parts.append(trimmedPremise) }
+        return parts.joined(separator: "；")
+    }
+
+    private var filledProfileFieldCount: Int {
+        [trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
+            .filter { !$0.isEmpty }
+            .count
     }
 
     private var isRoleInputValid: Bool {
@@ -78,12 +144,18 @@ struct StoryLaunchView: View {
     }
 
     private var canTriggerImport: Bool {
-        isRouteActive && model.canBeginFileSelection && !isStartingStory
+        isRouteActive && model.canBeginFileSelection && !isStartingStory && !isGeneratingOpening
+    }
+
+    private var canGenerateOpening: Bool {
+        isRouteActive && model.service != nil && selectedBook != nil
+            && isRoleInputValid && !isStartingStory && !isGeneratingOpening
+            && !model.importing && !model.deletingBook
     }
 
     private var canSubmitStory: Bool {
         isRouteActive && model.service != nil && selectedBook != nil
-            && isRoleInputValid && !isStartingStory
+            && isRoleInputValid && !isStartingStory && !isGeneratingOpening
             && !model.importing && !model.deletingBook && model.canPresentLibraryFeedback
     }
 
@@ -263,7 +335,9 @@ struct StoryLaunchView: View {
             }
         }
         .sheet(isPresented: $isPresentingModelConfig) {
-            StoryModelConfigSheet(appearance: appearance) { _ in }
+            StoryModelConfigSheet(appearance: appearance) { updated in
+                modelConfig = updated
+            }
         }
         .sheet(isPresented: $isPresentingPresetManage) {
             StoryPresetWorkshopView(
@@ -313,6 +387,7 @@ struct StoryLaunchView: View {
         .accessibilityIdentifier("story.screen")
         .onAppear {
             isViewActive = true
+            modelConfig = try? StoryModelVault.load()
             handleStoryImport(model.lastStoryImport)
             applyPreselectedBookIfNeeded()
         }
@@ -874,6 +949,7 @@ struct StoryLaunchView: View {
                 bookSelectionSection
                 roleSetupSection
                 presetSelectionSection
+                immersiveOpeningSection
                 if let startErrorMessage {
                     startErrorCard(message: startErrorMessage)
                 }
@@ -952,7 +1028,7 @@ struct StoryLaunchView: View {
             border: appearance.accent.opacity(0.28),
             cornerRadius: 14
         ))
-        .disabled(isStartingStory || model.service == nil)
+        .disabled(isStartingStory || isGeneratingOpening || model.service == nil)
         .accessibilityIdentifier("story.setup.selectPreset")
     }
 
@@ -970,7 +1046,7 @@ struct StoryLaunchView: View {
             border: appearance.edge.opacity(0.8),
             cornerRadius: 14
         ))
-        .disabled(isStartingStory)
+        .disabled(isStartingStory || isGeneratingOpening)
         .accessibilityIdentifier("story.setup.clearPreset")
     }
 
@@ -1209,7 +1285,7 @@ struct StoryLaunchView: View {
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(isStartingStory)
+        .disabled(isStartingStory || isGeneratingOpening)
         .accessibilityLabel("\(book.title)，\(book.format == .epub ? "EPUB" : "TXT")")
         .accessibilityValue(selected ? "已选择" : "未选择")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1218,7 +1294,10 @@ struct StoryLaunchView: View {
 
     private var roleSetupSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionHeader(title: "2. 角色铸印", badge: nil)
+            sectionHeader(
+                title: "2. 角色铸印",
+                badge: filledProfileFieldCount > 0 ? "已答 \(filledProfileFieldCount)/4" : nil
+            )
 
             VStack(alignment: .leading, spacing: 16) {
                 // Live reactive sigil preview card
@@ -1281,8 +1360,8 @@ struct StoryLaunchView: View {
                     .autocorrectionDisabled(false)
                     .focused($focusedField, equals: .roleName)
                     .submitLabel(.next)
-                    .onSubmit { focusedField = .premise }
-                    .disabled(isStartingStory)
+                    .onSubmit { focusedField = .identity }
+                    .disabled(isStartingStory || isGeneratingOpening)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 11)
                     .frame(minHeight: LibraryAppearance.minimumControlHeight)
@@ -1295,30 +1374,22 @@ struct StoryLaunchView: View {
                     .accessibilityIdentifier("story.setup.roleName")
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("身份或切入说明（选填）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-
-                    TextField(
-                        roleKind == .canon ? "可选：切入章节、立场或开局想法" : "可选：简短身份、性格或入场方式",
-                        text: $premise,
-                        axis: .vertical
-                    )
-                    .lineLimit(3...6)
-                    .focused($focusedField, equals: .premise)
-                    .disabled(isStartingStory)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 88, alignment: .topLeading)
-                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
-                            .allowsHitTesting(false)
-                    }
-                    .accessibilityIdentifier("story.setup.premise")
-                }
+                StoryRoleGuidedPromptsCard(
+                    appearance: appearance,
+                    roleKind: roleKind,
+                    isDisabled: isStartingStory || isGeneratingOpening,
+                    identity: $profileIdentity,
+                    personality: $profilePersonality,
+                    background: $profileBackground,
+                    entryHook: $profileEntryHook,
+                    premise: $premise,
+                    focusedField: $focusedField,
+                    identityFocus: .identity,
+                    personalityFocus: .personality,
+                    backgroundFocus: .background,
+                    entryHookFocus: .entryHook,
+                    premiseFocus: .premise
+                )
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1328,6 +1399,34 @@ struct StoryLaunchView: View {
             }
             .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
         }
+    }
+
+    private var immersiveOpeningSection: some View {
+        StoryOpeningPreviewCard(
+            appearance: appearance,
+            primaryButtonForeground: primaryButtonForeground,
+            hasConfiguredModel: modelConfig != nil,
+            canGenerate: canGenerateOpening,
+            isGenerating: isGeneratingOpening,
+            isStartingStory: isStartingStory,
+            customOpeningText: $customOpeningText,
+            errorMessage: openingGenerationError,
+            statusMessage: openingStatusMessage,
+            focusedField: $focusedField,
+            openingFocus: .customOpening,
+            onGenerateOnline: { beginGenerateImmersiveOpening(offlineOnly: false) },
+            onComposeOffline: { beginGenerateImmersiveOpening(offlineOnly: true) },
+            onCancelGeneration: { cancelActiveOpeningGeneration() },
+            onOpenModelConfig: {
+                focusedField = nil
+                isPresentingModelConfig = true
+            },
+            onClearOpening: {
+                customOpeningText = ""
+                openingStatusMessage = nil
+                openingGenerationError = nil
+            }
+        )
     }
 
     private func roleKindButton(_ kind: StoryRoleKind) -> some View {
@@ -1373,7 +1472,7 @@ struct StoryLaunchView: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(isStartingStory)
+        .disabled(isStartingStory || isGeneratingOpening)
         .accessibilityLabel("\(title)，\(subtitle)")
         .accessibilityValue(selected ? "已选择" : "未选择")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1446,11 +1545,17 @@ struct StoryLaunchView: View {
         if model.importing {
             return "正在导入书籍，请等待导入完成后再进入故事。"
         }
+        if isGeneratingOpening {
+            return "正在生成沉浸开场白，等待完成或停止后即可进入故事剧场。"
+        }
         if selectedBook == nil {
             return "请先选择一本小说，或点击“导入新书”。"
         }
         if trimmedRoleName.isEmpty {
             return "请填写角色名。"
+        }
+        if !trimmedCustomOpening.isEmpty {
+            return "将携当前角色档案与序幕开场白在本地创建故事存档，并保留书内真实开篇。"
         }
         return "将读取书内真实开篇并在本地保存故事存档（此步不联网）；进入剧场后可配置 BYOK 模型并经确认生成新回合。"
     }
@@ -1565,11 +1670,20 @@ struct StoryLaunchView: View {
     private func openSetup(preselectedBookID: String?) {
         focusedField = nil
         cancelActiveStart()
+        cancelActiveOpeningGeneration()
+        modelConfig = try? StoryModelVault.load()
         selectedBookID = preselectedBookID
         roleKind = .canon
         roleName = ""
+        profileIdentity = ""
+        profilePersonality = ""
+        profileBackground = ""
+        profileEntryHook = ""
         premise = ""
         selectedPreset = nil
+        customOpeningText = ""
+        openingGenerationError = nil
+        openingStatusMessage = nil
         startErrorMessage = nil
         importStatusBanner = nil
         pendingImportTicket = nil
@@ -1608,9 +1722,12 @@ struct StoryLaunchView: View {
     private func returnToHub() {
         focusedField = nil
         cancelActiveStart()
+        cancelActiveOpeningGeneration()
         pendingImportTicket = nil
         importStatusBanner = nil
         startErrorMessage = nil
+        openingGenerationError = nil
+        openingStatusMessage = nil
         sessionNavigationRecipe = nil
         route = .hub
         triggerReloadSessions()
@@ -1692,11 +1809,111 @@ struct StoryLaunchView: View {
         }
     }
 
+    private func beginGenerateImmersiveOpening(offlineOnly: Bool) {
+        guard canGenerateOpening, let service = model.service, let book = selectedBook else { return }
+        focusedField = nil
+        let name = trimmedRoleName
+        let kind = roleKind
+        let summaryPremise = composedPremiseSummary
+        let profile = composedProfile
+        let presetID = selectedPreset?.id
+        guard !name.isEmpty else {
+            openingGenerationError = StoryLaunchError.invalidRole.errorDescription
+            return
+        }
+
+        let latestConfig = try? StoryModelVault.load()
+        modelConfig = latestConfig
+        let useOnline = !offlineOnly && latestConfig != nil
+
+        let requestID = UUID()
+        activeOpeningRequestID = requestID
+        openingTask?.cancel()
+        isGeneratingOpening = true
+        openingGenerationError = nil
+        openingStatusMessage = useOnline ? "正在结合原著开篇与角色档案流式生成序幕…" : "正在本地合成序幕…"
+
+        openingTask = Task { @MainActor in
+            defer {
+                if activeOpeningRequestID == requestID {
+                    isGeneratingOpening = false
+                    activeOpeningRequestID = nil
+                    openingTask = nil
+                }
+            }
+            do {
+                let excerpt = try await service.storyOpening(for: book)
+                guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
+
+                if useOnline, let config = latestConfig {
+                    let presetVersion: StoryPresetVersion?
+                    if let presetID {
+                        presetVersion = try? await service.store.storyPreset(id: presetID)
+                    } else {
+                        presetVersion = nil
+                    }
+                    guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
+
+                    let draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(
+                        book: book,
+                        excerpt: excerpt,
+                        roleKind: kind,
+                        roleName: name,
+                        premise: summaryPremise,
+                        profile: profile,
+                        configuration: config,
+                        preset: presetVersion
+                    )
+                    customOpeningText = ""
+                    let generated = try await StoryImmersiveOpeningGenerator.generateOpening(draft) { partial in
+                        await MainActor.run {
+                            guard isRouteActive, isViewActive, activeOpeningRequestID == requestID else { return }
+                            let cleaned = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleaned.isEmpty {
+                                customOpeningText = partial
+                            }
+                        }
+                    }
+                    guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
+                    customOpeningText = generated
+                    openingStatusMessage = "已由模型生成专属序幕，可直接微调或进入剧场。"
+                    StoryHaptics.success()
+                } else {
+                    let composed = StoryImmersiveOpeningGenerator.composeOfflineOpening(
+                        excerpt: excerpt,
+                        roleName: name,
+                        premise: summaryPremise,
+                        profile: profile
+                    )
+                    customOpeningText = composed
+                    openingStatusMessage = "已根据原著开篇与角色档案离线合成序幕，可自由微调。"
+                    StoryHaptics.selection()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
+                openingStatusMessage = nil
+                openingGenerationError = Self.safeStoryErrorMessage(error)
+            }
+        }
+    }
+
+    private func cancelActiveOpeningGeneration() {
+        activeOpeningRequestID = nil
+        openingTask?.cancel()
+        openingTask = nil
+        isGeneratingOpening = false
+    }
+
     private func beginStartStory() {
         guard canSubmitStory, startTask == nil, let service = model.service, let book = selectedBook else { return }
         focusedField = nil
+        cancelActiveOpeningGeneration()
         let name = trimmedRoleName
-        let detail = trimmedPremise
+        let detail = composedPremiseSummary
+        let profile = composedProfile
+        let openingOverride: String? = trimmedCustomOpening.isEmpty ? nil : trimmedCustomOpening
         let kind = roleKind
         let presetID = selectedPreset?.id
         guard !name.isEmpty else {
@@ -1724,7 +1941,9 @@ struct StoryLaunchView: View {
                     roleKind: kind,
                     roleName: name,
                     premise: detail,
-                    presetID: presetID
+                    presetID: presetID,
+                    profile: profile,
+                    customOpening: openingOverride
                 )
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeStartRequestID == requestID else { return }
                 sessions.removeAll { $0.id == created.id }
@@ -1749,7 +1968,6 @@ struct StoryLaunchView: View {
         startTask = nil
         isStartingStory = false
     }
-
     private func requestDeleteSession(_ target: StorySession) {
         guard isRouteActive, isViewActive, deletingSessionID == nil, model.service != nil else { return }
         deleteErrorMessage = nil
@@ -1838,6 +2056,7 @@ struct StoryLaunchView: View {
         loadTask?.cancel()
         loadTask = nil
         isLoadingSessions = false
+        cancelActiveOpeningGeneration()
         cancelActiveStart()
         cancelActiveDelete()
         consumedPreselectedBookID = nil
@@ -1859,9 +2078,494 @@ struct StoryLaunchView: View {
         if let storyError = error as? StoryLaunchError, let description = storyError.errorDescription {
             return description
         }
+        if let genError = error as? StoryGenerationError, let description = genError.errorDescription {
+            return description
+        }
+        if let transportError = error as? StoryModelTransportError, let description = transportError.errorDescription {
+            return description
+        }
         if let libraryError = error as? LibraryError, let description = libraryError.errorDescription {
             return description
         }
         return "操作未完成：\(LibraryViewModel.safeImportFailureSummary(error))"
+    }
+}
+
+// MARK: - Guided Role Prompts Subview
+
+@MainActor
+private struct StoryRoleGuidedPromptsCard<FocusValue: Hashable>: View {
+    let appearance: LibraryAppearance
+    let roleKind: StoryRoleKind
+    let isDisabled: Bool
+    @Binding var identity: String
+    @Binding var personality: String
+    @Binding var background: String
+    @Binding var entryHook: String
+    @Binding var premise: String
+    var focusedField: FocusState<FocusValue?>.Binding
+    let identityFocus: FocusValue
+    let personalityFocus: FocusValue
+    let backgroundFocus: FocusValue
+    let entryHookFocus: FocusValue
+    let premiseFocus: FocusValue
+
+    @State private var isPremiseNoteExpanded = false
+
+    private var identityChips: [String] {
+        roleKind == .canon
+            ? ["身处风波中心的原著人物", "尚未展露锋芒的早年时期", "背负旧约的同行者", "被卷入变局的局中人"]
+            : ["恰巧路过的书肆/驿站旅人", "门派或城中的无名小卒", "受托送信的旧识后辈", "隐姓埋名的旁观者"]
+    }
+
+    private var personalityChips: [String] {
+        ["克制冷静，言简意赅", "温和机敏，善察人心", "外冷内热，重诺守信", "带点疏离与幽默感"]
+    }
+
+    private var backgroundChips: [String] {
+        ["怀揣一封未曾拆封的旧信", "为寻失踪故人踏入此地", "出身微寒却熟稔市井门道", "携一件与原著呼应的旧物"]
+    }
+
+    private var entryHookChips: [String] {
+        ["在原著开篇雨夜/黄昏顺势现身", "递出一份关键线索引发对话", "从旁目睹变故后悄然插手", "带着疑问敲响故事第一扇门"]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityHidden(true)
+                Text("沉浸式角色提问（选填，点灵感标签即可填入）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            promptField(
+                index: "一",
+                title: "身份定位",
+                question: "你在原著世界里是什么身份／处境？",
+                placeholder: roleKind == .canon ? "例如：尚在蛰伏期的原著角色，正面临首场变故" : "例如：暂居城西书肆的抄书客，偶得一页残卷",
+                chips: identityChips,
+                text: $identity,
+                focusValue: identityFocus,
+                identifier: "story.setup.profile.identity"
+            )
+
+            promptField(
+                index: "二",
+                title: "性格底色",
+                question: "遇事风格与说话气质",
+                placeholder: "例如：沉静寡言，观察细致，不轻易表露情绪",
+                chips: personalityChips,
+                text: $personality,
+                focusValue: personalityFocus,
+                identifier: "story.setup.profile.personality"
+            )
+
+            promptField(
+                index: "三",
+                title: "来历背景",
+                question: "过往经历、牵挂或随身执念",
+                placeholder: "例如：受故人之托保管一枚玉牌，一直在打听下落",
+                chips: backgroundChips,
+                text: $background,
+                focusValue: backgroundFocus,
+                identifier: "story.setup.profile.background"
+            )
+
+            promptField(
+                index: "四",
+                title: "入场切入方式",
+                question: "希望从开篇哪一刻、以什么方式介入？",
+                placeholder: "例如：在原著开篇众人议事之际推门递上急信",
+                chips: entryHookChips,
+                text: $entryHook,
+                focusValue: entryHookFocus,
+                identifier: "story.setup.profile.entryHook"
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    isPremiseNoteExpanded.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("补充切入说明（可选）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer(minLength: 8)
+                        Image(systemName: isPremiseNoteExpanded || !premise.isEmpty ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.secondary.opacity(0.75))
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.setup.premise.toggle")
+
+                if isPremiseNoteExpanded || !premise.isEmpty {
+                    TextField(
+                        roleKind == .canon ? "可选：额外立场、禁区或补充想法" : "可选：额外背景或故事基调补充",
+                        text: $premise,
+                        axis: .vertical
+                    )
+                    .lineLimit(2...4)
+                    .focused(focusedField, equals: premiseFocus)
+                    .disabled(isDisabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 68, alignment: .topLeading)
+                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.setup.premise")
+                }
+            }
+        }
+    }
+
+    private func promptField(
+        index: String,
+        title: String,
+        question: String,
+        placeholder: String,
+        chips: [String],
+        text: Binding<String>,
+        focusValue: FocusValue,
+        identifier: String
+    ) -> some View {
+        let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(index)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(appearance.accent)
+                    .frame(width: 18, height: 18)
+                    .background(appearance.accentSoft, in: Circle())
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+
+                Spacer(minLength: 8)
+
+                if !trimmed.isEmpty && !isDisabled {
+                    Button("清空") {
+                        text.wrappedValue = ""
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(question)
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(chips, id: \.self) { chip in
+                        let isSelected = trimmed == chip
+                        Button {
+                            text.wrappedValue = chip
+                            StoryHaptics.selection()
+                        } label: {
+                            Text(chip)
+                                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? appearance.accent : appearance.foreground.opacity(0.84))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    isSelected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.72),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            isSelected ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.65),
+                                            lineWidth: 0.6
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDisabled)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+
+            TextField(placeholder, text: text, axis: .vertical)
+                .font(.footnote)
+                .lineLimit(2...4)
+                .focused(focusedField, equals: focusValue)
+                .disabled(isDisabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(minHeight: 54, alignment: .topLeading)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier(identifier)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.subtleSurface.opacity(0.32), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.48), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+// MARK: - Immersive Opening Preview Subview
+
+@MainActor
+private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
+    let appearance: LibraryAppearance
+    let primaryButtonForeground: Color
+    let hasConfiguredModel: Bool
+    let canGenerate: Bool
+    let isGenerating: Bool
+    let isStartingStory: Bool
+    @Binding var customOpeningText: String
+    let errorMessage: String?
+    let statusMessage: String?
+    var focusedField: FocusState<FocusValue?>.Binding
+    let openingFocus: FocusValue
+    let onGenerateOnline: () -> Void
+    let onComposeOffline: () -> Void
+    let onCancelGeneration: () -> Void
+    let onOpenModelConfig: () -> Void
+    let onClearOpening: () -> Void
+
+    private var hasOpeningDraft: Bool {
+        !customOpeningText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(appearance.accent)
+                    .frame(width: 3, height: 15)
+                    .accessibilityHidden(true)
+                Text("4. 沉浸开场白（可选）")
+                    .font(LibraryAppearance.sectionTitleFont)
+                    .foregroundStyle(appearance.foreground)
+                    .accessibilityAddTraits(.isHeader)
+                Text(hasOpeningDraft ? "已备序幕" : "可留空")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(hasOpeningDraft ? appearance.accent : appearance.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        hasOpeningDraft ? appearance.accentSoft : appearance.subtleSurface,
+                        in: Capsule()
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text(
+                    hasConfiguredModel
+                        ? "可结合原著开篇与角色提问生成专属序幕，并在下方自由微调；留空则直接使用原著开篇进入剧场。"
+                        : "尚未配置 BYOK 模型：可直接离线合成带角色代入感的序幕，或配置模型后流式生成，也可留空直接开局。"
+                )
+                .font(.footnote)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                actionRow
+
+                if let errorMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(appearance.foreground)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityIdentifier("story.setup.opening.error")
+                } else if let statusMessage {
+                    HStack(alignment: .center, spacing: 8) {
+                        if isGenerating {
+                            ProgressView()
+                                .tint(appearance.accent)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(appearance.accent)
+                                .accessibilityHidden(true)
+                        }
+                        Text(statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .accessibilityIdentifier("story.setup.opening.status")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("序幕预览与微调")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer(minLength: 8)
+                        if hasOpeningDraft && !isGenerating && !isStartingStory {
+                            Button("清空序幕") {
+                                onClearOpening()
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.setup.opening.clear")
+                        }
+                    }
+
+                    TextField(
+                        "点击上方生成序幕，或在此直接写一段你想要的开场白（留空则沿用原著开篇）",
+                        text: $customOpeningText,
+                        axis: .vertical
+                    )
+                    .font(.system(.footnote, design: .serif))
+                    .lineSpacing(4)
+                    .lineLimit(4...10)
+                    .focused(focusedField, equals: openingFocus)
+                    .disabled(isStartingStory || isGenerating)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 104, alignment: .topLeading)
+                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                hasOpeningDraft ? appearance.accent.opacity(0.42) : appearance.edge.opacity(0.85),
+                                lineWidth: 0.85
+                            )
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.setup.opening.editor")
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    .strokeBorder(hasOpeningDraft ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.8), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+        }
+        .accessibilityIdentifier("story.setup.opening.section")
+    }
+
+    @ViewBuilder
+    private var actionRow: some View {
+        if isGenerating {
+            Button {
+                onCancelGeneration()
+            } label: {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(appearance.sealAccent)
+                        .scaleEffect(0.82)
+                    Text("停止生成序幕")
+                        .font(.caption.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
+            }
+            .buttonStyle(AppControlButtonStyle(
+                foreground: appearance.sealAccent,
+                surface: appearance.sealSoft,
+                border: appearance.sealAccent.opacity(0.32),
+                cornerRadius: 14
+            ))
+            .accessibilityIdentifier("story.setup.opening.cancel")
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    primaryGenerateButton
+                    secondaryActionButton
+                }
+                VStack(spacing: 8) {
+                    primaryGenerateButton
+                    secondaryActionButton
+                }
+            }
+        }
+    }
+
+    private var primaryGenerateButton: some View {
+        Button {
+            if hasConfiguredModel {
+                onGenerateOnline()
+            } else {
+                onComposeOffline()
+            }
+        } label: {
+            Label(
+                hasConfiguredModel ? "生成沉浸开场白" : "离线合成沉浸开场白",
+                systemImage: "sparkles"
+            )
+            .font(.caption.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.accent,
+            surface: appearance.accentSoft,
+            border: appearance.accent.opacity(0.28),
+            cornerRadius: 14
+        ))
+        .disabled(!canGenerate)
+        .accessibilityIdentifier("story.setup.opening.generate")
+    }
+
+    private var secondaryActionButton: some View {
+        Button {
+            if hasConfiguredModel {
+                onComposeOffline()
+            } else {
+                onOpenModelConfig()
+            }
+        } label: {
+            Label(
+                hasConfiguredModel ? "离线合成序幕" : "配置模型",
+                systemImage: hasConfiguredModel ? "doc.plaintext" : "key"
+            )
+            .font(.caption.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.secondary,
+            surface: appearance.subtleSurface,
+            border: appearance.edge.opacity(0.8),
+            cornerRadius: 14
+        ))
+        .disabled(hasConfiguredModel ? !canGenerate : isStartingStory)
+        .accessibilityIdentifier(hasConfiguredModel ? "story.setup.opening.offline" : "story.setup.opening.configModel")
     }
 }

@@ -9,7 +9,8 @@ struct StoryReunionTests {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
         let root = try await f.service.startStory(book: book, roleKind: .original, roleName: "巡尺人", premise: "")
-        let cfg = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        var cfg = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        cfg.runtime.contextTurnLimit = 8
         let common = "阿瓷把封蜡压成一枚弯月。", secret = "我听阿瓷说，《潮尺录》藏在木箱中。", alt = "阿瓷把竹签横在井沿。"
         let intro = "灯芯爆了一下。", action = "我把空碗往前推了一寸。"
         let fact = StoryMemoryFact(kind: "knowledge", subject: "我｜转述｜阿瓷｜《潮尺录》藏在木箱中", value: "听闻未证", evidence: secret)

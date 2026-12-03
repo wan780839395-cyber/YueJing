@@ -8,6 +8,7 @@ import UIKit
 enum StoryRecurringAnalysisSettings {
     static let enabledKey = "story.recurringAnalysis.enabled"
     static let intervalKey = "story.recurringAnalysis.interval"
+    static let customPromptKey = "story.recurringAnalysis.customPrompt"
     static let intervalOptions = [3, 5, 10]
     static let defaultInterval = 5
 
@@ -15,11 +16,22 @@ enum StoryRecurringAnalysisSettings {
         intervalOptions.contains(value) ? value : defaultInterval
     }
 
+    static func customPrompt(defaults: UserDefaults = .standard) -> String? {
+        let raw = defaults.string(forKey: customPromptKey) ?? ""
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     static func makePlugin(defaults: UserDefaults = .standard) -> StoryRecurringTaskPlugin {
         let enabled = defaults.bool(forKey: enabledKey)
         let storedInterval = defaults.integer(forKey: intervalKey)
         let interval = normalizedInterval(storedInterval)
-        return StoryRecurringTaskPlugin(every: interval, enabled: enabled)
+        let customTemplate = customPrompt(defaults: defaults)
+        return StoryRecurringTaskPlugin(
+            every: interval,
+            enabled: enabled,
+            customPromptTemplate: customTemplate
+        )
     }
 }
 
@@ -30,6 +42,117 @@ enum StoryTavernToolModeSettings {
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: enabledKey)
+    }
+}
+
+/// Centralized runtime settings for the XiaoBaiX compatibility suite.
+/// Read directly by `StorySessionTheaterView` and persisted via `UserDefaults` / `@AppStorage`.
+/// Preserves legacy keys `story.recurringAnalysis.enabled`, `story.recurringAnalysis.interval`,
+/// and `story.tavern.toolModeEnabled`.
+enum StoryXiaoBaiXRuntimeSettings {
+    static let suiteDisplayName = "小白X 兼容套件"
+
+    // MARK: Rendering & Interaction Keys
+    static let blockRenderEnabledKey = "story.xiaobaix.blockRender.enabled"
+    static let renderFloorLimitKey = "story.xiaobaix.blockRender.floors"
+    static let interactiveBridgeEnabledKey = "story.xiaobaix.interactiveBridge.enabled"
+    static let immersiveTemplateEnabledKey = "story.xiaobaix.template.enabled"
+    static let immersiveTemplateHTMLKey = "story.xiaobaix.template.html"
+    static let immersiveTemplatePatternKey = "story.xiaobaix.template.pattern"
+
+    // MARK: Variable System Keys
+    static let variableSystemEnabledKey = "story.xiaobaix.variables.enabled"
+    static let variableModeKey = "story.xiaobaix.variables.mode"
+    static let variablePanelEnabledKey = "story.xiaobaix.variables.panel"
+
+    // MARK: Recurring Analysis & Tool Keys (Preserved Legacy Keys)
+    static let recurringAnalysisEnabledKey = StoryRecurringAnalysisSettings.enabledKey
+    static let recurringAnalysisIntervalKey = StoryRecurringAnalysisSettings.intervalKey
+    static let customAnalysisPromptKey = StoryRecurringAnalysisSettings.customPromptKey
+    static let toolModeEnabledKey = StoryTavernToolModeSettings.enabledKey
+
+    // MARK: Options & Defaults
+    static let renderFloorLimitOptions = [5, 10, 20, 0]
+    static let defaultRenderFloorLimit = 5
+    static let variableModeOptions = ["1.0", "2.0", "3.0"]
+    static let defaultVariableMode = "3.0"
+
+    static func normalizedRenderFloorLimit(_ value: Int) -> Int {
+        renderFloorLimitOptions.contains(value) ? value : defaultRenderFloorLimit
+    }
+
+    static func normalizedVariableMode(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return variableModeOptions.contains(trimmed) ? trimmed : defaultVariableMode
+    }
+
+    private static func boolValue(forKey key: String, default defaultValue: Bool, defaults: UserDefaults) -> Bool {
+        guard defaults.object(forKey: key) != nil else { return defaultValue }
+        return defaults.bool(forKey: key)
+    }
+
+    // MARK: Static Readers (Consumed by StorySessionTheaterView)
+
+    static func blockRenderEnabled(defaults: UserDefaults = .standard) -> Bool {
+        boolValue(forKey: blockRenderEnabledKey, default: true, defaults: defaults)
+    }
+
+    static func renderFloorLimit(defaults: UserDefaults = .standard) -> Int {
+        guard defaults.object(forKey: renderFloorLimitKey) != nil else { return defaultRenderFloorLimit }
+        return normalizedRenderFloorLimit(defaults.integer(forKey: renderFloorLimitKey))
+    }
+
+    static func interactiveBridgeEnabled(defaults: UserDefaults = .standard) -> Bool {
+        boolValue(forKey: interactiveBridgeEnabledKey, default: true, defaults: defaults)
+    }
+
+    static func immersiveTemplateEnabled(defaults: UserDefaults = .standard) -> Bool {
+        boolValue(forKey: immersiveTemplateEnabledKey, default: false, defaults: defaults)
+    }
+
+    static func immersiveTemplateHTML(defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: immersiveTemplateHTMLKey) ?? ""
+    }
+
+    static func immersiveTemplatePattern(defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: immersiveTemplatePatternKey) ?? ""
+    }
+
+    static func variableSystemEnabled(defaults: UserDefaults = .standard) -> Bool {
+        boolValue(forKey: variableSystemEnabledKey, default: true, defaults: defaults)
+    }
+
+    static func variableMode(defaults: UserDefaults = .standard) -> String {
+        normalizedVariableMode(defaults.string(forKey: variableModeKey) ?? defaultVariableMode)
+    }
+
+    static func variablePanelEnabled(defaults: UserDefaults = .standard) -> Bool {
+        boolValue(forKey: variablePanelEnabledKey, default: true, defaults: defaults)
+    }
+
+    static func recurringAnalysisEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: recurringAnalysisEnabledKey)
+    }
+
+    static func recurringAnalysisInterval(defaults: UserDefaults = .standard) -> Int {
+        StoryRecurringAnalysisSettings.normalizedInterval(defaults.integer(forKey: recurringAnalysisIntervalKey))
+    }
+
+    static func customAnalysisPrompt(defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: customAnalysisPromptKey) ?? ""
+    }
+
+    static func toolModeEnabled(defaults: UserDefaults = .standard) -> Bool {
+        StoryTavernToolModeSettings.isEnabled(defaults: defaults)
+    }
+
+    /// Activates the recommended XiaoBaiX runtime defaults when the user installs a
+    /// third-party plugin matched to `小白X 兼容套件`.
+    static func applySuiteInstallDefaults(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: blockRenderEnabledKey)
+        defaults.set(true, forKey: interactiveBridgeEnabledKey)
+        defaults.set(true, forKey: variableSystemEnabledKey)
+        defaults.set(true, forKey: toolModeEnabledKey)
     }
 }
 
@@ -1511,6 +1634,8 @@ struct StoryPluginListView: View {
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var blockRenderEnabled = true
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.variableSystemEnabledKey) private var variableSystemEnabled = true
     @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
     @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
     private enum FeedbackTone {
@@ -1527,18 +1652,21 @@ struct StoryPluginListView: View {
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsNotice = false
     private var xiaoBaiXStatusBadge: (title: String, isHighlighted: Bool) {
-        if recurringAnalysisEnabled && toolModeEnabled {
-            let interval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
-            return ("每 \(interval) 幕 · 工具", true)
-        }
+        var activeParts: [String] = []
+        if blockRenderEnabled { activeParts.append("渲染") }
+        if variableSystemEnabled { activeParts.append("变量") }
         if recurringAnalysisEnabled {
             let interval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
-            return ("每 \(interval) 幕", true)
+            activeParts.append("每 \(interval) 幕")
         }
-        if toolModeEnabled {
-            return ("工具已开", true)
+        if toolModeEnabled { activeParts.append("工具") }
+        if activeParts.isEmpty {
+            return ("未开启", false)
         }
-        return ("未开启", false)
+        if activeParts.count <= 2 {
+            return (activeParts.joined(separator: " · "), true)
+        }
+        return ("已开 \(activeParts.count) 项", true)
     }
 
     private var vectorMemoryStatusBadge: (title: String, isHighlighted: Bool) {
@@ -1575,8 +1703,8 @@ struct StoryPluginListView: View {
                                 icon: "sparkles.rectangle.stack",
                                 iconForeground: appearance.accent,
                                 iconBackground: appearance.accentSoft,
-                                title: "小白X 兼容套件",
-                                subtitle: "循环分析 · 工具调用",
+                                title: StoryXiaoBaiXRuntimeSettings.suiteDisplayName,
+                                subtitle: "渲染交互 · 变量系统 · 循环分析 · 工具调用",
                                 badgeText: xiaoBaiXStatusBadge.title,
                                 badgeForeground: xiaoBaiXStatusBadge.isHighlighted ? appearance.accent : appearance.secondary,
                                 badgeBackground: xiaoBaiXStatusBadge.isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
@@ -1829,7 +1957,70 @@ struct StoryPluginListView: View {
 
     private func importedPluginRow(_ plugin: StoryDeclarativePluginSpec) -> some View {
         let matchedSuite = pluginSuiteMap[plugin.id]
+        let isXiaoBaiXSuite = matchedSuite == StoryXiaoBaiXRuntimeSettings.suiteDisplayName
         return HStack(alignment: .center, spacing: 12) {
+            if isXiaoBaiXSuite {
+                NavigationLink {
+                    StoryXiaoBaiXSettingsView(
+                        model: model,
+                        appearance: appearance,
+                        sessionID: sessionID
+                    )
+                } label: {
+                    importedPluginRowIdentity(
+                        plugin: plugin,
+                        matchedSuite: matchedSuite,
+                        showsSettingsHint: true
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("轻点进入小白X 兼容套件配置")
+                .accessibilityIdentifier("story.tavern.plugins.imported.configure.\(plugin.id)")
+            } else {
+                importedPluginRowIdentity(
+                    plugin: plugin,
+                    matchedSuite: matchedSuite,
+                    showsSettingsHint: false
+                )
+            }
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { plugin.enabled },
+                    set: { newValue in
+                        toggleImportedPlugin(id: plugin.id, enabled: newValue)
+                    }
+                )
+            )
+            .labelsHidden()
+            .tint(appearance.accent)
+            .fixedSize()
+            .accessibilityLabel("启用 \(plugin.name)")
+
+            Button(role: .destructive) {
+                deleteImportedPlugin(id: plugin.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除 \(plugin.name)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func importedPluginRowIdentity(
+        plugin: StoryDeclarativePluginSpec,
+        matchedSuite: String?,
+        showsSettingsHint: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
             Image(systemName: matchedSuite != nil ? "sparkles.rectangle.stack" : "curlybraces.square")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(plugin.enabled ? appearance.accent : appearance.secondary)
@@ -1867,37 +2058,21 @@ struct StoryPluginListView: View {
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { plugin.enabled },
-                    set: { newValue in
-                        toggleImportedPlugin(id: plugin.id, enabled: newValue)
-                    }
-                )
-            )
-            .labelsHidden()
-            .tint(appearance.accent)
-            .fixedSize()
-            .accessibilityLabel("启用 \(plugin.name)")
-
-            Button(role: .destructive) {
-                deleteImportedPlugin(id: plugin.id)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(appearance.secondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+            if showsSettingsHint {
+                HStack(spacing: 3) {
+                    Text("配置")
+                        .font(.caption2.weight(.medium))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(appearance.secondary.opacity(0.8))
+                .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("删除 \(plugin.name)")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     private func importStatusBanner(tone: FeedbackTone, message: String) -> some View {
@@ -2082,8 +2257,11 @@ struct StoryPluginListView: View {
         if let suite = normalizedSuite {
             pluginSuiteMap[spec.id] = suite
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+            if suite == StoryXiaoBaiXRuntimeSettings.suiteDisplayName {
+                StoryXiaoBaiXRuntimeSettings.applySuiteInstallDefaults()
+            }
             importFeedbackIsNotice = false
-            importFeedbackMessage = "已安装「\(spec.name)」，并已关联内置「\(suite)」能力"
+            importFeedbackMessage = "已安装「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则），并已关联内置「\(suite)」"
             StoryHaptics.success()
             return
         }
@@ -2223,159 +2401,700 @@ struct StoryXiaoBaiXSettingsView: View {
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
 
+    // Rendering & Interaction
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var blockRenderEnabled = true
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.renderFloorLimitKey) private var renderFloorLimit = StoryXiaoBaiXRuntimeSettings.defaultRenderFloorLimit
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.interactiveBridgeEnabledKey) private var interactiveBridgeEnabled = true
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplateEnabledKey) private var immersiveTemplateEnabled = false
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplateHTMLKey) private var immersiveTemplateHTML = ""
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplatePatternKey) private var immersiveTemplatePattern = ""
+
+    // Variable System
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.variableSystemEnabledKey) private var variableSystemEnabled = true
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.variableModeKey) private var variableMode = StoryXiaoBaiXRuntimeSettings.defaultVariableMode
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var variablePanelEnabled = true
+
+    // Recurring Analysis & Tool Calling (Preserved Legacy Keys)
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
+    @AppStorage(StoryRecurringAnalysisSettings.customPromptKey) private var customAnalysisPrompt = ""
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
-    }
-
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                recurringAnalysisCard
-                toolModeCard
+            VStack(alignment: .leading, spacing: 18) {
+                StoryXiaoBaiXRenderSectionCard(
+                    appearance: appearance,
+                    reduceMotion: reduceMotion,
+                    blockRenderEnabled: $blockRenderEnabled,
+                    renderFloorLimit: $renderFloorLimit,
+                    interactiveBridgeEnabled: $interactiveBridgeEnabled,
+                    immersiveTemplateEnabled: $immersiveTemplateEnabled,
+                    immersiveTemplateHTML: $immersiveTemplateHTML,
+                    immersiveTemplatePattern: $immersiveTemplatePattern
+                )
+
+                StoryXiaoBaiXVariablesSectionCard(
+                    appearance: appearance,
+                    reduceMotion: reduceMotion,
+                    variableSystemEnabled: $variableSystemEnabled,
+                    variableMode: $variableMode,
+                    variablePanelEnabled: $variablePanelEnabled
+                )
+
+                StoryXiaoBaiXRecurringSectionCard(
+                    appearance: appearance,
+                    reduceMotion: reduceMotion,
+                    recurringAnalysisEnabled: $recurringAnalysisEnabled,
+                    recurringAnalysisInterval: $recurringAnalysisInterval,
+                    customAnalysisPrompt: $customAnalysisPrompt,
+                    onDisableRecurring: {
+                        if let sessionID, let service = model.service {
+                            Task {
+                                await service.cancelStoryAnalyses(sessionID: sessionID)
+                            }
+                        }
+                    }
+                )
+
+                StoryXiaoBaiXToolModeSectionCard(
+                    appearance: appearance,
+                    toolModeEnabled: $toolModeEnabled
+                )
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
+        .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(appearance.page.ignoresSafeArea())
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
-        .navigationTitle("小白X 兼容套件")
+        .navigationTitle(StoryXiaoBaiXRuntimeSettings.suiteDisplayName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(appearance.page, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
         .accessibilityIdentifier("story.tavern.plugins.xiaobaix.settings")
     }
+}
 
-    private var recurringAnalysisCard: some View {
-        let selectedInterval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("后台剧情分析")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("按幕数间隔自动整理摘要与世界书")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
+@MainActor
+private struct StoryXiaoBaiXRenderSectionCard: View {
+    let appearance: LibraryAppearance
+    let reduceMotion: Bool
+    @Binding var blockRenderEnabled: Bool
+    @Binding var renderFloorLimit: Int
+    @Binding var interactiveBridgeEnabled: Bool
+    @Binding var immersiveTemplateEnabled: Bool
+    @Binding var immersiveTemplateHTML: String
+    @Binding var immersiveTemplatePattern: String
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var selectedFloorLimit: Int {
+        StoryXiaoBaiXRuntimeSettings.normalizedRenderFloorLimit(renderFloorLimit)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("渲染交互")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 12) {
+                toggleRow(
+                    title: "前端代码块渲染",
+                    subtitle: "自动把正文里的 HTML / 前端代码块渲染为可交互视图，适配自由创建前端",
+                    isOn: $blockRenderEnabled,
+                    identifier: "story.tavern.xiaobaix.blockRender.toggle"
+                )
+
+                hairline
+
+                floorLimitRow
+
+                hairline
+
+                toggleRow(
+                    title: "交互脚本桥接",
+                    subtitle: "允许网页内按钮调用 STscript('/sendas ...')、/setvar 与 /getvar",
+                    isOn: $interactiveBridgeEnabled,
+                    identifier: "story.tavern.xiaobaix.interactiveBridge.toggle",
+                    disabled: !blockRenderEnabled
+                )
+
+                hairline
+
+                toggleRow(
+                    title: "沉浸式模板渲染",
+                    subtitle: "用自定义 HTML 模板和提取规则包裹正文中的结构化字段",
+                    isOn: $immersiveTemplateEnabled,
+                    identifier: "story.tavern.xiaobaix.template.toggle"
+                )
+
+                if immersiveTemplateEnabled {
+                    templateEditors
                 }
-
-                Spacer(minLength: 8)
-
-                Toggle("", isOn: $recurringAnalysisEnabled)
-                    .labelsHidden()
-                    .tint(appearance.accent)
-                    .accessibilityLabel("后台剧情分析")
-                    .accessibilityIdentifier("story.tavern.recurringAnalysis.toggle")
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityIdentifier("story.tavern.xiaobaix.render.card")
+    }
 
-            Rectangle()
-                .fill(appearance.edge.opacity(0.4))
-                .frame(height: 0.5)
-
+    private var floorLimitRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
-                Text("触发间隔")
+                Text("渲染楼层上限")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(appearance.secondary)
-
                 Spacer(minLength: 8)
+                Text(selectedFloorLimit == 0 ? "全部楼层" : "最近 \(selectedFloorLimit) 层")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+            }
 
-                HStack(spacing: 6) {
-                    ForEach(StoryRecurringAnalysisSettings.intervalOptions, id: \.self) { interval in
-                        let isSelected = selectedInterval == interval
-                        Button {
-                            if reduceMotion {
-                                recurringAnalysisInterval = interval
-                            } else {
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    recurringAnalysisInterval = interval
-                                }
-                            }
-                        } label: {
-                            Text("每 \(interval) 幕")
-                                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
-                                .foregroundStyle(
-                                    isSelected
-                                        ? (recurringAnalysisEnabled ? primaryButtonForeground : appearance.foreground)
-                                        : appearance.secondary
-                                )
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 30)
-                                .background(
-                                    isSelected
-                                        ? (recurringAnalysisEnabled ? appearance.accent : appearance.subtleSurface)
-                                        : appearance.subtleSurface.opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(
-                                            isSelected && !recurringAnalysisEnabled
-                                                ? appearance.edge.opacity(0.8)
-                                                : Color.clear,
-                                            lineWidth: 0.5
-                                        )
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!recurringAnalysisEnabled)
-                        .opacity(recurringAnalysisEnabled ? 1 : 0.5)
-                        .accessibilityIdentifier("story.tavern.recurringAnalysis.interval.\(interval)")
-                    }
+            HStack(spacing: 6) {
+                ForEach(StoryXiaoBaiXRuntimeSettings.renderFloorLimitOptions, id: \.self) { option in
+                    floorOptionButton(option)
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.55)) }
-        .onChange(of: recurringAnalysisEnabled) { enabled in
-            if !enabled, let sessionID, let service = model.service {
-                Task {
-                    await service.cancelStoryAnalyses(sessionID: sessionID)
+        .opacity(blockRenderEnabled ? 1 : 0.5)
+    }
+
+    private func floorOptionButton(_ option: Int) -> some View {
+        let isSelected = selectedFloorLimit == option
+        let label = option == 0 ? "全部" : "\(option) 层"
+        return Button {
+            if reduceMotion {
+                renderFloorLimit = option
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    renderFloorLimit = option
+                }
+            }
+        } label: {
+            Text(label)
+                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(
+                    isSelected
+                        ? (blockRenderEnabled ? primaryButtonForeground : appearance.foreground)
+                        : appearance.secondary
+                )
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .background(
+                    isSelected
+                        ? (blockRenderEnabled ? appearance.accent : appearance.subtleSurface)
+                        : appearance.subtleSurface.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isSelected && !blockRenderEnabled
+                                ? appearance.edge.opacity(0.8)
+                                : Color.clear,
+                            lineWidth: 0.5
+                        )
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(!blockRenderEnabled)
+        .accessibilityIdentifier("story.tavern.xiaobaix.blockRender.floors.\(option)")
+    }
+
+    private var templateEditors: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("模板 HTML")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                    Spacer(minLength: 8)
+                    if !immersiveTemplateHTML.isEmpty {
+                        Button("清空") {
+                            immersiveTemplateHTML = ""
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                TextField(
+                    "例如：<div class=\"card\">[[状态]]</div>",
+                    text: $immersiveTemplateHTML,
+                    axis: .vertical
+                )
+                .font(.caption.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .lineLimit(3...6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(minHeight: 72, alignment: .topLeading)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.tavern.xiaobaix.template.html")
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("数据提取正则（可选）")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                    Spacer(minLength: 8)
+                    if !immersiveTemplatePattern.isEmpty {
+                        Button("清空") {
+                            immersiveTemplatePattern = ""
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                TextField(
+                    "每行一条「字段=正则」，留空则自动识别 [标签]/JSON/键值",
+                    text: $immersiveTemplatePattern,
+                    axis: .vertical
+                )
+                .font(.caption.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .lineLimit(2...4)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(minHeight: 54, alignment: .topLeading)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.tavern.xiaobaix.template.pattern")
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func toggleRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        identifier: String,
+        disabled: Bool = false
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .tint(appearance.accent)
+                .disabled(disabled)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier(identifier)
+        }
+        .opacity(disabled ? 0.5 : 1)
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(appearance.edge.opacity(0.4))
+            .frame(height: 0.5)
+    }
+}
+
+@MainActor
+private struct StoryXiaoBaiXVariablesSectionCard: View {
+    let appearance: LibraryAppearance
+    let reduceMotion: Bool
+    @Binding var variableSystemEnabled: Bool
+    @Binding var variableMode: String
+    @Binding var variablePanelEnabled: Bool
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var selectedMode: String {
+        StoryXiaoBaiXRuntimeSettings.normalizedVariableMode(variableMode)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("变量系统")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("启用变量系统")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("解析正文变量标签与宏（{{xbgetvar::...}} / /setvar），同步写入当前分支")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: $variableSystemEnabled)
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .accessibilityLabel("启用变量系统")
+                        .accessibilityIdentifier("story.tavern.xiaobaix.variables.toggle")
+                }
+
+                hairline
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("变量引擎版本")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer(minLength: 8)
+                        Text(modeDescription(selectedMode))
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(StoryXiaoBaiXRuntimeSettings.variableModeOptions, id: \.self) { mode in
+                            variableModeButton(mode)
+                        }
+                    }
+                }
+                .opacity(variableSystemEnabled ? 1 : 0.5)
+
+                hairline
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("剧场变量状态卡片")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("在剧场中展示当前分支的变量快照卡片")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: $variablePanelEnabled)
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .disabled(!variableSystemEnabled)
+                        .accessibilityLabel("剧场变量状态卡片")
+                        .accessibilityIdentifier("story.tavern.xiaobaix.variables.panel.toggle")
+                }
+                .opacity(variableSystemEnabled ? 1 : 0.5)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityIdentifier("story.tavern.xiaobaix.variables.card")
+    }
+
+    private func variableModeButton(_ mode: String) -> some View {
+        let isSelected = selectedMode == mode
+        return Button {
+            if reduceMotion {
+                variableMode = mode
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    variableMode = mode
+                }
+            }
+        } label: {
+            Text("v\(mode)")
+                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(
+                    isSelected
+                        ? (variableSystemEnabled ? primaryButtonForeground : appearance.foreground)
+                        : appearance.secondary
+                )
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .background(
+                    isSelected
+                        ? (variableSystemEnabled ? appearance.accent : appearance.subtleSurface)
+                        : appearance.subtleSurface.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isSelected && !variableSystemEnabled
+                                ? appearance.edge.opacity(0.8)
+                                : Color.clear,
+                            lineWidth: 0.5
+                        )
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(!variableSystemEnabled)
+        .accessibilityIdentifier("story.tavern.xiaobaix.variables.mode.\(mode)")
+    }
+
+    private func modeDescription(_ mode: String) -> String {
+        switch mode {
+        case "1.0": return "基础键值"
+        case "2.0": return "嵌套对象"
+        default: return "增量补丁与宏（推荐）"
+        }
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(appearance.edge.opacity(0.4))
+            .frame(height: 0.5)
+    }
+}
+
+@MainActor
+private struct StoryXiaoBaiXRecurringSectionCard: View {
+    let appearance: LibraryAppearance
+    let reduceMotion: Bool
+    @Binding var recurringAnalysisEnabled: Bool
+    @Binding var recurringAnalysisInterval: Int
+    @Binding var customAnalysisPrompt: String
+    let onDisableRecurring: () -> Void
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var selectedInterval: Int {
+        StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("循环任务")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("后台剧情分析")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("按幕数间隔自动整理摘要与世界书")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: $recurringAnalysisEnabled)
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .accessibilityLabel("后台剧情分析")
+                        .accessibilityIdentifier("story.tavern.recurringAnalysis.toggle")
+                }
+
+                hairline
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text("触发间隔")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        ForEach(StoryRecurringAnalysisSettings.intervalOptions, id: \.self) { interval in
+                            intervalButton(interval)
+                        }
+                    }
+                }
+
+                hairline
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("自定义分析任务提示词（可选）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer(minLength: 8)
+                        if !customAnalysisPrompt.isEmpty {
+                            Button("恢复默认") {
+                                customAnalysisPrompt = ""
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    TextField(
+                        "留空则使用通用摘要与世界书整理指令",
+                        text: $customAnalysisPrompt,
+                        axis: .vertical
+                    )
+                    .font(.caption)
+                    .lineLimit(2...5)
+                    .disabled(!recurringAnalysisEnabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 62, alignment: .topLeading)
+                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.tavern.recurringAnalysis.customPrompt")
+                }
+                .opacity(recurringAnalysisEnabled ? 1 : 0.5)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .onChange(of: recurringAnalysisEnabled) { enabled in
+                if !enabled {
+                    onDisableRecurring()
                 }
             }
         }
         .accessibilityIdentifier("story.tavern.recurringAnalysis.card")
     }
 
-    private var toolModeCard: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("工具调用模式")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Text("允许模型只读查询当前分支状态")
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
+    private func intervalButton(_ interval: Int) -> some View {
+        let isSelected = selectedInterval == interval
+        return Button {
+            if reduceMotion {
+                recurringAnalysisInterval = interval
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    recurringAnalysisInterval = interval
+                }
             }
-
-            Spacer(minLength: 8)
-
-            Toggle("", isOn: $toolModeEnabled)
-                .labelsHidden()
-                .tint(appearance.accent)
-                .accessibilityLabel("工具调用模式")
-                .accessibilityIdentifier("story.tavern.toolMode.toggle")
+        } label: {
+            Text("每 \(interval) 幕")
+                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(
+                    isSelected
+                        ? (recurringAnalysisEnabled ? primaryButtonForeground : appearance.foreground)
+                        : appearance.secondary
+                )
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
+                .background(
+                    isSelected
+                        ? (recurringAnalysisEnabled ? appearance.accent : appearance.subtleSurface)
+                        : appearance.subtleSurface.opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isSelected && !recurringAnalysisEnabled
+                                ? appearance.edge.opacity(0.8)
+                                : Color.clear,
+                            lineWidth: 0.5
+                        )
+                }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.55)) }
-        .accessibilityIdentifier("story.tavern.toolMode.card")
+        .buttonStyle(.plain)
+        .disabled(!recurringAnalysisEnabled)
+        .opacity(recurringAnalysisEnabled ? 1 : 0.5)
+        .accessibilityIdentifier("story.tavern.recurringAnalysis.interval.\(interval)")
     }
 
-    private func cardBorder(_ color: Color) -> some View {
-        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-            .strokeBorder(color, lineWidth: 0.5)
+    private var hairline: some View {
+        Rectangle()
+            .fill(appearance.edge.opacity(0.4))
+            .frame(height: 0.5)
+    }
+}
+
+@MainActor
+private struct StoryXiaoBaiXToolModeSectionCard: View {
+    let appearance: LibraryAppearance
+    @Binding var toolModeEnabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("工具调用")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 4)
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("工具调用模式")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("允许模型通过 Function Calling 读写当前分支变量与世界书")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("", isOn: $toolModeEnabled)
+                    .labelsHidden()
+                    .tint(appearance.accent)
+                    .accessibilityLabel("工具调用模式")
+                    .accessibilityIdentifier("story.tavern.toolMode.toggle")
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityIdentifier("story.tavern.toolMode.card")
     }
 }
 

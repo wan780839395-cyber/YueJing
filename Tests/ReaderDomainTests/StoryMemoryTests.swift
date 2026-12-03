@@ -12,7 +12,8 @@ struct StoryMemoryTests {
         let book = try await f.install(f.archive()).book
         let a = try await f.service.startStory(book:book, roleKind:.original, roleName:"我", premise:"")
         let b = try await f.service.startStory(book:book, roleKind:.original, roleName:"我", premise:"")
-        let cfg = StoryModelConfiguration(endpoint: URL(string:"https://fixture.invalid/v1/chat/completions")!, model:"fixture")
+        let cfg = StoryModelConfiguration(endpoint: URL(string:"https://fixture.invalid/v1/chat/completions")!, model:"fixture",
+                                          runtime: .init(contextTurnLimit: 8))
         let m = StoryMemoryProtocol.marker
         func encoded(_ value:String, _ evidence:String) throws -> String {
             let fact = StoryMemoryFact(kind:"possession",subject:"钥匙",value:value,evidence:evidence)

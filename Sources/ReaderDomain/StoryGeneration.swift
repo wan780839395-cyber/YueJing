@@ -114,10 +114,10 @@ enum StoryGenerationBuilder {
     static func prepare(session: StorySession, turns: [StoryTurn], preset: StoryPresetVersion?, action raw: String,
                         configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty,
                         tavern: StoryTavernConfiguration = .init(), pluginHost: StoryPluginHost = .init(),
-                        vectorReferences: [String] = []) throws -> StoryGenerationDraft {
+                        vectorReferences: [String] = [], includeTurnSidecars: Bool = true) throws -> StoryGenerationDraft {
         let action = try validatedAction(raw)
         guard session.presetID == preset?.summary.id else { throw StoryGenerationError.unsupported }
-        let recent = turns.suffix(8)
+        let recent = turns.suffix(config.runtime.recentCount(turns.count))
         let specs = tavern.declarativePlugins.filter(\.enabled)
         guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
         var plugins = tavern.plugins
@@ -170,12 +170,19 @@ enum StoryGenerationBuilder {
                 messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
             }
         } else {
-            let instructions = [StorySceneBrief.writerInstruction, StoryMemoryProtocol.instruction, StoryRecallClips.instruction]
+            let instructions = [StorySceneBrief.writerInstruction] + (includeTurnSidecars ? [StoryMemoryProtocol.instruction, StoryRecallClips.instruction] : [])
             messages += [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
         messages += info[.afterPreset] ?? []
-        let parameters = preset?.parameters ?? [:]
-        var payload: [String: Any] = ["model": config.model, "stream": true,
+        let runtime = config.runtime
+        var parameters: [String: String] = [:]
+        parameters["temperature"] = runtime.defaultTemperature.map { String($0) }
+        parameters["top_p"] = runtime.defaultTopP.map { String($0) }
+        parameters["max_tokens"] = runtime.defaultMaxTokens.map { String($0) }
+        parameters["frequency_penalty"] = runtime.defaultFrequencyPenalty.map { String($0) }
+        parameters["presence_penalty"] = runtime.defaultPresencePenalty.map { String($0) }
+        parameters.merge(preset?.parameters ?? [:]) { _, presetValue in presetValue }
+        var payload: [String: Any] = ["model": config.model, "stream": runtime.streamEnabled,
                                      "messages": messages.map { ["role": $0.role, "content": $0.content] }]
         var tools = tavern.tools + plugins.compactMap { $0 as? any StoryPlugin }.flatMap(\.tools)
         var external: [[String: Any]] = []
@@ -220,7 +227,7 @@ enum StoryGenerationBuilder {
         for (key, rawValue) in parameters {
             switch key {
             case "max_tokens":
-                guard let n = Int(rawValue), (1...2_147_483_647).contains(n) else { throw StoryGenerationError.unsupported }
+                guard let n = Int(rawValue), n > 0 else { throw StoryGenerationError.unsupported }
                 payload[key] = n
             case "temperature", "top_p", "frequency_penalty", "presence_penalty":
                 guard let d = Double(rawValue), d.isFinite else { throw StoryGenerationError.unsupported }
@@ -248,7 +255,8 @@ extension LibraryService {
         let preset: StoryPresetVersion?
         if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
         try await recoverLocalStoryMemory(sessionID: session.id)
-        let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: max(1, turns.count - 7))
+        let recentStart = turns.count - configuration.runtime.recentCount(turns.count) + 1
+        let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: recentStart)
         let effective = try await store.storyTavernConfiguration(for: session.id, request: tavern)
         var references: [String] = []
         let vector = effective.vectorMemory
@@ -316,11 +324,12 @@ extension LibraryService {
         var completed = draft
         completed.recallClips = StoryRecallClips.validated(response.recall, narration: prose)
         var attempt = draft.pluginAttempt
+        let state = await execution.state
+        attempt.context.pendingVariables.merge(state.variableUpdates) { _, tool in tool }
         attempt.afterModelReply(prose)
         try Task.checkCancellation()
-        let state = await execution.state
-        let updates = state.variableUpdates.merging(attempt.context.pendingVariables) { _, finalReply in finalReply }
-        let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: updates, toolState: state)
+        let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
+            toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys))
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
                                                customPromptTemplate: template, configuration: config, completion: analysisCompletion)

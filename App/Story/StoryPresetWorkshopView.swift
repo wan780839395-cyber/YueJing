@@ -24,14 +24,18 @@ struct StoryPresetWorkshopView: View {
     @State private var importFeedback: (isError: Bool, message: String)?
     @State private var inspectingVersion: StoryPresetVersion?
     @State private var isLoadingDetail = false
+    @State private var pendingDeletePreset: StoryPresetSummary?
+    @State private var deletingPresetID: String?
 
     @State private var isViewActive = false
     @State private var loadGeneration = UUID()
     @State private var importRequestID: UUID?
     @State private var detailRequestID: UUID?
+    @State private var deleteRequestID: UUID?
     @State private var loadTask: Task<Void, Never>?
     @State private var importTask: Task<Void, Never>?
     @State private var detailTask: Task<Void, Never>?
+    @State private var deleteTask: Task<Void, Never>?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -48,7 +52,7 @@ struct StoryPresetWorkshopView: View {
     }
 
     private var canImportPreset: Bool {
-        model.service != nil && !isImporting && !isLoadingDetail && !pickerHandoff.isPresenting
+        model.service != nil && !isImporting && !isLoadingDetail && deletingPresetID == nil && !pickerHandoff.isPresenting
     }
 
     var body: some View {
@@ -66,6 +70,14 @@ struct StoryPresetWorkshopView: View {
                         },
                         onUpdateVersion: { updated in
                             applyUpdatedVersion(updated)
+                        },
+                        onDeletePreset: {
+                            pendingDeletePreset = version.summary
+                        },
+                        isDeletingPreset: deletingPresetID == version.summary.id,
+                        deleteErrorMessage: (importFeedback?.isError == true) ? importFeedback?.message : nil,
+                        onDismissDeleteError: {
+                            importFeedback = nil
                         }
                     )
                 } else {
@@ -118,6 +130,28 @@ struct StoryPresetWorkshopView: View {
                 attempt: attempt,
                 coordinator: pickerHandoff.coordinator(for: attempt)
             )
+        }
+        .confirmationDialog(
+            "删除叙事预设？",
+            isPresented: Binding(
+                get: { pendingDeletePreset != nil },
+                set: { presented in
+                    if !presented { pendingDeletePreset = nil }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeletePreset
+        ) { target in
+            Button("删除预设", role: .destructive) {
+                confirmDeletePreset(target)
+            }
+            .accessibilityIdentifier("story.preset.delete.confirm")
+            Button("取消", role: .cancel) {
+                pendingDeletePreset = nil
+            }
+            .accessibilityIdentifier("story.preset.delete.cancel")
+        } message: { target in
+            Text("将删除「\(target.name)」（指纹 \(Self.shortHash(target.id))）。删除后不会影响已创建故事的历史记录。")
         }
         .onAppear {
             isViewActive = true
@@ -329,17 +363,21 @@ struct StoryPresetWorkshopView: View {
             }
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     inspectButton(summary)
                     if case .pick(_, let onSelect) = mode {
                         choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
                     }
+                    deletePresetRowButton(summary)
                 }
                 VStack(spacing: 8) {
-                    inspectButton(summary)
-                    if case .pick(_, let onSelect) = mode {
-                        choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                    HStack(spacing: 8) {
+                        inspectButton(summary)
+                        if case .pick(_, let onSelect) = mode {
+                            choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                        }
                     }
+                    deletePresetRowButton(summary, fullWidth: true)
                 }
             }
         }
@@ -372,7 +410,7 @@ struct StoryPresetWorkshopView: View {
             border: isPickMode ? appearance.edge.opacity(0.8) : appearance.accent.opacity(0.28),
             cornerRadius: 10
         ))
-        .disabled(isLoadingDetail)
+        .disabled(isLoadingDetail || deletingPresetID != nil)
         .accessibilityIdentifier("story.preset.inspect.\(Self.shortHash(summary.id))")
     }
 
@@ -394,10 +432,42 @@ struct StoryPresetWorkshopView: View {
             surface: summary.canSelect ? appearance.accent : appearance.subtleSurface,
             cornerRadius: 10
         ))
-        .disabled(!summary.canSelect)
+        .disabled(!summary.canSelect || deletingPresetID != nil)
         .accessibilityIdentifier("story.preset.select.\(Self.shortHash(summary.id))")
     }
 
+    private func deletePresetRowButton(_ summary: StoryPresetSummary, fullWidth: Bool = false) -> some View {
+        let isRowDeleting = deletingPresetID == summary.id
+        return Button {
+            pendingDeletePreset = summary
+        } label: {
+            HStack(spacing: 4) {
+                if isRowDeleting {
+                    ProgressView()
+                        .tint(appearance.sealAccent)
+                        .scaleEffect(0.75)
+                } else {
+                    Image(systemName: "trash")
+                        .font(.caption.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+                if fullWidth {
+                    Text(isRowDeleting ? "正在删除…" : "删除预设")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .frame(minWidth: fullWidth ? nil : 42, maxWidth: fullWidth ? .infinity : nil, minHeight: 38)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.sealAccent,
+            surface: appearance.sealSoft.opacity(0.72),
+            border: appearance.sealAccent.opacity(0.28),
+            cornerRadius: 10
+        ))
+        .disabled(model.service == nil || deletingPresetID != nil || isLoadingDetail)
+        .accessibilityLabel("删除预设 \(summary.name)")
+        .accessibilityIdentifier("story.preset.delete.\(Self.shortHash(summary.id))")
+    }
     private func presetStatusBadge(canSelect: Bool) -> some View {
         Text(canSelect ? "可用" : "含问题")
             .font(.caption2.weight(.semibold))
@@ -509,17 +579,21 @@ struct StoryPresetWorkshopView: View {
         loadGeneration = UUID()
         importRequestID = nil
         detailRequestID = nil
+        deleteRequestID = nil
         loadTask?.cancel()
         loadTask = nil
         importTask?.cancel()
         importTask = nil
         detailTask?.cancel()
         detailTask = nil
+        deleteTask?.cancel()
+        deleteTask = nil
         isLoading = false
         isImporting = false
         isLoadingDetail = false
+        deletingPresetID = nil
+        pendingDeletePreset = nil
     }
-
     private func triggerLoadPresets() {
         guard isViewActive, let store = model.service?.store else { return }
         let generation = UUID()
@@ -600,12 +674,11 @@ struct StoryPresetWorkshopView: View {
     }
 
     private func triggerLoadDetail(id: String) {
-        guard isViewActive, !isLoadingDetail, let store = model.service?.store else { return }
+        guard isViewActive, !isLoadingDetail, deletingPresetID == nil, let store = model.service?.store else { return }
         let reqID = UUID()
         detailRequestID = reqID
         isLoadingDetail = true
         detailTask?.cancel()
-
         detailTask = Task { @MainActor in
             defer {
                 if detailRequestID == reqID {
@@ -635,6 +708,46 @@ struct StoryPresetWorkshopView: View {
             presets.insert(updated.summary, at: 0)
         }
     }
+
+    private func confirmDeletePreset(_ target: StoryPresetSummary) {
+        pendingDeletePreset = nil
+        guard isViewActive, deletingPresetID == nil, let service = model.service else { return }
+        let reqID = UUID()
+        deleteRequestID = reqID
+        deletingPresetID = target.id
+        importFeedback = nil
+        deleteTask?.cancel()
+
+        deleteTask = Task { @MainActor in
+            defer {
+                if deleteRequestID == reqID {
+                    deletingPresetID = nil
+                    deleteRequestID = nil
+                    deleteTask = nil
+                }
+            }
+            do {
+                try await service.deleteStoryPreset(id: target.id)
+                guard !Task.isCancelled, deleteRequestID == reqID, isViewActive else { return }
+                presets.removeAll { $0.id == target.id }
+                if inspectingVersion?.summary.id == target.id {
+                    withMotion {
+                        inspectingVersion = nil
+                    }
+                }
+                if case .pick(let selectedID, let onSelect) = mode, selectedID == target.id {
+                    onSelect(nil)
+                }
+                StoryHaptics.selection()
+                importFeedback = (false, "已删除预设「\(target.name)」，不影响已创建故事的历史记录。")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, deleteRequestID == reqID, isViewActive else { return }
+                importFeedback = (true, "删除预设失败：\(error.localizedDescription)")
+            }
+        }
+    }
 }
 
 /// Inspection and editing view for a `StoryPresetVersion`: ordered prompt timeline,
@@ -655,7 +768,10 @@ struct StoryPresetDetailView: View {
     var pickAction: (() -> Void)? = nil
     var onBackToList: (() -> Void)? = nil
     var onUpdateVersion: ((StoryPresetVersion) -> Void)? = nil
-
+    var onDeletePreset: (() -> Void)? = nil
+    var isDeletingPreset: Bool = false
+    var deleteErrorMessage: String? = nil
+    var onDismissDeleteError: (() -> Void)? = nil
     @State private var expandedIndices: Set<Int> = []
     @State private var showTechnicalFields = false
     @State private var editingTarget: EditingEntryTarget?
@@ -683,10 +799,9 @@ struct StoryPresetDetailView: View {
             VStack(alignment: .leading, spacing: 18) {
                 summaryHeaderCard
 
-                if let saveErrorMessage {
-                    saveErrorBanner(message: saveErrorMessage)
+                if let errorText = saveErrorMessage ?? deleteErrorMessage {
+                    saveErrorBanner(message: errorText)
                 }
-
                 if !version.issues.isEmpty {
                     issuesCard
                 }
@@ -710,7 +825,12 @@ struct StoryPresetDetailView: View {
                         surface: appearance.accent,
                         cornerRadius: 14
                     ))
+                    .disabled(isDeletingPreset)
                     .accessibilityIdentifier("story.preset.detail.pick")
+                }
+
+                if !isLockedBanner, let onDeletePreset {
+                    deleteDetailButton(action: onDeletePreset)
                 }
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -799,6 +919,7 @@ struct StoryPresetDetailView: View {
             Spacer(minLength: 4)
             Button {
                 saveErrorMessage = nil
+                onDismissDeleteError?()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
@@ -1363,6 +1484,33 @@ struct StoryPresetDetailView: View {
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay { cardBorder(appearance.edge.opacity(0.75)) }
         .accessibilityIdentifier("story.preset.detail.technical")
+    }
+
+    private func deleteDetailButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if isDeletingPreset {
+                    ProgressView()
+                        .tint(appearance.sealAccent)
+                        .scaleEffect(0.8)
+                } else {
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.medium))
+                        .accessibilityHidden(true)
+                }
+                Text(isDeletingPreset ? "正在删除预设…" : "删除此预设")
+                    .font(.subheadline.weight(.medium))
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.sealAccent,
+            surface: appearance.subtleSurface.opacity(0.65),
+            border: appearance.sealAccent.opacity(0.28),
+            cornerRadius: 14
+        ))
+        .disabled(isDeletingPreset || savingEntryIndex != nil)
+        .accessibilityIdentifier("story.preset.detail.delete")
     }
 
     private func cardBorder(_ color: Color) -> some View {

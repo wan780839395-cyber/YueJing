@@ -80,7 +80,10 @@ public enum StoryTavernRemoteInstaller {
             let matchesSuite = identities.contains { ["littlewhitebox", "xiaobaix"].contains($0.lowercased()) }
             let spec = mapping.spec
             let enabledSpec = StoryDeclarativePluginSpec(id: spec.id, name: spec.name, enabled: spec.enabled || matchesSuite,
-                                                         tools: spec.tools, rules: spec.rules)
+                tools: matchesSuite && spec.tools.isEmpty ? StoryPluginHost.xbDeclarations : spec.tools,
+                rules: matchesSuite && spec.rules.isEmpty ? ["plot-log", "state", "YJ_VARS"].map { tag in
+                    .afterModelReply(pattern: "(?s)<\(tag)>(.*?)</\(tag)>", group: 1, key: "xb.capture.\(tag)")
+                } : spec.rules)
             return .init(spec: enabledSpec, sourceURL: url.absoluteString, version: manifest.version,
                          unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: true,
                          matchedBuiltinSuite: matchesSuite ? "小白X 兼容套件" : nil)

@@ -61,6 +61,10 @@ enum StoryForkRows {
         guard last == expectedCount else { throw StoryTurnError.storage }
         try db.execute(sql: sessionSQL, arguments: [child, Date().timeIntervalSinceReferenceDate, sequence, source])
         guard db.changesCount == 1 else { throw StoryTurnError.unavailableSession }
+        try db.execute(sql: """
+            UPDATE storySessions SET (profileJSON,customOpening) =
+            (SELECT profileJSON,customOpening FROM storySessions WHERE id=?) WHERE id=?
+            """, arguments: [source, child])
         let ids = try String.fetchAll(db, sql: prefixSQL, arguments: [source, sequence])
         guard ids.count == sequence else { throw StoryTurnError.storage }
         for original in ids {

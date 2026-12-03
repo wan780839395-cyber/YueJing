@@ -33,7 +33,8 @@ struct StoryRelayTests {
         let book = try await f.install(f.archive()).book
         let a = try await f.service.startStory(book: book, roleKind: .original, roleName: "校钟人", premise: "")
         let b = try await f.service.startStory(book: book, roleKind: .original, roleName: "校钟人", premise: "")
-        let cfg = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        var cfg = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        cfg.runtime.contextTurnLimit = 8
         func response(_ text: String, _ fact: StoryMemoryFact) throws -> String {
             text + StoryMemoryProtocol.marker + String(decoding: try JSONEncoder().encode([fact]), as: UTF8.self)
         }

@@ -4,12 +4,40 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "runtimeRecordFreezesSamplingAndExplicitHistoryWindow"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "deletingPresetKeepsBranchAndTurnAcrossReopen"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "immersiveOpeningRoundTripsAndRemainsDistinctFromCanon"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteRepositoryMapsManifestAndRelativeScript"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
     },
     {
       "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "presetExtractsRegexScriptsWithoutExecutingThem"
+      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
     },
     {
       "file": "ReaderDomainTests/StoryPresetImportTests.swift",
@@ -20,68 +48,20 @@
       "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteRepositoryMapsManifestAndRelativeScript"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteDeclarativeJSONDefaultsToEnabled"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "tavernMapperExecutesStaticVariableTool"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "tavernMapperReportsUnmappedHostDependencies"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch"
-    },
-    {
-      "file": "ReaderDomainTests/StoryGenerationTests.swift",
-      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
-    },
-    {
       "file": "ReaderDomainTests/StoryLaunchTests.swift",
       "name": "localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles"
-    },
-    {
-      "file": "ReaderDomainTests/StoryReunionTests.swift",
-      "name": "forkedReunionGetsOnlyItsPastInConfirmedRequest"
     },
     {
       "file": "ReaderDomainTests/StoryMemoryTests.swift",
       "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
     },
     {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "quickRepliesImportLiteralAssignmentsAndEditableDrafts"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "replyOptionsPreserveAllEditableSuggestions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "defaultToolCallsReturnOnlyCurrentBranchData"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
-    },
-    {
       "file": "ReaderDomainTests/StoryRelayTests.swift",
       "name": "editedActionAloneSurvivesAndRelayStaysPrivate"
+    },
+    {
+      "file": "ReaderDomainTests/StoryReunionTests.swift",
+      "name": "forkedReunionGetsOnlyItsPastInConfirmedRequest"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

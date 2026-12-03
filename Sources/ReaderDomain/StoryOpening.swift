@@ -54,3 +54,58 @@ extension LibraryService {
         throw StoryLaunchError.missingOpening
     }
 }
+
+/// Preview first. Generating a prologue never appends a turn or changes the frozen book excerpt.
+public enum StoryImmersiveOpeningGenerator {
+    public struct Draft: Sendable {
+        public let messages: [StoryModelMessage]
+        public let configuration: StoryModelConfiguration
+        let body: Data
+    }
+
+    /// Prepare a preview in the launch wizard, before creating a durable session.
+    public static func prepareOpeningDraft(book: LibraryBook, excerpt: String, roleKind: StoryRoleKind, roleName: String,
+                                           premise: String, profile: StoryCharacterProfile?, configuration: StoryModelConfiguration,
+                                           preset: StoryPresetVersion? = nil) throws -> Draft {
+        guard !excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryLaunchError.missingOpening }
+        let seed = StorySession(id: UUID(), bookID: book.id, versionID: book.versionID, bookTitle: book.title, roleKind: roleKind,
+                                roleName: roleName, premise: premise, opening: excerpt, presetID: preset?.summary.id,
+                                createdAt: Date(), profile: profile)
+        return try prepareOpeningDraft(session: seed, configuration: configuration, preset: preset)
+    }
+
+    public static func prepareOpeningDraft(session: StorySession, configuration: StoryModelConfiguration,
+                                           preset: StoryPresetVersion? = nil) throws -> Draft {
+        let prompt = "根据原著开篇与角色档案写本分支序幕，以可立即回应的入场钩子收尾。不替玩家决定行动。\n"
+            + (session.profile?.promptText ?? session.premise)
+        var seed = session
+        seed.customOpening = nil
+        let draft = try StoryGenerationBuilder.prepare(session: seed, turns: [], preset: preset, action: prompt,
+                                                       configuration: configuration, includeTurnSidecars: false)
+        return Draft(messages: draft.messages, configuration: configuration, body: draft.body)
+    }
+
+    public static func generateOpening(_ draft: Draft, onPartial: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> String {
+        try await generateOpening(draft) { config, body in
+            try await StoryModelTransport.complete(configuration: config, body: body, onPartial: onPartial)
+        }
+    }
+
+    static func generateOpening(_ draft: Draft, completion: StoryCompletion) async throws -> String {
+        let raw = try await completion(draft.configuration, draft.body)
+        try Task.checkCancellation()
+        let text = StoryMemoryProtocol.sections(raw).narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw StoryGenerationError.incomplete }
+        return text
+    }
+
+    public static func composeOfflineOpening(session: StorySession) -> String {
+        composeOfflineOpening(excerpt: session.opening, roleName: session.roleName, premise: session.premise, profile: session.profile)
+    }
+
+    public static func composeOfflineOpening(excerpt: String, roleName: String, premise: String, profile: StoryCharacterProfile?) -> String {
+        let lines = ["书页翻开：\n「\(excerpt)」", "此刻走进故事的是\(roleName)。",
+                     profile?.identity ?? premise, profile?.background ?? "", profile?.personality ?? "", profile?.entryHook ?? ""]
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n\n") + "\n\n故事停在了你的第一步。你准备如何入场？"
+    }
+}

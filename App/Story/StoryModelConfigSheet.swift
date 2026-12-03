@@ -18,6 +18,16 @@ struct StoryModelConfigSheet: View {
     @State private var modelNameText: String = ""
     @State private var apiKeyText: String = ""
     @State private var directStorySendEnabled = false
+    @State private var streamEnabled = StoryModelRuntimeSettings.default.streamEnabled
+    @State private var firstTokenTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.firstTokenTimeoutSeconds)
+    @State private var totalTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.totalTimeoutSeconds)
+    @State private var contextTurnLimitText: String = ""
+    @State private var showAdvancedSampling = false
+    @State private var temperatureText: String = ""
+    @State private var topPText: String = ""
+    @State private var maxTokensText: String = ""
+    @State private var frequencyPenaltyText: String = ""
+    @State private var presencePenaltyText: String = ""
     @State private var feedbackMessage: (isError: Bool, text: String)?
     @State private var isConfirmingClear = false
     @State private var showEndpointHelp = false
@@ -31,12 +41,50 @@ struct StoryModelConfigSheet: View {
 
     @FocusState private var focusedField: Field?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Field: Hashable {
         case endpoint
         case model
         case apiKey
         case modelFilter
+        case firstTokenTimeout
+        case totalTimeout
+        case contextTurnLimit
+        case temperature
+        case topP
+        case maxTokens
+        case frequencyPenalty
+        case presencePenalty
+    }
+
+    private enum OptionalParseResult<Value> {
+        case empty
+        case valid(Value)
+        case invalid
+
+        var value: Value? {
+            if case .valid(let v) = self { return v }
+            return nil
+        }
+
+        var isInvalid: Bool {
+            if case .invalid = self { return true }
+            return false
+        }
+    }
+
+    private struct ParsedRuntimeInput {
+        let settings: StoryModelRuntimeSettings?
+        let firstTokenInvalid: Bool
+        let totalTimeoutInvalid: Bool
+        let contextLimitInvalid: Bool
+        let temperatureInvalid: Bool
+        let topPInvalid: Bool
+        let maxTokensInvalid: Bool
+        let frequencyPenaltyInvalid: Bool
+        let presencePenaltyInvalid: Bool
+        let errorMessage: String?
     }
 
     private var primaryButtonForeground: Color {
@@ -119,12 +167,112 @@ struct StoryModelConfigSheet: View {
         resolvedCatalogURL != nil && !isFetchingModels
     }
 
-    private var canSave: Bool {
+    private var hasValidTarget: Bool {
         guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty else { return false }
         if Self.isPlaintextHTTPURL(normalized) {
             return currentApprovedHTTPEndpoint == normalized
         }
         return true
+    }
+
+    private var canSave: Bool {
+        hasValidTarget && parsedRuntimeInput.settings != nil
+    }
+
+    private var configuredSamplingCount: Int {
+        [temperatureText, topPText, maxTokensText, frequencyPenaltyText, presencePenaltyText]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .count
+    }
+
+    private var parsedRuntimeInput: ParsedRuntimeInput {
+        let firstToken = Self.parseOptionalDouble(firstTokenTimeoutText)
+        let firstTokenVal: Double?
+        let firstTokenInvalid: Bool
+        switch firstToken {
+        case .empty:
+            firstTokenVal = StoryModelRuntimeSettings.default.firstTokenTimeoutSeconds
+            firstTokenInvalid = false
+        case .valid(let value) where value >= 5:
+            firstTokenVal = value
+            firstTokenInvalid = false
+        default:
+            firstTokenVal = nil
+            firstTokenInvalid = true
+        }
+
+        let total = Self.parseOptionalDouble(totalTimeoutText)
+        let totalVal: Double?
+        let totalInvalid: Bool
+        switch total {
+        case .empty:
+            totalVal = StoryModelRuntimeSettings.default.totalTimeoutSeconds
+            totalInvalid = false
+        case .valid(let value) where value >= 10:
+            totalVal = value
+            totalInvalid = false
+        default:
+            totalVal = nil
+            totalInvalid = true
+        }
+
+        let contextParsed = Self.parseOptionalPositiveInt(contextTurnLimitText)
+        let tempParsed = Self.parseOptionalNonNegativeDouble(temperatureText)
+        let topPParsed = Self.parseOptionalNonNegativeDouble(topPText)
+        let maxTokensParsed = Self.parseOptionalPositiveInt(maxTokensText)
+        let freqParsed = Self.parseOptionalDouble(frequencyPenaltyText)
+        let presParsed = Self.parseOptionalDouble(presencePenaltyText)
+
+        let errorMessage: String?
+        if firstTokenInvalid {
+            errorMessage = "首字 / 请求超时需为不小于 5 的数字（秒），留空默认 60 秒。"
+        } else if totalInvalid {
+            errorMessage = "总响应超时需为不小于 10 的数字（秒），留空默认 180 秒。"
+        } else if contextParsed.isInvalid {
+            errorMessage = "上下文历史幕数留空表示全部，填写时需为正整数。"
+        } else if tempParsed.isInvalid {
+            errorMessage = "Temperature 需为非负数字，或留空跟随默认。"
+        } else if topPParsed.isInvalid {
+            errorMessage = "Top-P 需为非负数字，或留空跟随默认。"
+        } else if maxTokensParsed.isInvalid {
+            errorMessage = "Max Tokens 需为正整数，或留空跟随默认。"
+        } else if freqParsed.isInvalid {
+            errorMessage = "Frequency Penalty 需为有效数字，或留空跟随默认。"
+        } else if presParsed.isInvalid {
+            errorMessage = "Presence Penalty 需为有效数字，或留空跟随默认。"
+        } else {
+            errorMessage = nil
+        }
+
+        let settings: StoryModelRuntimeSettings?
+        if errorMessage == nil, let firstTokenVal, let totalVal {
+            settings = StoryModelRuntimeSettings(
+                streamEnabled: streamEnabled,
+                firstTokenTimeoutSeconds: firstTokenVal,
+                totalTimeoutSeconds: totalVal,
+                contextTurnLimit: contextParsed.value,
+                defaultTemperature: tempParsed.value,
+                defaultTopP: topPParsed.value,
+                defaultMaxTokens: maxTokensParsed.value,
+                defaultFrequencyPenalty: freqParsed.value,
+                defaultPresencePenalty: presParsed.value
+            )
+        } else {
+            settings = nil
+        }
+
+        return ParsedRuntimeInput(
+            settings: settings,
+            firstTokenInvalid: firstTokenInvalid,
+            totalTimeoutInvalid: totalInvalid,
+            contextLimitInvalid: contextParsed.isInvalid,
+            temperatureInvalid: tempParsed.isInvalid,
+            topPInvalid: topPParsed.isInvalid,
+            maxTokensInvalid: maxTokensParsed.isInvalid,
+            frequencyPenaltyInvalid: freqParsed.isInvalid,
+            presencePenaltyInvalid: presParsed.isInvalid,
+            errorMessage: errorMessage
+        )
     }
     private var filteredModels: [String] {
         let q = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -144,6 +292,7 @@ struct StoryModelConfigSheet: View {
                         activeConfigCard(existingConfig)
                     }
                     formCard
+                    runtimeSettingsCard
                     directStorySendCard
                     if let feedbackMessage {
                         HStack(alignment: .top, spacing: 8) {
@@ -267,6 +416,10 @@ struct StoryModelConfigSheet: View {
             Text("模型 · \(config.model)")
                 .font(.caption.monospaced())
                 .foregroundStyle(appearance.secondary)
+            Text(Self.runtimeSummaryText(config.runtime))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 Image(systemName: config.directStorySend ? "bolt.fill" : "eye")
                     .font(.caption2.weight(.semibold))
@@ -656,14 +809,75 @@ struct StoryModelConfigSheet: View {
                 setModelProgrammatically(loaded.model)
                 approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
                 directStorySendEnabled = loaded.directStorySend
+                applyRuntimeSettings(loaded.runtime)
             } else {
                 approvedHTTPEndpoint = nil
                 directStorySendEnabled = false
+                applyRuntimeSettings(.default)
             }
             apiKeyText = ""
         } catch {
             feedbackMessage = (true, "读取本地模型配置失败：\(error.localizedDescription)")
         }
+    }
+
+    private func applyRuntimeSettings(_ runtime: StoryModelRuntimeSettings) {
+        streamEnabled = runtime.streamEnabled
+        firstTokenTimeoutText = Self.formatDecimal(runtime.firstTokenTimeoutSeconds)
+        totalTimeoutText = Self.formatDecimal(runtime.totalTimeoutSeconds)
+        contextTurnLimitText = runtime.contextTurnLimit.map(String.init) ?? ""
+        temperatureText = runtime.defaultTemperature.map(Self.formatDecimal) ?? ""
+        topPText = runtime.defaultTopP.map(Self.formatDecimal) ?? ""
+        maxTokensText = runtime.defaultMaxTokens.map(String.init) ?? ""
+        frequencyPenaltyText = runtime.defaultFrequencyPenalty.map(Self.formatDecimal) ?? ""
+        presencePenaltyText = runtime.defaultPresencePenalty.map(Self.formatDecimal) ?? ""
+    }
+
+    private func clearSamplingInputs() {
+        temperatureText = ""
+        topPText = ""
+        maxTokensText = ""
+        frequencyPenaltyText = ""
+        presencePenaltyText = ""
+    }
+
+    private static func formatDecimal(_ value: Double) -> String {
+        if value.isFinite, value.rounded() == value, abs(value) < 1e12 {
+            return String(Int(value))
+        }
+        return String(value)
+    }
+
+    private static func runtimeSummaryText(_ runtime: StoryModelRuntimeSettings) -> String {
+        let streamLabel = runtime.streamEnabled ? "流式输出" : "非流式"
+        let timeoutLabel = "超时 \(formatDecimal(runtime.firstTokenTimeoutSeconds))/\(formatDecimal(runtime.totalTimeoutSeconds))s"
+        let turnLabel = runtime.contextTurnLimit.map { "上下文最近 \($0) 幕" } ?? "上下文全部"
+        return "\(streamLabel) · \(timeoutLabel) · \(turnLabel)"
+    }
+
+    private static func parseOptionalDouble(_ raw: String) -> OptionalParseResult<Double> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        guard let value = Double(trimmed), value.isFinite else { return .invalid }
+        return .valid(value)
+    }
+
+    private static func parseOptionalNonNegativeDouble(_ raw: String) -> OptionalParseResult<Double> {
+        switch parseOptionalDouble(raw) {
+        case .empty:
+            return .empty
+        case .valid(let value) where value >= 0:
+            return .valid(value)
+        default:
+            return .invalid
+        }
+    }
+
+    private static func parseOptionalPositiveInt(_ raw: String) -> OptionalParseResult<Int> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        guard let value = Int(trimmed), value > 0 else { return .invalid }
+        return .valid(value)
     }
 
     private func setModelProgrammatically(_ value: String) {
@@ -675,10 +889,279 @@ struct StoryModelConfigSheet: View {
         }
     }
 
+    private var runtimeSettingsCard: some View {
+        let parsed = parsedRuntimeInput
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("请求与生成参数")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text("控制流式响应、超时等待、上下文范围及默认采样参数。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Toggle(isOn: $streamEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("流式输出（Stream）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Text("开启后实时逐段呈现生成内容；关闭后等待完整返回。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .accessibilityIdentifier("story.model.runtime.stream")
+
+            runtimeHairline
+            runtimeTimeoutSection(parsed: parsed)
+            runtimeContextSection(parsed: parsed)
+            runtimeHairline
+            advancedSamplingSection(parsed: parsed)
+
+            if let errorMessage = parsed.errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(appearance.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("story.model.runtime.error")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(parsed.errorMessage == nil ? appearance.edge.opacity(0.8) : appearance.sealAccent.opacity(0.45)) }
+        .accessibilityIdentifier("story.model.runtimeCard")
+    }
+
+    private var runtimeHairline: some View {
+        Rectangle()
+            .fill(appearance.edge.opacity(0.45))
+            .frame(height: 0.5)
+    }
+
+    private func runtimeTimeoutSection(parsed: ParsedRuntimeInput) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 10) {
+                runtimeNumberField(
+                    title: "首字 / 请求超时（秒）",
+                    placeholder: "默认 60",
+                    text: $firstTokenTimeoutText,
+                    field: .firstTokenTimeout,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.firstTokenInvalid,
+                    accessibilityID: "story.model.runtime.firstTokenTimeout"
+                )
+                runtimeNumberField(
+                    title: "总响应超时（秒）",
+                    placeholder: "默认 180",
+                    text: $totalTimeoutText,
+                    field: .totalTimeout,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.totalTimeoutInvalid,
+                    accessibilityID: "story.model.runtime.totalTimeout"
+                )
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                runtimeNumberField(
+                    title: "首字 / 请求超时（秒）",
+                    placeholder: "默认 60",
+                    text: $firstTokenTimeoutText,
+                    field: .firstTokenTimeout,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.firstTokenInvalid,
+                    accessibilityID: "story.model.runtime.firstTokenTimeout"
+                )
+                runtimeNumberField(
+                    title: "总响应超时（秒）",
+                    placeholder: "默认 180",
+                    text: $totalTimeoutText,
+                    field: .totalTimeout,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.totalTimeoutInvalid,
+                    accessibilityID: "story.model.runtime.totalTimeout"
+                )
+            }
+        }
+    }
+
+    private func runtimeContextSection(parsed: ParsedRuntimeInput) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            runtimeNumberField(
+                title: "上下文历史幕数",
+                placeholder: "默认全部，可填正整数",
+                text: $contextTurnLimitText,
+                field: .contextTurnLimit,
+                keyboard: .numberPad,
+                isInvalid: parsed.contextLimitInvalid,
+                accessibilityID: "story.model.runtime.contextTurnLimit"
+            )
+            Text("留空表示发送全部历史幕；填写正整数则仅携带最近 N 幕，不影响本地记录。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func advancedSamplingSection(parsed: ParsedRuntimeInput) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                let toggleAction = { showAdvancedSampling.toggle() }
+                if reduceMotion {
+                    toggleAction()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86), toggleAction)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("高级默认采样参数")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    if configuredSamplingCount > 0 {
+                        Text("已设 \(configuredSamplingCount) 项")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: showAdvancedSampling ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.model.runtime.samplingToggle")
+
+            if showAdvancedSampling {
+                advancedSamplingFields(parsed: parsed)
+            }
+        }
+    }
+
+    private func advancedSamplingFields(parsed: ParsedRuntimeInput) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("留空表示跟随叙事预设或服务端默认；若预设已指定同名参数，以预设为准。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 10) {
+                runtimeNumberField(
+                    title: "Temperature",
+                    placeholder: "默认",
+                    text: $temperatureText,
+                    field: .temperature,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.temperatureInvalid,
+                    accessibilityID: "story.model.runtime.temperature"
+                )
+                runtimeNumberField(
+                    title: "Top-P",
+                    placeholder: "默认",
+                    text: $topPText,
+                    field: .topP,
+                    keyboard: .decimalPad,
+                    isInvalid: parsed.topPInvalid,
+                    accessibilityID: "story.model.runtime.topP"
+                )
+            }
+
+            runtimeNumberField(
+                title: "Max Tokens",
+                placeholder: "默认",
+                text: $maxTokensText,
+                field: .maxTokens,
+                keyboard: .numberPad,
+                isInvalid: parsed.maxTokensInvalid,
+                accessibilityID: "story.model.runtime.maxTokens"
+            )
+
+            HStack(alignment: .top, spacing: 10) {
+                runtimeNumberField(
+                    title: "Frequency Penalty",
+                    placeholder: "默认",
+                    text: $frequencyPenaltyText,
+                    field: .frequencyPenalty,
+                    keyboard: .numbersAndPunctuation,
+                    isInvalid: parsed.frequencyPenaltyInvalid,
+                    accessibilityID: "story.model.runtime.frequencyPenalty"
+                )
+                runtimeNumberField(
+                    title: "Presence Penalty",
+                    placeholder: "默认",
+                    text: $presencePenaltyText,
+                    field: .presencePenalty,
+                    keyboard: .numbersAndPunctuation,
+                    isInvalid: parsed.presencePenaltyInvalid,
+                    accessibilityID: "story.model.runtime.presencePenalty"
+                )
+            }
+
+            if configuredSamplingCount > 0 {
+                Button {
+                    clearSamplingInputs()
+                    StoryHaptics.selection()
+                } label: {
+                    Text("清空采样参数")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.model.runtime.clearSampling")
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func runtimeNumberField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        field: Field,
+        keyboard: UIKeyboardType,
+        isInvalid: Bool,
+        accessibilityID: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField(placeholder, text: text)
+                .font(.subheadline.monospacedDigit())
+                .keyboardType(keyboard)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .focused($focusedField, equals: field)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            isInvalid ? appearance.sealAccent : appearance.edge.opacity(0.85),
+                            lineWidth: 0.85
+                        )
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier(accessibilityID)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var directStorySendCard: some View {
         let targetURL = normalizedEndpoint ?? "请先填写有效接口地址"
         let targetModel = trimmedModel.isEmpty ? "请先填写模型名" : trimmedModel
-        let isTargetReady = canSave
+        let isTargetReady = hasValidTarget
         return VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: $directStorySendEnabled) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -905,7 +1388,9 @@ struct StoryModelConfigSheet: View {
 
     private func saveConfiguration() {
         focusedField = nil
-        guard canSave, let targetEndpoint = normalizedEndpoint else { return }
+        guard canSave,
+              let targetEndpoint = normalizedEndpoint,
+              let runtimeSettings = parsedRuntimeInput.settings else { return }
         let approvedHTTP = currentApprovedHTTPEndpoint
         let allowDirectSend = directStorySendEnabled
         do {
@@ -914,7 +1399,8 @@ struct StoryModelConfigSheet: View {
                     endpoint: targetEndpoint,
                     model: trimmedModel,
                     approvedLANEndpoint: approvedHTTP,
-                    directStorySend: allowDirectSend
+                    directStorySend: allowDirectSend,
+                    runtime: runtimeSettings
                 )
             } else {
                 try StoryModelVault.save(
@@ -922,7 +1408,8 @@ struct StoryModelConfigSheet: View {
                     model: trimmedModel,
                     apiKey: trimmedKey,
                     approvedLANEndpoint: approvedHTTP,
-                    directStorySend: allowDirectSend
+                    directStorySend: allowDirectSend,
+                    runtime: runtimeSettings
                 )
             }
             let reloaded = try StoryModelVault.load()
@@ -933,9 +1420,11 @@ struct StoryModelConfigSheet: View {
                 setModelProgrammatically(reloaded.model)
                 approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
                 directStorySendEnabled = reloaded.directStorySend
+                applyRuntimeSettings(reloaded.runtime)
             } else {
                 approvedHTTPEndpoint = nil
                 directStorySendEnabled = false
+                applyRuntimeSettings(.default)
             }
             apiKeyText = ""
             let directNote = (reloaded?.directStorySend == true) ? "已开启直接发送" : "发送前确认"
@@ -960,6 +1449,8 @@ struct StoryModelConfigSheet: View {
             existingConfig = nil
             approvedHTTPEndpoint = nil
             directStorySendEnabled = false
+            applyRuntimeSettings(.default)
+            showAdvancedSampling = false
             setEndpointProgrammatically("")
             setModelProgrammatically("")
             apiKeyText = ""

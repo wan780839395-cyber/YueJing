@@ -308,6 +308,12 @@ enum LibrarySchema {
                 DROP TABLE v19Sessions;
                 """)
         }
+        migrator.registerMigration("v20-immersive-opening") { db in
+            try db.execute(sql: """
+                ALTER TABLE storySessions ADD COLUMN customOpening TEXT;
+                ALTER TABLE storySessions ADD COLUMN profileJSON TEXT;
+                """)
+        }
         return migrator
     }
 }

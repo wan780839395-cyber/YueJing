@@ -177,6 +177,23 @@ class ForkStorage(unittest.TestCase):
         self.open()
         self.assertEqual(self.snapshot(), before)
 
+    def test_preset_delete_unbinds_all_branches_and_preserves_history(self):
+        child = self.fork(self.root, 4, 5)
+        before = [(self.turns(branch), [self.payload(t[0]) for t in self.turns(branch)])
+                  for branch in (self.root, child)]
+        source = (DOMAIN / 'StoryPresetStore.swift').read_text('utf8')
+        unbind, delete = re.findall(r'try db.execute\(sql: "([^"]+)"', source.split('static func delete(')[1].split('static func list(')[0])
+        with self.db:
+            self.assertEqual(self.db.execute(unbind, (A,)).rowcount, 2)
+            self.assertEqual(self.db.execute(delete, (A,)).rowcount, 1)
+            self.assertEqual(self.db.execute(delete, (A,)).rowcount, 0)
+        self.db.close()
+        self.open()
+        self.assertEqual(self.db.execute('SELECT presetID FROM storySessions').fetchall(), [(None,), (None,)])
+        after = [(self.turns(branch), [self.payload(t[0]) for t in self.turns(branch)])
+                 for branch in (self.root, child)]
+        self.assertEqual(before, after)
+
     def test_v15_to_v19_preserves_populated_dependencies_and_allows_turn_65(self):
         for n in range(6, 65):
             self.turn(self.root, n, '正文。', model=False)
@@ -216,6 +233,16 @@ class ForkStorage(unittest.TestCase):
         self.db.commit()
         nested = self.fork(self.root, 65, 65)
         self.assertEqual([r[1] for r in self.turns(nested)], list(range(1, 66)))
+        self.assertEqual(self.turns(nested)[-1][-2:], (self.root, tid))
+        self.db.executescript(migration(20))
+        self.assertEqual(triggers(), original_triggers)
+        self.assertEqual(self.db.execute('SELECT DISTINCT customOpening,profileJSON FROM storySessions').fetchall(), [(None, None)])
+        profile = '{"identity":"守门人","personality":"沉静","background":"山城","entryHook":"来信"}'
+        self.db.execute('UPDATE storySessions SET customOpening=?,profileJSON=? WHERE id=?', ('序幕', profile, nested))
+        self.db.commit()
+        self.db.close()
+        self.open()
+        self.assertEqual(self.db.execute('SELECT customOpening,profileJSON FROM storySessions WHERE id=?', (nested,)).fetchone(), ('序幕', profile))
         self.assertEqual(self.turns(nested)[-1][-2:], (self.root, tid))
         self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
