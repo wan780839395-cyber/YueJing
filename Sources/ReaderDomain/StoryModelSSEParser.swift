@@ -1,8 +1,8 @@
 import Foundation
 
 // No associated values may contain request/response bytes, URL or provider diagnostics.
-enum StoryModelTransportError: LocalizedError, Equatable {
-    var errorDescription: String? {
+public enum StoryModelTransportError: LocalizedError, Equatable {
+    public var errorDescription: String? {
         switch self {
         case .http(let status):
             if status == 401 || status == 403 { return "服务拒绝授权，请检查密钥及模型权限。" }
@@ -13,6 +13,8 @@ enum StoryModelTransportError: LocalizedError, Equatable {
         case .length: return "服务因输出长度限制而停止，未保存不完整正文。"
         case .truncated, .network: return "连接失败或回复中断，未自动重发；服务方可能已处理请求。"
         case .unsupportedTools: return "本次返回了工具调用，而不是故事正文。"
+        case .toolCallingUnsupported: return "当前渠道或模型不支持工具调用，请更换渠道或关闭工具。"
+        case .toolRoundLimit: return "工具调用已达到轮次上限，未保存本回合。"
         case .responseTooLarge, .lineTooLong: return "服务回复超出接收上限，未保存本回合。"
         case .unsupportedResponse, .malformed, .providerError: return "服务响应不符合本次文本生成协议，未保存本回合。"
         }
@@ -20,6 +22,28 @@ enum StoryModelTransportError: LocalizedError, Equatable {
 
     case http(Int), network, unsupportedResponse, malformed, providerError
     case refusal, unsupportedTools, length, empty, truncated, responseTooLarge, lineTooLong
+    case toolCallingUnsupported, toolRoundLimit
+
+    // Inspect only bounded diagnostics; never expose request data or provider text in errors.
+    static func rejectsTools(_ data: Data) -> Bool {
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let error = root?["error"] as? [String: Any] ?? root
+        let fields = ["code", "type", "param", "message", "detail", "error"].compactMap { error?[$0] as? String }
+        let diagnostic = root == nil ? String(decoding: data, as: UTF8.self) : fields.joined(separator: " ")
+        let text = diagnostic.lowercased().replacingOccurrences(of: "_", with: " ")
+        let feature = ["tools", "tool choice", "tool use", "tool call", "function call", "工具调用"]
+        let rejection = ["not support", "unsupported", "doesn't support", "no endpoints found that support", "unknown parameter",
+                         "unknown argument", "unrecognized", "not allowed", "not permitted", "not available", "不支持"]
+        return feature.contains(where: { text.contains($0) }) && rejection.contains(where: { text.contains($0) })
+    }
+}
+
+struct StoryToolCall: Sendable {
+    var id = "", name = "", arguments = ""
+}
+
+struct StoryModelReply: Sendable {
+    let text: String, calls: [StoryToolCall]
 }
 
 /// Byte-oriented framing: URLSession.AsyncBytes.lines would allocate an unbounded line first.
@@ -36,10 +60,14 @@ struct StoryModelSSEParser {
     private var firstLine = true
     private var skipLF = false
     private var stopped = false
+    private let allowsTools: Bool
+    private var calls: [Int: StoryToolCall] = [:]
+    private var toolStop = false
+    private var errorEvent = false
     private(set) var done = false
     private(set) var text = ""
 
-    init(format: Format) { self.format = format }
+    init(format: Format, allowsTools: Bool = false) { self.format = format; self.allowsTools = allowsTools }
 
     /// True only when a complete event appended visible text.
     mutating func feed(_ byte: UInt8) throws -> Bool {
@@ -64,6 +92,7 @@ struct StoryModelSSEParser {
         if firstLine && line.starts(with: [0xef, 0xbb, 0xbf]) { line.removeFirst(3) }
         guard let field = String(data: line, encoding: .utf8) else { throw StoryModelTransportError.malformed }
         if field.isEmpty {
+            if errorEvent { throw allowsTools && StoryModelTransportError.rejectsTools(payload) ? StoryModelTransportError.toolCallingUnsupported : .providerError }
             guard !payload.isEmpty else { return false }
             defer { payload.removeAll(keepingCapacity: true) }
             // Each data field contributes one LF, removed at dispatch per SSE framing.
@@ -75,7 +104,7 @@ struct StoryModelSSEParser {
         let name = field[..<colon]
         var value = field[colon...].dropFirst()
         if value.first == " " { value = value.dropFirst() }
-        if name == "event" && value == "error" { throw StoryModelTransportError.providerError }
+        if name == "event" { errorEvent = value == "error"; return false }
         guard name == "data" else { return false } // heartbeat, id, retry, etc.
         guard value.utf8.count + 1 <= Self.maxEvent - payload.count else {
             throw StoryModelTransportError.responseTooLarge
@@ -101,32 +130,46 @@ struct StoryModelSSEParser {
         let role: String?
         let content: String?
         let refusal: Present?
-        let tool_calls: Present?
+        let tool_calls: [Fragment]?
         let function_call: Present?
+    }
+
+    private struct Fragment: Decodable {
+        struct Function: Decodable { let name: String?, arguments: String? }
+        let index: Int?, id: String?, type: String?, function: Function?
     }
 
     private mutating func consume(_ data: Data) throws -> Bool {
         guard let packet = try? JSONDecoder().decode(Packet.self, from: data) else {
             throw StoryModelTransportError.malformed
         }
-        if packet.error != nil { throw StoryModelTransportError.providerError }
+        if packet.error != nil { throw allowsTools && StoryModelTransportError.rejectsTools(data) ? StoryModelTransportError.toolCallingUnsupported : .providerError }
         if format == .stream, packet.choices?.isEmpty == true, packet.usage != nil { return false }
         guard let choices = packet.choices, choices.count == 1, let choice = choices.first,
               choice.index == nil || choice.index == 0 else { throw StoryModelTransportError.malformed }
         let message = format == .stream ? choice.delta : choice.message
         if message?.refusal != nil { throw StoryModelTransportError.refusal }
-        if message?.tool_calls != nil || message?.function_call != nil { throw StoryModelTransportError.unsupportedTools }
+        if message?.function_call != nil || (!allowsTools && message?.tool_calls != nil) { throw StoryModelTransportError.unsupportedTools }
         switch choice.finish_reason {
         case "length": throw StoryModelTransportError.length
         case "content_filter", "refusal": throw StoryModelTransportError.refusal
+        case "tool_calls" where allowsTools: break
         case "tool_calls", "function_call": throw StoryModelTransportError.unsupportedTools
         case "stop", nil: break
         default: throw StoryModelTransportError.unsupportedResponse
         }
         guard !stopped, choice.delta == nil || choice.message == nil,
-              message != nil || (format == .stream && choice.finish_reason == "stop" && choice.message == nil),
+              message != nil || (format == .stream && choice.finish_reason != nil && choice.message == nil),
               message?.role == nil || message?.role == "assistant" else { throw StoryModelTransportError.malformed }
-        stopped = choice.finish_reason == "stop"
+        for (offset, fragment) in (message?.tool_calls ?? []).enumerated() {
+            guard let i = fragment.index ?? (format == .json ? offset : nil), (0..<32).contains(i),
+                  fragment.type == nil || fragment.type == "function" else { throw StoryModelTransportError.malformed }
+            calls[i, default: StoryToolCall()].id += fragment.id ?? ""
+            calls[i, default: StoryToolCall()].name += fragment.function?.name ?? ""
+            calls[i, default: StoryToolCall()].arguments += fragment.function?.arguments ?? ""
+        }
+        toolStop = choice.finish_reason == "tool_calls"
+        stopped = choice.finish_reason == "stop" || toolStop
         if let content = message?.content, !content.isEmpty {
             text.append(content)
             return true
@@ -135,6 +178,10 @@ struct StoryModelSSEParser {
     }
 
     mutating func finish() throws -> String {
+        try finishReply().text
+    }
+
+    mutating func finishReply() throws -> StoryModelReply {
         if format == .json {
             guard !payload.isEmpty else { throw StoryModelTransportError.empty }
             _ = try consume(payload)
@@ -143,7 +190,13 @@ struct StoryModelSSEParser {
             throw StoryModelTransportError.truncated
         }
         guard stopped || done else { throw StoryModelTransportError.truncated }
+        if !calls.isEmpty || toolStop {
+            let ordered = (0..<calls.count).compactMap { calls[$0] }
+            guard toolStop, !ordered.isEmpty, ordered.count == calls.count, Set(ordered.map(\.id)).count == ordered.count,
+                  ordered.allSatisfy({ !$0.id.isEmpty && !$0.name.isEmpty }) else { throw StoryModelTransportError.malformed }
+            return .init(text: text, calls: ordered)
+        }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.empty }
-        return text
+        return .init(text: text, calls: [])
     }
 }

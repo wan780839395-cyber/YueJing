@@ -5,10 +5,70 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
     public let content: String
 }
 
+/// A request-local function and its native handler. Parameters is a JSON Schema object.
+public struct StoryModelTool: Sendable {
+    public let name: String, description: String, parameters: Data
+    fileprivate let invoke: @Sendable (Data, StoryToolExecution) async throws -> String
+
+    public init(name: String, description: String, parameters: Data,
+                handle: @escaping @Sendable (Data) async throws -> String) {
+        self.name = name; self.description = description; self.parameters = parameters
+        self.invoke = { args, _ in try await handle(args) }
+    }
+
+    public init(name: String, description: String, parameters: Data, handler: @escaping StoryToolHandler) {
+        self.name = name; self.description = description; self.parameters = parameters
+        self.invoke = { args, execution in try await execution.invoke(handler, arguments: args) }
+    }
+}
+
+struct StoryBoundTool: Sendable {
+    let name: String
+    let handle: @Sendable (Data) async throws -> String
+}
+
+public enum StoryToolChoice: Sendable {
+    case auto, none, required, function(String)
+}
+
+typealias StoryCompletion = @Sendable (StoryModelConfiguration, Data) async throws -> String
+
+/// Request-local settings; sharing a preset does not share branch variables. With no character
+/// card, {{char}} names the narrator and {{user}} names the session's player role.
+public struct StoryTavernConfiguration: Sendable {
+    public var characterName = "执笔者"
+    public var branchVariables: [UUID: [String: String]] = [:]
+    public var worldBook = StoryWorldBook()
+    var storedWorldBookEntries: [StoryWorldBookRecord] = []
+    public var vectorMemory = StoryVectorMemoryConfig()
+    public var regex = StoryRegexPipeline()
+    public var plugins: [any StoryNativePlugin] = [StoryVariablePlugin()]
+    public var declarativePlugins: [StoryDeclarativePluginSpec]
+    /// Opt in without registering a custom tool. Nonempty `tools` also selects tool mode.
+    public var toolModeEnabled = false
+    public var tools: [StoryModelTool] = []
+    /// Bind a trusted implementation without advertising an undeclared function. Later
+    /// registrations for the same name replace earlier ones on this configuration only.
+    private(set) var toolHandlers: [String: StoryToolHandler] = [:]
+    public mutating func registerToolHandler(_ name: String, handler: @escaping StoryToolHandler) {
+        toolHandlers[name] = handler
+    }
+    /// External declarations supply wire schemas, not executable code. A matching native
+    /// implementation is bound by name. A nonempty array opts into tool mode.
+    public var externalToolsJSON: Data?
+    /// False rejects calls without a native handler; true returns a receipt, not an execution result.
+    public var acknowledgeExternalToolCalls = false
+    public var toolChoice: StoryToolChoice = .auto
+    public init(declarativePlugins: [StoryDeclarativePluginSpec] = []) {
+        self.declarativePlugins = declarativePlugins
+    }
+}
+
 public struct StoryGenerationDraft: Identifiable, Sendable {
     public let id: UUID
-    public let endpoint: URL
-    public let model: String
+    let configuration: StoryModelConfiguration
+    public var endpoint: URL { configuration.endpoint }
+    public var model: String { configuration.model }
     public let presetName: String?
     public let messages: [StoryModelMessage]
     public let parameters: [String: String]
@@ -19,6 +79,15 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let action: String
     let memoryRevision: Int
     let body: Data
+    let toolDefinitions: [StoryModelTool]
+    let initialToolState: StoryBranchToolState
+    func boundTools(for execution: StoryToolExecution) -> [StoryBoundTool] {
+        toolDefinitions.map { tool in
+            StoryBoundTool(name: tool.name) { args in try await tool.invoke(args, execution) }
+        }
+    }
+    public let regex: StoryRegexPipeline
+    let pluginAttempt: StoryPluginAttempt
     // Set only on the post-completion copy, never on the preview/request.
     var recallClips: [StoryRecallClip] = []
 }
@@ -36,36 +105,119 @@ public enum StoryGenerationError: Error, LocalizedError {
 }
 
 enum StoryGenerationBuilder {
-    static func prepare(session: StorySession, turns: [StoryTurn], preset: StoryPresetVersion?, action raw: String,
-                        configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty) throws -> StoryGenerationDraft {
+    static func validatedAction(_ raw: String, turnCount: Int) throws -> String {
         let action = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !action.isEmpty, action.count <= 400 else { throw StoryTurnError.invalidAction }
-        guard turns.count < 64 else { throw StoryTurnError.turnLimit }
+        guard !action.isEmpty, action.count <= 2000 else { throw StoryTurnError.invalidAction }
+        guard turnCount < 64 else { throw StoryTurnError.turnLimit }
+        return action
+    }
+
+    static func prepare(session: StorySession, turns: [StoryTurn], preset: StoryPresetVersion?, action raw: String,
+                        configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty,
+                        tavern: StoryTavernConfiguration = .init(), pluginHost: StoryPluginHost = .init(),
+                        vectorReferences: [String] = []) throws -> StoryGenerationDraft {
+        let action = try validatedAction(raw, turnCount: turns.count)
         guard session.presetID == preset?.summary.id else { throw StoryGenerationError.unsupported }
         let recent = turns.suffix(8)
-        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action)
-        let history = brief.history
-        var messages: [StoryModelMessage] = []
+        let specs = tavern.declarativePlugins.filter(\.enabled)
+        guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
+        var plugins = tavern.plugins
+        for spec in specs { plugins.append(try StoryDeclarativePlugin(spec)) }
+        let attempt = pluginHost.beforePromptBuild(sessionID: session.id, action: action, plugins: plugins,
+                                                  variables: tavern.branchVariables[session.id] ?? [:])
+        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [])
+        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex)
+        var worldBook = tavern.worldBook
+        worldBook.entries += tavern.storedWorldBookEntries.map(\.entry)
+        let info = worldBook.references(turns: turns, action: action)
+        let notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
+        let references: [StoryModelMessage] = vectorReferences.isEmpty ? [] : [
+            .init(role: "user", content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n"))
+        ]
+        let historyPrefix = notes + (info[.beforeHistory] ?? []) + references
+        let history = historyPrefix + brief.history + (info[.afterHistory] ?? [])
+        var messages = info[.beforePreset] ?? []
         if let preset {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
-            var inserted = false
+            var variables = attempt.context.macroVariables
+            variables.merge(attempt.context.values) { _, native in native }
+            var remainingBytes = 1024 * 1024
+            var historyStart: Int?
+            var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
             for entry in preset.entries where entry.enabled {
                 if entry.isHistory {
-                    guard !inserted, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
-                    messages += history; inserted = true
+                    guard historyStart == nil, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
+                    historyStart = messages.count + historyPrefix.count
+                    messages += history
                 } else {
                     guard ["user","assistant","system"].contains(entry.role), !entry.content.isEmpty else { throw StoryGenerationError.unsupported }
-                    messages.append(.init(role: entry.role, content: entry.content))
+                    let text = try StoryMacroExpander.expand(entry.content, user: session.roleName, character: tavern.characterName,
+                                                             variables: variables, remainingBytes: &remainingBytes)
+                    let message = StoryModelMessage(role: entry.role, content: text)
+                    switch entry.injectionPosition {
+                    case 0: messages.append(message)
+                    case 1 where entry.injectionDepth >= 0:
+                        let slot = brief.history.count - min(entry.injectionDepth, brief.history.count)
+                        injections[slot, default: []].append((entry.injectionOrder, message))
+                    default: throw StoryGenerationError.unsupported
+                    }
                 }
             }
-            guard inserted else { throw StoryGenerationError.unsupported }
+            guard let historyStart else { throw StoryGenerationError.unsupported }
+            // Insert from the end so slots stay relative to the original history. Stable sort
+            // keeps preset order for entries with identical order at the same slot.
+            for slot in injections.keys.sorted(by: >) {
+                let rows = injections[slot, default: []].sorted { $0.order < $1.order }
+                messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
+            }
         } else {
             let instructions = [StorySceneBrief.writerInstruction, StoryMemoryProtocol.instruction, StoryRecallClips.instruction]
-            messages = [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
+            messages += [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
+        messages += info[.afterPreset] ?? []
         let parameters = preset?.parameters ?? [:]
         var payload: [String: Any] = ["model": config.model, "stream": true,
                                      "messages": messages.map { ["role": $0.role, "content": $0.content] }]
+        var tools = tavern.tools + plugins.compactMap { $0 as? any StoryPlugin }.flatMap(\.tools)
+        var external: [[String: Any]] = []
+        if let data = tavern.externalToolsJSON {
+            guard data.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+            guard let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw StoryGenerationError.unsupported }
+            external = definitions
+        }
+        if tavern.toolModeEnabled || !tools.isEmpty || !external.isEmpty {
+            tools += StoryPluginHost.branchTools()
+            let declared = try external.map { try StoryPluginHost.declaredTool($0, acknowledge: tavern.acknowledgeExternalToolCalls) }
+            let externalNames = Set(declared.map(\.name))
+            guard externalNames.count == declared.count, Set(tools.map(\.name)).count == tools.count else { throw StoryGenerationError.unsupported }
+            let implementations = Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0) })
+            tools.removeAll { externalNames.contains($0.name) }
+            let native = try tools.map { tool -> [String: Any] in
+                guard tool.parameters.count <= 1024 * 1024,
+                      let schema = try JSONSerialization.jsonObject(with: tool.parameters) as? [String: Any],
+                      schema["type"] as? String == "object"
+                else { throw StoryGenerationError.unsupported }
+                return ["type": "function", "function": ["name": tool.name, "description": tool.description, "parameters": schema]]
+            }
+            tools += declared.map { implementations[$0.name] ?? $0 }
+            tools = tools.map { tool in
+                guard let handler = tavern.toolHandlers[tool.name] else { return tool }
+                return StoryModelTool(name: tool.name, description: tool.description, parameters: tool.parameters, handler: handler)
+            }
+            let names = Set(tools.map(\.name))
+            guard names.count == tools.count,
+                  names.allSatisfy({ $0.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil })
+            else { throw StoryGenerationError.unsupported }
+            payload["tools"] = native + external
+            switch tavern.toolChoice {
+            case .auto: payload["tool_choice"] = "auto"
+            case .none: payload["tool_choice"] = "none"
+            case .required: payload["tool_choice"] = "required"
+            case .function(let name):
+                guard names.contains(name) else { throw StoryGenerationError.unsupported }
+                payload["tool_choice"] = ["type": "function", "function": ["name": name]]
+            }
+        }
         for (key, rawValue) in parameters {
             switch key {
             case "max_tokens":
@@ -78,17 +230,19 @@ enum StoryGenerationBuilder {
             }
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        guard body.count <= 256 * 1024 else { throw StoryGenerationError.budget }
-        return .init(id: UUID(), endpoint: config.endpoint, model: config.model, presetName: preset?.summary.name,
+        guard body.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+        return .init(id: UUID(), configuration: config, presetName: preset?.summary.name,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
-                     sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision, body: body)
+                     sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
+                     body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: attempt.context.macroVariables,
+                         inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: regex, pluginAttempt: attempt)
     }
 }
 
 extension LibraryService {
-    /// Local only; the presentation uses these same messages and the transport uses the frozen bytes.
+    /// Preparation is local unless remote vector retrieval was explicitly enabled.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
-                                       configuration: StoryModelConfiguration) async throws -> StoryGenerationDraft {
+                                       configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init()) async throws -> StoryGenerationDraft {
         try Task.checkCancellation()
         let turns = try await store.storyTurns(sessionID: session.id)
         guard expectedCount == turns.count else { throw StoryTurnError.staleCount }
@@ -96,29 +250,62 @@ extension LibraryService {
         if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
         try await recoverLocalStoryMemory(sessionID: session.id)
         let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: max(1, turns.count - 7))
-        return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action, configuration: configuration, memory: memory)
+        let effective = try await store.storyTavernConfiguration(for: session.id, request: tavern)
+        var references: [String] = []
+        let vector = effective.vectorMemory
+        if vector.enabled, vector.topK > 0, !turns.isEmpty {
+            guard !activeStoryGenerations.contains(session.id) else { throw StoryGenerationError.busy }
+            let query = try StoryGenerationBuilder.validatedAction(action, turnCount: turns.count)
+            guard query.utf8.count <= 16 * 1024 else { throw StoryGenerationError.budget }
+            let provider: any StoryEmbeddingProvider
+            if let embeddingProvider { provider = embeddingProvider }
+            else if let remote = vector.remote { provider = try RemoteStoryEmbedding(remote, chat: configuration) }
+            else { provider = LocalStoryEmbedding() }
+            references = try await StoryVectorMemory.references(sessionID: session.id, turns: turns, action: query,
+                topK: vector.topK, store: store, provider: provider, regex: effective.regex.addingPresetRules(preset?.regexRules ?? []))
+            try Task.checkCancellation()
+        }
+        // The writer may have published a turn while our actor is awaiting storage, but not yet
+        // published its plugin state. Do not freeze a plugin preview across that boundary.
+        if activeStoryGenerations.contains(session.id), !effective.plugins.isEmpty || effective.declarativePlugins.contains(where: \.enabled) {
+            throw StoryGenerationError.busy
+        }
+        return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
+            configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost, vectorReferences: references)
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
                                   onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryTurn {
-        try await runConfirmedStoryGeneration(draft) { config, bytes in
-            try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: requireDirectApproval) { cumulative in
-                await onPartial(draft.presetName == nil ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative)
+        try await runConfirmedStoryGeneration(draft, analysisCompletion: { config, bytes in
+            // This request was not in the turn preview; recheck direct-send consent in the vault.
+            try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: true) { _ in }
+        }) { config, bytes, tools in
+            try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: requireDirectApproval, tools: tools) { cumulative in
+                let visible = draft.presetName == nil ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative
+                await onPartial(draft.regex.displayText(visible))
             }
         }
     }
 
     // The injectable seam is the network boundary; integration checks use no credentials or network.
     func runConfirmedStoryGeneration(_ draft: StoryGenerationDraft,
-        completion: @Sendable (StoryModelConfiguration, Data) async throws -> String) async throws -> StoryTurn {
+        analysisCompletion: StoryCompletion? = nil, completion: @escaping StoryCompletion) async throws -> StoryTurn {
+        try await runConfirmedStoryGeneration(draft, analysisCompletion: analysisCompletion ?? completion) { config, body, _ in
+            try await completion(config, body)
+        }
+    }
+
+    func runConfirmedStoryGeneration(_ draft: StoryGenerationDraft, analysisCompletion: @escaping StoryCompletion,
+        completion: @escaping @Sendable (StoryModelConfiguration, Data, [StoryBoundTool]) async throws -> String) async throws -> StoryTurn {
         let key = draft.session.id
         guard activeStoryGenerations.insert(key).inserted else { throw StoryGenerationError.busy }
         defer { activeStoryGenerations.remove(key) }
         try Task.checkCancellation()
         try await store.checkGenerationDraft(draft)
         try Task.checkCancellation()
-        let config = StoryModelConfiguration(endpoint: draft.endpoint, model: draft.model)
-        let raw = try await completion(config, draft.body)
+        let config = draft.configuration
+        let execution = StoryToolExecution(draft.initialToolState)
+        let raw = try await completion(config, draft.body, draft.boundTools(for: execution))
         try Task.checkCancellation()
         // A malformed, oversized sidecar must not discard otherwise complete bounded prose.
         guard raw.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
@@ -130,8 +317,16 @@ extension LibraryService {
         let changes = response.memory.flatMap { try? StoryMemoryProtocol.parseChanges($0, narration: response.narration) }
         var completed = draft
         completed.recallClips = StoryRecallClips.validated(response.recall, narration: prose)
+        var attempt = draft.pluginAttempt
+        attempt.afterModelReply(prose)
         try Task.checkCancellation()
-        let turn = try await store.commitStoryGeneration(completed, text: prose)
+        let state = await execution.state
+        let updates = state.variableUpdates.merging(attempt.context.pendingVariables) { _, finalReply in finalReply }
+        let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: updates, toolState: state)
+        storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
+            try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
+                                               customPromptTemplate: template, configuration: config, completion: analysisCompletion)
+        }
         // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
         if let changes {
             do { try await store.applyMemory(sessionID: key, turnID: turn.id, narration: prose, changes: changes) }

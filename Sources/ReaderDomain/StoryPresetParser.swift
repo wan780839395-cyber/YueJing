@@ -13,6 +13,30 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public let issues: [String]
     public let parameters: [String: String]
     public let ignoredFields: [String]
+    public let regexRules: [StoryRegexRule]
+}
+
+extension StoryPresetVersion {
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(summary: try fields.decode(StoryPresetSummary.self, forKey: .summary),
+                  entries: try fields.decode([StoryPresetEntry].self, forKey: .entries),
+                  issues: try fields.decode([String].self, forKey: .issues),
+                  parameters: try fields.decode([String: String].self, forKey: .parameters),
+                  ignoredFields: try fields.decode([String].self, forKey: .ignoredFields),
+                  regexRules: try fields.decodeIfPresent([StoryRegexRule].self, forKey: .regexRules) ?? [])
+    }
+}
+
+/// Inspection data, not executable rules: preserve ST pattern syntax and placement restrictions.
+public struct StoryRegexRule: Codable, Equatable, Sendable {
+    public enum Stage: String, Codable, Sendable { case source, promptHistory, display }
+    public let name: String
+    public let pattern: String
+    public let replacement: String
+    public let enabled: Bool
+    public let stages: [Stage]
+    public let placement: [Int]
 }
 
 public struct StoryPresetEntry: Codable, Equatable, Sendable {
@@ -21,6 +45,24 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let enabled: Bool
     public let content: String
     public let isHistory: Bool
+    public let injectionPosition: Int
+    public let injectionDepth: Int
+    public let injectionOrder: Int
+}
+
+extension StoryPresetEntry {
+    // Snapshots saved before depth injection contained only relative entries.
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(identifier: try fields.decode(String.self, forKey: .identifier),
+                  role: try fields.decode(String.self, forKey: .role),
+                  enabled: try fields.decode(Bool.self, forKey: .enabled),
+                  content: try fields.decode(String.self, forKey: .content),
+                  isHistory: try fields.decode(Bool.self, forKey: .isHistory),
+                  injectionPosition: try fields.decodeIfPresent(Int.self, forKey: .injectionPosition) ?? 0,
+                  injectionDepth: try fields.decodeIfPresent(Int.self, forKey: .injectionDepth) ?? 4,
+                  injectionOrder: try fields.decodeIfPresent(Int.self, forKey: .injectionOrder) ?? 100)
+    }
 }
 
 /// Offline ST 1.12.12 Chat Completion subset. Entries are inspection data, not a
@@ -33,7 +75,7 @@ enum StoryPresetParser {
     ]
     private static let promptFields: Set<String> = [
         "identifier", "name", "role", "content", "system_prompt", "marker", "injection_position",
-        "injection_depth", "forbid_overrides"
+        "injection_depth", "injection_order", "forbid_overrides"
     ]
     private static let ignoredKeys: Set<String> = [
         "custom_url", "reverse_proxy", "proxy_password", "api_key", "api_url_scale", "custom_include_headers",
@@ -74,8 +116,12 @@ enum StoryPresetParser {
             let text = definition?["content"]?.string ?? ""
             let role = definition?["role"]?.string ?? ""
             let knownRole = ["system", "assistant", "user"].contains(role)
+            if enabled, !history, let definition, isPlaceholder(definition, id: id) { continue }
             entries.append(.init(identifier: id, role: history || !knownRole ? "" : role,
-                                 enabled: enabled, content: history ? "" : text, isHistory: history))
+                                 enabled: enabled, content: history ? "" : text, isHistory: history,
+                                 injectionPosition: definition?["injection_position"]?.integer ?? 0,
+                                 injectionDepth: definition?["injection_depth"]?.integer ?? 4,
+                                 injectionOrder: definition?["injection_order"]?.integer ?? 100))
             guard enabled else { continue }
             let location = "全局排序第 \(index + 1) 项："
             guard let definition else {
@@ -85,8 +131,14 @@ enum StoryPresetParser {
             if !definition.keys.allSatisfy(promptFields.contains) {
                 issues.append(location + "含未支持的提示词字段。")
             }
-            if let position = definition["injection_position"], position.integer != 0 {
-                issues.append(location + "只支持相对注入位置。")
+            if let position = definition["injection_position"], position.integer != 0 && position.integer != 1 {
+                issues.append(location + "注入位置必须为 0 或 1。")
+            }
+            if let depth = definition["injection_depth"], (depth.integer ?? -1) < 0 {
+                issues.append(location + "注入深度必须为非负整数。")
+            }
+            if let order = definition["injection_order"], order.integer == nil {
+                issues.append(location + "注入顺序必须为整数。")
             }
             if history {
                 if definition["marker"]?.bool != true || !emptyHistoryBody(definition["content"]) {
@@ -99,8 +151,8 @@ enum StoryPresetParser {
                 if !knownRole || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     issues.append(location + "角色不支持或缺少正文。")
                 }
-                if text.range(of: #"\{\{|\}\}|<(?:user|char|bot|group)>"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                    issues.append(location + "含未展开的宏；不推测缺失的角色或其他资料。")
+                if StoryMacroExpander.hasUnsupportedMacro(text) {
+                    issues.append(location + "含未支持的宏；不推测缺失资料。")
                 }
             }
         }
@@ -110,7 +162,43 @@ enum StoryPresetParser {
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let name = displayName(root["name"]?.string) ?? displayName(fallbackName) ?? "未命名预设"
         return .init(summary: .init(id: id, name: name, canSelect: issues.isEmpty), entries: entries,
-                     issues: issues, parameters: parameters, ignoredFields: ignored)
+                     issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root))
+    }
+
+    private static func isPlaceholder(_ definition: Object, id: String) -> Bool {
+        func blank(_ value: StoryPresetJSON?) -> Bool {
+            emptyHistoryBody(value) || value?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+        }
+        if blank(definition["role"]) { return true }
+        // Only skip a role-bearing separator if it would otherwise be a plain relative prompt.
+        guard !builtins.contains(id), ["system", "assistant", "user"].contains(definition["role"]?.string ?? ""),
+              definition.keys.allSatisfy(promptFields.contains), absentOrFalse(definition["system_prompt"]),
+              definition["marker"] == nil || definition["marker"]?.bool != nil,
+              definition["injection_position"] == nil || definition["injection_position"]?.integer == 0 else { return false }
+        if blank(definition["content"]) { return true }
+        guard let body = definition["content"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let first = body.first, "-=_─━".contains(first), body.count >= 3 else { return false }
+        return body.allSatisfy { $0 == first }
+    }
+
+    private static func regexRules(_ root: Object) -> [StoryRegexRule] {
+        let scripts = root["extensions"]?.object?["regex_scripts"]?.array ?? []
+        return scripts.compactMap { item in
+            guard let rule = item.object, let pattern = rule["findRegex"]?.string, !pattern.isEmpty,
+                  let replacement = rule["replaceString"]?.string else { return nil }
+            for key in ["disabled", "promptOnly", "markdownOnly"] where rule[key] != nil && rule[key]?.bool == nil {
+                return nil
+            }
+            var stages: [StoryRegexRule.Stage] = []
+            if rule["promptOnly"]?.bool == true { stages.append(.promptHistory) }
+            if rule["markdownOnly"]?.bool == true { stages.append(.display) }
+            // Neither flag means a source edit in ST, not a display or history filter.
+            if stages.isEmpty { stages.append(.source) }
+            let placement = rule["placement"]?.array?.compactMap(\.integer) ?? []
+            return .init(name: displayName(rule["scriptName"]?.string) ?? "未命名规则", pattern: pattern,
+                         replacement: replacement, enabled: rule["disabled"]?.bool != true,
+                         stages: stages, placement: placement)
+        }
     }
 
     private static func identifier(_ obj: Object) -> String? {
@@ -146,7 +234,7 @@ enum StoryPresetParser {
         return value == nil || value?.string == ""
     }
 
-    private static func neutral(_ key: String, _ value: StoryPresetJSON) -> Bool {
+    private static func neutral(_ key: String, _ value: StoryPresetJSON) -> Bool? {
         switch key {
         case "squash_system_messages", "wrap_in_quotes": value.bool == false
         case "send_if_empty", "custom_include_body", "custom_exclude_body", "new_chat_prompt": value.string == ""
@@ -155,13 +243,12 @@ enum StoryPresetParser {
         case "seed": value.integer == -1
         case "bias_preset_selected": value.string == "Default (none)"
         case "chat_completion_source": value.string == "openai"
-        default: false
+        default: nil // Unknown metadata is neither executed nor copied into the snapshot.
         }
     }
 
     private static func inspectSettings(_ root: Object, issues: inout [String], parameters: inout [String: String],
                                         ignored: inout [String]) {
-        var unsupported = false
         for key in root.keys.sorted() where key != "prompts" && key != "prompt_order" {
             guard let value = root[key] else { continue }
             if let range = ranges[key] {
@@ -171,12 +258,12 @@ enum StoryPresetParser {
             } else if key == "openai_max_tokens" {
                 if let n = value.integer, (1...2_147_483_647).contains(n) { parameters["max_tokens"] = String(n) }
                 else { issues.append("openai_max_tokens：需要范围内的整数。") }
-            } else if ignoredKeys.contains(key) || neutral(key, value) {
+            } else if ignoredKeys.contains(key) {
                 ignored.append(key) // Never copy connection, header, or model values.
-            } else {
-                unsupported = true // Even an unknown key name can contain private data.
+            } else if let isNeutral = neutral(key, value) {
+                if isNeutral { ignored.append(key) }
+                else { issues.append("\(key)：不支持非默认行为。") }
             }
         }
-        if unsupported { issues.append("含未支持的顶层设置或非默认行为。") }
     }
 }

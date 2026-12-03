@@ -37,7 +37,7 @@ struct StoryPresetJSONReader {
     private let decoder = JSONDecoder()
 
     init(_ data: Data) throws {
-        guard data.count <= 2 * 1024 * 1024 else { throw StoryPresetParseError.limit }
+        guard data.count <= 8 * 1024 * 1024 else { throw StoryPresetParseError.limit }
         bytes = Array(data)
         if bytes.starts(with: [0xef, 0xbb, 0xbf]) { index = 3 }
     }

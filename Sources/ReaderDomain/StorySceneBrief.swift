@@ -48,7 +48,8 @@ public struct StorySceneBrief: Sendable {
     public let bookVersion: String
     public let entries: [StoryBriefEntry]
     let history: [StoryModelMessage]
-    init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String) {
+    init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
+         regex: StoryRegexPipeline = .init()) {
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
         let identity = StoryBriefEntry(.playerIdentity, "我扮演\(session.roleKind == .canon ? "原著角色" : "原创角色")：\(session.roleName)。身份说明：\(session.premise)", "本局开局时由玩家指定，不是原著证据")
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
@@ -58,7 +59,8 @@ public struct StorySceneBrief: Sendable {
         for turn in turns {
             rows.append(.init(.recentAction,turn.action,"最近回合内的玩家意图，不证明成功",sequence:turn.sequence))
             rows.append(.init(.recentNarration,turn.narration,"最近回合已保存的分支正文",sequence:turn.sequence))
-            messages += [.init(role:"user",content:turn.action),.init(role:"assistant",content:turn.narration)]
+            messages += [.init(role: "user", content: regex.apply(.promptHistory, to: turn.action, placement: .action)),
+                         .init(role: "assistant", content: regex.apply(.promptHistory, to: turn.narration, placement: .narration))]
         }
         rows.append(.init(.playerAction,action,"本轮行动，结果尚未发生")); messages.append(.init(role:"user",content:action))
         entries = rows; history = messages

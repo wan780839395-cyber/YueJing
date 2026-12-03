@@ -136,7 +136,7 @@ struct StoryModelConfigSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("OpenAI 兼容接口 · 仅在你触发时联网，可能产生服务商计费")
+                    Text("OpenAI 兼容接口 · 仅在手动触发时联网")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -165,11 +165,13 @@ struct StoryModelConfigSheet: View {
                         .accessibilityIdentifier("story.model.feedback")
                     }
 
-                    saveButton
-
-                    if existingConfig != nil {
-                        clearButton
+                    VStack(spacing: 10) {
+                        saveButton
+                        if existingConfig != nil {
+                            clearButton
+                        }
                     }
+                    .padding(.top, 4)
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 12)
@@ -209,7 +211,7 @@ struct StoryModelConfigSheet: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清除接口地址、模型、密钥，并撤销已保存的明文 HTTP 与直接发送授权；已有故事记录不受影响。")
+            Text("将清除接口、模型、密钥及已保存授权，不影响已有故事记录。")
         }
         .onAppear {
             isViewActive = true
@@ -254,8 +256,8 @@ struct StoryModelConfigSheet: View {
 
     private func activeConfigCard(_ config: StoryModelConfiguration) -> some View {
         let isSavedHTTP = config.endpoint.scheme?.lowercased() == "http"
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(isSavedHTTP ? "已保存 · 明文 HTTP" : "已保存配置（密钥不回显）")
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(isSavedHTTP ? "当前配置 · 明文 HTTP" : "当前配置")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isSavedHTTP ? appearance.sealAccent : appearance.accent)
             Text(config.endpoint.absoluteString)
@@ -270,7 +272,7 @@ struct StoryModelConfigSheet: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
                     .accessibilityHidden(true)
-                Text(config.directStorySend ? "普通故事续写：已授权直接发送（可随时关闭）" : "普通故事续写：发送前预览确认")
+                Text(config.directStorySend ? "普通续写：直接发送" : "普通续写：发送前确认")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
             }
@@ -288,7 +290,7 @@ struct StoryModelConfigSheet: View {
     private var formCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text("接口地址")
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 4)
@@ -296,18 +298,20 @@ struct StoryModelConfigSheet: View {
                         showEndpointHelp.toggle()
                     } label: {
                         HStack(spacing: 4) {
-                            Text("地址格式说明")
+                            Text("格式说明")
                                 .font(.caption2.weight(.medium))
                             Image(systemName: showEndpointHelp ? "chevron.up" : "chevron.down")
                                 .font(.caption2.weight(.semibold))
                         }
                         .foregroundStyle(appearance.secondary)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("story.model.lanHelpToggle")
                 }
 
-                TextField("如 api.example.com/v1 或 http://host:port/v1", text: $endpointText)
+                TextField("如 api.example.com/v1", text: $endpointText)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -328,7 +332,7 @@ struct StoryModelConfigSheet: View {
                     .accessibilityIdentifier("story.model.endpoint")
 
                 if showEndpointHelp {
-                    Text("支持 HTTP/HTTPS 域名、IPv4/IPv6、MagicDNS 与常用基址（无协议时自动补全并显示实际 URL）。127.0.0.1 / localhost 指手机本机；明文 HTTP 需逐地址确认，且系统 ATS 可能拦截部分明文域名。")
+                    Text("支持域名、IP 及常用基址（可省略协议或后缀）。明文 HTTP 需逐地址确认，部分域名可能受系统 ATS 限制。")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -337,13 +341,12 @@ struct StoryModelConfigSheet: View {
 
                 if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
                     Text(isLoopbackInput
-                         ? "127.0.0.1 / localhost 是手机本机地址，请改填目标服务地址。"
-                         : "地址格式无效，请输入域名或 IP（可省略协议或 /chat/completions 后缀）。")
+                         ? "请填写目标服务地址，而非手机本机地址。"
+                         : "地址格式无效，请输入有效域名或 IP。")
                         .font(.caption)
                         .foregroundStyle(appearance.sealAccent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
                 if let normalized = normalizedEndpoint {
                     if isEndpointPlaintextHTTP {
                         httpApprovalCard(normalizedURL: normalized)
@@ -363,17 +366,23 @@ struct StoryModelConfigSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text("模型")
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 4)
                     if isFetchingModels {
-                        Button("取消") {
+                        Button {
                             cancelModelFetch(clearResults: false)
-                            catalogFeedback = (false, "已取消获取模型列表。")
+                            catalogFeedback = (false, "已取消获取列表")
+                        } label: {
+                            Text("取消")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(appearance.sealSoft, in: Capsule())
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.sealAccent)
+                        .buttonStyle(.plain)
                         .accessibilityIdentifier("story.model.cancelFetch")
                     } else {
                         Button {
@@ -381,14 +390,20 @@ struct StoryModelConfigSheet: View {
                         } label: {
                             Label("获取列表", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption.weight(.semibold))
+                                .foregroundStyle(isFetchReady ? appearance.accent : appearance.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isFetchReady ? appearance.accentSoft : appearance.subtleSurface.opacity(0.75),
+                                    in: Capsule()
+                                )
                         }
-                        .foregroundStyle(isFetchReady ? appearance.accent : appearance.secondary)
+                        .buttonStyle(.plain)
                         .accessibilityLabel("主动获取当前接口的模型列表")
                         .accessibilityIdentifier("story.model.fetchModels")
                     }
                 }
-
-                TextField("如 gpt-4o-mini（可手填）", text: $modelNameText)
+                TextField("如 gpt-4o-mini", text: $modelNameText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($focusedField, equals: .model)
@@ -416,7 +431,7 @@ struct StoryModelConfigSheet: View {
                                     .font(.caption2)
                                     .foregroundStyle(appearance.sealAccent)
                                     .accessibilityHidden(true)
-                                Text("明文 HTTP：点击“获取列表”才请求，所填 Token 将明文发送。")
+                                Text("明文 HTTP：获取列表时 Token 将明文发送。")
                                     .font(.caption2)
                                     .foregroundStyle(appearance.sealAccent)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -454,12 +469,12 @@ struct StoryModelConfigSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("API Key / Token（可留空）")
+                Text("API Key（可选）")
                     .font(.subheadline.weight(.medium))
                 SecureField(
                     matchesSavedEndpointExactly
-                        ? "留空沿用当前地址已存密钥"
-                        : "可留空（不发送 Authorization）",
+                        ? "留空沿用已存密钥"
+                        : "留空则不发送密钥",
                     text: $apiKeyText
                 )
                     .textInputAutocapitalization(.never)
@@ -476,15 +491,6 @@ struct StoryModelConfigSheet: View {
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.model.apiKey")
-
-                if normalizedEndpoint != nil {
-                    Text(matchesSavedEndpointExactly
-                         ? "留空沿用当前地址已存设置；修改地址会清空已输入密钥。"
-                         : "新地址留空不发送 Authorization，不沿用其他地址密钥。")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
         .padding(16)
@@ -499,12 +505,12 @@ struct StoryModelConfigSheet: View {
         } label: {
             Text("保存配置")
                 .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: 46)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: primaryButtonForeground,
             surface: appearance.accent,
-            cornerRadius: 16
+            cornerRadius: 14
         ))
         .disabled(!canSave)
         .accessibilityIdentifier("story.model.save")
@@ -515,14 +521,14 @@ struct StoryModelConfigSheet: View {
             isConfirmingClear = true
         } label: {
             Text("删除配置")
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 46)
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: appearance.sealAccent,
-            surface: appearance.sealSoft,
-            border: appearance.sealAccent.opacity(0.32),
-            cornerRadius: 16
+            surface: appearance.subtleSurface.opacity(0.65),
+            border: appearance.sealAccent.opacity(0.28),
+            cornerRadius: 14
         ))
         .accessibilityIdentifier("story.model.clear")
     }
@@ -538,8 +544,8 @@ struct StoryModelConfigSheet: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(isApproved
-                         ? (isPersistedForSameURL ? "已复用同址保存的明文 HTTP 授权" : "已授权此明文 HTTP 地址")
-                         : "需确认明文 HTTP 风险")
+                         ? "已授权明文 HTTP"
+                         : "明文 HTTP 风险确认")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
@@ -551,7 +557,7 @@ struct StoryModelConfigSheet: View {
                 }
             }
 
-            Text("明文 HTTP 不加密，路径可能读取内容与密钥；系统 ATS 可能拦截部分明文域名，不保证任意明文均可连通。仅授权以上精确地址，改址自动重置。")
+            Text("未加密传输可能暴露内容与密钥；仅授权当前精确地址，改址自动重置。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -597,9 +603,9 @@ struct StoryModelConfigSheet: View {
                     approvedHTTPEndpoint = normalizedURL
                     catalogFeedback = nil
                 } label: {
-                    Text("确认明文风险并授权此地址")
+                    Text("确认风险并授权此地址")
                         .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 40)
                 }
                 .buttonStyle(AppControlButtonStyle(
                     foreground: appearance.sealAccent,
@@ -681,11 +687,11 @@ struct StoryModelConfigSheet: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(directStorySendEnabled ? appearance.accent : appearance.secondary)
                             .accessibilityHidden(true)
-                        Text("普通故事续写直接发送")
+                        Text("续写时直接发送")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(appearance.foreground)
                     }
-                    Text("保存后，在剧场手动点击「发送」时跳过逐次预览弹窗，直接向当前目标发起续写请求。")
+                    Text("跳过逐次预览弹窗，点击发送后直接请求。")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -695,12 +701,12 @@ struct StoryModelConfigSheet: View {
             .disabled(!isTargetReady)
             .accessibilityIdentifier("story.model.directSendToggle")
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("授权目标：\(targetModel) · \(targetURL)")
+            VStack(alignment: .leading, spacing: 3) {
+                Text("目标：\(targetModel) · \(targetURL)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(appearance.foreground.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
-                Text("适用范围：仅限普通故事续写（跨局有效，可随时关闭；不含 AI 风格判型与本局记忆补记）。编辑地址或模型会自动关闭本开关，不继承旧授权。请求由你的服务商计费，剧场仍保留主动预览请求入口。")
+                Text("仅限普通续写；修改地址或模型将自动关闭。")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -932,12 +938,12 @@ struct StoryModelConfigSheet: View {
                 directStorySendEnabled = false
             }
             apiKeyText = ""
-            let directNote = (reloaded?.directStorySend == true) ? "已开启普通续写直接发送。" : "发送前将预览确认。"
+            let directNote = (reloaded?.directStorySend == true) ? "已开启直接发送" : "发送前确认"
             feedbackMessage = (
                 false,
                 approvedHTTP != nil
-                    ? "已保存明文 HTTP 配置（仅限此精确地址）；\(directNote)"
-                    : "已保存模型配置；\(directNote)"
+                    ? "已保存明文 HTTP 配置 · \(directNote)"
+                    : "已保存模型配置 · \(directNote)"
             )
             onSaved(reloaded)
         } catch {
@@ -957,7 +963,7 @@ struct StoryModelConfigSheet: View {
             setEndpointProgrammatically("")
             setModelProgrammatically("")
             apiKeyText = ""
-            feedbackMessage = (false, "已删除配置并撤销明文 HTTP 与直接发送授权。")
+            feedbackMessage = (false, "已删除配置。")
             onSaved(nil)
         } catch {
             feedbackMessage = (true, "删除配置失败：\(error.localizedDescription)")
@@ -1029,7 +1035,7 @@ struct StoryGenerationConfirmSheet: View {
 
     private var targetSummaryCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(isPlaintextHTTP ? "即将向已授权的明文 HTTP 接口发送本局上下文" : "即将向你配置的接口发送本局上下文")
+            Text(isPlaintextHTTP ? "明文 HTTP 请求确认" : "请求目标")
                 .font(.subheadline.weight(.semibold))
             infoRow(label: "完整端点", value: draft.endpoint.absoluteString, monospaced: true)
             infoRow(label: "目标模型", value: draft.model, monospaced: true)
@@ -1061,7 +1067,7 @@ struct StoryGenerationConfirmSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
-            Text("明文 HTTP 提醒：本次将通过未加密 HTTP 向 \(draft.endpoint.absoluteString) 发送本局上下文并接收回复，网络路径可能读取内容与密钥（部分明文域名可能受系统 ATS 拦截）。")
+            Text("未加密 HTTP 传输：将向 \(draft.endpoint.absoluteString) 发送本局上下文，路径可能读取内容与密钥。")
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1084,8 +1090,8 @@ struct StoryGenerationConfirmSheet: View {
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
             Text(isPlaintextHTTP
-                 ? "确认后将向已授权的明文 HTTP 接口发起真实网络请求。生成中途取消或断流不会保存半回合，也不会自动重试。"
-                 : "确认后将发起真实网络请求并可能产生第三方模型服务计费。生成中途取消或断流不会保存半回合，也不会自动重试。")
+                 ? "将发起真实网络请求；中途取消不会保存半回合。"
+                 : "将发起真实网络请求，可能产生服务商计费；中途取消不会保存半回合。")
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1203,7 +1209,7 @@ struct StoryGenerationConfirmSheet: View {
         Button {
             onCancel()
         } label: {
-            Text("取消不发送")
+            Text("取消")
                 .font(.subheadline.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 46)
         }
@@ -1220,7 +1226,7 @@ struct StoryGenerationConfirmSheet: View {
         Button {
             onConfirm(draft)
         } label: {
-            Text("确认并发送生成")
+            Text("确认发送")
                 .font(.subheadline.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 46)
         }

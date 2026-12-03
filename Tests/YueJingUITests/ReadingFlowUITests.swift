@@ -39,10 +39,8 @@ final class ReadingFlowUITests: XCTestCase {
             let preview = scroll.descendants(matching: .any)["reader.typography.preview"].firstMatch
             XCTAssertTrue(preview.exists)
             let previewY = preview.frame.minY
-            let volume = scroll.switches["reader.settings.volumePaging"].firstMatch
-            revealSetting(volume, app, in: scroll)
+            scroll.swipeUp(velocity: .slow)
             XCTAssertTrue(!preview.exists || preview.frame.minY < previewY - 1)
-            XCTAssertTrue(volume.isEnabled)
             closePanel(app)
             Self.captureEvidence(app, testName: name, stage: "probe-baseline", includeExitReadiness: true)
             let before = visibleCanvases(app)

@@ -40,6 +40,7 @@ struct StoryLaunchView: View {
     @State private var isPresentingPresetManage = false
     @State private var isPresentingPresetPicker = false
     @State private var isPresentingModelConfig = false
+    @State private var isPresentingTavernWorkshop = false
     @State private var isStartingStory = false
     @State private var startErrorMessage: String?
     @State private var importStatusBanner: String?
@@ -201,17 +202,22 @@ struct StoryLaunchView: View {
                         Button {
                             isPresentingModelConfig = true
                         } label: {
-                            Image(systemName: "key")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                                .frame(minWidth: 36, minHeight: LibraryAppearance.minimumControlHeight)
-                                .contentShape(Rectangle())
+                            HStack(spacing: 4) {
+                                Image(systemName: "key")
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text("模型")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(AppControlButtonStyle(
                             foreground: appearance.accent,
-                            surface: appearance.accentSoft,
-                            border: appearance.accent.opacity(0.28),
-                            cornerRadius: 12
+                            surface: appearance.accentSoft.opacity(0.85),
+                            cornerRadius: 10
                         ))
                         .accessibilityLabel("配置 BYOK 模型接口")
                         .accessibilityIdentifier("story.model.open")
@@ -227,19 +233,42 @@ struct StoryLaunchView: View {
                                     .font(.caption.weight(.semibold))
                             }
                             .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 10)
-                            .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 32)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(AppControlButtonStyle(
                             foreground: appearance.accent,
-                            surface: appearance.accentSoft,
-                            border: appearance.accent.opacity(0.28),
-                            cornerRadius: 12
+                            surface: appearance.accentSoft.opacity(0.85),
+                            cornerRadius: 10
                         ))
                         .disabled(model.service == nil)
                         .accessibilityLabel("管理与导入叙事预设")
                         .accessibilityIdentifier("story.presets.open")
+
+                        Button {
+                            isPresentingTavernWorkshop = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "books.vertical")
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text("酒馆")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.accent,
+                            surface: appearance.accentSoft.opacity(0.85),
+                            cornerRadius: 10
+                        ))
+                        .disabled(model.service == nil)
+                        .accessibilityLabel("管理世界书与正则规则")
+                        .accessibilityIdentifier("story.tavern.open")
                     }
                 }
             }
@@ -252,6 +281,12 @@ struct StoryLaunchView: View {
                 model: model,
                 appearance: appearance,
                 mode: .manage
+            )
+        }
+        .sheet(isPresented: $isPresentingTavernWorkshop) {
+            StoryTavernWorkshopView(
+                model: model,
+                appearance: appearance
             )
         }
         .sheet(isPresented: $isPresentingPresetPicker) {
@@ -377,7 +412,7 @@ struct StoryLaunchView: View {
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text("选一本已导入或新导入的小说，设定原著或原创角色并可选绑定叙事预设；配置自带密钥（BYOK）模型后，可逐次预览确认或在模型设置中开启普通续写直接发送，记录保存在本地可随时恢复。")
+            Text("选择书架小说并设定角色，即可开启本地故事；配置 BYOK 模型后可随时续写。")
                 .font(.subheadline)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -874,7 +909,7 @@ struct StoryLaunchView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(appearance.foreground)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("版本指纹 · \(StoryPresetWorkshopView.shortHash(preset.id)) · 开局后锁定（用于确认后的模型生成）")
+                            Text("指纹 \(StoryPresetWorkshopView.shortHash(preset.id)) · 开局后锁定")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(appearance.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -882,7 +917,7 @@ struct StoryLaunchView: View {
                         Spacer(minLength: 4)
                     }
                 } else {
-                    Text("默认跳过预设。如需绑定 ST Chat Completion JSON 版本供确认后的 BYOK 模型生成使用，可从预设工坊导入并选用无问题版本。")
+                    Text("默认不使用预设，可从预设工坊导入并选用。")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -918,7 +953,7 @@ struct StoryLaunchView: View {
             focusedField = nil
             isPresentingPresetPicker = true
         } label: {
-            Label(selectedPreset == nil ? "选择或导入预设 JSON" : "更换预设版本", systemImage: "slider.horizontal.3")
+            Label(selectedPreset == nil ? "选择或导入预设" : "更换预设", systemImage: "slider.horizontal.3")
                 .font(.caption.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
         }
@@ -936,7 +971,7 @@ struct StoryLaunchView: View {
         Button {
             selectedPreset = nil
         } label: {
-            Text("改为跳过")
+            Text("不使用")
                 .font(.caption.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
         }

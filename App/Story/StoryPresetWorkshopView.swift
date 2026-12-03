@@ -92,7 +92,8 @@ struct StoryPresetWorkshopView: View {
                                     .font(AppVisualStyle.actionFont)
                             }
                             .foregroundStyle(appearance.accent)
-                            .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier("story.preset.detail.back")
                     }
@@ -129,7 +130,7 @@ struct StoryPresetWorkshopView: View {
 
     private var presetListContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 14) {
                 workshopHeaderCard
                 importActionCard
 
@@ -161,32 +162,10 @@ struct StoryPresetWorkshopView: View {
     }
 
     private var workshopHeaderCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("ST Chat Completion JSON")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(appearance.accentSoft, in: Capsule())
-                Text("导入与预览完全离线")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.sealAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(appearance.sealSoft, in: Capsule())
-                Spacer(minLength: 0)
-            }
-
-            Text("预设工坊的导入、解析与结构预览均在本地完成，永不上网。绑定到故事开局后，仅在你于剧场主动确认发送 BYOK 模型请求时按本局版本组装。")
-                .font(.footnote)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.8)) }
+        Text("ST Chat Completion JSON · 本地离线解析，开局绑定后生效")
+            .font(.footnote)
+            .foregroundStyle(appearance.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var importActionCard: some View {
@@ -196,23 +175,23 @@ struct StoryPresetWorkshopView: View {
         } label: {
             HStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(primaryButtonForeground.opacity(0.16))
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
                     if isImporting {
                         ProgressView()
                             .tint(primaryButtonForeground)
                     } else {
                         Image(systemName: "doc.badge.plus")
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(primaryButtonForeground)
                             .accessibilityHidden(true)
                     }
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isImporting ? "正在导入并校验预设…" : "从“文件”导入预设 JSON")
+                    Text(isImporting ? "正在导入并校验…" : "导入预设 JSON")
                         .font(.subheadline.weight(.semibold))
-                    Text("独立于图书导入，仅接受 ST Chat Completion JSON")
+                    Text("从“文件”选择 ST Chat Completion JSON")
                         .font(.caption)
                         .opacity(0.85)
                         .fixedSize(horizontal: false, vertical: true)
@@ -224,13 +203,13 @@ struct StoryPresetWorkshopView: View {
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: primaryButtonForeground,
             surface: appearance.accent,
-            cornerRadius: 16
+            cornerRadius: 14
         ))
         .disabled(!canImportPreset)
         .accessibilityLabel("从系统文件导入叙事预设 JSON")
@@ -249,21 +228,21 @@ struct StoryPresetWorkshopView: View {
                     .foregroundStyle(isSkipped ? appearance.accent : appearance.secondary.opacity(0.5))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("跳过预设（不绑定版本）")
+                    Text("不使用预设")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Text("直接开启故事，稍后可另建故事绑定预设")
+                    Text("直接开启故事，不绑定叙事预设")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(14)
+            .padding(12)
             .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
-            .background(isSkipped ? appearance.accentSoft : appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(isSkipped ? appearance.accentSoft : appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(isSkipped ? appearance.accent : appearance.edge.opacity(0.8), lineWidth: isSkipped ? 1.3 : 0.75)
                     .allowsHitTesting(false)
             }
@@ -274,10 +253,10 @@ struct StoryPresetWorkshopView: View {
 
     private var emptyStateCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("尚未导入任何叙事预设")
+            Text("暂无叙事预设")
                 .font(.headline)
                 .foregroundStyle(appearance.foreground)
-            Text("点击上方按钮从系统“文件”选择 SillyTavern Chat Completion JSON。导入后会按内容生成固定版本指纹，便于诊断结构与开局绑定。")
+            Text("点击上方按钮导入 SillyTavern JSON 预设，导入后可查看结构并绑定开局。")
                 .font(.subheadline)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -335,7 +314,7 @@ struct StoryPresetWorkshopView: View {
                         presetStatusBadge(canSelect: summary.canSelect)
                     }
 
-                    Text("版本指纹 · \(Self.shortHash(summary.id))")
+                    Text("指纹 \(Self.shortHash(summary.id))")
                         .font(.caption.monospaced())
                         .foregroundStyle(appearance.secondary)
                 }
@@ -366,18 +345,24 @@ struct StoryPresetWorkshopView: View {
     }
 
     private func inspectButton(_ summary: StoryPresetSummary) -> some View {
-        Button {
+        let isPickMode: Bool
+        if case .pick = mode {
+            isPickMode = true
+        } else {
+            isPickMode = false
+        }
+        return Button {
             triggerLoadDetail(id: summary.id)
         } label: {
-            Label("结构与诊断", systemImage: "list.bullet.rectangle")
+            Label("查看结构", systemImage: "list.bullet.rectangle")
                 .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 38)
         }
         .buttonStyle(AppControlButtonStyle(
-            foreground: appearance.accent,
-            surface: appearance.accentSoft,
-            border: appearance.accent.opacity(0.28),
-            cornerRadius: 12
+            foreground: isPickMode ? appearance.foreground : appearance.accent,
+            surface: isPickMode ? appearance.subtleSurface.opacity(0.7) : appearance.accentSoft,
+            border: isPickMode ? appearance.edge.opacity(0.8) : appearance.accent.opacity(0.28),
+            cornerRadius: 10
         ))
         .disabled(isLoadingDetail)
         .accessibilityIdentifier("story.preset.inspect.\(Self.shortHash(summary.id))")
@@ -392,21 +377,21 @@ struct StoryPresetWorkshopView: View {
             onSelect(summary)
             dismiss()
         } label: {
-            Text(summary.canSelect ? (isSelected ? "已选用" : "选用此版本") : "含问题不可选")
+            Text(summary.canSelect ? (isSelected ? "已选用" : "选用") : "不可选")
                 .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 38)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: summary.canSelect ? primaryButtonForeground : appearance.secondary,
             surface: summary.canSelect ? appearance.accent : appearance.subtleSurface,
-            cornerRadius: 12
+            cornerRadius: 10
         ))
         .disabled(!summary.canSelect)
         .accessibilityIdentifier("story.preset.select.\(Self.shortHash(summary.id))")
     }
 
     private func presetStatusBadge(canSelect: Bool) -> some View {
-        Text(canSelect ? "无问题 · 可选" : "含诊断问题")
+        Text(canSelect ? "可用" : "含问题")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(canSelect ? appearance.accent : appearance.sealAccent)
             .padding(.horizontal, 8)
@@ -592,9 +577,9 @@ struct StoryPresetWorkshopView: View {
                 presets.insert(version.summary, at: 0)
                 loadErrorMessage = nil
                 if version.summary.canSelect {
-                    importFeedback = (false, "已导入「\(version.summary.name)」并完成本地结构校验（导入过程不联网）。")
+                    importFeedback = (false, "已导入「\(version.summary.name)」")
                 } else {
-                    importFeedback = (true, "已导入「\(version.summary.name)」，但检出 \(version.issues.count) 项诊断问题，暂不可用于开局绑定。")
+                    importFeedback = (true, "已导入「\(version.summary.name)」，检出 \(version.issues.count) 项问题，暂不可选用。")
                 }
                 withMotion {
                     inspectingVersion = version
@@ -665,20 +650,22 @@ struct StoryPresetDetailView: View {
 
                 entriesTimelineSection
 
+                presetRegexRulesSection
+
                 if !version.parameters.isEmpty || !version.ignoredFields.isEmpty {
                     technicalDetailsCard
                 }
 
                 if let pickAction {
                     Button(action: pickAction) {
-                        Text("为本局选用此版本")
+                        Text("选用此预设")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .frame(maxWidth: .infinity, minHeight: 46)
                     }
                     .buttonStyle(AppControlButtonStyle(
                         foreground: primaryButtonForeground,
                         surface: appearance.accent,
-                        cornerRadius: 16
+                        cornerRadius: 14
                     ))
                     .accessibilityIdentifier("story.preset.detail.pick")
                 }
@@ -693,19 +680,26 @@ struct StoryPresetDetailView: View {
     private var summaryHeaderCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(isLockedBanner ? "本局锁定版本" : (version.summary.canSelect ? "无问题 · 可选用" : "含诊断问题"))
+                Text(isLockedBanner ? "本局锁定" : (version.summary.canSelect ? "可用" : "含问题"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(version.summary.canSelect ? appearance.accent : appearance.sealAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3.5)
                     .background(version.summary.canSelect ? appearance.accentSoft : appearance.sealSoft, in: Capsule())
 
-                Text("共 \(version.entries.count) 条目")
+                Text("\(version.entries.count) 条目")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(appearance.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3.5)
                     .background(appearance.subtleSurface, in: Capsule())
+
+                Text("\(version.regexRules.count) 正则")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(version.regexRules.isEmpty ? appearance.secondary : appearance.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(version.regexRules.isEmpty ? appearance.subtleSurface : appearance.accentSoft, in: Capsule())
                 Spacer(minLength: 0)
             }
 
@@ -717,14 +711,6 @@ struct StoryPresetDetailView: View {
             Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
                 .font(.caption.monospaced())
                 .foregroundStyle(appearance.secondary)
-
-            Text("预设导入与预览均在本地离线完成；若绑定至故事开局，将在你主动确认 BYOK 联网模型生成时按此版本组装。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -761,6 +747,85 @@ struct StoryPresetDetailView: View {
         .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay { cardBorder(appearance.sealAccent.opacity(0.45)) }
         .accessibilityIdentifier("story.preset.detail.issues")
+    }
+
+    private var presetRegexRulesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("提取的正则规则（\(version.regexRules.count)）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 0)
+            }
+
+            if version.regexRules.isEmpty {
+                Text("此预设未包含可提取的正则规则。")
+                    .font(.footnote)
+                    .foregroundStyle(appearance.secondary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                    .overlay { cardBorder(appearance.edge.opacity(0.7)) }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(version.regexRules.enumerated()), id: \.offset) { _, rule in
+                        presetRegexRuleRow(rule)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("story.preset.detail.regexRules")
+    }
+
+    private func presetRegexRuleRow(_ rule: StoryRegexRule) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(rule.name.isEmpty ? "未命名规则" : rule.name)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .lineLimit(1)
+
+                Text(rule.enabled ? "启用" : "停用")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(rule.enabled ? appearance.accent : appearance.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(rule.enabled ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
+
+                ForEach(rule.stages, id: \.self) { stage in
+                    Text(presetRegexStageLabel(stage))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(appearance.sealSoft, in: Capsule())
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text("匹配：\(rule.pattern)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(appearance.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("替换：\(rule.replacement.isEmpty ? "（清空）" : rule.replacement)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(rule.enabled ? 0.75 : 0.4)) }
+        .opacity(rule.enabled ? 1.0 : 0.72)
+    }
+
+    private func presetRegexStageLabel(_ stage: StoryRegexRule.Stage) -> String {
+        switch stage {
+        case .source: return "原文"
+        case .promptHistory: return "历史"
+        case .display: return "展示"
+        }
     }
 
     private var entriesTimelineSection: some View {

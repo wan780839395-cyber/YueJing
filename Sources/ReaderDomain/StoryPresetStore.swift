@@ -25,7 +25,7 @@ extension LibraryService {
     }
 
     private static func readPresetFile(_ url: URL) throws -> Data {
-        let limit = 2 * 1024 * 1024
+        let limit = 8 * 1024 * 1024
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         func check(_ file: URL) throws {

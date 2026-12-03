@@ -68,7 +68,6 @@ struct LibraryBookRow: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
-    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
 
     private var coverKey: String { book.id + ":" + book.versionID }
@@ -89,7 +88,6 @@ struct LibraryBookRow: View {
                     resolvedCoverKey = image == nil ? nil : coverKey
                 }
             )
-            .libraryFolioSourceCover(book: book, role: .list, ghostedBookKey: ghostedCoverKey)
             VStack(alignment: .leading, spacing: 7) {
                 Text(book.title)
                     .font(LibraryAppearance.bookTitleFont)
@@ -199,7 +197,6 @@ struct LibraryHeroBookCard: View {
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
     var heroFraction: Double? = nil
-    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
     @Environment(\.dynamicTypeSize) private var dynamicType
 
@@ -312,7 +309,6 @@ struct LibraryHeroBookCard: View {
                     resolvedCoverKey = image == nil ? nil : coverKey
                 }
             )
-            .libraryFolioSourceCover(book: book, role: .hero, ghostedBookKey: ghostedCoverKey)
         }
     }
 
@@ -401,7 +397,6 @@ struct LibraryBookGridCard: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var showsEditionDetails: Bool = false
-    var ghostedCoverKey: String? = nil
     @State private var resolvedCoverKey: String?
 
     private var coverKey: String { book.id + ":" + book.versionID }
@@ -439,7 +434,6 @@ struct LibraryBookGridCard: View {
                         resolvedCoverKey = image == nil ? nil : coverKey
                     }
                 )
-                .libraryFolioSourceCover(book: book, role: .grid, ghostedBookKey: ghostedCoverKey)
                 .padding(.vertical, 15)
             }
             .frame(maxWidth: .infinity)

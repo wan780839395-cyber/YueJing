@@ -82,7 +82,53 @@ enum StoryModelTransport {
 
     /// Re-read authorization for the frozen preview, never from the draft itself.
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
-                         onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
+                         tools: [StoryBoundTool] = [], onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
+        try await conversation(body: body, tools: tools) { next in
+            try await exchange(configuration: configuration, body: next, requireDirectApproval: requireDirectApproval,
+                               allowsTools: !tools.isEmpty, onPartial: onPartial)
+        }
+    }
+
+    /// The initial frozen request is sent unchanged. Each continuation re-enters the same vault-bound transport.
+    static func conversation(body: Data, tools: [StoryBoundTool],
+                             send: (Data) async throws -> StoryModelReply) async throws -> String {
+        var next = body
+        for round in 0...4 {
+            try Task.checkCancellation()
+            let reply = try await send(next)
+            try Task.checkCancellation()
+            if reply.calls.isEmpty { return reply.text }
+            guard round < 4 else { throw StoryModelTransportError.toolRoundLimit }
+            guard var payload = try JSONSerialization.jsonObject(with: next) as? [String: Any],
+                  var messages = payload["messages"] as? [[String: Any]], payload["tool_choice"] as? String != "none"
+            else { throw StoryModelTransportError.unsupportedTools }
+            let forced = (payload["tool_choice"] as? [String: Any])?["function"] as? [String: String]
+            let work = try reply.calls.map { call -> (StoryBoundTool, Data) in
+                let arguments = Data(call.arguments.utf8)
+                guard let tool = tools.first(where: { $0.name == call.name }), forced == nil || forced?["name"] == call.name
+                else { throw StoryModelTransportError.unsupportedTools }
+                guard (try? JSONSerialization.jsonObject(with: arguments)) is [String: Any] else { throw StoryModelTransportError.malformed }
+                return (tool, arguments)
+            }
+            messages.append(["role": "assistant", "content": reply.text, "tool_calls": reply.calls.map {
+                ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.arguments]] as [String: Any]
+            }])
+            for (call, (tool, args)) in zip(reply.calls, work) {
+                try Task.checkCancellation()
+                let output = try await tool.handle(args)
+                guard output.utf8.count <= 64 * 1024 else { throw StoryGenerationError.budget }
+                messages.append(["role": "tool", "tool_call_id": call.id, "content": output])
+            }
+            payload["messages"] = messages
+            payload["tool_choice"] = "auto" // A forced first call must still allow a final text response.
+            next = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            guard next.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+        }
+        throw StoryModelTransportError.toolRoundLimit
+    }
+
+    private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,
+                                 allowsTools: Bool, onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
         let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.read(), requireDirectApproval: requireDirectApproval)
         let settings = StoryModelSessionPolicy.settings(for: configuration.endpoint)
@@ -98,14 +144,28 @@ enum StoryModelTransport {
             let task = bytes.task
             return try await withTaskCancellationHandler {
                 try Task.checkCancellation()
-                let format = try responseFormat(response)
-                return try await receive(bytes, format: format, onPartial: onPartial)
+                return try await receiveReply(bytes, response: response, allowsTools: allowsTools, onPartial: onPartial)
             } onCancel: { task.cancel() }
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let safe = error as? StoryModelTransportError { throw safe }
             throw StoryModelConnectionError(error)
         }
+    }
+
+    static func receiveReply<Bytes: AsyncSequence>(_ bytes: Bytes, response: URLResponse, allowsTools: Bool,
+                                                   onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
+        if allowsTools, let http = response as? HTTPURLResponse, [400, 404, 415, 422, 500, 501].contains(http.statusCode) {
+            var diagnostic = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                diagnostic.append(byte)
+                if diagnostic.count == 16 * 1024 { break }
+            }
+            if StoryModelTransportError.rejectsTools(diagnostic) { throw StoryModelTransportError.toolCallingUnsupported }
+            throw StoryModelTransportError.http(http.statusCode)
+        }
+        return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools, onPartial: onPartial)
     }
 
     static func responseFormat(_ response: URLResponse) throws -> StoryModelSSEParser.Format {
@@ -125,7 +185,12 @@ enum StoryModelTransport {
     static func receive<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format,
                                               onPartial: @Sendable (String) async -> Void) async throws -> String
         where Bytes.Element == UInt8 {
-        var parser = StoryModelSSEParser(format: format)
+        try await parse(bytes, format: format, allowsTools: false, onPartial: onPartial).text
+    }
+
+    private static func parse<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format, allowsTools: Bool,
+                                                   onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
+        var parser = StoryModelSSEParser(format: format, allowsTools: allowsTools)
         var nextPreview = ContinuousClock.now
         var pending = false
         for try await byte in bytes {
@@ -142,8 +207,8 @@ enum StoryModelTransport {
             if parser.done { break }
         }
         try Task.checkCancellation()
-        let result = try parser.finish()
-        if pending || format == .json { await onPartial(result) }
+        let result = try parser.finishReply()
+        if (pending || format == .json) && result.calls.isEmpty { await onPartial(result.text) }
         try Task.checkCancellation()
         return result
     }

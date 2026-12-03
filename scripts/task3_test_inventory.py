@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # Each file belongs to exactly one execution group. Names are frozen review input.
 FILES = {
     "ReaderDomainTests/StoryGenerationTests.swift": """lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists""",
-    "ReaderDomainTests/StoryPresetImportTests.swift": """localPresetImportChecksOrderAndPinsImmutableStoryVersion""",
+    "ReaderDomainTests/StoryModelExecutionTests.swift": """vectorMemoryDefaultsToNoLookup vectorMemoryRanksByCosineWithoutCrossingBranches embeddingRequestsKeepCredentialsBoundToSelectedEndpoint recurringAnalysisPersistsOnlyCommittedBranchLoreAndSummary recurringAnalysisUsesCustomSystemPrompt streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest toolRejectionHasDistinctSafeChannelError replyOptionsBecomeAtMostFourEditableSuggestions defaultToolCallsReturnOnlyCurrentBranchData declaredConfirmationToolsContinueAcrossRounds externalToolReceiptsContinueOnlyForDeclaredCalls registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch tavernMapperExecutesStaticVariableTool tavernMapperReportsUnmappedHostDependencies strictMissingHandlerAbortsWithoutReceiptOrLeakingWritesIntoRetry""",
+    "ReaderDomainTests/StoryTavernCoreTests.swift": """presetMacrosFreezeLiteralBranchValuesIntoRequest presetPlaceholdersDoNotChangeRequestBody absolutePresetEntriesUseOriginalHistorySlots independentWorldInfoImportsConstantKeywordAndDisabledEntries arrayWorldInfoPreservesAliasesAndDeclarationOrder recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries worldInfoProbabilityUsesOneRollPerMatchingEntry characterCardImportsOnlyGroupedWorldInfoFromEitherEnvelope quickRepliesImportLiteralAssignmentsAndEditableDrafts quickActionsRoundTripDraftsAndVariableUpdates northGateReferencesRespectScanWindowPositionsAndSharedBudget displayRulesNeverRewriteSavedNarrationOrPromptHistory copperKeyDebitRequiresCommitAndStaysInItsBranch boundPresetRegexFiltersHistoryAndDisplayWithExplicitOverrides taggedVariablesRequireCommitAndRoundTripOnlyTheirBranch recurringSummaryRunsOnlyOnEnabledCommitIntervals sqliteTavernReopenRestoresScopedRulesAndCommittedVariables""",
+    "ReaderDomainTests/StoryPresetImportTests.swift": """localPresetImportChecksOrderAndPinsImmutableStoryVersion presetExtractsRegexScriptsWithoutExecutingThem""",
     "ReaderDomainTests/StoryLaunchTests.swift": """localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles build44V13StorySurvivesV15MigrationAndReopen""",
     "ReaderDomainTests/StoryMemoryTests.swift": """committedMemoryRecoversWithoutRewritingAndReachesNextRequest""",
     "ReaderDomainTests/StoryRelayTests.swift": """originalRelayChecksEvidenceAndChoiceScope editedActionAloneSurvivesAndRelayStaysPrivate""",
@@ -59,7 +61,7 @@ FILES = {
     "YueJingHostTests/ReaderLockRecoveryHostTests.swift": """txtSpeechBackgroundPlaybackAndUnlockReadinessRecovery txtAutoReadLockRecoveryAndRejectionGates epubSpeechBackgroundPlaybackAndUnlockReadinessRecovery epubAutoReadLockRecoveryAndRejectionGates""",
     "YueJingHostTests/ReadingTimeLedgerTests.swift": """readingTimeSplitsMidnightAndDoesNotResumeFromDisk readingTimeExcludesPausedTimeAndRejectsStaleRouteUpdates changingWallTimeDoesNotManufactureReadingHours""",
     "YueJingHostTests/AutoReadCadenceTests.swift": """scrollClockAccumulatesSlowStepsWithoutCatchingUpAfterAStall pageClockWaitsForItsIntervalAndBoundsPendingContent openingAnotherReaderRestoresOnlyPaceAndCancelsOldTicks""",
-    "YueJingHostTests/TXTAutoReadingTests.swift": """playbackMovesTableAndBodyTouchOnlyPauses boundaryWaitsForAppliedWindowThenStopsAtEOFAndSavesVisibleProgress speechPullsFromVisibleLineWhileSuspendedAndRestoresFinalFragment manualNavigationRevokesPendingSpeechLayoutAndLateLocate volumeInputStepsTheCurrentWindowAndPersistsVisibleAnchor folioReturnTracksRestingCoverAndIgnoresExpiredFlight""",
+    "YueJingHostTests/TXTAutoReadingTests.swift": """playbackMovesTableAndBodyTouchOnlyPauses boundaryWaitsForAppliedWindowThenStopsAtEOFAndSavesVisibleProgress speechPullsFromVisibleLineWhileSuspendedAndRestoresFinalFragment manualNavigationRevokesPendingSpeechLayoutAndLateLocate directShelfReopenRestoresAnchorAndRejectsStaleExit""",
     "YueJingHostTests/EPUBAutoReadHostTests.swift": """epubAutoReadAdvancesAcrossResidentChaptersAndStopsAtBookEnd epubAutoReadEdgeTouchPausesWithoutTurningAndReopensAtConfirmedAnchor epubAutoReadRejectsOldOwnerDuringAndAfterExplicitNavigation epubSpeechCursorBoundsUTF16AndSkipsImageAndEmptyChapters epubSpeechContinuesWhileSuspendedAndRestoresLastSentenceAtEOF epubSpeechRefusesCachedAnchorWhenViewportHasNoVisibleLocator epubSpeechRejectsLateSourceAndLocateAfterNavigationOrExit epubSpeechFollowRevealsOnlyWhenOffscreenAndDetachesUntilReturn epubSpeechFollowSkipsLockedWebKitAndRestoresOnceAfterReady""",
     "YueJingHostTests/TXTSpeechFollowHostTests.swift": """audibleStartFollowsMinimallyWithoutMovingVisibleLinesOrPrefetch crossWindowFollowRendersBoundedWindowWithoutConsumingLeaseAndRejectsStaleTakeover manualDragAndBrowsingDetachKeepSpeechPlayingReturnWorksWhilePausedAndExitStops lockSuspendsFollowWithoutMovementAndUnlockFollowsLatestOnceAfterReadiness""",
     "YueJingHostTests/TXTBodyFontHostTests.swift": """sharedPageSpecimenRendersTheSelectedFaceAtDraftSize bodyCanvasPaintsTheWideAAndRestoresItsDefaultInk reflowAndReopenKeepScrolledTextWithSelectedAndRestoredFont""",
@@ -94,15 +96,15 @@ FILES = {
     "YueJingHostTests/EPUBWarningStateTests.swift": """epubWarningBadChapterToNormalRetainsOnlySessionHistory epubWarningReaderChoiceAndAuthorReturnDoNotInheritFallback epubWarningSuccessfulExplicitRetryClearsCurrentFallback epubWarningReopenRejectsPreviousSessionAndResetsRuntimeHistory epubWarningRevocationRejectsQueuedReadyAndOldToken epubWarningCurrentScrollReplacesFallbackAndRearmsNotice epubWarningBookIssuesStayInDetailsWithoutCurrentChapterVerdict epubWarningSummaryDistinguishesForcedLayoutFromUserChoice epubWarningPendingRestorationDoesNotRecordFallback""",
     "YueJingHostTests/EPUBFontLoadingHostTests.swift": """epubWebKitDecodesSyntheticFontServesResourceAndMeasuresGlyphMetrics userBodyFontInOriginalLayoutRestoresAnchorAndCanFollowBookAgain deletingActiveBodyFontRestoresLiveGlyphWidthAndAnchor deletingSharedBodyFontInvalidatesOnlyMatchingBooksAcrossReimport bodyFontPreferenceAndCapabilityCannotSelectAnotherBookOrFile epubWebKitLoadsReconstructedWOFF2ThroughFontCapability epubWebKitGatesReadinessOnFontDecodingAndRebindsCapabilityAcrossEpochs epubWebKitRetriesTimedOutFontOnWarmExplicitOpenWithoutLateReflow epubWebKitRejectsInitialBadImageAndDecodeFailureBeforeRetryReady epubWebKitIsolatesFailedCondensedFaceFromNormalFace"""
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 302, "TXTBlockDecoderTests": 6,
-          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 116,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 336, "TXTBlockDecoderTests": 6,
+          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 115,
           "YueJingUITests": 16, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 478  # Declaration identities; the Bool parameter adds one execution (479).
+TOTAL = 511  # Declaration identities; the Bool parameter adds one execution (512).
 PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
     "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 303}
-EXECUTION_TOTAL = 479
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 337}
+EXECUTION_TOTAL = 512
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

@@ -4,7 +4,6 @@ import SwiftUI
 @MainActor
 struct EPUBSettingsView: View {
     @AppStorage(DeveloperMode.storageKey) private var developerMode = false
-    @AppStorage(ReaderVolumePaging.preferenceKey) private var volumePaging = false
 
     @Binding var preferences: ReaderPreferences
     @Binding var readingMode: EPUBReadingMode
@@ -334,8 +333,6 @@ struct EPUBSettingsView: View {
                         modeButton(mode.title, selected: readingMode == mode) { readingMode = mode }
                     }
                     .accessibilityIdentifier("epub.readingMode")
-                    sectionDivider
-                    volumePagingRow
                 }
             }
             sectionDivider
@@ -397,50 +394,6 @@ struct EPUBSettingsView: View {
         .disabled(!isActive())
         .accessibilityValue(selected ? "已选择" : "未选择")
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var volumePagingBinding: Binding<Bool> {
-        Binding(
-            get: { volumePaging },
-            set: { proposed in
-                guard isActive() else { return }
-                volumePaging = proposed
-            }
-        )
-    }
-
-    private var volumePagingRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: volumePagingBinding) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("音量键翻页")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("音量＋上一屏、音量－下一屏")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(appearance.accent)
-            .disabled(!isActive())
-            .frame(minHeight: ReaderVisualStyle.minimumControlHeight)
-            .accessibilityLabel("音量键翻页")
-            .accessibilityHint("音量加键翻至上一屏，音量减键翻至下一屏")
-            .accessibilityIdentifier("reader.settings.volumePaging")
-
-            Text("系统音量会随之改变；到系统音量边界后继续按同向音量键无事件。听书或自动阅读进行时不响应翻页。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.6)
-                .allowsHitTesting(false)
-        }
     }
 
     private var sectionDivider: some View {

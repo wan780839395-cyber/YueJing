@@ -32,4 +32,30 @@ struct StoryPresetImportTests {
         let all = try await fresh.storyPresets()
         #expect(all.count == 3)
     }
+
+    @Test func presetExtractsRegexScriptsWithoutExecutingThem() throws {
+        let json = #"""
+        {"prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
+         "future":true,"extensions":{"other":{"CANARY_private":true},"regex_scripts":[
+           {"scriptName":"历史","findRegex":"/(旧)门/g","replaceString":"$1桥","promptOnly":true,"placement":[1,2]},
+           {"findRegex":42},
+           {"scriptName":"显示","findRegex":"注释","replaceString":"","markdownOnly":true,"disabled":true,"placement":[2]},
+           {"scriptName":"原文","findRegex":"a","replaceString":"b"}]}}
+        """#
+        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "样本")
+        #expect(preset.summary.canSelect)
+        #expect(preset.regexRules == [
+            .init(name: "历史", pattern: "/(旧)门/g", replacement: "$1桥", enabled: true, stages: [.promptHistory], placement: [1, 2]),
+            .init(name: "显示", pattern: "注释", replacement: "", enabled: false, stages: [.display], placement: [2]),
+            .init(name: "原文", pattern: "a", replacement: "b", enabled: true, stages: [.source], placement: [])
+        ])
+        let data = try JSONEncoder().encode(preset)
+        #expect(!String(decoding: data, as: UTF8.self).contains("CANARY_"))
+        #expect(try JSONDecoder().decode(StoryPresetVersion.self, from: data) == preset)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "regexRules")
+        let oldData = try JSONSerialization.data(withJSONObject: legacy)
+        #expect(try JSONDecoder().decode(StoryPresetVersion.self, from: oldData).regexRules.isEmpty)
+    }
 }

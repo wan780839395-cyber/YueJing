@@ -1125,8 +1125,30 @@ extension LibraryStore {
         try StoryTurnError.protect { try queue.read { db in try StoryGenerationRows.check(draft, in: db) } }
     }
 
-    func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String) throws -> StoryTurn {
-        try StoryTurnError.protect { try queue.write { db in try StoryGenerationRows.commit(draft, text: text, in: db) } }
+    func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String, variableUpdates: [String: String],
+                               toolState: StoryBranchToolState) throws -> StoryTurn {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                let turn = try StoryGenerationRows.commit(draft, text: text, in: db)
+                if !variableUpdates.isEmpty {
+                    // A snapshot import may have occurred since preview: merge into the current row.
+                    let current = try Self.variables(draft.session.id, in: db)
+                    let values = current.values.merging(variableUpdates) { _, update in update }
+                    try Self.saveVariables(.init(sessionID: current.sessionID, values: values), in: db)
+                }
+                for row in toolState.entryUpdates.values {
+                    guard row.sessionID == draft.session.id.uuidString else { throw StoryTurnError.staleCount }
+                    if let original = toolState.originals[row.id] {
+                        guard try StoryWorldBookRecord.fetchOne(db, key: row.id) == original else { throw StoryTurnError.staleCount }
+                        try row.update(db)
+                    } else {
+                        try row.insert(db)
+                    }
+                }
+                try Task.checkCancellation()
+                return turn
+            }
+        }
     }
 
     /// Appends only if this live branch still has the caller's expected number of turns.
@@ -1135,6 +1157,190 @@ extension LibraryStore {
             try queue.write { db in
                 try StoryTurnRows.play(sessionID: sessionID, expectedCount: expectedCount, action: action, in: db)
             }
+        }
+    }
+}
+
+public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "storyWorldBookEntries"
+    public let id: String
+    public let sessionID: String?
+    public var keywords: [String], content: String, constant: Bool, priority: Int, scanDepth: Int
+    public var position: StoryWorldBook.Position, enabled: Bool
+
+    public init(id: String = UUID().uuidString, sessionID: UUID? = nil, keywords: [String] = [], content: String,
+                constant: Bool = false, priority: Int = 0, scanDepth: Int = 4,
+                position: StoryWorldBook.Position = .beforeHistory, enabled: Bool = true) {
+        self.id = id; self.sessionID = sessionID?.uuidString; self.keywords = keywords; self.content = content
+        self.constant = constant; self.priority = priority; self.scanDepth = scanDepth; self.position = position; self.enabled = enabled
+    }
+
+    var entry: StoryWorldBook.Entry {
+        var value = StoryWorldBook.Entry(content, enabled: enabled, constant: constant, keywords: keywords, position: position, order: priority)
+        value.scanDepth = scanDepth
+        return value
+    }
+}
+
+public struct StoryRegexRecord: Codable, Identifiable, Equatable, Sendable, FetchableRecord, PersistableRecord {
+    public static let databaseTableName = "storyRegexRules"
+    public let id: String
+    public let sessionID: String?
+    public var name: String, pattern: String, replacement: String
+    public var stage: StoryRegexPipeline.Stage, priority: Int, enabled: Bool
+
+    public init(id: String = UUID().uuidString, sessionID: UUID? = nil, name: String, pattern: String, replacement: String,
+                stage: StoryRegexPipeline.Stage, priority: Int = 0, enabled: Bool = true) {
+        self.id = id; self.sessionID = sessionID?.uuidString; self.name = name; self.pattern = pattern
+        self.replacement = replacement; self.stage = stage; self.priority = priority; self.enabled = enabled
+    }
+
+    func rule() throws -> StoryRegexPipeline.Rule {
+        try .init(stage, pattern: pattern, replacement: replacement, order: priority, enabled: enabled)
+    }
+}
+
+extension LibraryStore {
+    // nil lists global rows only; a session lists both global and local rows. Preserve insertion order on ties.
+    private static func applicable<R: FetchableRecord & TableRecord>(_ type: R.Type, to sessionID: UUID?, in db: Database) throws -> [R] {
+        try R.fetchAll(db, sql: "SELECT * FROM \(R.databaseTableName) WHERE sessionID IS NULL OR sessionID = ? ORDER BY priority, rowid",
+                       arguments: [sessionID?.uuidString])
+    }
+
+    public func storyWorldBookEntries(sessionID: UUID? = nil) throws -> [StoryWorldBookRecord] {
+        try queue.read { try Self.applicable(StoryWorldBookRecord.self, to: sessionID, in: $0) }
+    }
+
+    public func saveStoryWorldBookEntry(_ entry: StoryWorldBookRecord) throws {
+        try queue.write { try entry.save($0) }
+    }
+
+    func applyStoryAnalysis(_ entries: [StoryBranchAnalysis.Entry], originals: [StoryWorldBookRecord],
+                            sessionID: UUID, summary: StorySummaryDraft?) throws {
+        try queue.write { db in
+            for update in entries {
+                let text = update.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { throw StoryGenerationError.incomplete }
+                if let id = update.id {
+                    guard var row = originals.first(where: { $0.id == id && $0.sessionID == sessionID.uuidString }),
+                          try StoryWorldBookRecord.fetchOne(db, key: id) == row else { throw StoryTurnError.staleCount }
+                    row.content = text
+                    if let keywords = update.keywords { row.keywords = keywords }
+                    try row.update(db)
+                } else {
+                    let keywords = update.keywords ?? []
+                    try StoryWorldBookRecord(sessionID: sessionID, keywords: keywords, content: text, constant: keywords.isEmpty).insert(db)
+                }
+            }
+            if let summary {
+                try db.execute(sql: "INSERT INTO storyAnalysisSummaries(turnID, text) VALUES (?, ?)",
+                               arguments: [summary.turnID.uuidString, summary.text])
+            }
+            try Task.checkCancellation()
+        }
+    }
+
+    func storyVectorRows(sessionID: UUID, space: String) throws -> [Int: StoryVectorRow] {
+        try StoryTurnError.protect {
+            try queue.read { db in
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT turnSequence, textSnippet, vectorJSON FROM storyVectorMemory WHERE sessionID=? AND spaceID=?
+                    """, arguments: [sessionID.uuidString, space])
+                var result: [Int: StoryVectorRow] = [:]
+                for row in rows {
+                    let sequence: Int = row["turnSequence"], json: String = row["vectorJSON"]
+                    let vector = try JSONDecoder().decode([Double].self, from: Data(json.utf8))
+                    result[sequence] = StoryVectorRow(sequence: sequence, snippet: row["textSnippet"], vector: vector)
+                }
+                return result
+            }
+        }
+    }
+
+    func saveStoryVectors(_ rows: [StoryVectorRow], sessionID: UUID, space: String) throws {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                for row in rows {
+                    try Task.checkCancellation()
+                    let json = String(decoding: try JSONEncoder().encode(row.vector), as: UTF8.self)
+                    try db.execute(sql: """
+                        INSERT INTO storyVectorMemory(sessionID, turnSequence, textSnippet, vectorJSON, spaceID)
+                        VALUES (?, ?, ?, ?, ?) ON CONFLICT(sessionID, turnSequence) DO UPDATE SET
+                        textSnippet=excluded.textSnippet, vectorJSON=excluded.vectorJSON, spaceID=excluded.spaceID
+                        """, arguments: [sessionID.uuidString, row.sequence, row.snippet, json, space])
+                }
+            }
+        }
+    }
+
+    func savedStorySummaries(sessionID: UUID) throws -> [StorySummaryDraft] {
+        try queue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT a.turnID, a.text FROM storyAnalysisSummaries a JOIN storyTurns t ON t.id=a.turnID
+                WHERE t.sessionID=? ORDER BY t.sequence, a.rowid
+                """, arguments: [sessionID.uuidString])
+            return try rows.map { row in
+                guard let turnID = UUID(uuidString: row["turnID"]) else { throw StoryTurnError.storage }
+                return StorySummaryDraft(sessionID: sessionID, turnID: turnID, text: row["text"])
+            }
+        }
+    }
+
+    public func deleteStoryWorldBookEntry(id: String) throws {
+        try queue.write { _ = try StoryWorldBookRecord.deleteOne($0, key: id) }
+    }
+
+    public func storyRegexRules(sessionID: UUID? = nil) throws -> [StoryRegexRecord] {
+        try queue.read { try Self.applicable(StoryRegexRecord.self, to: sessionID, in: $0) }
+    }
+
+    public func saveStoryRegexRule(_ rule: StoryRegexRecord) throws {
+        _ = try rule.rule() // Reject invalid expressions before publishing an unusable configuration.
+        try queue.write { try rule.save($0) }
+    }
+
+    public func deleteStoryRegexRule(id: String) throws {
+        try queue.write { _ = try StoryRegexRecord.deleteOne($0, key: id) }
+    }
+
+    private static func variables(_ id: UUID, in db: Database) throws -> StoryVariableSnapshot {
+        guard let data = try Data.fetchOne(db, sql: "SELECT snapshot FROM storyVariableSnapshots WHERE sessionID = ?", arguments: [id.uuidString])
+        else { return .init(sessionID: id, values: [:]) }
+        let snapshot = try JSONDecoder().decode(StoryVariableSnapshot.self, from: data)
+        guard snapshot.sessionID == id else { throw StoryTurnError.storage }
+        return snapshot
+    }
+
+    private static func saveVariables(_ snapshot: StoryVariableSnapshot, in db: Database) throws {
+        let data = try JSONEncoder().encode(snapshot)
+        try db.execute(sql: """
+            INSERT INTO storyVariableSnapshots(sessionID, snapshot) VALUES(?, ?)
+            ON CONFLICT(sessionID) DO UPDATE SET snapshot = excluded.snapshot
+            """, arguments: [snapshot.sessionID.uuidString, data])
+    }
+
+    public func exportStoryVariables(sessionID: UUID) throws -> StoryVariableSnapshot {
+        try queue.read { try Self.variables(sessionID, in: $0) }
+    }
+
+    public func importStoryVariables(_ snapshot: StoryVariableSnapshot) throws {
+        try queue.write { try Self.saveVariables(snapshot, in: $0) }
+    }
+
+    public func deleteStoryVariables(sessionID: UUID) throws {
+        try queue.write { try $0.execute(sql: "DELETE FROM storyVariableSnapshots WHERE sessionID = ?", arguments: [sessionID.uuidString]) }
+    }
+
+    func storyTavernConfiguration(for id: UUID, request: StoryTavernConfiguration) throws -> StoryTavernConfiguration {
+        try queue.read { db in
+            var config = request
+            let entries = try Self.applicable(StoryWorldBookRecord.self, to: id, in: db)
+            let rules = try Self.applicable(StoryRegexRecord.self, to: id, in: db)
+            config.storedWorldBookEntries = entries
+            config.regex = try StoryRegexPipeline(request.regex.rules + rules.map { try $0.rule() })
+            let stored = try Self.variables(id, in: db)
+            config.branchVariables[id, default: [:]].merge(stored.values) { _, committed in committed }
+            return config
         }
     }
 }

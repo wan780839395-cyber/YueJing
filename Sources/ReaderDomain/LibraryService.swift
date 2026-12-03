@@ -32,9 +32,50 @@ public actor LibraryService {
     private var readingBuild: ReadingBuild?
     // Actor-isolated; a second confirmation for this branch must not issue another paid request.
     var activeStoryGenerations: Set<UUID> = []
+    var storyPluginHost = StoryPluginHost()
 
-    public init(store: LibraryStore, processingCacheLimit: Int = 64 * 1024 * 1024) {
+    let embeddingProvider: (any StoryEmbeddingProvider)?
+
+    public init(store: LibraryStore, processingCacheLimit: Int = 64 * 1024 * 1024,
+                embeddingProvider: (any StoryEmbeddingProvider)? = nil) {
+        self.embeddingProvider = embeddingProvider
         self.store = store; processed = ProcessedBookCache(limit: processingCacheLimit)
+    }
+
+    public func storyWorldBookEntries(sessionID: UUID? = nil) async throws -> [StoryWorldBookRecord] {
+        try await store.storyWorldBookEntries(sessionID: sessionID)
+    }
+
+    public func saveStoryWorldBookEntry(_ entry: StoryWorldBookRecord) async throws {
+        try await store.saveStoryWorldBookEntry(entry)
+    }
+
+    public func deleteStoryWorldBookEntry(id: String) async throws {
+        try await store.deleteStoryWorldBookEntry(id: id)
+    }
+
+    public func storyRegexRules(sessionID: UUID? = nil) async throws -> [StoryRegexRecord] {
+        try await store.storyRegexRules(sessionID: sessionID)
+    }
+
+    public func saveStoryRegexRule(_ rule: StoryRegexRecord) async throws {
+        try await store.saveStoryRegexRule(rule)
+    }
+
+    public func deleteStoryRegexRule(id: String) async throws {
+        try await store.deleteStoryRegexRule(id: id)
+    }
+
+    public func exportStoryVariables(sessionID: UUID) async throws -> StoryVariableSnapshot {
+        try await store.exportStoryVariables(sessionID: sessionID)
+    }
+
+    public func importStoryVariables(_ snapshot: StoryVariableSnapshot) async throws {
+        try await store.importStoryVariables(snapshot)
+    }
+
+    public func deleteStoryVariables(sessionID: UUID) async throws {
+        try await store.deleteStoryVariables(sessionID: sessionID)
     }
 
     /// Drops the service's reference and invalidates in-flight publishers. Active readers may retain theirs.

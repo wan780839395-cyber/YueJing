@@ -13,7 +13,6 @@ struct ReaderSettingsView: View {
     let selectBodyFont: @MainActor (EPUBUserFont?) -> Void
     @State private var draft: ReaderPreferences
     @AppStorage(DeveloperMode.storageKey) private var developerMode = false
-    @AppStorage(ReaderVolumePaging.preferenceKey) private var volumePaging = false
     @State private var showDiagnostics = false
     @State private var showRestore = false
     @State private var previewFontRevision = 0
@@ -252,56 +251,8 @@ struct ReaderSettingsView: View {
         .accessibilityIdentifier("reader.typography.restore")
     }
 
-    private var volumePagingBinding: Binding<Bool> {
-        Binding(
-            get: { volumePaging },
-            set: { proposed in
-                guard isActive() else { return }
-                volumePaging = proposed
-            }
-        )
-    }
-
-    private var volumePagingRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: volumePagingBinding) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("音量键翻页")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("音量＋上一屏、音量－下一屏")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(appearance.accent)
-            .disabled(!isActive())
-            .frame(minHeight: ReaderVisualStyle.minimumControlHeight)
-            .accessibilityLabel("音量键翻页")
-            .accessibilityHint("音量加键翻至上一屏，音量减键翻至下一屏")
-            .accessibilityIdentifier("reader.settings.volumePaging")
-
-            Text("系统音量会随之改变；到系统音量边界后继续按同向音量键无事件。听书或自动阅读进行时不响应翻页。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .background(appearance.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.7), lineWidth: 0.65)
-                .allowsHitTesting(false)
-        }
-    }
-
     private var moreSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ReaderSettingsSection(title: "阅读行为", detail: "与 EPUB 阅读共享，保留当前文本位置", appearance: appearance) {
-                volumePagingRow
-            }
-
             Rectangle()
                 .fill(appearance.edge.opacity(0.6))
                 .frame(height: 0.5)

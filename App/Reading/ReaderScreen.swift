@@ -284,12 +284,6 @@ struct ReaderScreen: View {
             // END READER DIAGNOSTICS screen scene
             // Only the attached native scene owns model recovery.
         }
-        .modifier(ReaderVolumePagingInput(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
-            isSceneActive && model.autoReadingAvailable, speech: model.speech, automatic: model.autoRead) { direction in
-            guard tools.canInteract, tools.panel == nil, isSceneActive, model.autoReadingAvailable,
-                  !model.speech.isActive, !model.autoRead.isRunning, let id = model.window?.id else { return }
-            model.viewport.controller?.stepReadingScreen(direction, windowID: id)
-        })
         .modifier(ReadingTimeTracking(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
             model.window != nil && !model.loading && model.message == nil && !model.exitSaveFailed))
         .onDisappear { autoAfterSpeech = nil; model.autoRead.stop() } // Route owner, not disappearance, closes speech.

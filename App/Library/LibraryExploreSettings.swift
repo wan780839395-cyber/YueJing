@@ -104,7 +104,6 @@ struct LibraryManagementOptions: View {
             readingTimeHeroBanner
             appearanceSection
             LibraryKokoroVoiceSection(appearance: appearance, canChange: canChange)
-            formatsSection
             aboutSection
         }
     }
@@ -342,18 +341,6 @@ struct LibraryManagementOptions: View {
         .accessibilityValue(selected ? "已选择" : "未选择")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("library.appearance.option.\(option.rawValue)")
-    }
-
-    private var formatsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("格式与书籍显示")
-            LibraryPlannedEntriesView(
-                appearance: appearance,
-                canOpenFeatures: canChange,
-                features: [.epub, .cover],
-                onOpenFeature: onOpenFeature
-            )
-        }
     }
 
     private var aboutSection: some View {

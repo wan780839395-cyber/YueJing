@@ -1,0 +1,341 @@
+import Foundation
+
+/// Describes an editable draft or branch-local variable changes; it does not submit a turn.
+public struct StoryQuickAction: Codable, Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var title: String
+    public var draftText: String?
+    public var variableUpdates: [String: String]
+
+    public init(id: UUID = UUID(), title: String, draftText: String? = nil, variableUpdates: [String: String] = [:]) {
+        self.id = id
+        self.title = title
+        self.draftText = draftText
+        self.variableUpdates = variableUpdates
+    }
+
+    /// Imports data only. Literal /setvar assignments may be separated by newlines or pipes;
+    /// other commands remain editable text, never executable hooks.
+    public static func importSillyTavernQuickRepliesJSON(_ data: Data) throws -> [Self] {
+        struct Reply: Decodable { let label: String; let message: String }
+        struct Export: Decodable { let qrList: [Reply] }
+        return try JSONDecoder().decode(Export.self, from: data).qrList.map { reply in
+            var updates: [String: String] = [:]
+            var draft: [String] = []
+            for line in reply.message.components(separatedBy: "\n") {
+                var text: [String] = []
+                for part in line.components(separatedBy: "|") {
+                    let words = part.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+                    if words.count == 3, words[0] == "/setvar" {
+                        let key = words[1].hasPrefix("key=") ? words[1].dropFirst(4) : words[1]
+                        if !key.isEmpty {
+                            updates[String(key)] = words[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                            continue
+                        }
+                    }
+                    text.append(part)
+                }
+                if !text.isEmpty { draft.append(text.joined(separator: "|")) }
+            }
+            let message = updates.isEmpty ? reply.message : draft.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Self(title: reply.label, draftText: message.isEmpty ? nil : message, variableUpdates: updates)
+        }
+    }
+}
+
+/// Trusted native hooks, invoked in registration order. Keep gameplay state in `values`, not in
+/// the plugin instance: the context belongs to one attempt and is discarded on cancel/failure.
+public struct StoryPluginContext: Sendable {
+    public let sessionID: UUID
+    public let action: String
+    public var values: [String: String]
+    public var promptNotes: [String] = []
+    // Model-controlled variables are separate from trusted native plugin state (`values`).
+    fileprivate(set) var macroVariables: [String: String] = [:]
+    var pendingVariables: [String: String] = [:]
+    fileprivate var workers: [@Sendable () async -> StorySummaryDraft?] = []
+    fileprivate var modelAnalysis: (@Sendable (Int, String?) async -> StorySummaryDraft?)?
+}
+
+public protocol StoryNativePlugin: Sendable {
+    func beforePromptBuild(_ context: inout StoryPluginContext)
+    func afterModelReply(_ narration: String, context: inout StoryPluginContext)
+    func onTurnCommitted(_ turn: StoryTurn, context: inout StoryPluginContext)
+}
+
+public extension StoryNativePlugin {
+    func beforePromptBuild(_ context: inout StoryPluginContext) {}
+    func afterModelReply(_ narration: String, context: inout StoryPluginContext) {}
+    func onTurnCommitted(_ turn: StoryTurn, context: inout StoryPluginContext) {}
+}
+
+struct StoryPluginAttempt: Sendable {
+    let plugins: [any StoryNativePlugin]
+    var context: StoryPluginContext
+
+    mutating func afterModelReply(_ narration: String) {
+        for plugin in plugins { plugin.afterModelReply(narration, context: &context) }
+    }
+}
+
+/// Trusted native implementations return UTF-8 JSON. Only this branch's model-visible
+/// state is available; changes are staged until the enclosing turn commits.
+public typealias StoryToolHandler = @Sendable (Data, inout StoryBranchToolState) throws -> Data
+
+public struct StoryBranchToolState: Sendable {
+    let sessionID: UUID
+    public private(set) var variables: [String: String]
+    private(set) var variableUpdates: [String: String] = [:]
+    let originals: [String: StoryWorldBookRecord]
+    private(set) var entryUpdates: [String: StoryWorldBookRecord] = [:]
+    private let inheritedKeys: Set<String>
+
+    init(sessionID: UUID, variables: [String: String], inherited: StoryWorldBook, records: [StoryWorldBookRecord]) {
+        self.sessionID = sessionID
+        self.variables = variables
+        originals = Dictionary(uniqueKeysWithValues: records.filter { $0.sessionID == sessionID.uuidString }.map { ($0.id, $0) })
+        inheritedKeys = Set((inherited.entries + records.filter { $0.sessionID == nil }.map(\.entry))
+            .filter(inherited.isEnabled).flatMap(\.keywords).filter { !$0.isEmpty })
+    }
+
+    public var worldBookKeys: [String] {
+        let local = originals.merging(entryUpdates) { _, new in new }.values
+        return inheritedKeys.union(local.filter(\.enabled).flatMap(\.keywords).filter { !$0.isEmpty }).sorted()
+    }
+
+    public mutating func setVariable(key: String, value: String) throws {
+        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
+        variables[key] = value
+        variableUpdates[key] = value
+    }
+
+    /// Omit id to create; an explicit id must already belong to this branch.
+    public mutating func upsertWorldBookEntry(id: String?, content: String, keywords: [String]?) throws -> StoryWorldBookRecord {
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
+        var row: StoryWorldBookRecord
+        if let id {
+            guard let current = entryUpdates[id] ?? originals[id] else { throw StoryModelTransportError.malformed }
+            row = current
+        } else {
+            row = StoryWorldBookRecord(sessionID: sessionID, content: content, constant: keywords?.isEmpty ?? true)
+        }
+        row.content = content
+        if let keywords { row.keywords = keywords }
+        entryUpdates[row.id] = row
+        return row
+    }
+}
+
+actor StoryToolExecution {
+    private(set) var state: StoryBranchToolState
+    init(_ state: StoryBranchToolState) { self.state = state }
+
+    func invoke(_ handler: StoryToolHandler, arguments: Data) throws -> String {
+        let bytes = try handler(arguments, &state)
+        guard bytes.count <= 64 * 1024 else { throw StoryGenerationError.budget }
+        guard let json = String(data: bytes, encoding: .utf8),
+              (try? JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)) != nil
+        else { throw StoryModelTransportError.malformed }
+        return json
+    }
+}
+
+public enum StoryToolExecutionError: LocalizedError, Equatable {
+    case missingHandler
+    public var errorDescription: String? { "已声明此工具，但未绑定真实执行器。" }
+}
+
+/// Value store owned by the library actor. The DB's turn-count check arbitrates competing drafts;
+/// no host write happens until the corresponding turn's writer transaction succeeds.
+struct StoryPluginHost: Sendable {
+    private var branches: [UUID: [String: String]] = [:]
+    fileprivate var analyses: [UUID: [Task<StorySummaryDraft?, Never>]] = [:]
+
+    static func branchTools() -> [StoryModelTool] {
+        let empty = #"{"type":"object","properties":{},"additionalProperties":false}"#
+        func tool(_ name: String, _ description: String, _ schema: String, _ handler: @escaping StoryToolHandler) -> StoryModelTool {
+            StoryModelTool(name: name, description: description, parameters: Data(schema.utf8), handler: handler)
+        }
+        @Sendable func object(_ args: Data, allowing keys: Set<String>) throws -> [String: Any] {
+            guard let fields = try JSONSerialization.jsonObject(with: args) as? [String: Any], Set(fields.keys).isSubset(of: keys)
+            else { throw StoryModelTransportError.malformed }
+            return fields
+        }
+        return [
+            tool("get_branch_variables", "查询当前分支变量。", empty) { args, state in
+                _ = try object(args, allowing: [])
+                return try JSONEncoder().encode(state.variables)
+            },
+            tool("list_worldbook_keys", "列出当前分支可用的世界书关键词。", empty) { args, state in
+                _ = try object(args, allowing: [])
+                return try JSONEncoder().encode(state.worldBookKeys)
+            },
+            tool("set_branch_variable", "设置当前分支变量，随回合保存。",
+                 #"{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"}},"required":["key","value"],"additionalProperties":false}"#) { args, state in
+                let fields = try object(args, allowing: ["key", "value"])
+                guard let key = fields["key"] as? String, let value = fields["value"] as? String else { throw StoryModelTransportError.malformed }
+                try state.setVariable(key: key, value: value)
+                return try JSONEncoder().encode(["key": key, "value": value])
+            },
+            tool("upsert_worldbook_entry", "新增分支世界书条目，或按本分支条目 id 更新。随回合保存。",
+                 #"{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"keywords":{"type":"array","items":{"type":"string"}}},"required":["content"],"additionalProperties":false}"#) { args, state in
+                let fields = try object(args, allowing: ["id", "content", "keywords"])
+                guard let content = fields["content"] as? String, fields["id"] == nil || fields["id"] is String,
+                      fields["keywords"] == nil || fields["keywords"] is [String] else { throw StoryModelTransportError.malformed }
+                let row = try state.upsertWorldBookEntry(id: fields["id"] as? String, content: content, keywords: fields["keywords"] as? [String])
+                return try JSONEncoder().encode(["id": row.id, "content": row.content])
+            }
+        ]
+    }
+
+    /// Bind only the advertised function name. A receipt never runs external code or echoes arguments.
+    static func declaredTool(_ declaration: [String: Any], acknowledge: Bool) throws -> StoryModelTool {
+        guard declaration["type"] as? String == "function", let function = declaration["function"] as? [String: Any],
+              let name = function["name"] as? String,
+              function["description"] == nil || function["description"] is String else { throw StoryGenerationError.unsupported }
+        let schema = function["parameters"] ?? ["type": "object"]
+        guard let object = schema as? [String: Any], object["type"] as? String == "object" else { throw StoryGenerationError.unsupported }
+        return StoryModelTool(name: name, description: function["description"] as? String ?? "",
+                              parameters: try JSONSerialization.data(withJSONObject: object)) { _ in
+            guard acknowledge else { throw StoryToolExecutionError.missingHandler }
+            return #"{"status":"acknowledged","executed":false}"#
+        }
+    }
+
+    func beforePromptBuild(sessionID: UUID, action: String, plugins: [any StoryNativePlugin],
+                           variables: [String: String]) -> StoryPluginAttempt {
+        let values = plugins.isEmpty ? [:] : (branches[sessionID] ?? [:])
+        var context = StoryPluginContext(sessionID: sessionID, action: action, values: values)
+        context.macroVariables = variables
+        for plugin in plugins { plugin.beforePromptBuild(&context) }
+        return StoryPluginAttempt(plugins: plugins, context: context)
+    }
+
+    mutating func onTurnCommitted(_ turn: StoryTurn, attempt: StoryPluginAttempt,
+                                  analyze: @escaping @Sendable (Int, String?) async -> StorySummaryDraft?) {
+        guard !attempt.plugins.isEmpty else { return }
+        var context = attempt.context
+        context.modelAnalysis = analyze
+        for plugin in attempt.plugins { plugin.onTurnCommitted(turn, context: &context) }
+        branches[context.sessionID] = context.values
+        for worker in context.workers {
+            // Serialize only this branch's analyses so a late response cannot overwrite newer lore.
+            let previous = analyses[context.sessionID]?.last
+            analyses[context.sessionID, default: []].append(Task(priority: .background) {
+                _ = await previous?.value
+                guard !Task.isCancelled else { return nil }
+                return await worker()
+            })
+        }
+    }
+}
+
+/// In the sample each branch starts with one key. Using it is an explicit action, not a keyword
+/// charged for merely discussing a key. The proposed debit on a valid reply is still draft-local.
+public struct CopperKeySamplePlugin: StoryNativePlugin {
+    public init() {}
+    public func beforePromptBuild(_ context: inout StoryPluginContext) {
+        let count = context.values["sample.copperKey"] ?? "1"
+        context.values["sample.copperKey"] = count
+        context.promptNotes.append(count == "1" ? "持有一把铜钥匙。行动「用铜钥匙开北门」可消耗它开门。" : "铜钥匙已消耗，不能再用它开门。")
+    }
+    public func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
+        if context.action == "用铜钥匙开北门" { context.values["sample.copperKey"] = "0" }
+    }
+}
+
+/// Built-in string assignments. Only complete tagged JSON objects are interpreted; prose and
+/// malformed blocks are inert. Later blocks win. Raw narration is never rewritten.
+public struct StoryVariablePlugin: StoryNativePlugin {
+    public let includeSummary: Bool
+    public init(includeSummary: Bool = false) { self.includeSummary = includeSummary }
+
+    public func beforePromptBuild(_ context: inout StoryPluginContext) {
+        if includeSummary, !context.macroVariables.isEmpty {
+            let rows = context.macroVariables.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+            context.promptNotes.append("本分支变量：\n" + rows.joined(separator: "\n"))
+        }
+    }
+
+    public func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
+        var rest = narration[...]
+        while let start = rest.range(of: "<YJ_VARS>") {
+            rest = rest[start.upperBound...]
+            guard let end = rest.range(of: "</YJ_VARS>") else { break }
+            let block = rest[..<end.lowerBound]
+            rest = rest[end.upperBound...]
+            guard let updates = try? JSONDecoder().decode([String: String].self, from: Data(block.utf8)) else { continue }
+            context.pendingVariables.merge(updates) { _, new in new }
+        }
+    }
+}
+
+public struct StoryVariableSnapshot: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let values: [String: String]
+
+    public init(sessionID: UUID, values: [String: String]) {
+        self.sessionID = sessionID; self.values = values
+    }
+}
+
+/// The host supplies provenance; a worker returns only a draft, not a story or database mutation.
+public protocol StoryRecurringTask: Sendable {
+    func summary(for turn: StoryTurn, sessionID: UUID) async -> String?
+}
+
+public struct StorySummaryDraft: Sendable {
+    public let sessionID: UUID
+    public let turnID: UUID
+    public let text: String
+}
+
+/// Register in `tavern.plugins`. Nonpositive intervals and disabled registrations are inert.
+public struct StoryRecurringTaskPlugin: StoryNativePlugin {
+    public var enabled: Bool
+    public let interval: Int
+    public let task: (any StoryRecurringTask)?
+    /// Replaces the analysis system message. The model still receives branch context as JSON
+    /// and must return the same `summary` / `entries` JSON format.
+    public var customPromptTemplate: String?
+    /// Without a custom worker, use the committed generation's model and vault policy.
+    public init(every interval: Int, enabled: Bool = false, task: (any StoryRecurringTask)? = nil, customPromptTemplate: String? = nil) {
+        self.customPromptTemplate = customPromptTemplate
+        self.interval = interval; self.enabled = enabled; self.task = task
+    }
+
+    public func onTurnCommitted(_ turn: StoryTurn, context: inout StoryPluginContext) {
+        guard enabled, interval > 0, turn.sequence > 0, turn.sequence.isMultiple(of: interval) else { return }
+        let sessionID = context.sessionID
+        guard let task else {
+            if let analyze = context.modelAnalysis { context.workers.append { await analyze(interval, customPromptTemplate) } }
+            return
+        }
+        context.workers.append {
+            guard let text = await task.summary(for: turn, sessionID: sessionID) else { return nil }
+            return StorySummaryDraft(sessionID: sessionID, turnID: turn.id, text: text)
+        }
+    }
+}
+
+extension LibraryService {
+    /// Wait only on analyses already scheduled for this branch, in commit/registration order.
+    /// Reading is repeatable and never promotes a draft into the model prompt.
+    public func storySummaryDrafts(sessionID: UUID) async -> [StorySummaryDraft] {
+        let jobs = storyPluginHost.analyses[sessionID] ?? []
+        var result: [StorySummaryDraft] = []
+        for job in jobs {
+            if let draft = await job.value { result.append(draft) }
+        }
+        return result
+    }
+
+    public func cancelStoryAnalyses(sessionID: UUID) {
+        for job in storyPluginHost.analyses[sessionID] ?? [] { job.cancel() }
+    }
+
+    /// Durable model summaries, including those produced by a previous launch.
+    public func savedStorySummaries(sessionID: UUID) async throws -> [StorySummaryDraft] {
+        try await store.savedStorySummaries(sessionID: sessionID)
+    }
+}

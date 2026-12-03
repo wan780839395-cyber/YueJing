@@ -36,6 +36,19 @@ struct StorySessionTheaterView: View {
         return "故事分支"
     }
 
+    static func isToolCallingUnsupportedError(_ error: Error) -> Bool {
+        if let transportError = error as? StoryModelTransportError,
+           transportError == .toolCallingUnsupported {
+            return true
+        }
+        let description = error.localizedDescription
+        if let expected = StoryModelTransportError.toolCallingUnsupported.errorDescription,
+           description.contains(expected) {
+            return true
+        }
+        return description.contains("不支持工具调用")
+    }
+
     let session: StorySession
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
@@ -53,6 +66,7 @@ struct StorySessionTheaterView: View {
     @State private var isLoadingTurns = false
     @State private var loadErrorMessage: String?
     @State private var submitBannerMessage: String?
+    @State private var toolCallingUnsupportedAlertMessage: String?
     @State private var actionDraft: String = ""
     @State private var isOpeningExpanded = true
     @State private var isImmersiveReading = false
@@ -102,6 +116,12 @@ struct StorySessionTheaterView: View {
     @State private var memoryPrepareTask: Task<Void, Never>?
     @State private var memoryRepairTask: Task<Void, Never>?
     @State private var forkTask: Task<Void, Never>?
+    @State private var branchVariables: [String: String] = [:]
+    @State private var isVariablesExpanded = false
+    @State private var displayRegexPipeline = StoryRegexPipeline()
+    @State private var tavernLoadTask: Task<Void, Never>?
+    @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
+    @State private var quickActionVarTask: Task<Void, Never>?
     @FocusState private var isActionFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -291,6 +311,9 @@ struct StorySessionTheaterView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     bookMasthead
+                    if !branchVariables.isEmpty {
+                        branchVariablesCard(style: style)
+                    }
                     openingReadingSection
                     turnsSection
                     if let suggestionState = visibleActionSuggestions {
@@ -330,6 +353,7 @@ struct StorySessionTheaterView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: turns.count) { _ in
                 scrollToBottom(proxy: proxy)
+                triggerLoadTavernState()
             }
             .onChange(of: isGeneratingRemote) { generating in
                 if generating {
@@ -503,6 +527,27 @@ struct StorySessionTheaterView: View {
                 Text("将保留第 1 至第 \(target.afterSequence) 幕并创建一条新分支。\n\n当前原路及后续回合会完整保留不变；本操作仅在本地保存，不会发起网络请求，也不会带入未发送草稿。")
             }
         }
+        .alert(
+            "当前渠道不支持工具调用",
+            isPresented: Binding(
+                get: { toolCallingUnsupportedAlertMessage != nil },
+                set: { presented in
+                    if !presented { toolCallingUnsupportedAlertMessage = nil }
+                }
+            )
+        ) {
+            Button("前往模型配置") {
+                toolCallingUnsupportedAlertMessage = nil
+                isPresentingModelConfig = true
+            }
+            .accessibilityIdentifier("story.toolUnsupported.openConfig")
+            Button("知道了", role: .cancel) {
+                toolCallingUnsupportedAlertMessage = nil
+            }
+            .accessibilityIdentifier("story.toolUnsupported.dismiss")
+        } message: {
+            Text(toolCallingUnsupportedAlertMessage ?? "当前模型渠道不支持工具调用，建议关闭工具模式或更换支持工具调用的渠道。")
+        }
         .onChange(of: isPresentingMemorySheet) { presented in
             if !presented {
                 highlightedMemoryTurnID = nil
@@ -649,6 +694,7 @@ struct StorySessionTheaterView: View {
         }
         .onAppear {
             isViewActive = true
+            quickActions = StoryQuickActionSettings.loadAll()
             restoreRecipeForCurrentSession()
             refreshModelConfig()
             triggerLoadTurns()
@@ -667,6 +713,7 @@ struct StorySessionTheaterView: View {
                 isActionFocused = false
                 cancelAllAsyncWork()
             } else if isViewActive {
+                quickActions = StoryQuickActionSettings.loadAll()
                 refreshModelConfig()
                 if !hasLoadedTurns && !isLoadingTurns {
                     triggerLoadTurns()
@@ -675,6 +722,9 @@ struct StorySessionTheaterView: View {
                     triggerLoadPendingMemory()
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: StoryQuickActionSettings.didChangeNotification)) { _ in
+            quickActions = StoryQuickActionSettings.loadAll()
         }
     }
 
@@ -1158,7 +1208,8 @@ struct StorySessionTheaterView: View {
     private func turnRow(_ turn: StoryTurn) -> some View {
         let remoteModel = turn.modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRemoteModel = (remoteModel?.isEmpty == false)
-        let formatted = Self.formatProse(turn.narration)
+        let renderedNarration = displayRegexPipeline.displayText(turn.narration)
+        let formatted = Self.formatProse(renderedNarration)
         let isMemoryPending = pendingMemoryTurnIDs.contains(turn.id)
         let style = resolvedStyle
         return VStack(alignment: .leading, spacing: 14) {
@@ -1645,10 +1696,14 @@ struct StorySessionTheaterView: View {
         return VStack(alignment: .leading, spacing: 8) {
             if externalErrorMessage != nil || submitBannerMessage != nil {
                 statusBanners(style: style)
+                    .padding(.horizontal, LibraryAppearance.horizontalInset)
+            }
+            if !quickActions.isEmpty {
+                quickActionsBar(style: style)
             }
             configuredInputRow
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
         }
-        .padding(.horizontal, LibraryAppearance.horizontalInset)
         .padding(.top, 10)
         .padding(.bottom, 12)
         .background(resolvedStyle.surface.opacity(0.97))
@@ -1659,6 +1714,96 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func quickActionsBar(style: StoryResolvedStyle) -> some View {
+        let isDisabled = isBusyWithTurn || isDirectingStyle
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(quickActions.enumerated()), id: \.element.id) { index, action in
+                    let hasDraft = !(action.draftText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    let hasVars = !action.variableUpdates.isEmpty
+                    Button {
+                        applyQuickAction(action)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: hasDraft ? "pencil.line" : "slider.horizontal.3")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(hasVars && !hasDraft ? style.sealAccent : style.accent)
+                                .accessibilityHidden(true)
+                            Text(action.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(style.foreground)
+                                .lineLimit(1)
+                            if hasDraft && hasVars {
+                                Circle()
+                                    .fill(style.sealAccent)
+                                    .frame(width: 4.5, height: 4.5)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 32)
+                        .background(style.subtleSurface, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.6)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDisabled)
+                    .opacity(isDisabled ? 0.55 : 1)
+                    .accessibilityLabel("快捷动作：\(action.title)")
+                    .accessibilityHint("仅填入草稿或更新当前分支变量，不会自动发送")
+                    .accessibilityIdentifier("story.theater.quickAction.\(index)")
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+        }
+        .accessibilityIdentifier("story.theater.quickActions.bar")
+    }
+
+    private func applyQuickAction(_ action: StoryQuickAction) {
+        guard isViewActive,
+              isRouteActive,
+              !isBusyWithTurn,
+              !isDirectingStyle else { return }
+
+        StoryHaptics.selection()
+
+        let trimmedDraft = action.draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedDraft.isEmpty {
+            clearBlockedSuggestion()
+            actionDraft = trimmedDraft
+            focusComposerForDraftEdit()
+        }
+
+        if !action.variableUpdates.isEmpty, let service = model.service {
+            let targetSessionID = session.id
+            let updates = action.variableUpdates
+            let actionTitle = action.title
+            quickActionVarTask?.cancel()
+            quickActionVarTask = Task { @MainActor in
+                do {
+                    let existing = try await service.exportStoryVariables(sessionID: targetSessionID)
+                    var merged = existing.values
+                    merged.merge(updates) { _, new in new }
+                    try await service.importStoryVariables(
+                        StoryVariableSnapshot(sessionID: targetSessionID, values: merged)
+                    )
+                    guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
+                    branchVariables = merged
+                    let keysText = updates.keys.sorted().joined(separator: "、")
+                    submitBannerMessage = "已应用「\(actionTitle)」，更新当前分支变量：\(keysText)（未自动发送）。"
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
+                    submitBannerMessage = "更新分支变量失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
     private var configuredInputRow: some View {
         VStack(alignment: .trailing, spacing: 4) {
             HStack(alignment: .bottom, spacing: 10) {
@@ -1904,6 +2049,8 @@ struct StorySessionTheaterView: View {
         memoryRepairTask = nil
         forkTask?.cancel()
         forkTask = nil
+        quickActionVarTask?.cancel()
+        quickActionVarTask = nil
         pendingDraft = nil
         pendingStyleDraft = nil
         pendingMemoryDraft = nil
@@ -2311,11 +2458,17 @@ struct StorySessionTheaterView: View {
                 }
             }
             do {
+                var tavern = StoryTavernConfiguration()
+                tavern.plugins.append(StoryRecurringAnalysisSettings.makePlugin())
+                tavern.toolModeEnabled = StoryTavernToolModeSettings.isEnabled()
+                tavern.vectorMemory = StoryVectorMemorySettings.makeConfig()
+                tavern.declarativePlugins = StoryDeclarativePluginSettings.enabledPlugins()
                 let draft = try await service.prepareStoryGeneration(
                     session: currentSession,
                     expectedCount: expectedCount,
                     action: actionText,
-                    configuration: config
+                    configuration: config,
+                    tavern: tavern
                 )
                 guard !Task.isCancelled,
                       activePrepareID == reqID,
@@ -2466,6 +2619,9 @@ struct StorySessionTheaterView: View {
                         }
                     }
                 }
+                if Self.isToolCallingUnsupportedError(error) {
+                    toolCallingUnsupportedAlertMessage = "当前模型渠道不支持工具调用，本次续写未保存。建议关闭工具模式，或前往模型配置更换支持工具调用的渠道后重试。"
+                }
                 submitBannerMessage = "模型生成中断或失败（未保存半回合，不自动重试）：\(error.localizedDescription)"
             }
         }
@@ -2503,6 +2659,7 @@ struct StorySessionTheaterView: View {
                 loadTask = nil
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
+                triggerLoadTavernState()
             } catch {
                 guard !Task.isCancelled,
                       loadGeneration == generation,
@@ -2510,6 +2667,563 @@ struct StorySessionTheaterView: View {
                       isRouteActive,
                       session.id == targetSessionID else { return }
                 loadErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Tavern State (Branch Variables & Display Regex)
+
+    private struct BranchMeterValue: Equatable {
+        let currentText: String
+        let maxText: String?
+        let progress: Double
+        let isNegative: Bool
+        let isExceeded: Bool
+        let accessibilitySummary: String
+    }
+
+    private enum BranchVariableDisplayKind: Equatable {
+        case meter(BranchMeterValue)
+        case capsule(String)
+        case detail(String)
+    }
+
+    private struct BranchVariableItem: Identifiable, Equatable {
+        let key: String
+        let rawValue: String
+        let displayKind: BranchVariableDisplayKind
+
+        var id: String { key }
+    }
+
+    private static func parseStrictFiniteDouble(_ text: String) -> Double? {
+        guard !text.isEmpty else { return nil }
+        var index = text.startIndex
+        if text[index] == "+" || text[index] == "-" {
+            index = text.index(after: index)
+        }
+        guard index < text.endIndex else { return nil }
+        var hasDigit = false
+        var hasDot = false
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch >= "0" && ch <= "9" {
+                hasDigit = true
+            } else if ch == "." && !hasDot {
+                hasDot = true
+            } else {
+                return nil
+            }
+            index = text.index(after: index)
+        }
+        guard hasDigit, let value = Double(text), value.isFinite else { return nil }
+        return value
+    }
+
+    private static func parseBranchVariableValue(_ rawValue: String) -> BranchVariableDisplayKind {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .detail("—") }
+
+        let normalizedSlash = trimmed.replacingOccurrences(of: "／", with: "/")
+        if normalizedSlash.contains("/") {
+            let parts = normalizedSlash.split(separator: "/", omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                let leftText = parts[0].trimmingCharacters(in: .whitespaces)
+                let rightText = parts[1].trimmingCharacters(in: .whitespaces)
+                if let current = parseStrictFiniteDouble(leftText),
+                   let maximum = parseStrictFiniteDouble(rightText),
+                   maximum > 0 {
+                    let clamped = min(max(current / maximum, 0), 1)
+                    let percent = Int((clamped * 100).rounded())
+                    return .meter(
+                        BranchMeterValue(
+                            currentText: leftText,
+                            maxText: rightText,
+                            progress: clamped,
+                            isNegative: current < 0,
+                            isExceeded: current > maximum,
+                            accessibilitySummary: "\(leftText) / \(rightText)，约 \(percent)%"
+                        )
+                    )
+                }
+            }
+        }
+
+        let hasPercentSuffix = trimmed.hasSuffix("%") || trimmed.hasSuffix("％")
+        let numericCandidate = hasPercentSuffix
+            ? String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
+            : trimmed
+        if let value = parseStrictFiniteDouble(numericCandidate) {
+            let clamped = min(max(value / 100.0, 0), 1)
+            let labelText = hasPercentSuffix ? "\(numericCandidate)%" : numericCandidate
+            return .meter(
+                BranchMeterValue(
+                    currentText: labelText,
+                    maxText: nil,
+                    progress: clamped,
+                    isNegative: value < 0,
+                    isExceeded: value > 100,
+                    accessibilitySummary: labelText
+                )
+            )
+        }
+
+        if !trimmed.contains(where: \.isNewline), trimmed.count <= 12 {
+            return .capsule(trimmed)
+        }
+        return .detail(trimmed)
+    }
+
+    private var parsedBranchVariables: [BranchVariableItem] {
+        branchVariables.keys.sorted().map { key in
+            let raw = branchVariables[key] ?? ""
+            return BranchVariableItem(
+                key: key,
+                rawValue: raw,
+                displayKind: Self.parseBranchVariableValue(raw)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func branchVariablesCard(style: StoryResolvedStyle) -> some View {
+        let items = parsedBranchVariables
+        if !items.isEmpty {
+            let meterItems = items.filter {
+                if case .meter = $0.displayKind { return true }
+                return false
+            }
+            let capsuleItems = items.filter {
+                if case .capsule = $0.displayKind { return true }
+                return false
+            }
+            let detailItems = items.filter {
+                if case .detail = $0.displayKind { return true }
+                return false
+            }
+            let textItems = capsuleItems + detailItems
+            let innerRadius = max(10, style.cardCornerRadius - 6)
+            let headerTitleFont: Font = style.typography == .editorialSans
+                ? .footnote.weight(.semibold)
+                : .system(.footnote, design: .serif).weight(.semibold)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    StoryHaptics.selection()
+                    if reduceMotion {
+                        isVariablesExpanded.toggle()
+                    } else {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            isVariablesExpanded.toggle()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(style.accentSoft)
+                            Circle()
+                                .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.6)
+                            Image(systemName: "scope")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(style.accent)
+                        }
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+
+                        Text("分支状态")
+                            .font(headerTitleFont)
+                            .foregroundStyle(style.foreground)
+
+                        Text("\(items.count) 项")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(style.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(style.accentSoft, in: Capsule())
+
+                        Spacer(minLength: 6)
+
+                        HStack(spacing: 4) {
+                            if !dynamicType.isAccessibilitySize {
+                                Text(isVariablesExpanded ? "收起" : "展开")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(style.secondary.opacity(0.84))
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(style.secondary)
+                                .rotationEffect(.degrees(isVariablesExpanded ? 180 : 0))
+                                .animation(
+                                    reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
+                                    value: isVariablesExpanded
+                                )
+                        }
+                        .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("分支状态，共 \(items.count) 项")
+                .accessibilityValue(isVariablesExpanded ? "已展开" : "已折叠")
+                .accessibilityHint(isVariablesExpanded ? "轻点收起当前分支变量" : "轻点展开查看当前分支变量")
+                .accessibilityIdentifier("story.theater.variables.toggle")
+
+                if isVariablesExpanded {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Rectangle()
+                            .fill(style.edge.opacity(0.58))
+                            .frame(height: 0.5)
+                            .accessibilityHidden(true)
+
+                        if !meterItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(meterItems) { item in
+                                    if case .meter(let meter) = item.displayKind {
+                                        branchMeterRow(
+                                            key: item.key,
+                                            meter: meter,
+                                            innerRadius: innerRadius,
+                                            style: style
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if !meterItems.isEmpty && !textItems.isEmpty {
+                            HStack(spacing: 8) {
+                                Rectangle()
+                                    .fill(style.edge.opacity(0.45))
+                                    .frame(height: 0.5)
+                                Circle()
+                                    .fill(style.accent.opacity(0.65))
+                                    .frame(width: 3.5, height: 3.5)
+                                Rectangle()
+                                    .fill(style.edge.opacity(0.45))
+                                    .frame(height: 0.5)
+                            }
+                            .padding(.horizontal, 4)
+                            .accessibilityHidden(true)
+                        }
+
+                        if !textItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(textItems.enumerated()), id: \.element.id) { index, item in
+                                    if index > 0 {
+                                        Rectangle()
+                                            .fill(style.edge.opacity(0.48))
+                                            .frame(height: 0.5)
+                                            .padding(.horizontal, 12)
+                                            .accessibilityHidden(true)
+                                    }
+
+                                    switch item.displayKind {
+                                    case .capsule(let value):
+                                        branchCapsuleRow(key: item.key, value: value, style: style)
+                                    case .detail(let value):
+                                        branchDetailRow(key: item.key, value: value, style: style)
+                                    case .meter:
+                                        EmptyView()
+                                    }
+                                }
+                            }
+                            .background(
+                                style.subtleSurface.opacity(style.isDark ? 0.58 : 0.66),
+                                in: RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                                    .strokeBorder(style.edge.opacity(0.52), lineWidth: 0.6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 13)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                        .fill(style.surface.opacity(style.isDark ? 0.86 : 0.92))
+                    RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    style.accent.opacity(style.isDark ? 0.06 : 0.035),
+                                    Color.clear
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                    .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityIdentifier("story.theater.variables.card")
+        }
+    }
+
+    private func branchMeterRow(
+        key: String,
+        meter: BranchMeterValue,
+        innerRadius: CGFloat,
+        style: StoryResolvedStyle
+    ) -> some View {
+        let barColor = meter.isNegative ? style.sealAccent : style.accent
+        let valueColor: Color = meter.isNegative
+            ? style.sealAccent
+            : (meter.isExceeded ? style.accent : style.foreground)
+
+        let meterValueLabel = HStack(alignment: .firstTextBaseline, spacing: 2) {
+            Text(meter.currentText)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(valueColor)
+            if let maxText = meter.maxText {
+                Text("/ \(maxText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(style.secondary.opacity(0.84))
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            if dynamicType.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(key)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(style.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    meterValueLabel
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(key)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(style.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 8)
+
+                    meterValueLabel
+                }
+            }
+
+            GeometryReader { proxy in
+                let trackWidth = max(0, proxy.size.width)
+                let fillWidth: CGFloat = meter.progress > 0
+                    ? min(trackWidth, max(4.5, trackWidth * CGFloat(meter.progress)))
+                    : 0
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(style.secondary.opacity(style.isDark ? 0.22 : 0.16))
+
+                    if fillWidth > 0 {
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [barColor.opacity(0.76), barColor],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: fillWidth)
+                            .animation(
+                                reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86),
+                                value: meter.progress
+                            )
+                    }
+                }
+            }
+            .frame(height: 4.5)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            style.subtleSurface.opacity(style.isDark ? 0.58 : 0.68),
+            in: RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.52), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(key)
+        .accessibilityValue(meter.accessibilitySummary)
+    }
+
+    private func branchCapsuleRow(
+        key: String,
+        value: String,
+        style: StoryResolvedStyle
+    ) -> some View {
+        let compactCapsule = HStack(spacing: 5) {
+            Circle()
+                .fill(style.accent.opacity(0.85))
+                .frame(width: 4.5, height: 4.5)
+                .accessibilityHidden(true)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(style.foreground)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(
+            style.accentSoft.opacity(style.isDark ? 0.72 : 0.84),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule()
+                .strokeBorder(style.accent.opacity(0.26), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+
+        let wrappingCapsule = HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Circle()
+                .fill(style.accent.opacity(0.85))
+                .frame(width: 4.5, height: 4.5)
+                .accessibilityHidden(true)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(style.foreground)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(
+            style.accentSoft.opacity(style.isDark ? 0.72 : 0.84),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(style.accent.opacity(0.26), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(key)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(style.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                compactCapsule
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(key)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(style.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                wrappingCapsule
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(key)
+        .accessibilityValue(value)
+    }
+
+    private func branchDetailRow(
+        key: String,
+        value: String,
+        style: StoryResolvedStyle
+    ) -> some View {
+        let isPlaceholder = value == "—"
+        let useStacked = dynamicType.isAccessibilitySize || key.count > 6
+
+        return Group {
+            if useStacked {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(key)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(style.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(value)
+                        .font(.caption)
+                        .lineSpacing(3.5)
+                        .foregroundStyle(isPlaceholder ? style.secondary.opacity(0.7) : style.foreground.opacity(0.94))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 10)
+                        .overlay(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                .fill(style.accent.opacity(0.48))
+                                .frame(width: 2)
+                                .padding(.vertical, 1)
+                                .accessibilityHidden(true)
+                        }
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(key)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(style.secondary)
+                        .frame(minWidth: 68, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(value)
+                        .font(.caption)
+                        .lineSpacing(3.5)
+                        .foregroundStyle(isPlaceholder ? style.secondary.opacity(0.7) : style.foreground.opacity(0.94))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(key)
+        .accessibilityValue(isPlaceholder ? "未设置" : value)
+    }
+
+    private func triggerLoadTavernState() {
+        guard isViewActive, isRouteActive, let service = model.service else { return }
+        let targetSessionID = session.id
+        tavernLoadTask?.cancel()
+        tavernLoadTask = Task { @MainActor in
+            do {
+                let snapshot = try await service.exportStoryVariables(sessionID: targetSessionID)
+                let records = try await service.storyRegexRules(sessionID: targetSessionID)
+                guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
+                branchVariables = snapshot.values
+                let compiledRules: [StoryRegexPipeline.Rule] = records.compactMap { record in
+                    guard record.enabled, record.stage == .display else { return nil }
+                    return try? StoryRegexPipeline.Rule(
+                        .display,
+                        pattern: record.pattern,
+                        replacement: record.replacement,
+                        order: record.priority,
+                        enabled: record.enabled
+                    )
+                }
+                displayRegexPipeline = StoryRegexPipeline(compiledRules)
+            } catch {
+                guard !Task.isCancelled else { return }
             }
         }
     }

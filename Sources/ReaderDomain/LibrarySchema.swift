@@ -218,6 +218,52 @@ enum LibrarySchema {
                 """)
             try db.execute(sql: StoryRecallClips.schemaSQL)
         }
+        migrator.registerMigration("v16-tavern-core") { db in
+            try db.execute(sql: """
+                CREATE TABLE storyWorldBookEntries (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    sessionID TEXT REFERENCES storySessions(id) ON DELETE CASCADE,
+                    keywords TEXT NOT NULL, content TEXT NOT NULL,
+                    constant INTEGER NOT NULL CHECK(constant IN (0,1)), priority INTEGER NOT NULL,
+                    scanDepth INTEGER NOT NULL CHECK(scanDepth >= 0),
+                    position TEXT NOT NULL CHECK(position IN ('beforePreset','afterPreset','beforeHistory','afterHistory')),
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+                );
+                CREATE INDEX storyWorldBookScope ON storyWorldBookEntries(sessionID, priority);
+                CREATE TABLE storyRegexRules (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    sessionID TEXT REFERENCES storySessions(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, pattern TEXT NOT NULL, replacement TEXT NOT NULL,
+                    stage TEXT NOT NULL CHECK(stage IN ('promptHistory','display')), priority INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+                );
+                CREATE INDEX storyRegexScope ON storyRegexRules(sessionID, priority);
+                CREATE TABLE storyVariableSnapshots (
+                    sessionID TEXT NOT NULL PRIMARY KEY REFERENCES storySessions(id) ON DELETE CASCADE,
+                    snapshot BLOB NOT NULL
+                );
+                """)
+        }
+        migrator.registerMigration("v17-recurring-story-analysis") { db in
+            // Branch and ordering come from the owning turn, not model-supplied identifiers.
+            try db.execute(sql: """
+                CREATE TABLE storyAnalysisSummaries (
+                    turnID TEXT NOT NULL REFERENCES storyTurns(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL
+                );
+                CREATE INDEX storyAnalysisTurn ON storyAnalysisSummaries(turnID);
+                """)
+        }
+        migrator.registerMigration("v18-vector-memory") { db in
+            try db.execute(sql: """
+                CREATE TABLE storyVectorMemory (
+                    sessionID TEXT NOT NULL, turnSequence INTEGER NOT NULL,
+                    textSnippet TEXT NOT NULL, vectorJSON TEXT NOT NULL, spaceID TEXT NOT NULL,
+                    PRIMARY KEY(sessionID, turnSequence),
+                    FOREIGN KEY(sessionID, turnSequence) REFERENCES storyTurns(sessionID, sequence) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                """)
+        }
         return migrator
     }
 }

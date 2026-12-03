@@ -33,9 +33,6 @@ final class EPUBFlowUITests: XCTestCase {
             let scroll = app.scrollViews["reader.settings.scroll"]
             let preview = scroll.descendants(matching: .any)["reader.typography.preview"].firstMatch
             XCTAssertTrue(preview.waitForExistence(timeout: 5))
-            selectSettingsGroup("more", app)
-            let volume = revealSetting("reader.settings.volumePaging", in: app.switches, app)
-            XCTAssertTrue(volume.isEnabled)
             closePanel(app)
             exitReader(app, shelfBook: "EPUBTest-Illustrated-A")
         }

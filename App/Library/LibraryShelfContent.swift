@@ -17,13 +17,11 @@ struct LibraryShelfContent: View {
     let appearance: LibraryAppearance
     var coverLoader: (@Sendable (String) async -> Data?)? = nil
     var heroShelfFraction: ((LibraryBook) -> Double?)? = nil
-    var ghostedCoverKey: String? = nil
     var canImport: Bool = true
     @Binding var query: LibraryShelfQuery
     let canManageBooks: Bool
     let onDeleteBook: (LibraryBook) -> Void
     let onOpenBook: (LibraryBook) -> Void
-    var onOpenBookFromShelf: ((LibraryBook, Bool) -> Void)? = nil
     let onDismissNotice: () -> Void
     let onCancelImport: () -> Void
     let onRetry: () -> Void
@@ -81,14 +79,13 @@ struct LibraryShelfContent: View {
                     titleSearch
 
                     if !query.isFiltering, let leadBook = visibleBooks.first {
-                        bookButton(leadBook, wasUnfilteredNonLead: false) {
+                        bookButton(leadBook) {
                             LibraryHeroBookCard(
                                 book: leadBook,
                                 appearance: appearance,
                                 coverLoader: coverLoader,
                                 showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
-                                heroFraction: heroShelfFraction?(leadBook),
-                                ghostedCoverKey: ghostedCoverKey
+                                heroFraction: heroShelfFraction?(leadBook)
                             )
                         }
                         .id(leadBook.id + ":" + leadBook.versionID)
@@ -103,13 +100,12 @@ struct LibraryShelfContent: View {
                     emptyStudyCard
                 } else if query.isFiltering {
                     searchResultsHeader(count: visibleBooks.count)
-                    let leadFilteredID = visibleBooks.first?.id
-                    shelfCollection(visibleBooks, titleCounts: titleCounts) { $0.id != leadFilteredID }
+                    shelfCollection(visibleBooks, titleCounts: titleCounts)
                 } else {
                     let restBooks = Array(visibleBooks.dropFirst())
                     if !restBooks.isEmpty {
                         collectionHeader(count: restBooks.count)
-                        shelfCollection(restBooks, titleCounts: titleCounts) { _ in true }
+                        shelfCollection(restBooks, titleCounts: titleCounts)
                     }
                 }
             }
@@ -132,8 +128,7 @@ struct LibraryShelfContent: View {
     @ViewBuilder
     private func shelfCollection(
         _ items: [LibraryBook],
-        titleCounts: [String: Int],
-        reordersOnSave: @escaping (LibraryBook) -> Bool
+        titleCounts: [String: Int]
     ) -> some View {
         if layoutMode == .gallery {
             let columns = [
@@ -142,13 +137,12 @@ struct LibraryShelfContent: View {
             ]
             LazyVGrid(columns: columns, spacing: 14) {
                 ForEach(items) { book in
-                    bookButton(book, wasUnfilteredNonLead: reordersOnSave(book)) {
+                    bookButton(book) {
                         LibraryBookGridCard(
                             book: book,
                             appearance: appearance,
                             coverLoader: coverLoader,
-                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1,
-                            ghostedCoverKey: ghostedCoverKey
+                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1
                         )
                     }
                 }
@@ -156,13 +150,12 @@ struct LibraryShelfContent: View {
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(items) { book in
-                    bookButton(book, wasUnfilteredNonLead: reordersOnSave(book)) {
+                    bookButton(book) {
                         LibraryBookRow(
                             book: book,
                             appearance: appearance,
                             coverLoader: coverLoader,
-                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1,
-                            ghostedCoverKey: ghostedCoverKey
+                            showsEditionDetails: (titleCounts[book.title] ?? 0) > 1
                         )
                     }
                 }
@@ -351,17 +344,12 @@ struct LibraryShelfContent: View {
 
     private func bookButton<Label: View>(
         _ book: LibraryBook,
-        wasUnfilteredNonLead: Bool,
         @ViewBuilder label: () -> Label
     ) -> some View {
         Button {
             searching = false
             StoryHaptics.selection()
-            if let onOpenBookFromShelf {
-                onOpenBookFromShelf(book, wasUnfilteredNonLead)
-            } else {
-                onOpenBook(book)
-            }
+            onOpenBook(book)
         } label: {
             label()
         }

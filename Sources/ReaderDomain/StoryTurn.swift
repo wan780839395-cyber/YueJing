@@ -89,7 +89,7 @@ enum StoryTurnRows {
     static func play(sessionID: UUID, expectedCount: Int, action: String, in db: Database) throws -> StoryTurn {
         try Task.checkCancellation()
         let action = action.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !action.isEmpty, action.count <= 400 else { throw StoryTurnError.invalidAction }
+        guard !action.isEmpty, action.count <= 2000 else { throw StoryTurnError.invalidAction }
         let key = sessionID.uuidString
         let context = try Self.context(key, in: db)
         guard let state = try State.fetchOne(db, sql: """

@@ -292,13 +292,6 @@ struct EPUBReaderScreen: View {
             model.revokeSpeech()
             await model.load()
         }
-        .modifier(ReaderVolumePagingInput(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
-            isSceneActive && model.presentationToken != nil && model.acceptsCanvasTouch && model.message == nil,
-            speech: model.speech, automatic: model.autoRead) { direction in
-            guard tools.canInteract, tools.panel == nil, isSceneActive, model.presentationToken != nil,
-                  model.acceptsCanvasTouch, model.message == nil, !model.speech.isActive, !model.autoRead.isRunning else { return }
-            manualPage(direction == .next ? .next : .previous)
-        })
         .modifier(ReadingTimeTracking(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
             model.acceptsCanvasTouch && model.message == nil))
         .onDisappear { autoAfterSpeech = nil; stopAutoRead() } // Route owner, not disappearance, closes speech.
@@ -714,11 +707,11 @@ struct EPUBReaderScreen: View {
         }
     }
 
-    private func manualPage(_ direction: EPUBPageDirection) {
+    @discardableResult private func manualPage(_ direction: EPUBPageDirection) -> Bool {
         autoAfterSpeech = nil
-        if model.autoRead.isRunning { stopAutoRead(); return }
+        if model.autoRead.isRunning { stopAutoRead(); return false }
         model.detachSpeechFollow()
-        _ = model.webView.controller?.turnPage(direction)
+        return model.webView.controller?.turnPage(direction) ?? false
     }
 
     private func handleToolsInteraction(_ event: ReadingToolsInteraction) {

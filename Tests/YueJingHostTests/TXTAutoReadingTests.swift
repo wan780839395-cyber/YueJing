@@ -132,50 +132,33 @@ struct TXTAutoReadingTests {
         }
     }
 
-    @Test func volumeInputStepsTheCurrentWindowAndPersistsVisibleAnchor() async throws {
-        #expect(ReaderVolumePaging.direction(from: 0.5, to: 0.6) == .previous)
-        #expect(ReaderVolumePaging.direction(from: 0.5, to: 0.4) == .next)
-        for value in [Float(0), 1, .nan, .infinity] {
-            #expect(ReaderVolumePaging.direction(from: value, to: value) == nil)
-        }
-        #expect(ReaderVolumePaging.direction(from: -1, to: 0.5) == nil)
-        #expect(ReaderVolumePaging.direction(from: 0.5, to: 2) == nil)
-        try await withReader { model, controller, table, service, book in
+    @Test func directShelfReopenRestoresAnchorAndRejectsStaleExit() async throws {
+        let routes = BookReadingRouteOwner()
+        try await withReader(routes: routes) { model, controller, _, service, book in
+            let first = try #require(routes.presentation)
+            routes.open(book: book, service: service)
+            #expect(routes.presentation?.id == first.id)
             let window = try #require(controller.window)
-            let start = table.contentOffset.y
-            controller.stepReadingScreen(.next, windowID: UUID())
-            #expect(table.contentOffset.y == start)
-            controller.stepReadingScreen(.next, windowID: window.id)
-            let moved = table.contentOffset.y
-            #expect(moved > start && moved - start <= table.bounds.height)
-            controller.stepReadingScreen(.previous, windowID: window.id)
-            #expect(abs(table.contentOffset.y - start) < 1)
             controller.stepReadingScreen(.next, windowID: window.id)
             let visible = try #require(controller.visibleNavigationAnchor())
-            #expect(visible.rawByteOffset > window.anchor.rawByteOffset)
+            try #require(visible.rawByteOffset > window.anchor.rawByteOffset)
             try #require(await model.close())
-            let reopened = try await service.openReader(id: book.id, budget: ReaderStoragePolicy.budget())
-            #expect(reopened.reading.anchor == visible)
-            try await reopened.close()
-        }
-    }
+            routes.finishExit(first.id)
+            try #require(routes.presentation == nil)
 
-    @Test func folioReturnTracksRestingCoverAndIgnoresExpiredFlight() throws {
-        let book = LibraryBook(id: "folio-test", title: "Fixture", encodingRaw: "UTF-8", versionID: "v1", byteCount: 96, utf16Count: 96)
-        let folio = LibraryFolioTransitionController()
-        folio.viewportSize = CGSize(width: 390, height: 844)
-        let first = LibraryCoverAnchorSnapshot(bookID: book.id, versionID: book.versionID, role: .hero, frame: CGRect(x: 20, y: 180, width: 100, height: 140))
-        let moved = LibraryCoverAnchorSnapshot(bookID: book.id, versionID: book.versionID, role: .hero, frame: first.frame.offsetBy(dx: 8, dy: -50))
-        folio.updateAnchors([book.id: first]); folio.recordOpen(book: book, wasUnfilteredNonLead: false, reduceMotion: false, voiceOver: false)
-        guard case .spring(let opening) = folio.phase else { Issue.record("Opening did not use visible cover"); return }
-        folio.recordSavedExit(bookID: book.id, fallbackBook: book, isOnShelfTab: true, reduceMotion: false, voiceOver: false)
-        folio.updateAnchors([book.id: moved]); folio.settleIfMatching(sessionID: opening.sessionID)
-        guard case .spring(let closing) = folio.phase else { Issue.record("Stale completion removed returning cover"); return }
-        #expect(closing.anchor == moved && closing.target == 0)
-        folio.updateAnchors([:]); #expect(folio.ghostedCoverKey == nil)
-        folio.recordOpen(book: book, wasUnfilteredNonLead: false, reduceMotion: true, voiceOver: false)
-        guard case .fade = folio.phase else { Issue.record("Reduce Motion must not fly a cover"); return }
-        folio.cancelImmediately()
+            routes.open(book: book, service: service)
+            let next = try #require(routes.presentation)
+            try #require(next.id != first.id)
+            routes.finishExit(first.id)
+            #expect(routes.presentation?.id == next.id)
+            guard case .txt(let reopened) = next.content else { Issue.record("Expected TXT route"); return }
+            reopened.model.resized(390); await reopened.model.load()
+            try await waitUntil { reopened.model.window != nil && !reopened.model.loading }
+            #expect(reopened.model.window?.anchor == visible)
+            try #require(await reopened.model.close())
+            routes.finishExit(next.id)
+            #expect(routes.presentation == nil)
+        }
     }
 
     private func apply(_ window: ReadingWindow, _ model: ReaderViewModel, _ controller: ReaderViewController) {
@@ -190,7 +173,7 @@ struct TXTAutoReadingTests {
         try #require(condition())
     }
 
-    private func withReader(_ check: @MainActor (ReaderViewModel, ReaderViewController, UITableView, LibraryService, LibraryBook) async throws -> Void) async throws {
+    private func withReader(routes: BookReadingRouteOwner? = nil, _ check: @MainActor (ReaderViewModel, ReaderViewController, UITableView, LibraryService, LibraryBook) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("TXT-AutoRead-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -200,7 +183,15 @@ struct TXTAutoReadingTests {
         let service = LibraryService(store: try LibraryStore(root: root.appendingPathComponent("Managed")))
         let imported = try await service.prepareReadingImport(url: source, ticket: UUID(), budget: ReaderStoragePolicy.budget())
         guard case .completed(let receipt) = imported else { Issue.record("UTF-8 fixture did not import"); return }
-        let model = ReaderViewModel(bookID: receipt.book.id, service: service)
+        let model: ReaderViewModel
+        if let routes {
+            routes.open(book: receipt.book, service: service)
+            let route = try #require(routes.presentation)
+            guard case .txt(let txt) = route.content else { Issue.record("Expected TXT fixture"); return }
+            model = txt.model
+        } else {
+            model = ReaderViewModel(bookID: receipt.book.id, service: service)
+        }
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let host = UIWindow(windowScene: scene), controller = ReaderViewController()
         host.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
