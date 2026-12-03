@@ -27,6 +27,11 @@ struct StoryTavernCoreTests {
         #expect(preview.messages[1].content.contains(a.opening) && preview.messages.last?.content == "读 {{user}}")
         struct Payload: Decodable { let messages: [StoryModelMessage] }
         #expect(try JSONDecoder().decode(Payload.self, from: preview.body).messages == preview.messages)
+        let large = String(repeating: "x", count: 1024 * 1024 + 1)
+        tavern.branchVariables[a.id] = ["印记": large]
+        let expanded = try draft(a)
+        #expect(expanded.messages.first?.content == "渡客|守门人|" + large + "|{{var::missing}}")
+        #expect(try JSONDecoder().decode(Payload.self, from: expanded.body).messages == expanded.messages)
     }
 
     @Test func presetPlaceholdersDoNotChangeRequestBody() throws {
@@ -42,13 +47,37 @@ struct StoryTavernCoreTests {
         }
         let prompts = #"""
         {"identifier":"empty","marker":true,"content":""},
-        {"identifier":"no-role","role":"  ","content":"不应发送"},
+        {"identifier":"no-role","role":"  ","content":""},
         {"identifier":"divider","role":"system","content":"───"},
         """#
         let order = #"{"identifier":"empty","enabled":true},{"identifier":"no-role","enabled":true},{"identifier":"divider","enabled":true},"#
         let clean = try draft(prompts: "", order: "")
         #expect(clean.messages.first?.content == "保持简短。" && clean.messages.last?.content == "过桥")
         #expect(try draft(prompts: prompts, order: order).body == clean.body)
+    }
+
+    @Test func nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions() throws {
+        let source = #"""
+        {"name":"Ny-Gemini","top_a":1,"top_k":64,"min_p":0.05,"repetition_penalty":1.2,
+         "new_chat_prompt":"start","continue_nudge_prompt":"continue",
+         "prompts":[{"identifier":"worldInfoBefore","role":"system","marker":true,"content":"  "},
+                    {"identifier":"enhanceDefinitions","role":" ","system_prompt":true,"content":"增强"},
+                    {"identifier":"jailbreak","name":"后置指令","content":"保留 {{future::x}}","system_prompt":true,
+                     "enabled":false,"extension":{},"injection_trigger":["normal"]},
+                    {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"jailbreak","enabled":true},
+             {"identifier":"worldInfoBefore","enabled":true},{"identifier":"enhanceDefinitions","enabled":true},
+             {"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "NY")
+        #expect(preset.summary.canSelect && preset.issues.isEmpty && preset.parameters.isEmpty)
+        #expect(preset.ignoredFields == ["continue_nudge_prompt", "min_p", "name", "new_chat_prompt", "repetition_penalty", "top_a", "top_k"])
+        #expect(preset.entries.map(\.identifier) == ["jailbreak", "enhanceDefinitions", "chatHistory"])
+        #expect(preset.entries.first?.name == "后置指令")
+        let draft = try StoryGenerationBuilder.prepare(session: session(presetID: preset.summary.id), turns: [], preset: preset,
+                                                       action: "过桥", configuration: config)
+        #expect(draft.messages.prefix(2).map(\.role) == ["system", "system"])
+        #expect(draft.messages.prefix(2).map(\.content) == ["保留 {{future::x}}", "增强"])
     }
 
     @Test func absolutePresetEntriesUseOriginalHistorySlots() throws {

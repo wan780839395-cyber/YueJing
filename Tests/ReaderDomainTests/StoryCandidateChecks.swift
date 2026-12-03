@@ -71,6 +71,6 @@ func checkStoryCandidateChecks() throws {
     }
     try check("ordinary scene", "夜雨落在檐上。", [], accept: true)
     try check("late evidence", String(repeating: "雨落。", count: 1000) + heard, [k], accept: true)
-    try check("sentence work bound", String(repeating: "。", count: 4096) + heard, [k], accept: false)
-    try check("byte bound", String(repeating: "雨", count: 44000) + "。" + heard, [k], accept: false)
+    try check("late evidence after many sentences", String(repeating: "。", count: 4096) + heard, [k], accept: true)
+    try check("late evidence after long scene", String(repeating: "雨", count: 44000) + "。" + heard, [k], accept: true)
 }

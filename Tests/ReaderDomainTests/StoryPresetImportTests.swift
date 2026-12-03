@@ -18,7 +18,7 @@ struct StoryPresetImportTests {
         try Data(json.replacingOccurrences(of: "Quiet prose.", with: "Short lines.").utf8).write(to: url)
         let newer = try await f.service.importStoryPreset(from: url)
         #expect(first.summary.id != newer.summary.id)
-        try Data(json.replacingOccurrences(of: "Quiet prose.", with: "{{unknown_macro}}").utf8).write(to: url)
+        try Data(json.replacingOccurrences(of: #""role":"system""#, with: #""role":"tool""#).utf8).write(to: url)
         let blocked = try await f.service.importStoryPreset(from: url)
         #expect(!blocked.summary.canSelect && !blocked.issues.isEmpty)
         await #expect(throws: StoryPresetStorageError.self) {
@@ -55,7 +55,36 @@ struct StoryPresetImportTests {
         #expect(try JSONDecoder().decode(StoryPresetVersion.self, from: data) == preset)
         var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         legacy.removeValue(forKey: "regexRules")
+        var legacyEntries = try #require(legacy["entries"] as? [[String: Any]])
+        legacyEntries[0].removeValue(forKey: "name")
+        legacy["entries"] = legacyEntries
         let oldData = try JSONSerialization.data(withJSONObject: legacy)
-        #expect(try JSONDecoder().decode(StoryPresetVersion.self, from: oldData).regexRules.isEmpty)
+        let decoded = try JSONDecoder().decode(StoryPresetVersion.self, from: oldData)
+        #expect(decoded.regexRules.isEmpty && decoded.entries.first?.name == "")
+    }
+
+    @Test func editedPresetEntriesRoundTripWithoutResetOnReimport() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("edit.json")
+        let json = #"""
+        {"prompts":[{"identifier":"main","name":"原名","content":"原文"},{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        try Data(json.utf8).write(to: url)
+        var version = try await f.service.importStoryPreset(from: url)
+        let history = version.entries[1]
+        version.entries[0] = .init(identifier: "main", name: "新名", role: "assistant", enabled: false, content: "新文",
+                                   isHistory: false, injectionPosition: 1, injectionDepth: 2, injectionOrder: 7)
+        version.entries[1] = .init(identifier: "chatHistory", role: "", enabled: false, content: "", isHistory: true)
+        var saved = try await f.service.updateStoryPresetVersion(version)
+        #expect(!saved.summary.canSelect && !saved.issues.isEmpty)
+        let reopened = try LibraryStore(root: f.managed)
+        #expect(try await reopened.storyPresets() == [saved.summary])
+        #expect(try await reopened.storyPreset(id: saved.summary.id) == saved)
+        saved.entries[1] = history
+        let ready = try await f.service.updateStoryPresetVersion(saved)
+        #expect(ready.summary.canSelect && ready.issues.isEmpty && ready.entries == [version.entries[0], history])
+        #expect(try await reopened.storyPresets() == [ready.summary])
+        #expect(try await f.service.importStoryPreset(from: url) == ready)
     }
 }

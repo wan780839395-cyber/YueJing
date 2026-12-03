@@ -51,12 +51,13 @@ func checkStoryMemoryProtocol() throws {
     try rejects("repeated slot") { try F.validate([knows, knows], narration: knows.evidence) }
     try rejects("count") { try F.validate(Array(repeating: receipt, count: 17), narration: narration) }
     try rejects("field bytes") { try F.validate([held(String(repeating: "甲", count: 150))], narration: narration) }
-    try rejects("oversize narration") { try F.validate([], narration: String(repeating: "a", count: 131073)) }
+    try F.validate([], narration: String(repeating: "雨", count: 45_000) + "。")
+    try check(try P.parseChanges(String(repeating: " ", count: 12289) + json, narration: narration) == facts, "large valid manifest")
 
     let duplicateKey = #"[{"kind":"possession","\u006bind":"possession","subject":"钥匙","value":"甲","evidence":"甲接过钥匙。"}]"#
     let extraKey = #"[{"kind":"possession","subject":"钥匙","value":"甲","evidence":"甲接过钥匙。","other":"x"}]"#
     for (i, tail) in ["", "[", "null", "[{}]", "[[],]", "[]\n说明", "```json\n[]\n```", duplicateKey, extraKey,
-                      String(json.dropLast()) + ",]", "[]" + P.marker + "[]", String(repeating: " ", count: 12289) + "[]",
+                      String(json.dropLast()) + ",]", "[]" + P.marker + "[]",
                       try raw([receipt, held("乙拿着地图。", by: "乙", item: "地图")])].enumerated() {
         try rejects("repair must throw \(i)") { _ = try P.parseChanges(tail, narration: narration) }
         let bad = P.split(narration + P.marker + tail)

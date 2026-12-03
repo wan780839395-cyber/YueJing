@@ -132,7 +132,7 @@ actor StoryToolExecution {
 
     func invoke(_ handler: StoryToolHandler, arguments: Data) throws -> String {
         let bytes = try handler(arguments, &state)
-        guard bytes.count <= 64 * 1024 else { throw StoryGenerationError.budget }
+        guard bytes.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         guard let json = String(data: bytes, encoding: .utf8),
               (try? JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)) != nil
         else { throw StoryModelTransportError.malformed }

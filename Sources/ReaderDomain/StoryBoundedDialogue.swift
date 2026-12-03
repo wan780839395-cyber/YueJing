@@ -5,7 +5,7 @@ import Foundation
 enum StoryBoundedDialogue {
     private static let attribution = try? NSRegularExpression(pattern: #"\A(?:我|阿[\p{Han}]|[甲乙丙丁])(?:说|问)\z"#)
     static func outsideFact(_ narration: String) -> StoryMemoryFact? {
-        guard narration.utf8.count <= 8192, let open = narration.range(of: "：“"),
+        guard let open = narration.range(of: "：“"),
               let close = narration.range(of: "”", range: open.upperBound..<narration.endIndex) else { return nil }
         let speech = narration[open.upperBound..<close.lowerBound]
         guard !speech.isEmpty, let last = speech.last, "。！？!?".contains(last),

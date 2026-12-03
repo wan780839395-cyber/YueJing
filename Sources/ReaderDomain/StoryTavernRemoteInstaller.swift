@@ -7,6 +7,7 @@ public struct StoryTavernRemoteInstallResult: Sendable {
     public let version: String?
     public let unmappedFeatures: [String]
     public let isManifestPlugin: Bool
+    public let matchedBuiltinSuite: String?
 }
 
 public typealias StoryRemotePluginInstallResult = StoryTavernRemoteInstallResult
@@ -14,8 +15,7 @@ public typealias StoryRemotePluginInstallResult = StoryTavernRemoteInstallResult
 /// Downloads plugin descriptions for static import. Never executes remote JavaScript.
 public enum StoryTavernRemoteInstaller {
     public typealias Fetch = @Sendable (URL) async throws -> Data
-    private static let fileLimit = 4 * 1024 * 1024
-    private static let mappingLimit = 512 * 1024
+    private static let fileLimit = StoryTavernPluginMapper.scriptLimit
 
     private static func isWebURL(_ url: URL) -> Bool {
         ["https", "http"].contains(url.scheme?.lowercased() ?? "") && !(url.host ?? "").isEmpty
@@ -61,13 +61,13 @@ public enum StoryTavernRemoteInstaller {
             }
             guard data.count <= fileLimit else { throw URLError(.dataLengthExceedsMaximum) }
             if let spec = try decodeSpec(data) {
-                return .init(spec: spec, sourceURL: url.absoluteString, version: nil, unmappedFeatures: [], isManifestPlugin: false)
+                return .init(spec: spec, sourceURL: url.absoluteString, version: nil, unmappedFeatures: [], isManifestPlugin: false, matchedBuiltinSuite: nil)
             }
             let text = try utf8(data)
             if url.pathExtension.lowercased() == "js" {
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 return .init(spec: mapping.spec, sourceURL: url.absoluteString, version: nil,
-                             unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false)
+                             unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil)
             }
             let manifest = try JSONDecoder().decode(Manifest.self, from: data)
             let entry = manifest.js.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,11 +75,15 @@ public enum StoryTavernRemoteInstaller {
                   isWebURL(scriptURL) else { throw URLError(.badURL) }
             let script = try await fetch(scriptURL)
             guard script.count <= fileLimit else { throw URLError(.dataLengthExceedsMaximum) }
-            let bundled = script.count > mappingLimit
-            let mapping = StoryTavernPluginMapper.map(manifestJSON: text, scriptSource: bundled ? "" : try utf8(script))
-            return .init(spec: mapping.spec, sourceURL: url.absoluteString, version: manifest.version,
-                         unmappedFeatures: mapping.unmappedFeatures + (bundled ? ["bundled script (>512 KiB)"] : []),
-                         isManifestPlugin: true)
+            let mapping = StoryTavernPluginMapper.map(manifestJSON: text, scriptSource: try utf8(script))
+            let identities = url.pathComponents + [manifest.name ?? "", manifest.display_name ?? ""]
+            let matchesSuite = identities.contains { ["littlewhitebox", "xiaobaix"].contains($0.lowercased()) }
+            let spec = mapping.spec
+            let enabledSpec = StoryDeclarativePluginSpec(id: spec.id, name: spec.name, enabled: spec.enabled || matchesSuite,
+                                                         tools: spec.tools, rules: spec.rules)
+            return .init(spec: enabledSpec, sourceURL: url.absoluteString, version: manifest.version,
+                         unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: true,
+                         matchedBuiltinSuite: matchesSuite ? "小白X 兼容套件" : nil)
         }
         throw URLError(.badURL)
     }
@@ -87,6 +91,8 @@ public enum StoryTavernRemoteInstaller {
     private struct Manifest: Decodable {
         let js: String
         let version: String?
+        let name: String?
+        let display_name: String?
     }
 
     private static func utf8(_ data: Data) throws -> String {

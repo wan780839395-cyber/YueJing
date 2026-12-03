@@ -41,7 +41,9 @@ func checkStoryPerspectiveProjection() throws {
         #expect(parts[0].contains(own) && !parts[0].contains(other))
         #expect(parts[1].contains(other) && !parts[1].contains(own))
     }
-    #expect(actions(String(repeating: "钟响了。", count: 1500) + named).isEmpty)
+    #expect(actions(String(repeating: "钟响了。", count: 1500) + named) == [question])
+    let option = String(repeating: "继续", count: 401)
+    #expect(actions(String(repeating: "夜", count: 50_000) + "\n<options>\n1. " + option + "\n</options>") == [option])
 }
 
 func checkStoryDraftChoiceEditing() throws {

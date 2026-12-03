@@ -6,7 +6,7 @@ public enum StoryPresetStorageError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidFile: return "请选择可读取的 JSON 文件，不要选择目录或链接。"
-        case .tooLarge: return "预设超过 8 MiB，未导入。"
+        case .tooLarge: return "预设超过 64 MiB，未导入。"
         case .unavailable: return "找不到这个预设版本。"
         case .blocked: return "这个预设有未支持的设置，不能用于新故事。"
         case .storage: return "预设未能读取或保存，请重试。"
@@ -24,8 +24,12 @@ extension LibraryService {
         return try await store.saveStoryPreset(version)
     }
 
+    public func updateStoryPresetVersion(_ version: StoryPresetVersion) async throws -> StoryPresetVersion {
+        try await store.updateStoryPreset(version)
+    }
+
     private static func readPresetFile(_ url: URL) throws -> Data {
-        let limit = 8 * 1024 * 1024
+        let limit = StoryBuffer.maxBytes
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         func check(_ file: URL) throws {
@@ -84,8 +88,33 @@ enum StoryPresetRows {
             ON CONFLICT(id) DO NOTHING
             """, arguments: [s.id, s.name, s.canSelect, encoded, Date().timeIntervalSinceReferenceDate])
         let stored = try read(s.id, in: db)
+        if stored.snapshotRevision < value.snapshotRevision { return try update(value, in: db) }
         try Task.checkCancellation()
         return stored
+    }
+
+    static func update(_ version: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
+        try Task.checkCancellation()
+        // Preserve import diagnostics, but recompute edit-time checks (including re-enabling history).
+        let missingHistory = "chatHistory 缺失或未启用。"
+        let invalidEntry = "启用条目的角色、正文或注入设置无效。"
+        var issues = version.issues.filter { $0 != missingHistory && $0 != invalidEntry }
+        let active = version.entries.filter(\.enabled)
+        if active.filter(\.isHistory).count != 1 { issues.append(missingHistory) }
+        if active.contains(where: { entry in
+            if entry.isHistory { return entry.identifier != "chatHistory" || !entry.content.isEmpty }
+            return entry.identifier == "chatHistory" || !["system", "user", "assistant"].contains(entry.role)
+                || entry.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !(0...1).contains(entry.injectionPosition) || entry.injectionDepth < 0
+        }) { issues.append(invalidEntry) }
+        let summary = StoryPresetSummary(id: version.summary.id, name: version.summary.name, canSelect: issues.isEmpty)
+        let updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
+                                         parameters: version.parameters, ignoredFields: version.ignoredFields, regexRules: version.regexRules)
+        try db.execute(sql: "UPDATE storyPresetVersions SET name=?,canSelect=?,snapshot=? WHERE id=?",
+                       arguments: [summary.name, summary.canSelect, try JSONEncoder().encode(updated), summary.id])
+        guard db.changesCount == 1 else { throw StoryPresetStorageError.unavailable }
+        try Task.checkCancellation()
+        return updated
     }
 
     static func bind(_ id: String, session: UUID, in db: Database) throws {

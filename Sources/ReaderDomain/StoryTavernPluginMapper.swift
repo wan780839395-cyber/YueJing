@@ -1,7 +1,8 @@
 import Foundation
 
-/// Static import preview, not a JS host. A partial mapping is always disabled.
+/// Static import preview, not a JS host. Unmapped features are reported alongside usable mappings.
 public enum StoryTavernPluginMapper {
+    static let scriptLimit = StoryBuffer.maxBytes
     public struct Mapping: Sendable {
         public let spec: StoryDeclarativePluginSpec
         public let unmappedFeatures: [String]
@@ -13,7 +14,7 @@ public enum StoryTavernPluginMapper {
             if let manifest = Preview.jsonObject(manifestJSON) { preview.loadObject(manifest, manifest: true) }
             else { preview.issues.insert("invalid manifest") }
         }
-        guard scriptSource.utf8.count <= 512 * 1024 else {
+        guard scriptSource.utf8.count <= scriptLimit else {
             preview.issues.insert("script size limit"); return preview.finish()
         }
         let source = scriptSource.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,14 +46,14 @@ private struct Preview {
     var issues = Set<String>()
 
     mutating func declare(_ tool: Spec.Tool) {
-        guard validName(tool.name), tools.count < 128, !tools.contains(where: { $0.name == tool.name }) else {
-            issues.insert("invalid, duplicate or excessive tool declaration"); return
+        guard validName(tool.name), !tools.contains(where: { $0.name == tool.name }) else {
+            issues.insert("invalid or duplicate tool declaration"); return
         }
         tools.append(tool)
     }
 
     static func jsonObject(_ text: String) -> [String: Any]? {
-        guard text.utf8.count <= 512 * 1024 else { return nil }
+        guard text.utf8.count <= StoryTavernPluginMapper.scriptLimit else { return nil }
         return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
     }
 
@@ -65,14 +66,12 @@ private struct Preview {
         for field in ["requires", "dependencies"] where object[field] != nil {
             if (object[field] as? [Any])?.isEmpty != true { issues.insert(field) }
         }
-        if !manifest && !Set(object.keys).isSubset(of: ["tools"]) { issues.insert("unsupported JSON fields") }
         guard let raw = object["tools"] else { return }
         guard let rows = raw as? [[String: Any]] else { issues.insert("invalid tools block"); return }
         for row in rows {
             guard let name = row["name"] as? String,
                   row["description"] == nil || row["description"] is String,
-                  row["arguments"] == nil || row["arguments"] is [String: String],
-                  Set(row.keys).isSubset(of: ["name", "description", "arguments"]) else {
+                  row["arguments"] == nil || row["arguments"] is [String: String] else {
                 issues.insert("unsupported tool declaration"); continue
             }
             declare(.init(name: name, description: row["description"] as? String ?? name,
@@ -96,13 +95,13 @@ private struct Preview {
             let result = body.readKey.map { [$0: "{{var.\($0)}}"] } ?? [:]
             rules.append(.onToolCall(toolName: tool.name, actions: body.actions, result: result))
         }
-        let spec = Spec(id: "tavern:\(name)", name: name, enabled: issues.isEmpty && !rules.isEmpty, tools: tools, rules: rules)
+        let spec = Spec(id: "tavern:\(name)", name: name, enabled: !tools.isEmpty || !rules.isEmpty, tools: tools, rules: rules)
         return .init(spec: spec, unmappedFeatures: issues.sorted())
     }
 }
 
 private func validName(_ text: String) -> Bool {
-    text.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil
+    text.range(of: #"\A[A-Za-z0-9_-]+\z"#, options: .regularExpression) != nil
 }
 
 private enum ParseError: Error { case unsupported }
@@ -115,10 +114,14 @@ private struct Script {
     var index = 0
     init(_ source: String) {
         let text = source as NSString
-        tokens = Self.lexer.matches(in: source, range: NSRange(location: 0, length: text.length)).compactMap {
-            let token = text.substring(with: $0.range)
-            return token.hasPrefix("//") || (token.hasPrefix("/*") && token.hasSuffix("*/")) ? nil : token
+        // Bundled scripts can contain many short tokens. Don't retain a second array of all regex matches.
+        var result: [String] = []
+        Self.lexer.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, _ in
+            guard let match else { return }
+            let token = text.substring(with: match.range)
+            if !token.hasPrefix("//") && !(token.hasPrefix("/*") && token.hasSuffix("*/")) { result.append(token) }
         }
+        tokens = result
     }
     var next: String? { index < tokens.count ? tokens[index] : nil }
     var nextIsQuoted: Bool { next?.first == "'" || next?.first == "\"" }
@@ -225,7 +228,6 @@ private struct Script {
         }
         guard validName(key) else { throw ParseError.unsupported }
         if let value {
-            guard body.actions.count < 64 else { throw ParseError.unsupported }
             body.actions.append(.setVariable(key: key, value: value))
         } else { body.readKey = key }
     }

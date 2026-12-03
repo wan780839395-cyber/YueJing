@@ -29,7 +29,7 @@ extension LibraryService {
         guard let turn = jobs.first(where: { $0.id == turnID }) else { throw StoryTurnError.staleCount }
         let messages = [StoryModelMessage(role: "system", content: StoryMemoryProtocol.instruction + "\n现在是对已保存回合的补记。只返回候选 JSON 数组，不要分隔符，不要续写、改写或输出正文。只用本幕可证实的事实，不把对白、尝试、假设或传闻当成事实。"), StoryModelMessage(role: "user", content: turn.narration)]
         let payload = try JSONSerialization.data(withJSONObject: ["model":configuration.model, "stream":false, "messages":messages.map { ["role":$0.role, "content":$0.content] }], options: .sortedKeys)
-        guard payload.count <= 256 * 1024 else { throw StoryGenerationError.budget }
+        guard payload.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         return .init(id: UUID(), sessionID:sessionID, sequence:turn.sequence, endpoint: configuration.endpoint, model: configuration.model, messages:messages, turnID:turn.id, narration:turn.narration, body:payload)
     }
 

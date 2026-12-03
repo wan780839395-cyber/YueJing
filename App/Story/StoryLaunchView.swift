@@ -17,9 +17,6 @@ struct StoryLaunchView: View {
         case premise
     }
 
-    private static let maxRoleNameLength = 60
-    private static let maxPremiseLength = 400
-
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
     var isRouteActive: Bool = true
@@ -76,16 +73,8 @@ struct StoryLaunchView: View {
         premise.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isRoleNameTooLong: Bool {
-        trimmedRoleName.count > Self.maxRoleNameLength
-    }
-
-    private var isPremiseTooLong: Bool {
-        trimmedPremise.count > Self.maxPremiseLength
-    }
-
     private var isRoleInputValid: Bool {
-        !trimmedRoleName.isEmpty && !isRoleNameTooLong && !isPremiseTooLong
+        !trimmedRoleName.isEmpty
     }
 
     private var canTriggerImport: Bool {
@@ -1280,15 +1269,9 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("角色名（必填）")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Spacer(minLength: 8)
-                        Text("\(trimmedRoleName.count)/\(Self.maxRoleNameLength)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(isRoleNameTooLong ? appearance.sealAccent : appearance.secondary)
-                    }
+                    Text("角色名（必填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
 
                     TextField(
                         roleKind == .canon ? "输入书中原著角色名" : "输入你想扮演的原创角色名",
@@ -1306,31 +1289,16 @@ struct StoryLaunchView: View {
                     .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                isRoleNameTooLong ? appearance.sealAccent : appearance.edge.opacity(0.85),
-                                lineWidth: 0.85
-                            )
+                            .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.setup.roleName")
-
-                    if isRoleNameTooLong {
-                        Text("角色名不能超过 \(Self.maxRoleNameLength) 字。")
-                            .font(.caption)
-                            .foregroundStyle(appearance.sealAccent)
-                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("身份或切入说明（选填）")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Spacer(minLength: 8)
-                        Text("\(trimmedPremise.count)/\(Self.maxPremiseLength)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(isPremiseTooLong ? appearance.sealAccent : appearance.secondary)
-                    }
+                    Text("身份或切入说明（选填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
 
                     TextField(
                         roleKind == .canon ? "可选：切入章节、立场或开局想法" : "可选：简短身份、性格或入场方式",
@@ -1346,19 +1314,10 @@ struct StoryLaunchView: View {
                     .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                isPremiseTooLong ? appearance.sealAccent : appearance.edge.opacity(0.85),
-                                lineWidth: 0.85
-                            )
+                            .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.setup.premise")
-
-                    if isPremiseTooLong {
-                        Text("身份说明不能超过 \(Self.maxPremiseLength) 字。")
-                            .font(.caption)
-                            .foregroundStyle(appearance.sealAccent)
-                    }
                 }
             }
             .padding(16)
@@ -1491,10 +1450,7 @@ struct StoryLaunchView: View {
             return "请先选择一本小说，或点击“导入新书”。"
         }
         if trimmedRoleName.isEmpty {
-            return "请填写角色名（1–\(Self.maxRoleNameLength) 字）。"
-        }
-        if isRoleNameTooLong || isPremiseTooLong {
-            return "请将角色名控制在 \(Self.maxRoleNameLength) 字以内、身份说明控制在 \(Self.maxPremiseLength) 字以内。"
+            return "请填写角色名。"
         }
         return "将读取书内真实开篇并在本地保存故事存档（此步不联网）；进入剧场后可配置 BYOK 模型并经确认生成新回合。"
     }
@@ -1743,7 +1699,7 @@ struct StoryLaunchView: View {
         let detail = trimmedPremise
         let kind = roleKind
         let presetID = selectedPreset?.id
-        guard !name.isEmpty, name.count <= Self.maxRoleNameLength, detail.count <= Self.maxPremiseLength else {
+        guard !name.isEmpty else {
             startErrorMessage = StoryLaunchError.invalidRole.errorDescription
             return
         }

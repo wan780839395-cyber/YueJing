@@ -23,7 +23,7 @@ public enum StoryLaunchError: Error, LocalizedError {
     case invalidRole, missingOpening, unreadableSave
     public var errorDescription: String? {
         switch self {
-        case .invalidRole: return "角色名需为 1–60 字，身份说明不能超过 400 字。"
+        case .invalidRole: return "角色名不能为空。"
         case .missingOpening: return "无法取得这本书的开篇文字，尚未创建故事。"
         case .unreadableSave: return "本地故事记录无法读取，原记录已保留。"
         }
@@ -35,7 +35,7 @@ extension LibraryService {
                            premise: String, presetID: String? = nil) async throws -> StorySession {
         let name = roleName.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = premise.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name.count <= 60, detail.count <= 400 else { throw StoryLaunchError.invalidRole }
+        guard !name.isEmpty else { throw StoryLaunchError.invalidRole }
         try Task.checkCancellation()
         let excerpt = try await storyOpening(for: book).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !excerpt.isEmpty else { throw StoryLaunchError.missingOpening }

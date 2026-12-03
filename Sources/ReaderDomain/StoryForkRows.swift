@@ -48,10 +48,10 @@ enum StoryForkRows {
         AND EXISTS(SELECT 1 FROM storyMemoryJobs WHERE turnID=? AND state='done')
         """
 
-    /// Called in one writer transaction. Only UUIDs cross into Swift for prefix cloning (at most 64).
+    /// Called in one writer transaction. Only UUIDs cross into Swift for prefix cloning.
     static func fork(sessionID: UUID, after sequence: Int, expectedCount: Int, in db: Database) throws -> StorySession {
         try Task.checkCancellation()
-        guard (0...64).contains(expectedCount), sequence >= 0, sequence <= expectedCount else {
+        guard sequence >= 0, sequence <= expectedCount else {
             throw StoryTurnError.staleCount
         }
         let source = sessionID.uuidString, child = UUID().uuidString

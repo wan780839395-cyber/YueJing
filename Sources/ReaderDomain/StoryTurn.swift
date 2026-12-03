@@ -16,14 +16,13 @@ public struct StoryTurn: Identifiable, Equatable, Sendable {
 }
 
 public enum StoryTurnError: Error, LocalizedError {
-    case invalidAction, staleCount, unavailableSession, turnLimit, storage
+    case invalidAction, staleCount, unavailableSession, storage
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAction: return "行动需为 1–400 字。"
+        case .invalidAction: return "行动不能为空。"
         case .staleCount: return "回合数不一致，请刷新后再行动。"
         case .unavailableSession: return "故事或对应版本的书籍已不可用。"
-        case .turnLimit: return "这条离线分支已达到 64 回合上限。"
         case .storage: return "本地回合无法读取或保存。"
         }
     }
@@ -63,9 +62,7 @@ enum StoryTurnRows {
             FROM storySessions AS s JOIN books AS b ON b.id=s.bookID AND b.versionID=s.versionID
             WHERE s.id=?
             """, arguments: [key]) else { throw StoryTurnError.unavailableSession }
-        guard !context.opening.isEmpty, context.opening.count <= StoryOpeningText.limit,
-              !context.roleName.isEmpty, context.roleName.count <= 60,
-              context.premise.count <= 400 else { throw StoryTurnError.storage }
+        guard !context.opening.isEmpty, !context.roleName.isEmpty else { throw StoryTurnError.storage }
         return context
     }
 
@@ -89,7 +86,7 @@ enum StoryTurnRows {
     static func play(sessionID: UUID, expectedCount: Int, action: String, in db: Database) throws -> StoryTurn {
         try Task.checkCancellation()
         let action = action.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !action.isEmpty, action.count <= 2000 else { throw StoryTurnError.invalidAction }
+        guard !action.isEmpty else { throw StoryTurnError.invalidAction }
         let key = sessionID.uuidString
         let context = try Self.context(key, in: db)
         guard let state = try State.fetchOne(db, sql: """
@@ -97,7 +94,6 @@ enum StoryTurnRows {
                 (SELECT COUNT(*) AS n FROM storyTurns WHERE sessionID=? HAVING COUNT(*)=?) AS history
             LEFT JOIN storyTurns AS t ON t.sessionID=? AND t.sequence=history.n
             """, arguments: [key, expectedCount, key]) else { throw StoryTurnError.staleCount }
-        guard state.n < 64 else { throw StoryTurnError.turnLimit }
         guard state.n == 0 || state.consequence != nil else { throw StoryTurnError.storage }
         let sequence = state.n + 1
         let beat = StoryTurnProse.compose(context, action: action, sequence: sequence, previous: state.consequence)

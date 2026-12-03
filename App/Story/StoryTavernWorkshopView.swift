@@ -56,6 +56,7 @@ enum StoryVectorMemorySettings {
 /// Persisted user-imported declarative plugins (`StoryDeclarativePluginSpec`).
 enum StoryDeclarativePluginSettings {
     static let storageKey = "story.tavern.declarativePlugins"
+    static let suiteMapKey = "story.tavern.declarativePluginSuites"
 
     static func loadAll(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
         guard let data = defaults.data(forKey: storageKey) else { return [] }
@@ -69,6 +70,19 @@ enum StoryDeclarativePluginSettings {
     static func saveAll(_ specs: [StoryDeclarativePluginSpec], defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(specs) else { return }
         defaults.set(data, forKey: storageKey)
+    }
+
+    static func loadSuiteMap(defaults: UserDefaults = .standard) -> [String: String] {
+        guard let data = defaults.data(forKey: suiteMapKey),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func saveSuiteMap(_ map: [String: String], defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        defaults.set(data, forKey: suiteMapKey)
     }
 
     static func updatingEnabled(_ spec: StoryDeclarativePluginSpec, to enabled: Bool) -> StoryDeclarativePluginSpec {
@@ -1499,22 +1513,19 @@ struct StoryPluginListView: View {
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
     @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
     @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
-    private struct UnmappedPluginAlert: Identifiable {
-        let id = UUID()
-        let pluginName: String
-        let version: String?
-        let features: [String]
-        let mappedRuleCount: Int
-        let includeXiaoBaiXHint: Bool
+    private enum FeedbackTone {
+        case success
+        case notice
+        case error
     }
 
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = StoryDeclarativePluginSettings.loadAll()
+    @State private var pluginSuiteMap: [String: String] = StoryDeclarativePluginSettings.loadSuiteMap()
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
-    @State private var pendingUnmappedAlert: UnmappedPluginAlert?
-    @State private var unmappedPluginAlert: UnmappedPluginAlert?
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
+    @State private var importFeedbackIsNotice = false
     private var xiaoBaiXStatusBadge: (title: String, isHighlighted: Bool) {
         if recurringAnalysisEnabled && toolModeEnabled {
             let interval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
@@ -1541,9 +1552,17 @@ struct StoryPluginListView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if let importErrorMessage {
+                    importStatusBanner(tone: .error, message: importErrorMessage)
+                } else if let importFeedbackMessage {
+                    importStatusBanner(
+                        tone: importFeedbackIsNotice ? .notice : .success,
+                        message: importFeedbackMessage
+                    )
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
                     sectionHeader("扩展")
-
                     VStack(spacing: 0) {
                         NavigationLink {
                             StoryXiaoBaiXSettingsView(
@@ -1634,6 +1653,7 @@ struct StoryPluginListView: View {
         .accessibilityIdentifier("story.tavern.plugins.list")
         .onAppear {
             importedPlugins = StoryDeclarativePluginSettings.loadAll()
+            pluginSuiteMap = StoryDeclarativePluginSettings.loadSuiteMap()
         }
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
@@ -1643,32 +1663,10 @@ struct StoryPluginListView: View {
                 coordinator: pickerHandoff.coordinator(for: attempt)
             )
         }
-        .sheet(isPresented: $isPresentingRemoteInstallSheet, onDismiss: {
-            if let pending = pendingUnmappedAlert {
-                pendingUnmappedAlert = nil
-                unmappedPluginAlert = pending
-            }
-        }) {
+        .sheet(isPresented: $isPresentingRemoteInstallSheet) {
             StoryRemotePluginInstallSheet(appearance: appearance) { result in
-                handleRemotePluginInstalled(result)
+                handleRemoteInstallResult(result)
             }
-        }
-        .alert(
-            "部分脚本能力无法静态映射",
-            isPresented: Binding(
-                get: { unmappedPluginAlert != nil },
-                set: { presented in
-                    if !presented { unmappedPluginAlert = nil }
-                }
-            ),
-            presenting: unmappedPluginAlert
-        ) { _ in
-            Button("知道了", role: .cancel) {
-                unmappedPluginAlert = nil
-            }
-            .accessibilityIdentifier("story.tavern.plugins.unmappedAlert.dismiss")
-        } message: { info in
-            Text(unmappedAlertMessage(for: info))
         }
     }
 
@@ -1692,11 +1690,6 @@ struct StoryPluginListView: View {
                 }
             }
 
-            if let importErrorMessage {
-                importStatusBanner(isError: true, message: importErrorMessage)
-            } else if let importFeedbackMessage {
-                importStatusBanner(isError: false, message: importFeedbackMessage)
-            }
 
             VStack(spacing: 0) {
                 if importedPlugins.isEmpty {
@@ -1744,6 +1737,7 @@ struct StoryPluginListView: View {
         Button {
             importErrorMessage = nil
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             isPresentingRemoteInstallSheet = true
         } label: {
             HStack(spacing: 8) {
@@ -1775,6 +1769,7 @@ struct StoryPluginListView: View {
         Button {
             importErrorMessage = nil
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             pickerHandoff.present(kind: .pluginRuleJSON, allowedExtensions: ["json"]) { _, outcome in
                 handlePluginRulePickerOutcome(outcome)
             }
@@ -1805,6 +1800,7 @@ struct StoryPluginListView: View {
         Button {
             importErrorMessage = nil
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             pickerHandoff.present(kind: .pluginScript, allowedExtensions: ["js", "mjs", "txt", "json"]) { _, outcome in
                 handlePluginScriptPickerOutcome(outcome)
             }
@@ -1832,8 +1828,9 @@ struct StoryPluginListView: View {
     }
 
     private func importedPluginRow(_ plugin: StoryDeclarativePluginSpec) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "curlybraces.square")
+        let matchedSuite = pluginSuiteMap[plugin.id]
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: matchedSuite != nil ? "sparkles.rectangle.stack" : "curlybraces.square")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(plugin.enabled ? appearance.accent : appearance.secondary)
                 .frame(width: 32, height: 32)
@@ -1842,11 +1839,27 @@ struct StoryPluginListView: View {
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(plugin.name)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(1)
+
+                if let matchedSuite, !matchedSuite.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                            .font(.system(size: 9, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text(matchedSuite)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(appearance.accentSoft, in: Capsule())
+                    .accessibilityIdentifier("story.tavern.plugins.suiteBadge.\(plugin.id)")
+                }
 
                 Text("\(plugin.tools.count) 个工具 · \(plugin.rules.count) 条规则")
                     .font(.caption.monospacedDigit())
@@ -1866,6 +1879,8 @@ struct StoryPluginListView: View {
                 )
             )
             .labelsHidden()
+            .tint(appearance.accent)
+            .fixedSize()
             .accessibilityLabel("启用 \(plugin.name)")
 
             Button(role: .destructive) {
@@ -1885,22 +1900,64 @@ struct StoryPluginListView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func importStatusBanner(isError: Bool, message: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle")
+    private func importStatusBanner(tone: FeedbackTone, message: String) -> some View {
+        let iconName: String
+        let iconColor: Color
+        let background: Color
+        let borderColor: Color
+
+        switch tone {
+        case .success:
+            iconName = "checkmark.circle.fill"
+            iconColor = appearance.accent
+            background = appearance.accentSoft
+            borderColor = appearance.accent.opacity(0.28)
+        case .notice:
+            iconName = "info.circle.fill"
+            iconColor = appearance.secondary
+            background = appearance.subtleSurface
+            borderColor = appearance.edge.opacity(0.65)
+        case .error:
+            iconName = "exclamationmark.triangle.fill"
+            iconColor = appearance.sealAccent
+            background = appearance.sealSoft
+            borderColor = appearance.sealAccent.opacity(0.35)
+        }
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isError ? appearance.sealAccent : appearance.accent)
+                .foregroundStyle(iconColor)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                importErrorMessage = nil
+                importFeedbackMessage = nil
+                importFeedbackIsNotice = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            (isError ? appearance.sealSoft : appearance.accentSoft),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
+        .padding(.vertical, 10)
+        .background(background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.tavern.plugins.feedback")
     }
 
     private func handlePluginRulePickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
@@ -1909,9 +1966,11 @@ struct StoryPluginListView: View {
             return
         case .unsupported:
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             importErrorMessage = "请选择 .json 格式的声明式插件规则文件。"
         case .unavailable:
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             importErrorMessage = "未能取得可读取的插件规则文件，请先在“文件”中下载到本地后重试。"
         case .selected(let url):
             do {
@@ -1921,18 +1980,22 @@ struct StoryPluginListView: View {
                 let trimmedName = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedID.isEmpty, !trimmedName.isEmpty else {
                     importFeedbackMessage = nil
+                    importFeedbackIsNotice = false
                     importErrorMessage = "插件规则缺少有效的 id 或名称。"
                     return
                 }
                 upsertImportedPlugin(spec)
                 importErrorMessage = nil
+                importFeedbackIsNotice = false
                 importFeedbackMessage = "已导入「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
                 StoryHaptics.success()
             } catch is DecodingError {
                 importFeedbackMessage = nil
+                importFeedbackIsNotice = false
                 importErrorMessage = "JSON 解析失败，请确认文件符合声明式插件规则格式。"
             } catch {
                 importFeedbackMessage = nil
+                importFeedbackIsNotice = false
                 importErrorMessage = "读取插件规则文件失败：\(error.localizedDescription)"
             }
         }
@@ -1961,15 +2024,18 @@ struct StoryPluginListView: View {
             return
         case .unsupported:
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             importErrorMessage = "请选择 .js、.mjs、.txt 或 .json 格式的插件脚本文件。"
         case .unavailable:
             importFeedbackMessage = nil
+            importFeedbackIsNotice = false
             importErrorMessage = "未能取得可读取的插件脚本文件，请先在“文件”中下载到本地后重试。"
         case .selected(let url):
             do {
                 let data = try StoryDocumentFilePicker.readData(from: url)
                 guard let text = String(data: data, encoding: .utf8) else {
                     importFeedbackMessage = nil
+                    importFeedbackIsNotice = false
                     importErrorMessage = "仅支持 UTF-8 编码的插件脚本文件。"
                     return
                 }
@@ -1977,27 +2043,23 @@ struct StoryPluginListView: View {
                 let spec = mapping.spec
                 upsertImportedPlugin(spec)
                 importErrorMessage = nil
-                if mapping.unmappedFeatures.isEmpty {
+                if spec.rules.isEmpty && spec.tools.isEmpty {
+                    importFeedbackIsNotice = true
+                    importFeedbackMessage = "已保存「\(spec.name)」。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+                } else {
+                    importFeedbackIsNotice = false
                     importFeedbackMessage = "已静态映射「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
                     StoryHaptics.success()
-                } else {
-                    importFeedbackMessage = "已存入「\(spec.name)」（默认停用，含 \(mapping.unmappedFeatures.count) 项未映射宿主依赖）"
-                    unmappedPluginAlert = UnmappedPluginAlert(
-                        pluginName: spec.name,
-                        version: nil,
-                        features: mapping.unmappedFeatures,
-                        mappedRuleCount: spec.rules.count,
-                        includeXiaoBaiXHint: true
-                    )
                 }
             } catch {
                 importFeedbackMessage = nil
+                importFeedbackIsNotice = false
                 importErrorMessage = "读取插件脚本失败：\(error.localizedDescription)"
             }
         }
     }
 
-    private func handleRemotePluginInstalled(_ result: StoryTavernRemoteInstallResult) {
+    private func handleRemoteInstallResult(_ result: StoryRemotePluginInstallResult) {
         let spec = result.spec
         upsertImportedPlugin(spec)
         importErrorMessage = nil
@@ -2009,36 +2071,52 @@ struct StoryPluginListView: View {
             }
             return raw
         }()
-        let sourceHost = URL(string: result.sourceURL)?.host
+        let normalizedSuite: String? = {
+            guard let raw = result.matchedBuiltinSuite?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
 
-        if result.unmappedFeatures.isEmpty {
-            var meta: [String] = []
-            if let normalizedVersion {
-                meta.append("版本 \(normalizedVersion)")
-            } else if result.isManifestPlugin {
-                meta.append("manifest 扩展")
-            } else if result.sourceURL.lowercased().hasSuffix(".json") {
-                meta.append("声明式 JSON")
-            } else {
-                meta.append("静态映射脚本")
-            }
-            if let sourceHost, !sourceHost.isEmpty {
-                meta.append("来源 \(sourceHost)")
-            }
-            meta.append("\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则")
-            importFeedbackMessage = "已安装「\(spec.name)」（\(meta.joined(separator: " · "))）"
+        if let suite = normalizedSuite {
+            pluginSuiteMap[spec.id] = suite
+            StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+            importFeedbackIsNotice = false
+            importFeedbackMessage = "已安装「\(spec.name)」，并已关联内置「\(suite)」能力"
             StoryHaptics.success()
-        } else {
-            let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
-            importFeedbackMessage = "已安装「\(spec.name)」\(versionTag)（默认停用，含 \(result.unmappedFeatures.count) 项未映射宿主依赖）"
-            pendingUnmappedAlert = UnmappedPluginAlert(
-                pluginName: spec.name,
-                version: normalizedVersion,
-                features: result.unmappedFeatures,
-                mappedRuleCount: spec.rules.count,
-                includeXiaoBaiXHint: true
-            )
+            return
         }
+
+        if pluginSuiteMap.removeValue(forKey: spec.id) != nil {
+            StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+        }
+
+        if spec.rules.isEmpty && spec.tools.isEmpty {
+            let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
+            importFeedbackIsNotice = true
+            importFeedbackMessage = "已保存「\(spec.name)」\(versionTag)。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+            return
+        }
+
+        let sourceHost = URL(string: result.sourceURL)?.host
+        var meta: [String] = []
+        if let normalizedVersion {
+            meta.append("版本 \(normalizedVersion)")
+        } else if result.isManifestPlugin {
+            meta.append("manifest 扩展")
+        } else if result.sourceURL.lowercased().hasSuffix(".json") {
+            meta.append("声明式 JSON")
+        } else {
+            meta.append("静态映射脚本")
+        }
+        if let sourceHost, !sourceHost.isEmpty {
+            meta.append("来源 \(sourceHost)")
+        }
+        meta.append("\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则")
+        importFeedbackIsNotice = false
+        importFeedbackMessage = "已安装「\(spec.name)」（\(meta.joined(separator: " · "))）"
+        StoryHaptics.success()
     }
 
     private func upsertImportedPlugin(_ spec: StoryDeclarativePluginSpec) {
@@ -2050,60 +2128,6 @@ struct StoryPluginListView: View {
         StoryDeclarativePluginSettings.saveAll(importedPlugins)
     }
 
-    private func unmappedAlertMessage(for info: UnmappedPluginAlert) -> String {
-        let versionSuffix = info.version.map { "（v\($0)）" } ?? ""
-        let items = info.features
-            .map { "• \(localizedUnmappedFeature($0))" }
-            .joined(separator: "\n")
-        var message = "「\(info.pluginName)」\(versionSuffix)已保存至列表并默认停用（已映射 \(info.mappedRuleCount) 条声明式规则）。以下宿主依赖无法静态映射且不会执行：\n\n\(items)"
-        if info.includeXiaoBaiXHint {
-            message += "\n\n提示：阅境内置的「小白X 兼容套件」已直接提供分支变量、循环分析与工具调用能力，无需运行酒馆前端脚本。"
-        }
-        return message
-    }
-
-    private func localizedUnmappedFeature(_ raw: String) -> String {
-        switch raw {
-        case "bundled script (>512 KiB)":
-            return "脚本为打包产物且超过 512 KB，无法静态拆分执行"
-        case "/xbgen":
-            return "/xbgen（酒馆前端生成命令）"
-        case "generate_interceptor":
-            return "generate_interceptor（生成拦截钩子）"
-        case "fetch", "XMLHttpRequest", "WebSocket", "axios", "ajax":
-            return "\(raw)（外部网络请求）"
-        case "querySelector", "querySelectorAll", "createElement", "appendChild", "addEventListener", "getElementById":
-            return "\(raw)（浏览器 DOM 操作）"
-        case "unsupported script syntax":
-            return "不支持的脚本控制流或动态语法"
-        case "script size limit":
-            return "脚本体积超过 512 KB 上限"
-        case "invalid manifest":
-            return "manifest.json 格式无效"
-        case "unsupported JSON fields":
-            return "包含暂不支持的 JSON 字段"
-        case "invalid tools block":
-            return "tools 工具定义结构无效"
-        case "unsupported tool declaration":
-            return "包含不支持的工具声明格式"
-        case "invalid, duplicate or excessive tool declaration":
-            return "存在无效、重复或超限的工具声明"
-        case "ambiguous command binding":
-            return "命令与工具绑定关系不明确"
-        case "requires", "dependencies":
-            return "\(raw)（外部扩展依赖）"
-        default:
-            if raw.hasPrefix("document.") || raw.hasPrefix("window.") {
-                return "\(raw)（浏览器 DOM / 宿主对象）"
-            }
-            if raw.hasPrefix("missing tool handler: ") {
-                let toolName = String(raw.dropFirst("missing tool handler: ".count))
-                return "缺少工具实现：\(toolName)"
-            }
-            return raw
-        }
-    }
-
     private func toggleImportedPlugin(id: String, enabled: Bool) {
         guard let index = importedPlugins.firstIndex(where: { $0.id == id }) else { return }
         importedPlugins[index] = StoryDeclarativePluginSettings.updatingEnabled(importedPlugins[index], to: enabled)
@@ -2113,8 +2137,12 @@ struct StoryPluginListView: View {
     private func deleteImportedPlugin(id: String) {
         importedPlugins.removeAll { $0.id == id }
         StoryDeclarativePluginSettings.saveAll(importedPlugins)
+        if pluginSuiteMap.removeValue(forKey: id) != nil {
+            StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+        }
         importErrorMessage = nil
         importFeedbackMessage = nil
+        importFeedbackIsNotice = false
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -2843,8 +2871,7 @@ private struct StoryQuickActionEditorSheet: View {
 @MainActor
 private struct StoryRemotePluginInstallSheet: View {
     let appearance: LibraryAppearance
-    let onInstalled: (StoryTavernRemoteInstallResult) -> Void
-
+    let onInstalled: (StoryRemotePluginInstallResult) -> Void
     @State private var urlText = ""
     @State private var isInstalling = false
     @State private var errorMessage: String?

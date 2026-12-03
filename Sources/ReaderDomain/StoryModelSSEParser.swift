@@ -49,9 +49,7 @@ struct StoryModelReply: Sendable {
 /// Byte-oriented framing: URLSession.AsyncBytes.lines would allocate an unbounded line first.
 struct StoryModelSSEParser {
     enum Format { case stream, json }
-    static let maxBytes = 2 * 1024 * 1024
-    static let maxLine = 64 * 1024
-    private static let maxEvent = 256 * 1024
+    static let maxBytes = StoryBuffer.maxBytes
 
     let format: Format
     private var total = 0
@@ -83,7 +81,6 @@ struct StoryModelSSEParser {
             defer { line.removeAll(keepingCapacity: true); firstLine = false }
             return try processLine()
         }
-        guard line.count < Self.maxLine else { throw StoryModelTransportError.lineTooLong }
         line.append(byte)
         return false
     }
@@ -106,9 +103,6 @@ struct StoryModelSSEParser {
         if value.first == " " { value = value.dropFirst() }
         if name == "event" { errorEvent = value == "error"; return false }
         guard name == "data" else { return false } // heartbeat, id, retry, etc.
-        guard value.utf8.count + 1 <= Self.maxEvent - payload.count else {
-            throw StoryModelTransportError.responseTooLarge
-        }
         payload.append(contentsOf: value.utf8)
         payload.append(10)
         return false

@@ -264,6 +264,50 @@ enum LibrarySchema {
                 ) WITHOUT ROWID;
                 """)
         }
+        // GRDB disables foreign keys BEFORE the transaction and checks them before commit.
+        // Stage rows rather than renaming either parent: dependent triggers and composite
+        // foreign keys keep referring to the original names throughout the rebuild.
+        migrator.registerMigration("v19-remove-story-caps", foreignKeyChecks: .deferred) { db in
+            guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 0 else { throw StoryTurnError.storage }
+            try db.execute(sql: """
+                CREATE TEMP TABLE v19Sessions AS SELECT * FROM storySessions;
+                CREATE TEMP TABLE v19Turns AS SELECT * FROM storyTurns;
+                DROP TABLE storyTurns;
+                DROP TABLE storySessions;
+                CREATE TABLE storySessions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    bookID TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    versionID TEXT NOT NULL, bookTitle TEXT NOT NULL,
+                    roleKind TEXT NOT NULL CHECK(roleKind IN ('canon','original')),
+                    roleName TEXT NOT NULL, premise TEXT NOT NULL, opening TEXT NOT NULL,
+                    createdAt DOUBLE NOT NULL, presetID TEXT REFERENCES storyPresetVersions(id),
+                    parentSessionID TEXT,
+                    forkSequence INTEGER CHECK((parentSessionID IS NULL AND forkSequence IS NULL) OR
+                        (parentSessionID IS NOT NULL AND typeof(forkSequence)='integer' AND forkSequence >= 0))
+                );
+                INSERT INTO storySessions SELECT id,bookID,versionID,bookTitle,roleKind,roleName,premise,
+                    opening,createdAt,presetID,parentSessionID,forkSequence FROM v19Sessions;
+                CREATE INDEX storySessions_book ON storySessions(bookID);
+                CREATE TABLE storyTurns (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    sessionID TEXT NOT NULL REFERENCES storySessions(id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL CHECK(typeof(sequence) = 'integer' AND sequence >= 1),
+                    action TEXT NOT NULL CHECK(typeof(action) = 'text' AND trim(action, char(9,10,11,12,13,32)) <> ''),
+                    narration TEXT NOT NULL CHECK(typeof(narration) = 'text' AND narration <> ''),
+                    consequence TEXT NOT NULL CHECK(typeof(consequence) = 'text' AND consequence <> ''),
+                    sourceSessionID TEXT,
+                    sourceTurnID TEXT CHECK((sourceSessionID IS NULL) = (sourceTurnID IS NULL)),
+                    UNIQUE(sessionID, sequence)
+                );
+                INSERT INTO storyTurns SELECT id,sessionID,sequence,action,narration,consequence,
+                    sourceSessionID,sourceTurnID FROM v19Turns;
+                CREATE TRIGGER storyRecallClips_source BEFORE UPDATE OF narration ON storyTurns
+                WHEN NEW.narration IS NOT OLD.narration AND EXISTS(SELECT 1 FROM storyRecallClips WHERE turnID=OLD.id)
+                BEGIN SELECT RAISE(ABORT,'immutable recall source'); END;
+                DROP TABLE v19Turns;
+                DROP TABLE v19Sessions;
+                """)
+        }
         return migrator
     }
 }

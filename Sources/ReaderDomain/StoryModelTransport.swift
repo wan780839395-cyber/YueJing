@@ -116,13 +116,13 @@ enum StoryModelTransport {
             for (call, (tool, args)) in zip(reply.calls, work) {
                 try Task.checkCancellation()
                 let output = try await tool.handle(args)
-                guard output.utf8.count <= 64 * 1024 else { throw StoryGenerationError.budget }
+                guard output.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
                 messages.append(["role": "tool", "tool_call_id": call.id, "content": output])
             }
             payload["messages"] = messages
             payload["tool_choice"] = "auto" // A forced first call must still allow a final text response.
             next = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-            guard next.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+            guard next.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         }
         throw StoryModelTransportError.toolRoundLimit
     }

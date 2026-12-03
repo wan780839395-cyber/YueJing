@@ -2,12 +2,7 @@ import Foundation
 
 /// Only preset templates are interpreted. Replacement values (including braces, $ and \) are literal.
 enum StoryMacroExpander {
-    private static let token = try! NSRegularExpression(pattern: #"(?<!\{)\{\{(user|char|var::([^{}:\s]{1,128}))\}\}(?!\})"#)
-
-    static func hasUnsupportedMacro(_ template: String) -> Bool {
-        let rest = token.stringByReplacingMatches(in: template, range: NSRange(template.startIndex..., in: template), withTemplate: "_")
-        return rest.range(of: #"\{\{|\}\}|<(?:user|char|bot|group)>"#, options: [.regularExpression, .caseInsensitive]) != nil
-    }
+    private static let token = try! NSRegularExpression(pattern: #"(?<!\{)\{\{(user|char|var::([^{}:\s]+))\}\}(?!\})"#)
 
     static func expand(_ template: String, user: String, character: String, variables: [String: String],
                        remainingBytes: inout Int) throws -> String {

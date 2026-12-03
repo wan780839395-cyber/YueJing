@@ -105,10 +105,9 @@ public enum StoryGenerationError: Error, LocalizedError {
 }
 
 enum StoryGenerationBuilder {
-    static func validatedAction(_ raw: String, turnCount: Int) throws -> String {
+    static func validatedAction(_ raw: String) throws -> String {
         let action = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !action.isEmpty, action.count <= 2000 else { throw StoryTurnError.invalidAction }
-        guard turnCount < 64 else { throw StoryTurnError.turnLimit }
+        guard !action.isEmpty else { throw StoryTurnError.invalidAction }
         return action
     }
 
@@ -116,7 +115,7 @@ enum StoryGenerationBuilder {
                         configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty,
                         tavern: StoryTavernConfiguration = .init(), pluginHost: StoryPluginHost = .init(),
                         vectorReferences: [String] = []) throws -> StoryGenerationDraft {
-        let action = try validatedAction(raw, turnCount: turns.count)
+        let action = try validatedAction(raw)
         guard session.presetID == preset?.summary.id else { throw StoryGenerationError.unsupported }
         let recent = turns.suffix(8)
         let specs = tavern.declarativePlugins.filter(\.enabled)
@@ -141,7 +140,7 @@ enum StoryGenerationBuilder {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
             var variables = attempt.context.macroVariables
             variables.merge(attempt.context.values) { _, native in native }
-            var remainingBytes = 1024 * 1024
+            var remainingBytes = StoryBuffer.maxBytes
             var historyStart: Int?
             var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
             for entry in preset.entries where entry.enabled {
@@ -181,7 +180,7 @@ enum StoryGenerationBuilder {
         var tools = tavern.tools + plugins.compactMap { $0 as? any StoryPlugin }.flatMap(\.tools)
         var external: [[String: Any]] = []
         if let data = tavern.externalToolsJSON {
-            guard data.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+            guard data.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
             guard let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw StoryGenerationError.unsupported }
             external = definitions
         }
@@ -193,7 +192,7 @@ enum StoryGenerationBuilder {
             let implementations = Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0) })
             tools.removeAll { externalNames.contains($0.name) }
             let native = try tools.map { tool -> [String: Any] in
-                guard tool.parameters.count <= 1024 * 1024,
+                guard tool.parameters.count <= StoryBuffer.maxBytes,
                       let schema = try JSONSerialization.jsonObject(with: tool.parameters) as? [String: Any],
                       schema["type"] as? String == "object"
                 else { throw StoryGenerationError.unsupported }
@@ -206,7 +205,7 @@ enum StoryGenerationBuilder {
             }
             let names = Set(tools.map(\.name))
             guard names.count == tools.count,
-                  names.allSatisfy({ $0.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil })
+                  names.allSatisfy({ $0.range(of: #"\A[A-Za-z0-9_-]+\z"#, options: .regularExpression) != nil })
             else { throw StoryGenerationError.unsupported }
             payload["tools"] = native + external
             switch tavern.toolChoice {
@@ -230,7 +229,7 @@ enum StoryGenerationBuilder {
             }
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        guard body.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+        guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         return .init(id: UUID(), configuration: config, presetName: preset?.summary.name,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
@@ -255,8 +254,8 @@ extension LibraryService {
         let vector = effective.vectorMemory
         if vector.enabled, vector.topK > 0, !turns.isEmpty {
             guard !activeStoryGenerations.contains(session.id) else { throw StoryGenerationError.busy }
-            let query = try StoryGenerationBuilder.validatedAction(action, turnCount: turns.count)
-            guard query.utf8.count <= 16 * 1024 else { throw StoryGenerationError.budget }
+            let query = try StoryGenerationBuilder.validatedAction(action)
+            guard query.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
             let provider: any StoryEmbeddingProvider
             if let embeddingProvider { provider = embeddingProvider }
             else if let remote = vector.remote { provider = try RemoteStoryEmbedding(remote, chat: configuration) }
@@ -313,7 +312,6 @@ extension LibraryService {
             ? StoryMemoryProtocol.sections(raw) : (raw, nil, nil)
         let prose = response.narration.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prose.isEmpty else { throw StoryGenerationError.incomplete }
-        guard prose.utf8.count <= 128 * 1024 else { throw StoryGenerationError.budget }
         let changes = response.memory.flatMap { try? StoryMemoryProtocol.parseChanges($0, narration: response.narration) }
         var completed = draft
         completed.recallClips = StoryRecallClips.validated(response.recall, narration: prose)

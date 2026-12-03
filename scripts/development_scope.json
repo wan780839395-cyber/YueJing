@@ -12,16 +12,12 @@
       "name": "presetExtractsRegexScriptsWithoutExecutingThem"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch"
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "tavernMapperExecutesStaticVariableTool"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "tavernMapperReportsUnmappedHostDependencies"
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
     },
     {
       "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
@@ -33,11 +29,59 @@
     },
     {
       "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteBundledScriptSkipsMappingButEnforcesDownloadLimit"
+      "name": "tavernMapperExecutesStaticVariableTool"
     },
     {
-      "file": "YueJingHostTests/TXTAutoReadingTests.swift",
-      "name": "directShelfReopenRestoresAnchorAndRejectsStaleExit"
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "tavernMapperReportsUnmappedHostDependencies"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch"
+    },
+    {
+      "file": "ReaderDomainTests/StoryGenerationTests.swift",
+      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
+    },
+    {
+      "file": "ReaderDomainTests/StoryLaunchTests.swift",
+      "name": "localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles"
+    },
+    {
+      "file": "ReaderDomainTests/StoryReunionTests.swift",
+      "name": "forkedReunionGetsOnlyItsPastInConfirmedRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryMemoryTests.swift",
+      "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "quickRepliesImportLiteralAssignmentsAndEditableDrafts"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "replyOptionsPreserveAllEditableSuggestions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "defaultToolCallsReturnOnlyCurrentBranchData"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
+    },
+    {
+      "file": "ReaderDomainTests/StoryRelayTests.swift",
+      "name": "editedActionAloneSurvivesAndRelayStaysPrivate"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

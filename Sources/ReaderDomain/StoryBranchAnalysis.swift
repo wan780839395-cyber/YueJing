@@ -22,11 +22,11 @@ struct StoryBranchAnalysis: Decodable, Sendable {
         let input = try JSONSerialization.data(withJSONObject: context)
         let messages = [["role": "system", "content": instruction], ["role": "user", "content": String(decoding: input, as: UTF8.self)]]
         let body = try JSONSerialization.data(withJSONObject: ["model": configuration.model, "stream": true, "messages": messages])
-        guard body.count <= 1024 * 1024 else { throw StoryGenerationError.budget }
+        guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         try Task.checkCancellation()
         let raw = try await completion(configuration, body)
         try Task.checkCancellation()
-        guard raw.utf8.count <= 64 * 1024 else { throw StoryGenerationError.budget }
+        guard raw.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         let result = try JSONDecoder().decode(Self.self, from: Data(raw.utf8))
         let summary = result.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = summary.flatMap { $0.isEmpty ? nil : StorySummaryDraft(sessionID: sessionID, turnID: turn.id, text: $0) }

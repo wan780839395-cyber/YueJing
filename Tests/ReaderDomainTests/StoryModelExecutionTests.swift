@@ -202,10 +202,10 @@ struct StoryModelExecutionTests {
         #expect(StoryModelTransportError.toolCallingUnsupported.localizedDescription.contains("不支持工具调用"))
     }
 
-    @Test func replyOptionsBecomeAtMostFourEditableSuggestions() {
+    @Test func replyOptionsPreserveAllEditableSuggestions() {
         let reply = "候船的人停下脚步。\n<options>\n1. 问路\n2、过桥\n- 等船\n（4）回头\n5) 留信\n</options>\n尾注。"
         let suggestions = StoryActionSuggestions.choices(for: reply)
-        #expect(suggestions == ["问路", "过桥", "等船", "回头"])
+        #expect(suggestions == ["问路", "过桥", "等船", "回头", "留信"])
         #expect(StoryDraftChoiceEdit.decide(draft: "", choice: suggestions.first ?? "") == .fill("问路"))
         #expect(StoryActionSuggestions.choices(for: "【选项】\r\n问路\r\n等船\r\n\r\n尾注。") == ["问路", "等船"])
         #expect(StoryActionSuggestions.choices(for: "风起。\n1. 过桥\n2) 留信") == ["过桥", "留信"])
@@ -441,6 +441,13 @@ struct StoryModelExecutionTests {
                                                        scriptSource: "setVar('sky', '晴'); /getvar sky")
         #expect(fromManifest.spec.name == "weather" && fromManifest.spec.enabled)
         #expect(try StoryDeclarativePlugin(fromManifest.spec).tools.map(\.name) == ["record_sky"])
+
+        let declarations = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: #"{"metadata":{},"tools":[{"name":"weather","future":1}]}"#)
+        #expect(declarations.spec.enabled && declarations.unmappedFeatures == ["missing tool handler: weather"])
+        let declaredDraft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "查看", configuration: config,
+                                                                       tavern: .init(declarativePlugins: [declarations.spec]))
+        let unbound = try #require(declaredDraft.tools.first { $0.name == "weather" })
+        await #expect(throws: StoryToolExecutionError.missingHandler) { try await unbound.handle(Data("{}".utf8)) }
     }
 
     @Test func tavernMapperReportsUnmappedHostDependencies() {
@@ -476,8 +483,12 @@ struct StoryModelExecutionTests {
         }
         #expect(result.sourceURL == manifests[1] && result.isManifestPlugin)
         #expect(result.spec.name == "天气" && result.version == "1.2.3")
-        #expect(!result.spec.enabled)
+        #expect(!result.spec.enabled && result.matchedBuiltinSuite == nil)
         #expect(result.unmappedFeatures == ["document.querySelector", "requires", "unsupported script syntax"])
+        let builtin = try await StoryTavernRemoteInstaller.install(from: "https://github.com/example/LittleWhiteBox") { url in
+            url.pathExtension == "json" ? Data(#"{"display_name":"小白","js":"index.js"}"#.utf8) : Data("window.alert('host');".utf8)
+        }
+        #expect(builtin.matchedBuiltinSuite == "小白X 兼容套件" && builtin.spec.enabled && !builtin.unmappedFeatures.isEmpty)
     }
 
     @Test func remoteDeclarativeJSONDefaultsToEnabled() async throws {
@@ -491,26 +502,28 @@ struct StoryModelExecutionTests {
         #expect(result.version == nil && result.unmappedFeatures.isEmpty)
     }
 
-    @Test func remoteBundledScriptSkipsMappingButEnforcesDownloadLimit() async throws {
+    @Test func remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop() async throws {
         let source = "https://github.com/example/weather/tree/release"
-        for size in [512 * 1024, 512 * 1024 + 1, 4 * 1024 * 1024 + 1] {
+        for size in [4 * 1024 * 1024 + 1, StoryBuffer.maxBytes + 1] {
             let fetch: StoryTavernRemoteInstaller.Fetch = { url in
                 switch url.absoluteString {
                 case "https://raw.githubusercontent.com/example/weather/release/manifest.json":
                     return Data(#"{"name":"weather","js":"dist/host/plugin.js"}"#.utf8)
                 case "https://raw.githubusercontent.com/example/weather/release/dist/host/plugin.js":
-                    return Data(repeating: 32, count: size)
+                    if size > StoryBuffer.maxBytes { return Data(count: size) }
+                    let commands = Data("/setvar sky cloudy".utf8)
+                    return commands + Data(repeating: 32, count: size - commands.count)
                 default: throw URLError(.badURL)
                 }
             }
-            if size > 4 * 1024 * 1024 {
+            if size > StoryBuffer.maxBytes {
                 await #expect(throws: URLError(.dataLengthExceedsMaximum)) {
                     try await StoryTavernRemoteInstaller.install(from: source, fetch: fetch)
                 }
             } else {
                 let result = try await StoryTavernRemoteInstaller.install(from: source, fetch: fetch)
-                #expect(result.spec.name == "weather" && !result.spec.enabled)
-                #expect(result.unmappedFeatures == (size == 512 * 1024 ? [] : ["bundled script (>512 KiB)"]))
+                #expect(result.spec.name == "weather" && result.spec.enabled)
+                #expect(result.unmappedFeatures.isEmpty && result.spec.rules.count == 1)
             }
         }
     }

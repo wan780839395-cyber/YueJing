@@ -35,28 +35,32 @@ struct StoryDeclarativePlugin: StoryPlugin {
     private let captures: [(pattern: NSRegularExpression, group: Int, key: String)]
 
     init(_ spec: Spec) throws {
-        guard !spec.id.isEmpty, !spec.name.isEmpty, spec.rules.count <= 128 else { throw StoryGenerationError.unsupported }
+        guard !spec.id.isEmpty, !spec.name.isEmpty else { throw StoryGenerationError.unsupported }
         var captures: [(NSRegularExpression, Int, String)] = []
         var bindings: [String: ([Spec.Action], [String: String])] = [:]
         for rule in spec.rules {
             switch rule {
             case let .onToolCall(name, actions, result):
-                guard bindings[name] == nil, actions.count <= 64, result.count <= 64 else { throw StoryGenerationError.unsupported }
+                guard bindings[name] == nil else { throw StoryGenerationError.unsupported }
                 bindings[name] = (actions, result)
             case let .afterModelReply(pattern, group, key):
-                guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, pattern.utf8.count <= 1024,
+                guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       let regex = try? NSRegularExpression(pattern: pattern), (0...regex.numberOfCaptureGroups).contains(group)
                 else { throw StoryGenerationError.unsupported }
                 captures.append((regex, group, key))
             }
         }
         self.captures = captures
-        // Exactly one execution rule per advertised tool; no receipt fallback or orphan rules.
+        // A declaration may be mapped without its host implementation. It can be bound
+        // by a trusted request-local handler; otherwise fail only that call, never invent a receipt.
+        let names = spec.tools.map(\.name)
+        guard Set(names).count == names.count else { throw StoryGenerationError.unsupported }
         tools = try spec.tools.map { tool in
-            guard let (actions, result) = bindings.removeValue(forKey: tool.name) else { throw StoryGenerationError.unsupported }
+            let binding = bindings.removeValue(forKey: tool.name)
             let schema: [String: Any] = ["type": "object", "properties": tool.arguments.mapValues { ["type": "string", "description": $0] },
                                          "required": tool.arguments.keys.sorted(), "additionalProperties": false]
             return StoryModelTool(name: tool.name, description: tool.description, parameters: try JSONSerialization.data(withJSONObject: schema)) { data, state in
+                guard let (actions, result) = binding else { throw StoryToolExecutionError.missingHandler }
                 guard let arguments = try? JSONDecoder().decode([String: String].self, from: data),
                       Set(arguments.keys) == Set(tool.arguments.keys) else { throw StoryModelTransportError.malformed }
                 var template = CallTemplate(arguments: arguments)
@@ -93,7 +97,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
 private struct CallTemplate {
     let arguments: [String: String]
     var entryID: String?
-    var remaining = 64 * 1024 // Shared by all actions and result fields in one call.
+    var remaining = StoryBuffer.maxBytes // Shared by all actions and result fields in one call.
 
     mutating func render(_ source: String, variables: [String: String]) throws -> String {
         var rest = source[...], output = ""

@@ -56,6 +56,10 @@ public actor LibraryStore {
         try StoryPresetRows.protect { try queue.write { db in try StoryPresetRows.insert(value, in: db) } }
     }
 
+    func updateStoryPreset(_ version: StoryPresetVersion) throws -> StoryPresetVersion {
+        try StoryPresetRows.protect { try queue.write { db in try StoryPresetRows.update(version, in: db) } }
+    }
+
     public func storySessions() throws -> [StorySession] {
         try queue.read { db in try StoryRows.list(in: db) }
     }

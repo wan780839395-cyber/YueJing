@@ -16,7 +16,8 @@ struct StoryLaunchTests {
             try await f.service.startStory(book: a, roleKind: .canon, roleName: "   ", premise: "")
         }
         let canon = try await f.service.startStory(book: a, roleKind: .canon, roleName: " 青岚 ", premise: "")
-        let original = try await f.service.startStory(book: b, roleKind: .original, roleName: "阿渡", premise: "送信人")
+        let name = String(repeating: "阿渡", count: 40), premise = String(repeating: "送信人", count: 200)
+        let original = try await f.service.startStory(book: b, roleKind: .original, roleName: name, premise: premise)
         #expect(canon.opening == String(text.prefix(1400)))
         #expect(StoryOpeningText.from(text: "版权页\n第一章 潮声\n来客到了。\n第二章 雾\n后文") == "第一章 潮声\n来客到了。")
         let nav = [EPUBNavigationItem(title: "版权", path: "front"),
@@ -28,7 +29,7 @@ struct StoryLaunchTests {
         #expect(try StoryOpeningText.from(package: packed) == "第一章 潮声\n来客到了。")
         #expect(canon.roleName == "青岚" && canon.roleKind == .canon && canon.bookID == a.id)
         #expect(original.opening.contains("First chapter") && !original.opening.contains("Second chapter"))
-        #expect(original.roleKind == .original && original.premise == "送信人" && original.bookID == b.id)
+        #expect(original.roleKind == .original && original.roleName == name && original.premise == premise && original.bookID == b.id)
         #expect(canon.id != original.id)
         let first = try await f.store.playStoryTurn(sessionID: canon.id, expectedCount: 0, action: "我决定先听听动静。")
         #expect(first.sequence == 1 && first.action == "我决定先听听动静。" && !first.narration.isEmpty)
@@ -91,6 +92,7 @@ struct StoryLaunchTests {
                     }
                 }
             }
+            try LibrarySchema.migrator().migrate(old, upTo: "v15-story-forks")
         }
 
         // First open performs the production migration; second open must restore the same saved rows.
@@ -107,5 +109,16 @@ struct StoryLaunchTests {
         let applied = try await check.read { db in try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations") }
         #expect(applied.contains("v14-story-memory"))
         #expect(applied.contains("v15-story-forks"))
+        #expect(applied.contains("v19-remove-story-caps"))
+        let upgraded = try LibraryStore(root: root)
+        for count in turns.count..<64 {
+            _ = try await upgraded.playStoryTurn(sessionID: session.id, expectedCount: count, action: "继续")
+        }
+        let action = String(repeating: "继续", count: 1200)
+        let next = try await upgraded.playStoryTurn(sessionID: session.id, expectedCount: 64, action: action)
+        #expect(next.sequence == 65 && next.action == action)
+        let fork = try await upgraded.forkStory(sessionID: session.id, after: 65, expectedCount: 65)
+        let copied = try await upgraded.storyTurns(sessionID: fork.id)
+        #expect(copied.count == 65 && copied.last?.action == action)
     }
 }

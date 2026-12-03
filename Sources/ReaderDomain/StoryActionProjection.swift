@@ -16,7 +16,7 @@ public enum StoryActionSuggestions {
         return (1..<match.numberOfRanges).map { s.substring(with: match.range(at: $0)) }
     }
 
-    private static let numberPrefix = try? NSRegularExpression(pattern: #"\A(?:[0-9]{1,2}[.．、)）](?![0-9])|[（(][0-9]{1,2}[)）])\s*"#)
+    private static let numberPrefix = try? NSRegularExpression(pattern: #"\A(?:[0-9]+[.．、)）](?![0-9])|[（(][0-9]+[)）])\s*"#)
 
     /// Explicit blocks contain one draft per line. Without a marker, only a trailing
     /// numbered list counts, so a list followed by more narration is not a current choice.
@@ -30,9 +30,10 @@ public enum StoryActionSuggestions {
             block = rest[..<close.lowerBound]; format = .tagged
         }
         var choices: [String] = []
+        var seen = Set<String>()
         for raw in block.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             var line = raw.trimmingCharacters(in: .whitespaces)
-            if format != .tagged && line == "【选项】" { choices.removeAll(); format = .heading; continue }
+            if format != .tagged && line == "【选项】" { choices.removeAll(); seen.removeAll(); format = .heading; continue }
             if format == .heading && line == "【/选项】" { break }
             if line.isEmpty {
                 if format == .heading && !choices.isEmpty { break }
@@ -42,22 +43,20 @@ public enum StoryActionSuggestions {
                let prefix = Range(match.range, in: line) {
                 line.removeSubrange(prefix)
             } else if format == .numbered {
-                choices.removeAll(keepingCapacity: true); continue
+                choices.removeAll(keepingCapacity: true); seen.removeAll(keepingCapacity: true); continue
             } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
                 line = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
             }
-            guard choices.count < 4, !line.isEmpty, line.count <= 400,
-                  !line.contains("<"), !line.contains(">"), !choices.contains(line) else { continue }
+            guard !line.isEmpty, !line.contains("<"), !line.contains(">"), seen.insert(line).inserted else { continue }
             choices.append(line)
         }
         return choices
     }
 
     public static func choices(for narration: String, player: String = "我") -> [String] {
-        guard !player.isEmpty, narration.utf8.count <= 128 * 1024 else { return [] }
+        guard !player.isEmpty else { return [] }
         let options = replyOptions(narration)
         if !options.isEmpty { return options }
-        guard narration.utf8.count <= 8192 else { return [] }
         let text = narration.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasSuffix("。"),
               let frame, frame.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else { return [] }

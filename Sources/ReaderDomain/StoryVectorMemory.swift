@@ -103,7 +103,7 @@ struct RemoteStoryEmbedding: StoryEmbeddingProvider {
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw StoryEmbeddingError.requestFailed }
                 var data = Data()
                 for try await byte in bytes {
-                    guard data.count < 2 * 1024 * 1024 else { throw StoryEmbeddingError.invalidResponse }
+                    guard data.count < StoryBuffer.maxBytes else { throw StoryEmbeddingError.invalidResponse }
                     data.append(byte)
                 }
                 let items = try JSONDecoder().decode(Reply.self, from: data).data.sorted { $0.index < $1.index }

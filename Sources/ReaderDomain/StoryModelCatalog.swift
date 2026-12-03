@@ -13,7 +13,7 @@ public enum StoryModelCatalog {
             }
         }
     }
-    static let limit = 512 * 1024
+    static let limit = StoryBuffer.maxBytes
 
     public static func url(endpoint: String, approvedLANEndpoint: String? = nil) throws -> URL {
         let checked = try StoryModelVault.configuration(endpoint: endpoint, model: "catalog", approvedLANEndpoint: approvedLANEndpoint)
@@ -31,8 +31,7 @@ public enum StoryModelCatalog {
     static func parse(_ bytes: Data) throws -> [String] {
         struct Item: Decodable { let id: String }
         struct List: Decodable { let data: [Item] }
-        guard bytes.count <= limit, let items = try? JSONDecoder().decode(List.self, from: bytes).data,
-              items.count <= 4096 else { throw Failure.format }
+        guard bytes.count <= limit, let items = try? JSONDecoder().decode(List.self, from: bytes).data else { throw Failure.format }
         let ids = Set(items.map(\.id).filter { (1...256).contains($0.utf8.count) && $0.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil })
         guard !ids.isEmpty else { throw Failure.format }
         return ids.sorted()

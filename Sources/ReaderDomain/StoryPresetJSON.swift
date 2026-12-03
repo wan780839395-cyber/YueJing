@@ -37,7 +37,7 @@ struct StoryPresetJSONReader {
     private let decoder = JSONDecoder()
 
     init(_ data: Data) throws {
-        guard data.count <= 8 * 1024 * 1024 else { throw StoryPresetParseError.limit }
+        guard data.count <= StoryBuffer.maxBytes else { throw StoryPresetParseError.limit }
         bytes = Array(data)
         if bytes.starts(with: [0xef, 0xbb, 0xbf]) { index = 3 }
     }
@@ -62,7 +62,7 @@ struct StoryPresetJSONReader {
 
     private mutating func value(depth: Int) throws -> StoryPresetJSON {
         nodes += 1
-        guard nodes <= 32_768, depth <= 48 else { throw StoryPresetParseError.limit }
+        guard nodes <= 2_000_000, depth <= 256 else { throw StoryPresetParseError.limit }
         whitespace()
         switch next {
         case 123: // object
@@ -71,9 +71,9 @@ struct StoryPresetJSONReader {
             if take(125) { return .object(result) }
             repeat {
                 whitespace()
-                guard result.count < 512 else { throw StoryPresetParseError.limit }
+                guard result.count < 16_384 else { throw StoryPresetParseError.limit }
                 let key = try string()
-                guard key.utf8.count <= 256 else { throw StoryPresetParseError.limit }
+                guard key.utf8.count <= 4096 else { throw StoryPresetParseError.limit }
                 guard result[key] == nil else { throw StoryPresetParseError.duplicateKey }
                 whitespace(); guard take(58) else { throw StoryPresetParseError.json }
                 result[key] = try value(depth: depth + 1); whitespace()
@@ -85,7 +85,7 @@ struct StoryPresetJSONReader {
             var result: [StoryPresetJSON] = []
             if take(93) { return .array(result) }
             repeat {
-                guard result.count < 4096 else { throw StoryPresetParseError.limit }
+                guard result.count < 65_536 else { throw StoryPresetParseError.limit }
                 result.append(try value(depth: depth + 1)); whitespace()
             } while take(44)
             guard take(93) else { throw StoryPresetParseError.json }
@@ -117,7 +117,7 @@ struct StoryPresetJSONReader {
                     }
                     text = decoded
                 } else { text = utf8 }
-                guard text.utf8.count <= 256 * 1024 else { throw StoryPresetParseError.limit }
+                guard text.utf8.count <= 16 * 1024 * 1024 else { throw StoryPresetParseError.limit }
                 return text
             }
             if byte == 92 { escaped = true; guard next != nil else { break }; index += 1 }
@@ -140,7 +140,6 @@ struct StoryPresetJSONReader {
             _ = take(43) || take(45)
             guard digits() else { throw StoryPresetParseError.json }
         }
-        guard index - start <= 128 else { throw StoryPresetParseError.limit }
         return String(decoding: bytes[start..<index], as: UTF8.self)
     }
 }

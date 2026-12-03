@@ -59,9 +59,13 @@ struct StoryPresetWorkshopView: View {
                         version: version,
                         appearance: appearance,
                         isLockedBanner: false,
+                        service: model.service,
                         pickAction: pickActionFor(version.summary),
                         onBackToList: {
                             withMotion { inspectingVersion = nil }
+                        },
+                        onUpdateVersion: { updated in
+                            applyUpdatedVersion(updated)
                         }
                     )
                 } else {
@@ -72,7 +76,7 @@ struct StoryPresetWorkshopView: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
-            .navigationTitle(inspectingVersion == nil ? "叙事预设" : "预设结构预览")
+            .navigationTitle(inspectingVersion == nil ? "叙事预设" : "预设详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -622,29 +626,66 @@ struct StoryPresetWorkshopView: View {
             }
         }
     }
+
+    private func applyUpdatedVersion(_ updated: StoryPresetVersion) {
+        inspectingVersion = updated
+        if let existingIndex = presets.firstIndex(where: { $0.id == updated.summary.id }) {
+            presets[existingIndex] = updated.summary
+        } else {
+            presets.insert(updated.summary, at: 0)
+        }
+    }
 }
 
-/// Read-only inspection view for a `StoryPresetVersion`: ordered role timeline,
-/// enabled/disabled status, history slot anchor, diagnostics, parameters, and ignored fields.
+/// Inspection and editing view for a `StoryPresetVersion`: ordered prompt timeline,
+/// per-entry toggles and editor sheet when unlocked (`isLockedBanner == false`),
+/// read-only inspection when locked inside a live session, diagnostics, parameters, and regex rules.
 @MainActor
 struct StoryPresetDetailView: View {
+    private struct EditingEntryTarget: Identifiable {
+        let id = UUID()
+        let index: Int
+        let entry: StoryPresetEntry
+    }
+
     let version: StoryPresetVersion
     let appearance: LibraryAppearance
     let isLockedBanner: Bool
+    var service: LibraryService? = nil
     var pickAction: (() -> Void)? = nil
     var onBackToList: (() -> Void)? = nil
+    var onUpdateVersion: ((StoryPresetVersion) -> Void)? = nil
 
     @State private var expandedIndices: Set<Int> = []
     @State private var showTechnicalFields = false
+    @State private var editingTarget: EditingEntryTarget?
+    @State private var savingEntryIndex: Int?
+    @State private var saveErrorMessage: String?
+    @State private var toggleGeneration = UUID()
+    @State private var toggleTask: Task<Void, Never>?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var canEditEntries: Bool {
+        !isLockedBanner && service != nil
+    }
+
+    private var enabledEntryCount: Int {
+        version.entries.filter(\.enabled).count
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summaryHeaderCard
+
+                if let saveErrorMessage {
+                    saveErrorBanner(message: saveErrorMessage)
+                }
 
                 if !version.issues.isEmpty {
                     issuesCard
@@ -676,6 +717,20 @@ struct StoryPresetDetailView: View {
             .padding(.top, 12)
             .padding(.bottom, 32)
         }
+        .sheet(item: $editingTarget) { target in
+            StoryPresetEntryEditorSheet(
+                entry: target.entry,
+                appearance: appearance
+            ) { updatedEntry in
+                try await persistEntryUpdate(at: target.index, updatedEntry: updatedEntry)
+            }
+        }
+        .onDisappear {
+            toggleGeneration = UUID()
+            toggleTask?.cancel()
+            toggleTask = nil
+            savingEntryIndex = nil
+        }
         .accessibilityIdentifier("story.preset.detail")
     }
 
@@ -689,7 +744,7 @@ struct StoryPresetDetailView: View {
                     .padding(.vertical, 3.5)
                     .background(version.summary.canSelect ? appearance.accentSoft : appearance.sealSoft, in: Capsule())
 
-                Text("\(version.entries.count) 条目")
+                Text("启用 \(enabledEntryCount)/\(version.entries.count)")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(appearance.secondary)
                     .padding(.horizontal, 8)
@@ -710,9 +765,19 @@ struct StoryPresetDetailView: View {
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
-                .font(.caption.monospaced())
-                .foregroundStyle(appearance.secondary)
+            HStack(spacing: 8) {
+                Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(appearance.secondary)
+                if canEditEntries {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary.opacity(0.6))
+                    Text("可启停与编辑条目")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                }
+            }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -720,34 +785,74 @@ struct StoryPresetDetailView: View {
         .overlay { cardBorder(appearance.edge.opacity(0.8)) }
     }
 
+    private func saveErrorBanner(message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(appearance.sealAccent)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(appearance.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                saveErrorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭错误提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(appearance.sealAccent.opacity(0.35), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.preset.detail.saveError")
+    }
+
     private var issuesCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption)
                     .foregroundStyle(appearance.sealAccent)
                     .accessibilityHidden(true)
-                Text("诊断问题（\(version.issues.count)）")
-                    .font(.subheadline.weight(.semibold))
+                Text("结构提示（\(version.issues.count)）")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
             }
 
             ForEach(Array(version.issues.enumerated()), id: \.offset) { idx, issue in
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .top, spacing: 5) {
                     Text("\(idx + 1).")
-                        .font(.caption.monospacedDigit())
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(appearance.sealAccent)
                     Text(issue)
-                        .font(.footnote)
+                        .font(.caption)
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .padding(16)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.sealAccent.opacity(0.45)) }
+        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.sealAccent.opacity(0.35), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
         .accessibilityIdentifier("story.preset.detail.issues")
     }
 
@@ -841,6 +946,12 @@ struct StoryPresetDetailView: View {
                     .font(LibraryAppearance.sectionTitleFont)
                     .foregroundStyle(appearance.foreground)
                     .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                if canEditEntries {
+                    Text("点击条目编辑")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
             }
 
             if version.entries.isEmpty {
@@ -860,80 +971,170 @@ struct StoryPresetDetailView: View {
         }
     }
 
+    private func displayTitle(for entry: StoryPresetEntry) -> String {
+        let trimmedName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        let trimmedID = entry.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedID.isEmpty {
+            return trimmedID
+        }
+        return entry.isHistory ? "chatHistory" : "未命名条目"
+    }
+
+    private func roleCapsuleStyle(for entry: StoryPresetEntry) -> (label: String, foreground: Color, background: Color) {
+        if entry.isHistory {
+            return ("chatHistory", appearance.sealAccent, appearance.sealSoft)
+        }
+        let role = entry.role.lowercased()
+        switch role {
+        case "system":
+            return ("system", appearance.accent, appearance.accentSoft)
+        case "user":
+            return ("user", appearance.foreground.opacity(0.88), appearance.subtleSurface)
+        case "assistant":
+            return ("assistant", appearance.sealAccent, appearance.sealSoft)
+        default:
+            let fallback = entry.role.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (fallback.isEmpty ? "未指定" : fallback, appearance.secondary, appearance.subtleSurface)
+        }
+    }
+
+    private func injectionCapsuleStyle(for entry: StoryPresetEntry) -> (label: String, foreground: Color, background: Color) {
+        if entry.injectionPosition == 1 {
+            return ("深度 \(entry.injectionDepth)", appearance.accent, appearance.accentSoft.opacity(0.85))
+        }
+        if entry.injectionPosition == 0 {
+            return ("相对", appearance.secondary, appearance.subtleSurface)
+        }
+        return ("位置 \(entry.injectionPosition)", appearance.sealAccent, appearance.sealSoft)
+    }
+
     private func entryRow(index: Int, entry: StoryPresetEntry) -> some View {
         let isExpanded = expandedIndices.contains(index)
-        let roleTint: Color = entry.isHistory
-            ? appearance.sealAccent
-            : (entry.role.lowercased() == "system" ? appearance.accent : appearance.foreground)
+        let title = displayTitle(for: entry)
+        let roleStyle = roleCapsuleStyle(for: entry)
+        let injectionStyle = injectionCapsuleStyle(for: entry)
+        let isEditableEntry = canEditEntries && !entry.isHistory
+        let isRowSaving = savingEntryIndex == index
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("#\(index + 1)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(appearance.secondary)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                if isEditableEntry {
+                    Button {
+                        editingTarget = EditingEntryTarget(index: index, entry: entry)
+                    } label: {
+                        entryTitleHeader(index: index, title: title)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(savingEntryIndex != nil)
+                } else {
+                    entryTitleHeader(index: index, title: title)
+                }
 
-                Text(entry.isHistory ? "历史插槽" : entry.role)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(roleTint)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        (entry.isHistory ? appearance.sealSoft : appearance.accentSoft),
-                        in: Capsule()
-                    )
-
-                Text(entry.enabled ? "已启用" : "已停用")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(entry.enabled ? appearance.foreground.opacity(0.85) : appearance.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(appearance.subtleSurface, in: Capsule())
-
-                Spacer(minLength: 4)
-
-                if !entry.identifier.isEmpty {
-                    Text(entry.identifier)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
+                if isEditableEntry {
+                    HStack(spacing: 6) {
+                        if isRowSaving {
+                            ProgressView()
+                                .tint(appearance.accent)
+                                .scaleEffect(0.75)
+                                .frame(width: 16, height: 16)
+                        }
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { entry.enabled },
+                                set: { newValue in
+                                    toggleEntry(at: index, enabled: newValue)
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .fixedSize()
+                        .disabled(savingEntryIndex != nil)
+                        .accessibilityLabel("启停条目 \(title)")
+                        .accessibilityIdentifier("story.preset.entry.toggle.\(index)")
+                    }
+                } else {
+                    Text(entry.enabled ? "已启用" : "已停用")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(entry.enabled ? appearance.foreground.opacity(0.85) : appearance.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(appearance.subtleSurface, in: Capsule())
+                        .fixedSize()
                 }
             }
 
-            if entry.isHistory {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.caption)
-                        .foregroundStyle(appearance.sealAccent)
-                        .accessibilityHidden(true)
-                    Text("对话历史注入位置（History Slot）")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                }
-            } else if !entry.content.isEmpty {
+            if isEditableEntry {
                 Button {
-                    if isExpanded {
-                        expandedIndices.remove(index)
-                    } else {
-                        expandedIndices.insert(index)
-                    }
+                    editingTarget = EditingEntryTarget(index: index, entry: entry)
                 } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(entry.content)
-                            .font(.footnote)
-                            .lineSpacing(4)
-                            .foregroundStyle(entry.enabled ? appearance.foreground : appearance.secondary)
-                            .lineLimit(isExpanded ? nil : 3)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if entry.content.count > 90 {
-                            Text(isExpanded ? "收起内容" : "展开完整内容")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        entryMetaRow(
+                            entry: entry,
+                            roleStyle: roleStyle,
+                            injectionStyle: injectionStyle,
+                            showsEditIndicator: true
+                        )
+                        entryBodyPreview(entry: entry, isExpanded: isExpanded, editablePlaceholder: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(savingEntryIndex != nil)
+                .accessibilityIdentifier("story.preset.entry.edit.\(index)")
+
+                if entry.content.count > 90 {
+                    Button {
+                        toggleExpand(index)
+                    } label: {
+                        Text(isExpanded ? "收起内容" : "展开完整内容")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                entryMetaRow(
+                    entry: entry,
+                    roleStyle: roleStyle,
+                    injectionStyle: injectionStyle,
+                    showsEditIndicator: false
+                )
+
+                if entry.isHistory {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(appearance.sealAccent)
+                            .accessibilityHidden(true)
+                        Text("对话历史注入位置（History Slot）")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                    }
+                } else if !entry.content.isEmpty {
+                    Button {
+                        toggleExpand(index)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            entryBodyPreview(entry: entry, isExpanded: isExpanded, editablePlaceholder: false)
+                            if entry.content.count > 90 {
+                                Text(isExpanded ? "收起内容" : "展开完整内容")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(14)
@@ -942,7 +1143,7 @@ struct StoryPresetDetailView: View {
             entry.isHistory ? appearance.sealSoft.opacity(0.45) : appearance.surface,
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
-        .opacity(entry.enabled ? 1.0 : 0.65)
+        .opacity(entry.enabled ? 1.0 : 0.66)
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
@@ -951,7 +1152,171 @@ struct StoryPresetDetailView: View {
                 )
                 .allowsHitTesting(false)
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: entry.enabled)
         .accessibilityIdentifier("story.preset.entry.\(index)")
+    }
+
+    private func entryTitleHeader(index: Int, title: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("#\(index + 1)")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(appearance.secondary)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func entryMetaRow(
+        entry: StoryPresetEntry,
+        roleStyle: (label: String, foreground: Color, background: Color),
+        injectionStyle: (label: String, foreground: Color, background: Color),
+        showsEditIndicator: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Text(roleStyle.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(roleStyle.foreground)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(roleStyle.background, in: Capsule())
+                .fixedSize()
+
+            if !entry.isHistory {
+                Text(injectionStyle.label)
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(injectionStyle.foreground)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(injectionStyle.background, in: Capsule())
+                    .fixedSize()
+            }
+
+            Spacer(minLength: 4)
+
+            if showsEditIndicator {
+                HStack(spacing: 3) {
+                    Image(systemName: "pencil")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("编辑")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(appearance.accentSoft.opacity(0.65), in: Capsule())
+                .fixedSize()
+            } else if !entry.identifier.isEmpty && !entry.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && entry.identifier != entry.name {
+                Text(entry.identifier)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func entryBodyPreview(
+        entry: StoryPresetEntry,
+        isExpanded: Bool,
+        editablePlaceholder: Bool
+    ) -> some View {
+        if !entry.content.isEmpty {
+            Text(entry.content)
+                .font(.footnote)
+                .lineSpacing(4)
+                .foregroundStyle(entry.enabled ? appearance.foreground.opacity(0.92) : appearance.secondary)
+                .lineLimit(isExpanded ? nil : 3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if editablePlaceholder {
+            Text("暂无正文内容，轻点此处编辑")
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+        }
+    }
+
+    private func toggleExpand(_ index: Int) {
+        let update = {
+            if expandedIndices.contains(index) {
+                expandedIndices.remove(index)
+            } else {
+                expandedIndices.insert(index)
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(.easeOut(duration: 0.18), update)
+        }
+    }
+
+    private func toggleEntry(at index: Int, enabled: Bool) {
+        guard canEditEntries,
+              let service,
+              savingEntryIndex == nil,
+              version.entries.indices.contains(index) else {
+            return
+        }
+        let original = version.entries[index]
+        guard !original.isHistory, original.enabled != enabled else { return }
+
+        let updatedEntry = StoryPresetEntry(
+            identifier: original.identifier,
+            name: original.name,
+            role: original.role,
+            enabled: enabled,
+            content: original.content,
+            isHistory: original.isHistory,
+            injectionPosition: original.injectionPosition,
+            injectionDepth: original.injectionDepth,
+            injectionOrder: original.injectionOrder
+        )
+        var updatedVersion = version
+        updatedVersion.entries[index] = updatedEntry
+
+        let generation = UUID()
+        toggleGeneration = generation
+        toggleTask?.cancel()
+        savingEntryIndex = index
+        saveErrorMessage = nil
+
+        toggleTask = Task { @MainActor in
+            defer {
+                if toggleGeneration == generation {
+                    savingEntryIndex = nil
+                    toggleTask = nil
+                }
+            }
+            do {
+                let saved = try await service.updateStoryPresetVersion(updatedVersion)
+                guard !Task.isCancelled, toggleGeneration == generation else { return }
+                onUpdateVersion?(saved)
+                StoryHaptics.selection()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, toggleGeneration == generation else { return }
+                saveErrorMessage = "保存条目状态失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func persistEntryUpdate(at index: Int, updatedEntry: StoryPresetEntry) async throws {
+        guard canEditEntries, let service else { return }
+        guard version.entries.indices.contains(index) else { return }
+        var updatedVersion = version
+        updatedVersion.entries[index] = updatedEntry
+        let saved = try await service.updateStoryPresetVersion(updatedVersion)
+        saveErrorMessage = nil
+        onUpdateVersion?(saved)
+        StoryHaptics.success()
     }
 
     private var technicalDetailsCard: some View {
@@ -1004,6 +1369,395 @@ struct StoryPresetDetailView: View {
         RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
             .strokeBorder(color, lineWidth: 0.75)
             .allowsHitTesting(false)
+    }
+}
+
+/// Sheet editor for modifying a single non-history `StoryPresetEntry` (name, role,
+/// relative/depth injection settings, enabled toggle, and prompt content).
+@MainActor
+struct StoryPresetEntryEditorSheet: View {
+    private static let supportedRoles = ["system", "user", "assistant"]
+
+    let entry: StoryPresetEntry
+    let appearance: LibraryAppearance
+    let onSave: (StoryPresetEntry) async throws -> Void
+
+    @State private var name: String
+    @State private var role: String
+    @State private var injectionPosition: Int
+    @State private var injectionDepth: Int
+    @State private var enabled: Bool
+    @State private var content: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @State private var saveTask: Task<Void, Never>?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        entry: StoryPresetEntry,
+        appearance: LibraryAppearance,
+        onSave: @escaping (StoryPresetEntry) async throws -> Void
+    ) {
+        self.entry = entry
+        self.appearance = appearance
+        self.onSave = onSave
+        _name = State(initialValue: entry.name)
+        let normalizedRole = Self.supportedRoles.contains(entry.role.lowercased())
+            ? entry.role.lowercased()
+            : "system"
+        _role = State(initialValue: normalizedRole)
+        _injectionPosition = State(initialValue: entry.injectionPosition == 1 ? 1 : 0)
+        _injectionDepth = State(initialValue: max(0, entry.injectionDepth))
+        _enabled = State(initialValue: entry.enabled)
+        _content = State(initialValue: entry.content)
+    }
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var trimmedContent: String {
+        content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSave: Bool {
+        !isSaving && (!enabled || !trimmedContent.isEmpty)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    basicInfoCard
+                    injectionCard
+                    contentCard
+
+                    if enabled && trimmedContent.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(appearance.secondary)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text("启用状态的条目需要填写正文内容；如暂不使用可先关闭启用开关。")
+                                .font(.caption)
+                                .foregroundStyle(appearance.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+
+                    if let errorMessage {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(appearance.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(appearance.sealAccent.opacity(0.35), lineWidth: 0.6)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("story.preset.entryEditor.error")
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
+            .navigationTitle("编辑预设条目")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        saveTask?.cancel()
+                        dismiss()
+                    }
+                    .font(AppVisualStyle.actionFont)
+                    .foregroundStyle(appearance.secondary)
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("story.preset.entryEditor.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                            .tint(appearance.accent)
+                    } else {
+                        Button("保存") {
+                            submit()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(canSave ? appearance.accent : appearance.secondary.opacity(0.5))
+                        .disabled(!canSave)
+                        .accessibilityIdentifier("story.preset.entryEditor.save")
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
+        }
+        .accessibilityIdentifier("story.preset.entryEditor.sheet")
+    }
+
+    private var basicInfoCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("条目名称")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+
+                TextField("留空将回退显示标识符", text: $name)
+                    .font(.subheadline)
+                    .foregroundStyle(appearance.foreground)
+                    .disabled(isSaving)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(appearance.subtleSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.preset.entryEditor.name")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("消息角色")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+
+                HStack(spacing: 6) {
+                    ForEach(Self.supportedRoles, id: \.self) { option in
+                        let isSelected = role == option
+                        Button {
+                            setRole(option)
+                        } label: {
+                            Text(option)
+                                .font(.caption.weight(isSelected ? .semibold : .medium).monospaced())
+                                .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(
+                                    isSelected ? appearance.accent : appearance.subtleSurface.opacity(0.7),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("story.preset.entryEditor.role.\(option)")
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(appearance.edge.opacity(0.4))
+                .frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用此条目")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    if !entry.identifier.isEmpty {
+                        Text("标识符：\(entry.identifier)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: $enabled)
+                    .labelsHidden()
+                    .tint(appearance.accent)
+                    .disabled(isSaving)
+                    .accessibilityLabel("启用此条目")
+                    .accessibilityIdentifier("story.preset.entryEditor.enabled")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(0.6)) }
+    }
+
+    private var injectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("注入模式")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+
+                HStack(spacing: 6) {
+                    injectionModeButton(title: "相对位置", value: 0)
+                    injectionModeButton(title: "绝对深度", value: 1)
+                }
+            }
+
+            if injectionPosition == 1 {
+                Rectangle()
+                    .fill(appearance.edge.opacity(0.4))
+                    .frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Stepper(value: $injectionDepth, in: 0...999) {
+                        HStack(spacing: 8) {
+                            Text("注入深度")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Text("深度 \(injectionDepth)")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(appearance.accentSoft, in: Capsule())
+                        }
+                    }
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("story.preset.entryEditor.depth")
+
+                    Text("插入在最近对话倒数第 \(injectionDepth) 条消息之前（0 表示最末尾）。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("按提示词轨道排列顺序注入。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(0.6)) }
+    }
+
+    private func injectionModeButton(title: String, value: Int) -> some View {
+        let isSelected = injectionPosition == value
+        return Button {
+            if reduceMotion {
+                injectionPosition = value
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    injectionPosition = value
+                }
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .background(
+                    isSelected ? appearance.accent : appearance.subtleSurface.opacity(0.7),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isSaving)
+        .accessibilityIdentifier("story.preset.entryEditor.injection.\(value)")
+    }
+
+    private var contentCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center) {
+                Text("提示词正文")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 8)
+                Text("\(content.count) 字")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+            }
+
+            TextEditor(text: $content)
+                .font(.footnote)
+                .foregroundStyle(appearance.foreground)
+                .scrollContentBackground(.hidden)
+                .disabled(isSaving)
+                .frame(minHeight: 190)
+                .padding(8)
+                .background(appearance.subtleSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.preset.entryEditor.content")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(0.6)) }
+    }
+
+    private func cardBorder(_ color: Color) -> some View {
+        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+            .strokeBorder(color, lineWidth: 0.65)
+            .allowsHitTesting(false)
+    }
+
+    private func setRole(_ nextRole: String) {
+        if reduceMotion {
+            role = nextRole
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                role = nextRole
+            }
+        }
+    }
+
+    private func submit() {
+        guard canSave else { return }
+        let updatedEntry = StoryPresetEntry(
+            identifier: entry.identifier,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            role: role,
+            enabled: enabled,
+            content: content,
+            isHistory: entry.isHistory,
+            injectionPosition: injectionPosition,
+            injectionDepth: max(0, injectionDepth),
+            injectionOrder: entry.injectionOrder
+        )
+        isSaving = true
+        errorMessage = nil
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            defer {
+                isSaving = false
+                saveTask = nil
+            }
+            do {
+                try await onSave(updatedEntry)
+                guard !Task.isCancelled else { return }
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = "保存失败：\(error.localizedDescription)"
+            }
+        }
     }
 }
 

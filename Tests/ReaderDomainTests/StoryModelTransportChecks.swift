@@ -51,14 +51,9 @@ func checkStoryModelTransport() async throws {
     try rejects(.refusal, "refusal delta") { _ = try parse(frame(#"{"choices":[{"delta":{"refusal":"no"}}]}"#)) }
     try rejects(.unsupportedTools, "tools delta") { _ = try parse(frame(#"{"choices":[{"delta":{"tool_calls":[{}]}}]}"#)) }
     try rejects(.length, "truncated by provider") { _ = try parse(first + stop.replacingOccurrences(of: "stop", with: "length")) }
-    try rejects(.lineTooLong, "unterminated line bound") {
-        var parser = StoryModelSSEParser(format: .stream)
-        for _ in 0...StoryModelSSEParser.maxLine { _ = try parser.feed(65) }
-    }
-    try rejects(.responseTooLarge, "total bound") {
-        var parser = StoryModelSSEParser(format: .json)
-        for _ in 0...StoryModelSSEParser.maxBytes { _ = try parser.feed(32) }
-    }
+    let longReply = String(repeating: "a", count: 2 * 1024 * 1024 + 1)
+    try check(try parse(first.replacingOccurrences(of: "月🌙", with: longReply) + stop + done) == longReply,
+              "long single-line SSE event preserved")
 
     let endpoint = "https://example.invalid/v1/chat/completions"
     let config = try StoryModelVault.configuration(endpoint: endpoint, model: "test/model")
@@ -131,6 +126,10 @@ func checkStoryModelTransport() async throws {
         try StoryModelVault.validateKey("test\r\nInjected: test")
         throw StoryModelCheckFailure(check: "header injection")
     } catch StoryModelVaultError.invalidKey {}
+    if let oversized = HTTPURLResponse(url: config.endpoint, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json", "Content-Length": String(StoryBuffer.maxBytes + 1)]) {
+        try rejects(.responseTooLarge, "declared response exceeds buffer") { _ = try StoryModelTransport.responseFormat(oversized) }
+    }
     for status in [307, 401, 403, 404, 429, 500] {
         guard let response = HTTPURLResponse(url: config.endpoint, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)
         else { throw StoryModelCheckFailure(check: "HTTP fixture") }

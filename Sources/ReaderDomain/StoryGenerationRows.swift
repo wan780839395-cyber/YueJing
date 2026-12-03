@@ -14,7 +14,7 @@ enum StoryGenerationRows {
     static func check(_ d: StoryGenerationDraft, in db: Database) throws {
         try Task.checkCancellation()
         let s = d.session
-        guard (0..<64).contains(d.expectedCount), let _ = try Int.fetchOne(db, sql: """
+        guard d.expectedCount >= 0, let _ = try Int.fetchOne(db, sql: """
             SELECT 1 FROM storySessions s JOIN books b ON b.id=s.bookID AND b.versionID=s.versionID
             WHERE s.id=? AND s.bookID=? AND s.versionID=? AND s.presetID IS ?
               AND (SELECT COUNT(*) FROM storyTurns t WHERE t.sessionID=s.id)=?

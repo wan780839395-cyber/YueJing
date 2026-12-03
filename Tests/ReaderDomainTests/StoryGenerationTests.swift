@@ -148,7 +148,7 @@ struct StoryGenerationTests {
             #expect(payload["temperature"] as? Double == 0.5 && payload["max_tokens"] as? Int == 480)
             let sent = try JSONDecoder().decode([String: [StoryModelMessage]].self, from: JSONSerialization.data(withJSONObject: ["messages":payload["messages"]!]))
             #expect(sent["messages"] == one.messages)
-            return "船终于靠岸。"
+            return String(repeating: "潮", count: 50_000) + "船终于靠岸。"
         }
         #expect(bookTurn.modelName == "fixture")
         await #expect(throws: StoryTurnError.self) {

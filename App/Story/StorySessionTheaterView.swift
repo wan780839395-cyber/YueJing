@@ -8,9 +8,6 @@ import SwiftUI
 /// persisted legacy offline turns remain readable with honest source attribution.
 @MainActor
 struct StorySessionTheaterView: View {
-    private static let maxActionLength = 400
-    private static let countHintThreshold = 320
-
     private struct FormattedProse: Equatable {
         let chapterHeading: String?
         let paragraphs: [String]
@@ -130,10 +127,6 @@ struct StorySessionTheaterView: View {
         actionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isActionTooLong: Bool {
-        trimmedAction.count > Self.maxActionLength
-    }
-
     private var isMemoryWorkBusy: Bool {
         preparingMemoryTurnID != nil || isRepairingMemory || pendingMemoryDraft != nil
     }
@@ -195,7 +188,6 @@ struct StorySessionTheaterView: View {
             && !isLoadingTurns
             && !isBusyWithTurn
             && !trimmedAction.isEmpty
-            && !isActionTooLong
     }
 
     private var resolvedStyle: StoryResolvedStyle {
@@ -1805,110 +1797,99 @@ struct StorySessionTheaterView: View {
         }
     }
     private var configuredInputRow: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack(alignment: .bottom, spacing: 10) {
-                TextField(
-                    "写下你的行动或台词…",
-                    text: $actionDraft,
-                    prompt: Text("写下你的行动或台词…")
-                        .foregroundColor(resolvedStyle.secondary.opacity(0.9)),
-                    axis: .vertical
-                )
-                    .font(.subheadline)
-                    .foregroundStyle(resolvedStyle.foreground)
-                    .lineLimit(1...4)
-                    .focused($isActionFocused)
-                    .disabled(isBusyWithTurn)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(resolvedStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(
-                                isActionTooLong
-                                    ? resolvedStyle.sealAccent
-                                    : (isActionFocused ? resolvedStyle.accent.opacity(0.85) : resolvedStyle.edge.opacity(0.85)),
-                                lineWidth: (isActionTooLong || isActionFocused) ? 1.25 : 0.75
-                            )
-                            .allowsHitTesting(false)
-                    }
-                    .shadow(
-                        color: isActionFocused ? resolvedStyle.accent.opacity(resolvedStyle.isDark ? 0.22 : 0.14) : .clear,
-                        radius: 8,
-                        x: 0,
-                        y: 2
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField(
+                "写下你的行动或台词…",
+                text: $actionDraft,
+                prompt: Text("写下你的行动或台词…")
+                    .foregroundColor(resolvedStyle.secondary.opacity(0.9)),
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .foregroundStyle(resolvedStyle.foreground)
+            .lineLimit(1...4)
+            .focused($isActionFocused)
+            .disabled(isBusyWithTurn)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(resolvedStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        isActionFocused ? resolvedStyle.accent.opacity(0.85) : resolvedStyle.edge.opacity(0.85),
+                        lineWidth: isActionFocused ? 1.25 : 0.75
                     )
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused)
-                    .accessibilityIdentifier("story.action.input")
+                    .allowsHitTesting(false)
+            }
+            .shadow(
+                color: isActionFocused ? resolvedStyle.accent.opacity(resolvedStyle.isDark ? 0.22 : 0.14) : .clear,
+                radius: 8,
+                x: 0,
+                y: 2
+            )
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused)
+            .accessibilityIdentifier("story.action.input")
 
-                if modelConfig == nil {
+            if modelConfig == nil {
+                Button {
+                    isActionFocused = false
+                    isPresentingModelConfig = true
+                } label: {
+                    Text("去配置")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: resolvedStyle.accent,
+                    cornerRadius: 22
+                ))
+                .disabled(isBusyWithTurn)
+                .accessibilityLabel("配置自带密钥模型接口以发送行动")
+                .accessibilityIdentifier("story.action.configureModel")
+            } else {
+                let isDirectSend = modelConfig?.directStorySend == true
+                if isDirectSend {
                     Button {
-                        isActionFocused = false
-                        isPresentingModelConfig = true
+                        triggerPrepareRemoteGeneration(forcePreview: true)
                     } label: {
-                        Text("去配置")
+                        Image(systemName: "eye")
                             .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                            .frame(width: 40, height: 44)
                     }
                     .buttonStyle(AppControlButtonStyle(
-                        foreground: primaryButtonForeground,
-                        surface: resolvedStyle.accent,
-                        cornerRadius: 22
-                    ))
-                    .disabled(isBusyWithTurn)
-                    .accessibilityLabel("配置自带密钥模型接口以发送行动")
-                    .accessibilityIdentifier("story.action.configureModel")
-                } else {
-                    let isDirectSend = modelConfig?.directStorySend == true
-                    if isDirectSend {
-                        Button {
-                            triggerPrepareRemoteGeneration(forcePreview: true)
-                        } label: {
-                            Image(systemName: "eye")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 40, height: 44)
-                        }
-                        .buttonStyle(AppControlButtonStyle(
-                            foreground: resolvedStyle.accent,
-                            surface: resolvedStyle.accentSoft,
-                            border: resolvedStyle.accent.opacity(0.35),
-                            cornerRadius: 20
-                        ))
-                        .disabled(!canSubmitRemoteAction)
-                        .accessibilityLabel("预览本次发送清单")
-                        .accessibilityIdentifier("story.action.previewRequest")
-                    }
-                    Button {
-                        triggerPrepareRemoteGeneration(forcePreview: false)
-                    } label: {
-                        Group {
-                            if isPreparingDraft || isGeneratingRemote {
-                                ProgressView()
-                                    .tint(primaryButtonForeground)
-                            } else {
-                                Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
-                                    .font(.subheadline.weight(.bold))
-                            }
-                        }
-                        .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(AppControlButtonStyle(
-                        foreground: primaryButtonForeground,
-                        surface: resolvedStyle.accent,
-                        cornerRadius: 22
+                        foreground: resolvedStyle.accent,
+                        surface: resolvedStyle.accentSoft,
+                        border: resolvedStyle.accent.opacity(0.35),
+                        cornerRadius: 20
                     ))
                     .disabled(!canSubmitRemoteAction)
-                    .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
-                    .accessibilityIdentifier("story.action.generateRemote")
+                    .accessibilityLabel("预览本次发送清单")
+                    .accessibilityIdentifier("story.action.previewRequest")
                 }
-            }
-            if trimmedAction.count >= Self.countHintThreshold || isActionTooLong {
-                Text("\(trimmedAction.count)/\(Self.maxActionLength)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(isActionTooLong ? resolvedStyle.sealAccent : resolvedStyle.secondary)
-                    .padding(.trailing, 54)
-                    .accessibilityIdentifier("story.action.count")
+                Button {
+                    triggerPrepareRemoteGeneration(forcePreview: false)
+                } label: {
+                    Group {
+                        if isPreparingDraft || isGeneratingRemote {
+                            ProgressView()
+                                .tint(primaryButtonForeground)
+                        } else {
+                            Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
+                                .font(.subheadline.weight(.bold))
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: resolvedStyle.accent,
+                    cornerRadius: 22
+                ))
+                .disabled(!canSubmitRemoteAction)
+                .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
+                .accessibilityIdentifier("story.action.generateRemote")
             }
         }
     }

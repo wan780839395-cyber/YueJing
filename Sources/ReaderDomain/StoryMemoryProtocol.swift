@@ -120,7 +120,7 @@ private enum MemoryGrammar {
     // Only an entire top-level declarative sentence counts. Newlines, colons and commas are NOT
     // sentence boundaries: a wrapped report/condition cannot manufacture a new assertion.
     static func scan(_ text: String, requireEverySentence: Bool, proposed: [String: StoryMemoryFact] = [:], partial: Bool = false) throws -> [StoryMemoryFact] {
-        guard text.utf8.count <= 128 * 1024 else { throw MemoryError.budget }
+        guard text.utf8.count <= StoryBuffer.maxBytes else { throw MemoryError.budget }
         // An explicit imagined/reported scene can span several otherwise complete sentences.
         // Do not infer where that scene ends or whether a later retraction applies to it.
         let uncertain = ["据说", "听说", "传言", "传闻", "谣言", "假设", "假如", "如果", "设想", "想象", "幻想", "梦见", "梦境", "谎话", "只是梦", "并非事实", "并不属实"]
@@ -134,7 +134,6 @@ private enum MemoryGrammar {
         var start = text.startIndex
         var standaloneSpeech = false
         var prefixIsWhitespace = true
-        var sentenceCount = 0
         var introduced = Set<String>()
         var unresolved = false
         var reportOpen = false
@@ -166,15 +165,12 @@ private enum MemoryGrammar {
             guard stack.isEmpty, "。！？!?".contains(c) else { continue }
             let next = text.index(after: index)
             let sentence = text[start..<next].trimmingCharacters(in: .whitespacesAndNewlines)
-            sentenceCount += 1
-            guard sentenceCount <= 4096 else { throw MemoryError.budget }
             // Unquoted speech has no closing delimiter. Never project subsequent assertions
             // as narrator facts. A terminal, unidentified report below supplies no fact at all.
             let insideReport = reportOpen
             var derived: StoryMemoryFact?
             if c == "。" {
                 if !proposed.isEmpty, sentence.hasPrefix("来人姓"), let name = CandidateProof.introduction(sentence) {
-                    guard introduced.count < 32 else { throw MemoryError.budget }
                     introduced.insert(name)
                 }
                 derived = try fact(for: sentence)
@@ -364,7 +360,7 @@ public enum StoryMemoryProtocol {
     // array leaves its job pending; a bad recall array cannot invalidate good memory.
     static func sections(_ text: String) -> (narration: String, memory: String?, recall: String?) {
         let (beforeRecall, recall) = cut(text, at: StoryRecallClips.marker, budget: 8 * 1024)
-        let (prose, memory) = cut(beforeRecall, at: marker, budget: 12 * 1024)
+        let (prose, memory) = cut(beforeRecall, at: marker, budget: StoryBuffer.maxBytes)
         return (prose, memory, recall)
     }
 
@@ -413,7 +409,7 @@ public enum StoryMemoryProtocol {
     }
 
     public static func parseChanges(_ raw: String, narration: String) throws -> [StoryMemoryFact] {
-        guard raw.utf8.count <= 12 * 1024 else { throw MemoryError.budget }
+        guard raw.utf8.count <= StoryBuffer.maxBytes else { throw MemoryError.budget }
         var reader = ManifestReader(bytes: Array(raw.utf8))
         let facts = try reader.array(keys: ["kind", "subject", "value", "evidence"], limit: 16).map {
             StoryMemoryFact(kind: $0["kind"]!, subject: $0["subject"]!, value: $0["value"]!, evidence: $0["evidence"]!)
