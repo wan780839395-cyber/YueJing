@@ -4,24 +4,96 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "YueJingHostTests/TXTAutoReadingTests.swift",
-      "name": "volumeInputStepsTheCurrentWindowAndPersistsVisibleAnchor"
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "presetPlaceholdersDoNotChangeRequestBody"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "absolutePresetEntriesUseOriginalHistorySlots"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "independentWorldInfoImportsConstantKeywordAndDisabledEntries"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "worldInfoProbabilityUsesOneRollPerMatchingEntry"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "characterCardImportsOnlyGroupedWorldInfoFromEitherEnvelope"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "quickRepliesImportLiteralAssignmentsAndEditableDrafts"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "northGateReferencesRespectScanWindowPositionsAndSharedBudget"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "displayRulesNeverRewriteSavedNarrationOrPromptHistory"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "sqliteTavernReopenRestoresScopedRulesAndCommittedVariables"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "vectorMemoryRanksByCosineWithoutCrossingBranches"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "recurringAnalysisPersistsOnlyCommittedBranchLoreAndSummary"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "toolRejectionHasDistinctSafeChannelError"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "replyOptionsBecomeAtMostFourEditableSuggestions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "registeredToolsReadStagedBranchWritesAndReturnJSONBeforeCommit"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "declarativePluginReturnsStagedLoreAndCommitsReplyCaptureOnlyInCallingBranch"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "tavernMapperExecutesStaticVariableTool"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "tavernMapperReportsUnmappedHostDependencies"
     },
     {
       "file": "YueJingHostTests/TXTAutoReadingTests.swift",
-      "name": "folioReturnTracksRestingCoverAndIgnoresExpiredFlight"
+      "name": "directShelfReopenRestoresAnchorAndRejectsStaleExit"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testSettingsCloseThenScrollExitAndReopenSameAndOtherBook"
+      "name": "testV1ShelfRoutesAndStoryDraftWithoutSending"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
-    },
-    {
-      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
-      "name": "testEPUBFirstContentVisibleSmoke"
     }
   ],
   "build_timeout_seconds": 900,
