@@ -1910,7 +1910,6 @@ struct StoryLaunchView: View {
             }
         }
     }
-    }
 
     private func openSession(_ session: StorySession) {
         StoryHaptics.selection()

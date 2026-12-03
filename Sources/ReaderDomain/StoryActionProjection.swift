@@ -68,7 +68,7 @@ public enum StoryActionSuggestions {
             let block = source.substring(with: match.range(at: 1)).replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
             for raw in block.split(whereSeparator: \.isNewline) {
                 let line = raw.trimmingCharacters(in: .whitespaces)
-                if let prefix = line.range(of: #"^[1-9]\uFE0F?\u20E3\s*"#, options: .regularExpression) {
+                if let prefix = line.range(of: "^[1-9]\u{FE0F}?\u{20E3}\\s*", options: .regularExpression) {
                     let text = String(line[prefix.upperBound...]); if !text.isEmpty { choices.append(text) }
                 } else if let prefix = line.range(of: #"(?i)^tips\s*[:：]\s*"#, options: .regularExpression) {
                     let text = String(line[prefix.upperBound...]); if !text.isEmpty { tips.append(text) }
