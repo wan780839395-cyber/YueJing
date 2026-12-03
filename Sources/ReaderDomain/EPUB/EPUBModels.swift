@@ -118,12 +118,12 @@ public struct EPUBPublication: Sendable {
 }
 
 public struct EPUBLimits: Sendable {
-    public var compressedBytes = 100 * 1024 * 1024
+    public var compressedBytes = 1024 * 1024 * 1024
     public var entries = 4096
-    public var expandedBytes = 256 * 1024 * 1024
-    public var xhtmlBytes = 8 * 1024 * 1024
-    public var imageBytes = 16 * 1024 * 1024
-    public var xmlBytes = 2 * 1024 * 1024
+    public var expandedBytes = 1024 * 1024 * 1024
+    public var xhtmlBytes = 32 * 1024 * 1024
+    public var imageBytes = 64 * 1024 * 1024
+    public var xmlBytes = 16 * 1024 * 1024
     public var spineItems = 2048
     public init() {}
 }

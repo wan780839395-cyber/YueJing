@@ -1,5 +1,18 @@
 import Foundation
 
+/// The book-facing part of a question preview: metadata and opening, never a reading session or file URL.
+public struct StoryBookContextDigest: Sendable, Equatable {
+    public let chapterTitles: [String]
+    public let excerpt: String
+
+    // Disclosure scope for this preview, not an admission limit on the local book.
+    static let previewChapters = 5
+    init(chapterTitles: [String], excerpt: String) {
+        self.chapterTitles = Array(chapterTitles.lazy.filter { !$0.isEmpty }.prefix(Self.previewChapters))
+        self.excerpt = StoryOpeningText.bounded(excerpt)
+    }
+}
+
 /// Sources attached locally to the exact prose used by the immutable generation draft.
 /// Book identifiers and branch UUIDs are NOT serialized into the model payload.
 public struct StoryBriefEntry: Sendable, Equatable {

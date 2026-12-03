@@ -47,6 +47,18 @@ public actor LibraryService {
         self.store = store; processed = ProcessedBookCache(limit: processingCacheLimit)
     }
 
+    func tavernSummary(sessionID: UUID, turns: [StoryTurn]) async throws -> String {
+        let live = await storySummaryDrafts(sessionID: sessionID)
+        let saved = try await store.savedStorySummaries(sessionID: sessionID)
+        // Model analyses appear both in the task results and in storage. Include them once,
+        // in story order, also on the first request after a relaunch.
+        let grouped = Dictionary(grouping: saved + live, by: \.turnID)
+        return turns.flatMap { turn -> [String] in
+            var seen = Set<String>()
+            return (grouped[turn.id] ?? []).map(\.text).filter { seen.insert($0).inserted }
+        }.joined(separator: "\n")
+    }
+
     public func storyWorldBookEntries(sessionID: UUID? = nil) async throws -> [StoryWorldBookRecord] {
         try await store.storyWorldBookEntries(sessionID: sessionID)
     }

@@ -79,6 +79,16 @@ enum StoryMemoryRows {
         }
     }
 
+    // Called inside turn publication, after the model-origin trigger has enqueued the job.
+    static func finishWithoutSidecar(sessionID: UUID, turn: StoryTurn, local: [StoryMemoryFact], in db: Database) throws {
+        if !local.isEmpty, (try? StoryMemoryFact.validate(local, narration: turn.narration)) != nil {
+            try apply(sessionID, turnID: turn.id, narration: turn.narration, changes: local, in: db)
+        } else {
+            try db.execute(sql: finishSQL, arguments: [turn.id.uuidString])
+            guard db.changesCount == 1 else { throw StoryTurnError.staleCount }
+        }
+    }
+
     static func apply(_ sessionID: UUID, turnID: UUID, narration: String, changes: [StoryMemoryFact], in db: Database) throws {
         try Task.checkCancellation()
         let key = turnID.uuidString

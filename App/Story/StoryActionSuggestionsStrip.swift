@@ -10,6 +10,7 @@ import SwiftUI
 struct StoryActionSuggestionsStrip: View {
     let actLabel: String
     let choices: [String]
+    var tips: String? = nil
     let currentDraft: String
     let blockedChoice: String?
     let isDisabled: Bool
@@ -45,6 +46,30 @@ struct StoryActionSuggestionsStrip: View {
                     .foregroundStyle(style.secondary)
             }
 
+            if let trimmedTips = tips?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedTips.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lightbulb.min")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.sealAccent)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text(trimmedTips)
+                        .font(.caption)
+                        .lineSpacing(3.5)
+                        .foregroundStyle(style.foreground.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(style.sealSoft.opacity(0.85), in: RoundedRectangle(cornerRadius: max(8, rowRadius - 2), style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: max(8, rowRadius - 2), style: .continuous)
+                        .strokeBorder(style.sealAccent.opacity(0.32), lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.suggestions.tips")
+            }
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
                     let isCurrentDraft = StoryDraftChoiceEdit.decide(draft: currentDraft, choice: choice) == .focus

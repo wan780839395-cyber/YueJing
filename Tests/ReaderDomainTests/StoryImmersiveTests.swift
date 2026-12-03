@@ -137,4 +137,78 @@ struct StoryImmersiveTests {
         let child = try await f.service.forkStory(sessionID: s.id, after: 0, expectedCount: 0)
         #expect(child.profile == profile && child.customOpening == saved.customOpening)
     }
+
+    @Test func smallBlocksSeparateProseChoicesAndTips() {
+        let text = "🌙门开了。<SMALL>1️⃣ 推门<br>2\u{20E3} 等待\nTips: 也可自由行动</sMall>风起。<small>9️⃣ 回头</small>"
+        let result = StoryActionSuggestions.extractSmallBlock(from: text)
+        #expect(result.prose == "🌙门开了。风起。")
+        #expect(result.choices == ["推门", "等待", "回头"] && result.tips == "也可自由行动")
+        #expect(StoryActionSuggestions.choices(for: text + "\n1. 旧选项") == result.choices)
+        let unfinished = "正文<small>1️⃣ 未结束"
+        #expect(StoryActionSuggestions.extractSmallBlock(from: unfinished).prose == unfinished)
+    }
+
+    @Test func requestPresetOverridesSessionWithoutRebinding() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let first = try await f.store.saveStoryPreset(StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "旧"))
+        let session = try await f.service.startStory(book: book, roleKind: .canon, roleName: "甲", premise: "", presetID: first.summary.id)
+        let json = presetJSON.replacingOccurrences(of: "保持节奏。", with: "换用白描。")
+        let next = try await f.store.saveStoryPreset(StoryPresetParser.parse(Data(json.utf8), fallbackName: "新"))
+        let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "出门", configuration: config, preset: next)
+        _ = try await f.service.runConfirmedStoryGeneration(draft) { _, bytes in
+            let payload = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let contents = try #require(payload["messages"] as? [[String: String]]).compactMap { $0["content"] }
+            #expect(contents.contains("换用白描。") && !contents.contains("保持节奏。"))
+            return "旅人看向远处的山影。"
+        }
+        #expect(try await f.store.storyMemoryPending(sessionID: session.id).isEmpty)
+        let original = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "返回", configuration: config)
+        #expect(original.messages.contains { $0.content == "保持节奏。" })
+    }
+
+    @Test func savedTavernSummaryReachesOnlyItsBranchRequest() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "")
+        let other = try await f.service.startStory(book: book, roleKind: .original, roleName: "乙", premise: "")
+        var tavern = StoryTavernConfiguration()
+        tavern.plugins = [StoryRecurringTaskPlugin(every: 1, enabled: true)]
+        let d = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "入城", configuration: config, tavern: tavern)
+        _ = try await f.service.runConfirmedStoryGeneration(d, analysisCompletion: { _, _ in #"{"summary":"桥头留信"}"# }) { _, _ in "街上灯亮了。" }
+        let next = try await f.service.prepareStoryGeneration(session: s, expectedCount: 1, action: "寻人", configuration: config)
+        #expect(next.messages.contains { $0.content.contains("桥头留信") })
+        let reopened = LibraryService(store: try LibraryStore(root: f.managed))
+        for (branch, count) in [(s, 1), (other, 0)] {
+            let draft = try await reopened.prepareStoryGeneration(session: branch, expectedCount: count, action: "寻人", configuration: config)
+            let payload = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+            let messages = try #require(payload["messages"] as? [[String: String]])
+            #expect(messages.filter { $0["content"]?.contains("桥头留信") == true }.count == count)
+        }
+    }
+
+    @Test func immersiveQuestionsParseJSONAndFallBackOffline() async throws {
+        typealias G = StoryImmersiveOpeningGenerator
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("渡口.txt")
+        try (Data([0xef,0xbb,0xbf]) + Data("第一章 初至\n天亮了。\n第二章 来客\n后文不应发送。".utf8)).write(to: url)
+        let book = try await f.install(url).book
+        let digest = try await f.service.storyBookContextDigest(for: book)
+        #expect(digest.chapterTitles == ["第一章 初至", "第二章 来客"])
+        let d = try G.prepareQuestionsDraft(book: book, excerpt: digest.excerpt, chapterTitles: digest.chapterTitles,
+                                            roleKind: .original, roleName: "旅人", configuration: config)
+        let questions = try await G.generateQuestions(d) { _, body in
+            let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let messages = try #require(payload["messages"] as? [[String: String]])
+            let context = try #require(messages.last?["content"])
+            #expect(context.contains("天亮了。") && context.contains("第二章 来客") && context.contains("原创角色 旅人"))
+            #expect(!context.contains("后文不应发送") && !context.contains(book.id))
+            return #"[{"question":"看哪里？","placeholder":"景色","suggestions":["岸边"]},{"question":"听见什么？","placeholder":"声音","suggestions":["风声"]},{"question":"先做什么？","placeholder":"动作","suggestions":["停步"]}]"#
+        }
+        #expect(questions.map(\.question) == ["看哪里？", "听见什么？", "先做什么？"])
+        #expect(questions.first?.placeholder == "景色" && questions.first?.suggestions == ["岸边"])
+        let fallback = try await G.generateQuestions(d) { _, _ in "不是 JSON" }
+        #expect(fallback == G.offlineQuestions && (3...4).contains(fallback.count))
+        await #expect(throws: CancellationError.self) { try await G.generateQuestions(d) { _, _ in throw CancellationError() } }
+    }
 }

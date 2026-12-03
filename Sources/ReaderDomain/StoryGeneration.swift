@@ -90,6 +90,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let pluginAttempt: StoryPluginAttempt
     // Set only on the post-completion copy, never on the preview/request.
     var recallClips: [StoryRecallClip] = []
+    var memoryWithoutSidecar: [StoryMemoryFact]?
 }
 
 public enum StoryGenerationError: Error, LocalizedError {
@@ -114,9 +115,8 @@ enum StoryGenerationBuilder {
     static func prepare(session: StorySession, turns: [StoryTurn], preset: StoryPresetVersion?, action raw: String,
                         configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty,
                         tavern: StoryTavernConfiguration = .init(), pluginHost: StoryPluginHost = .init(),
-                        vectorReferences: [String] = [], includeTurnSidecars: Bool = true) throws -> StoryGenerationDraft {
+                        vectorReferences: [String] = [], tavernSummary: String = "", includeTurnSidecars: Bool = true) throws -> StoryGenerationDraft {
         let action = try validatedAction(raw)
-        guard session.presetID == preset?.summary.id else { throw StoryGenerationError.unsupported }
         let recent = turns.suffix(config.runtime.recentCount(turns.count))
         let specs = tavern.declarativePlugins.filter(\.enabled)
         guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
@@ -133,7 +133,10 @@ enum StoryGenerationBuilder {
         let references: [StoryModelMessage] = vectorReferences.isEmpty ? [] : [
             .init(role: "user", content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n"))
         ]
-        let historyPrefix = notes + (info[.beforeHistory] ?? []) + references
+        let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
+            .init(role: "user", content: "本分支循环分析摘要（仅供回顾，不是原著或人物知情的证据）：\n" + tavernSummary)
+        ]
+        let historyPrefix = notes + (info[.beforeHistory] ?? []) + references + summary
         let history = historyPrefix + brief.history + (info[.afterHistory] ?? [])
         var messages = info[.beforePreset] ?? []
         if let preset {
@@ -249,11 +252,21 @@ extension LibraryService {
     /// Preparation is local unless remote vector retrieval was explicitly enabled.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
                                        configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init()) async throws -> StoryGenerationDraft {
+        let preset: StoryPresetVersion?
+        if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
+        return try await prepareStoryGeneration(session: session, expectedCount: expectedCount, action: action,
+                                                configuration: configuration, preset: preset, tavern: tavern)
+    }
+
+    /// An explicit selection (including nil) applies to this request, not the stored session.
+    public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
+                                       configuration: StoryModelConfiguration, preset: StoryPresetVersion?,
+                                       tavern: StoryTavernConfiguration = .init()) async throws -> StoryGenerationDraft {
         try Task.checkCancellation()
         let turns = try await store.storyTurns(sessionID: session.id)
         guard expectedCount == turns.count else { throw StoryTurnError.staleCount }
-        let preset: StoryPresetVersion?
-        if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
+        let summary = try await tavernSummary(sessionID: session.id, turns: turns)
+        try Task.checkCancellation()
         try await recoverLocalStoryMemory(sessionID: session.id)
         let recentStart = turns.count - configuration.runtime.recentCount(turns.count) + 1
         let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: recentStart)
@@ -278,7 +291,8 @@ extension LibraryService {
             throw StoryGenerationError.busy
         }
         return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
-            configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost, vectorReferences: references)
+            configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
+            vectorReferences: references, tavernSummary: summary)
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
@@ -322,6 +336,12 @@ extension LibraryService {
         guard !prose.isEmpty else { throw StoryGenerationError.incomplete }
         let changes = response.memory.flatMap { try? StoryMemoryProtocol.parseChanges($0, narration: response.narration) }
         var completed = draft
+        // A rejected or truncated manifest is repairable. Absence of a manifest is not a failure.
+        let suffix = raw.dropFirst(response.narration.count)
+        if response.memory == nil, !raw.contains("<YJ_MEMORY_V1>"),
+           suffix.isEmpty || suffix.hasPrefix(StoryRecallClips.marker.dropLast()) {
+            completed.memoryWithoutSidecar = StoryMemoryProtocol.localProposal(prose) ?? []
+        }
         completed.recallClips = StoryRecallClips.validated(response.recall, narration: prose)
         var attempt = draft.pluginAttempt
         let state = await execution.state

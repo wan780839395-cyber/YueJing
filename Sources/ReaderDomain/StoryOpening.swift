@@ -5,6 +5,14 @@ import TXTCore
 extension LibraryService {
     /// No reading lease or progress writes. Read from the managed catalog, not the Files URL.
     public func storyOpening(for requested: LibraryBook) async throws -> String {
+        try await openingContext(for: requested, includeTitles: false).excerpt
+    }
+
+    public func storyBookContextDigest(for requested: LibraryBook) async throws -> StoryBookContextDigest {
+        try await openingContext(for: requested, includeTitles: true)
+    }
+
+    private func openingContext(for requested: LibraryBook, includeTitles: Bool) async throws -> StoryBookContextDigest {
         try Task.checkCancellation()
         guard let book = try await store.book(id: requested.id), book.versionID == requested.versionID,
               book.format == requested.format, book.addedAt == requested.addedAt else { throw LibraryError.missingBook }
@@ -14,7 +22,8 @@ extension LibraryService {
             guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
             let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
             guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
-            return try StoryOpeningText.from(package: snapshot.package)
+            let titles = includeTitles ? snapshot.package.navigation.map(\.title) : []
+            return .init(chapterTitles: titles, excerpt: try StoryOpeningText.from(package: snapshot.package))
         case .txt:
             guard let encoding = book.encoding else { throw LibraryError.invalidEncoding }
             let url = try await store.fileURL(bookID: book.id)
@@ -44,7 +53,24 @@ extension LibraryService {
                 do {
                     let document = try await decoder.decode(Data(prefix.dropLast(trim)), using: encoding)
                     let text = document.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { return StoryOpeningText.from(text: text) }
+                    if !text.isEmpty {
+                        let excerpt = StoryOpeningText.from(text: text)
+                        guard includeTitles else { return .init(chapterTitles: [], excerpt: excerpt) }
+                        if count > prefix.count {
+                            // The next chapter can be well beyond the excerpt. Page the real local TOC,
+                            // without starting a reading session or including its chapter bodies.
+                            do {
+                                let index = try await openDerivedBook(id: book.id, budget: ReaderStoragePolicy.budget(), rebuildIfNeeded: true)
+                                do {
+                                    let chapters = try await index.chapters(start: 0, limit: StoryBookContextDigest.previewChapters + 1)
+                                    await index.close()
+                                    return .init(chapterTitles: chapters.compactMap(\.title), excerpt: excerpt)
+                                } catch { await index.close(); throw error }
+                            } catch DerivedStorageError.budgetExceeded { /* The verified opening is still usable. */ }
+                        }
+                        let titles = try await decoder.chapters(in: document).compactMap(\.title)
+                        return .init(chapterTitles: titles, excerpt: excerpt)
+                    }
                     break
                 } catch TXTError.malformedInput(_, let offset) where trim < trimLimit && offset.value >= prefix.count - trim - 4 {
                     continue
@@ -61,6 +87,56 @@ public enum StoryImmersiveOpeningGenerator {
         public let messages: [StoryModelMessage]
         public let configuration: StoryModelConfiguration
         let body: Data
+    }
+
+    public struct Question: Codable, Equatable, Sendable {
+        public let question: String
+        public let placeholder: String
+        public let suggestions: [String]
+    }
+
+    public static let offlineQuestions: [Question] = [
+        .init(question: "你想以怎样的身份进入眼前的场景？", placeholder: "写下此刻的身份", suggestions: ["路过的人", "在此等候的人"]),
+        .init(question: "入场时，什么最先吸引你的注意？", placeholder: "一个声音、动作或细节", suggestions: ["附近的动静", "自己的随身物件"]),
+        .init(question: "面对陌生的局面，你会先怎样回应？", placeholder: "描述你的习惯", suggestions: ["先观察", "主动搭话"])
+    ]
+
+    public static func prepareQuestionsDraft(book: LibraryBook, excerpt: String, chapterTitles: [String], roleKind: StoryRoleKind,
+                                             roleName: String, configuration: StoryModelConfiguration) throws -> Draft {
+        let digest = StoryBookContextDigest(chapterTitles: chapterTitles, excerpt: excerpt.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !digest.excerpt.isEmpty else { throw StoryLaunchError.missingOpening }
+        let instruction = "根据开篇与玩家角色提出 3–4 个可在当下回答的沉浸式问题。目录只辅助理解背景；不要引用后续章名、透露或暗示未来情节，也不要使用对原书后文的既有知识。问题、占位文字和建议都不能剧透。不替玩家决定。仅返回 JSON 数组：[{\"question\":\"…\",\"placeholder\":\"…\",\"suggestions\":[\"…\"]}]。"
+        let context = "书名：\(book.title)\n目录锚点：\(digest.chapterTitles.joined(separator: "、"))\n原著开篇：\n\(digest.excerpt)\n玩家角色：\(roleKind == .canon ? "原著角色" : "原创角色") \(roleName)"
+        let messages = [StoryModelMessage(role: "system", content: instruction), StoryModelMessage(role: "user", content: context)]
+        let body = try JSONSerialization.data(withJSONObject: ["model": configuration.model, "stream": configuration.runtime.streamEnabled,
+            "messages": messages.map { ["role": $0.role, "content": $0.content] }])
+        guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        return Draft(messages: messages, configuration: configuration, body: body)
+    }
+
+    public static func generateQuestions(_ draft: Draft) async throws -> [Question] {
+        try await generateQuestions(draft) { config, body in
+            try await StoryModelTransport.complete(configuration: config, body: body) { _ in }
+        }
+    }
+
+    static func generateQuestions(_ draft: Draft, completion: StoryCompletion) async throws -> [Question] {
+        try Task.checkCancellation()
+        do {
+            let raw = try await completion(draft.configuration, draft.body)
+            try Task.checkCancellation()
+            var json = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if json.hasPrefix("```"), json.hasSuffix("```"), let newline = json.firstIndex(of: "\n") {
+                json = String(json[json.index(after: newline)...].dropLast(3))
+            }
+            let questions = try JSONDecoder().decode([Question].self, from: Data(json.utf8))
+            let valid = questions.filter { !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.placeholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return valid.count >= 3 ? Array(valid.prefix(4)) : offlineQuestions
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            return offlineQuestions
+        }
     }
 
     /// Prepare a preview in the launch wizard, before creating a durable session.

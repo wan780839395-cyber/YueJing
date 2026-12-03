@@ -53,11 +53,39 @@ public enum StoryActionSuggestions {
         return choices
     }
 
+    private static let smallBlock = try! NSRegularExpression(pattern: #"(?is)<small(?:\s+[^>]*)?>(.*?)</small\s*>"#)
+
+    public static func extractSmallBlock(from narration: String) -> (prose: String, choices: [String], tips: String?) {
+        let range = NSRange(narration.startIndex..., in: narration)
+        let source = narration as NSString
+        var choices: [String] = [], tips: [String] = []
+        let matches = smallBlock.matches(in: narration, range: range)
+        guard !matches.isEmpty else { return (narration, [], nil) }
+        var prose = "", start = 0
+        for match in matches {
+            prose += source.substring(with: NSRange(location: start, length: match.range.location - start))
+            start = NSMaxRange(match.range)
+            let block = source.substring(with: match.range(at: 1)).replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+            for raw in block.split(whereSeparator: \.isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if let prefix = line.range(of: #"^[1-9]\uFE0F?\u20E3\s*"#, options: .regularExpression) {
+                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { choices.append(text) }
+                } else if let prefix = line.range(of: #"(?i)^tips\s*[:：]\s*"#, options: .regularExpression) {
+                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { tips.append(text) }
+                }
+            }
+        }
+        prose += source.substring(from: start)
+        return (prose.trimmingCharacters(in: .whitespacesAndNewlines), choices, tips.isEmpty ? nil : tips.joined(separator: "\n"))
+    }
+
     public static func choices(for narration: String, player: String = "我") -> [String] {
         guard !player.isEmpty else { return [] }
-        let options = replyOptions(narration)
+        let block = extractSmallBlock(from: narration)
+        if !block.choices.isEmpty { return block.choices }
+        let options = replyOptions(block.prose)
         if !options.isEmpty { return options }
-        let text = narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = block.prose.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasSuffix("。"),
               let frame, frame.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else { return [] }
         var cue: [String] = [], trailingBeats = 0, mayUseFirstPerson = true

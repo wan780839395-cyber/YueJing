@@ -67,7 +67,8 @@ struct StorySessionTheaterView: View {
     @State private var actionDraft: String = ""
     @State private var isOpeningExpanded = true
     @State private var isImmersiveReading = false
-    @State private var isPresentingLockedPreset = false
+    @State private var isPresentingPresetPicker = false
+    @State private var activePresetName: String?
     @State private var isPresentingModelConfig = false
     @State private var isPresentingStyleSheet = false
     @State private var activeRecipe: StoryVisualRecipe = StoryResolvedStyle.celestialDefaultRecipe
@@ -91,6 +92,7 @@ struct StorySessionTheaterView: View {
     @State private var repairingMemorySequence: Int?
     @State private var memoryStatusMessage: String?
     @State private var currentSuggestions: [String] = []
+    @State private var currentSuggestionTips: String?
     @State private var currentSuggestionScope: ActionSuggestionScope?
     @State private var blockedSuggestionChoice: String?
     @State private var blockedSuggestionScope: ActionSuggestionScope?
@@ -126,6 +128,7 @@ struct StorySessionTheaterView: View {
     @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplateHTMLKey) private var xiaoBaiXImmersiveTemplateHTML = ""
     @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplatePatternKey) private var xiaoBaiXImmersiveTemplatePattern = ""
     @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var xiaoBaiXVariablePanelEnabled = true
+    @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @State private var activeCustomOpening: String?
     @State private var hasSyncedCustomOpening = false
     @State private var syncedSession: StorySession?
@@ -291,6 +294,36 @@ struct StorySessionTheaterView: View {
             theaterBackdrop(style: style)
 
             VStack(spacing: 0) {
+                if !isImmersiveReading {
+                    StoryTheaterStatusBar(
+                        roleName: session.roleName,
+                        roleKind: session.roleKind,
+                        branchVariables: branchVariables,
+                        isVariablesExpanded: isVariablesExpanded,
+                        presetName: activePresetName,
+                        modelName: modelConfig?.model,
+                        style: style,
+                        onToggleVariables: {
+                            StoryHaptics.selection()
+                            if reduceMotion {
+                                isVariablesExpanded.toggle()
+                            } else {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    isVariablesExpanded.toggle()
+                                }
+                            }
+                        },
+                        onTapPreset: {
+                            isActionFocused = false
+                            isPresentingPresetPicker = true
+                        },
+                        onTapModel: {
+                            isActionFocused = false
+                            isPresentingModelConfig = true
+                        }
+                    )
+                    .transition(.opacity)
+                }
                 theaterScrollColumn(style: style)
                 if !isImmersiveReading {
                     theaterBottomComposer(style: style)
@@ -349,6 +382,7 @@ struct StorySessionTheaterView: View {
                                 ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
                                 : "开篇后 · 行动参考",
                             choices: suggestionState.choices,
+                            tips: currentSuggestionTips,
                             currentDraft: actionDraft,
                             blockedChoice: visibleBlockedSuggestionChoice,
                             isDisabled: isBusyWithTurn || isDirectingStyle,
@@ -408,14 +442,16 @@ struct StorySessionTheaterView: View {
 
     private func withPrimarySheets<Content: View>(_ content: Content) -> some View {
         content
-            .sheet(isPresented: $isPresentingLockedPreset) {
-                if let lockedPresetID = session.presetID {
-                    StoryLockedPresetSheet(
-                        presetID: lockedPresetID,
-                        model: model,
-                        appearance: appearance
-                    )
-                }
+            .sheet(isPresented: $isPresentingPresetPicker) {
+                StoryPresetWorkshopView(
+                    model: model,
+                    appearance: appearance,
+                    mode: .pick(selectedID: effectiveGlobalPresetID) { chosen in
+                        globalPresetID = chosen?.id ?? ""
+                        activePresetName = chosen?.name
+                        submitBannerMessage = chosen.map { "已切换全局预设为「\($0.name)」，下一轮续写立即生效。" } ?? "已切换为不使用预设，下一轮续写立即生效。"
+                    }
+                )
             }
         .sheet(isPresented: $isPresentingModelConfig) {
             StoryModelConfigSheet(appearance: appearance) { updated in
@@ -700,14 +736,16 @@ struct StorySessionTheaterView: View {
                     }
                     .disabled(isBusyWithTurn || isDirectingStyle)
 
-                    if session.presetID != nil {
-                        Button {
-                            isActionFocused = false
-                            isPresentingLockedPreset = true
-                        } label: {
-                            Label("查看锁定预设", systemImage: "lock.doc")
-                        }
+                    Button {
+                        isActionFocused = false
+                        isPresentingPresetPicker = true
+                    } label: {
+                        Label(
+                            activePresetName.map { "切换预设（\($0)）" } ?? "切换叙事预设",
+                            systemImage: "slider.horizontal.3"
+                        )
                     }
+                    .disabled(isBusyWithTurn || isDirectingStyle)
 
                     if activeRecipe != .standard {
                         Button {
@@ -768,7 +806,11 @@ struct StorySessionTheaterView: View {
             restoreRecipeForCurrentSession()
             syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
             refreshModelConfig()
+            refreshActivePresetName()
             triggerLoadTurns()
+        }
+        .onChange(of: globalPresetID) { _ in
+            refreshActivePresetName()
         }
         .onDisappear {
             isViewActive = false
@@ -872,14 +914,12 @@ struct StorySessionTheaterView: View {
             }
 
             if !isImmersiveReading {
-                // Compact utility pills aligned with V1: style compare / AI director, model status, locked preset
+                // Compact utility pills aligned with V1: style compare / AI director, model status, global preset
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         styleControlPill
                         modelStatusPill
-                        if let lockedPresetID = session.presetID {
-                            lockedPresetPill(lockedPresetID)
-                        }
+                        globalPresetPill
                         Spacer(minLength: 0)
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -887,9 +927,7 @@ struct StorySessionTheaterView: View {
                             styleControlPill
                             modelStatusPill
                         }
-                        if let lockedPresetID = session.presetID {
-                            lockedPresetPill(lockedPresetID)
-                        }
+                        globalPresetPill
                     }
                 }
                 .transition(.opacity)
@@ -1012,29 +1050,49 @@ struct StorySessionTheaterView: View {
         .accessibilityIdentifier("story.session.modelConfig")
     }
 
-    private func lockedPresetPill(_ presetID: String) -> some View {
+    private var effectiveGlobalPresetID: String? {
+        let trimmed = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func refreshActivePresetName() {
+        guard let presetID = effectiveGlobalPresetID, let store = model.service?.store else {
+            activePresetName = nil
+            return
+        }
+        Task { @MainActor in
+            if let version = try? await store.storyPreset(id: presetID) {
+                activePresetName = version.summary.name
+            } else {
+                activePresetName = nil
+            }
+        }
+    }
+
+    private var globalPresetPill: some View {
         Button {
             isActionFocused = false
-            isPresentingLockedPreset = true
+            isPresentingPresetPicker = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "lock.doc")
+                Image(systemName: "slider.horizontal.3")
                     .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
-                Text("预设 · \(StoryPresetWorkshopView.shortHash(presetID).prefix(8))")
-                    .font(.caption.weight(.medium).monospaced())
+                Text(activePresetName.map { "预设 · \($0)" } ?? "切换预设")
+                    .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(resolvedStyle.secondary)
+            .foregroundStyle(activePresetName != nil ? resolvedStyle.accent : resolvedStyle.secondary)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(minHeight: 34)
-            .background(resolvedStyle.subtleSurface, in: Capsule())
+            .background(activePresetName != nil ? resolvedStyle.accentSoft : resolvedStyle.subtleSurface, in: Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("查看本局锁定的叙事预设版本")
-        .accessibilityHint("只读查看，发送模型请求时将按本局锁定版本组装")
-        .accessibilityIdentifier("story.session.lockedPreset")
+        .disabled(isBusyWithTurn || isDirectingStyle)
+        .accessibilityLabel("切换全局叙事预设")
+        .accessibilityHint("选择或更换全局叙事预设，下一轮续写立即生效")
+        .accessibilityIdentifier("story.session.globalPreset")
     }
 
     // MARK: - Book-First Opening Reading Section
@@ -1154,9 +1212,6 @@ struct StorySessionTheaterView: View {
                     .accessibilityIdentifier("story.session.opening")
             }
 
-            if onForkedSession != nil && hasLoadedTurns && loadErrorMessage == nil {
-                forkAnchorActionRow(afterSequence: 0, style: style)
-            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 18)
@@ -1314,6 +1369,8 @@ struct StorySessionTheaterView: View {
         let remoteModel = turn.modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRemoteModel = (remoteModel?.isEmpty == false)
         let renderedNarration = displayRegexPipeline.displayText(turn.narration)
+        let smallBlock = StoryActionSuggestions.extractSmallBlock(from: renderedNarration)
+        let proseNarration = smallBlock.prose
         let isMemoryPending = pendingMemoryTurnIDs.contains(turn.id)
         let style = resolvedStyle
         let latestFloor = max(turns.count, turns.last?.sequence ?? turns.count)
@@ -1376,7 +1433,7 @@ struct StorySessionTheaterView: View {
                 }
 
                 StoryTurnNarrationContentView(
-                    renderedNarration: renderedNarration,
+                    renderedNarration: proseNarration,
                     turnSequence: turn.sequence,
                     latestFloor: latestFloor,
                     style: style,
@@ -1391,9 +1448,6 @@ struct StorySessionTheaterView: View {
                         await handleSTscriptBridgeRequest(request)
                     }
                 )
-                if onForkedSession != nil && hasLoadedTurns && loadErrorMessage == nil {
-                    forkAnchorActionRow(afterSequence: turn.sequence, style: style)
-                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 20)
@@ -1591,19 +1645,28 @@ struct StorySessionTheaterView: View {
     private func refreshActionSuggestions() {
         guard let expected = expectedActionSuggestionScope else {
             currentSuggestions = []
+            currentSuggestionTips = nil
             currentSuggestionScope = nil
             clearBlockedSuggestion()
             return
         }
         let rawChoices: [String]
+        let extractedTips: String?
         if let lastTurn = turns.last {
-            rawChoices = StoryActionSuggestions.choices(for: lastTurn.narration, player: session.roleName)
+            let displayed = displayRegexPipeline.displayText(lastTurn.narration)
+            let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
+            rawChoices = smallBlock.choices.isEmpty
+                ? StoryActionSuggestions.choices(for: lastTurn.narration, player: session.roleName)
+                : smallBlock.choices
+            extractedTips = smallBlock.tips
         } else {
             rawChoices = StoryActionSuggestions.openingChoices(for: effectiveSession)
+            extractedTips = nil
         }
         let extracted = rawChoices
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         currentSuggestions = extracted
+        currentSuggestionTips = extractedTips
         currentSuggestionScope = expected
         if blockedSuggestionScope != expected
             || blockedSuggestionChoice.map({ !extracted.contains($0) }) == true {
@@ -1672,17 +1735,8 @@ struct StorySessionTheaterView: View {
     }
 
     private var footerActionsRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                backToHubButton
-                newAnotherStoryButton
-            }
-            VStack(spacing: 10) {
-                backToHubButton
-                newAnotherStoryButton
-            }
-        }
-        .padding(.top, 4)
+        backToHubButton
+            .padding(.top, 4)
     }
 
     private var backToHubButton: some View {
@@ -1701,24 +1755,6 @@ struct StorySessionTheaterView: View {
             cornerRadius: 14
         ))
         .accessibilityIdentifier("story.session.backToHub")
-    }
-
-    private var newAnotherStoryButton: some View {
-        Button {
-            isActionFocused = false
-            onNewStory(session.bookID)
-        } label: {
-            Text("新建另一段故事")
-                .font(.subheadline.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: 42)
-        }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: appearance.accent,
-            surface: appearance.accentSoft.opacity(0.75),
-            border: appearance.accent.opacity(0.24),
-            cornerRadius: 14
-        ))
-        .accessibilityIdentifier("story.session.new")
     }
 
     // MARK: - Clean Single-Track Action Composer
@@ -2083,7 +2119,7 @@ struct StorySessionTheaterView: View {
         submitBannerMessage = nil
         styleFeedbackMessage = nil
         pendingMemoryTurns = []
-        isPresentingLockedPreset = false
+        isPresentingPresetPicker = false
         isPresentingModelConfig = false
         isPresentingStyleSheet = false
         isPresentingMemorySheet = false
@@ -2561,11 +2597,18 @@ struct StorySessionTheaterView: View {
                 tavern.toolModeEnabled = StoryTavernToolModeSettings.isEnabled()
                 tavern.vectorMemory = StoryVectorMemorySettings.makeConfig()
                 tavern.declarativePlugins = StoryDeclarativePluginSettings.enabledPlugins()
+                let resolvedPreset: StoryPresetVersion?
+                if let activeID = effectiveGlobalPresetID {
+                    resolvedPreset = try? await service.store.storyPreset(id: activeID)
+                } else {
+                    resolvedPreset = nil
+                }
                 let draft = try await service.prepareStoryGeneration(
                     session: currentSession,
                     expectedCount: expectedCount,
                     action: actionText,
                     configuration: config,
+                    preset: resolvedPreset,
                     tavern: tavern
                 )
                 guard !Task.isCancelled,
@@ -4080,5 +4123,175 @@ private struct StoryOpeningEditorSheet: View {
         saveTask?.cancel()
         saveTask = nil
         isSaving = false
+    }
+}
+
+// MARK: - Compact Theater Top Status Bar
+
+@MainActor
+private struct StoryTheaterStatusBar: View {
+    let roleName: String
+    let roleKind: StoryRoleKind
+    let branchVariables: [String: String]
+    let isVariablesExpanded: Bool
+    let presetName: String?
+    let modelName: String?
+    let style: StoryResolvedStyle
+    let onToggleVariables: () -> Void
+    let onTapPreset: () -> Void
+    let onTapModel: () -> Void
+
+    private var variableSummaryItems: [(key: String, value: String)] {
+        branchVariables.keys.sorted().prefix(2).compactMap { key in
+            guard let raw = branchVariables[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return nil }
+            let compact = raw.count > 12 ? String(raw.prefix(11)) + "…" : raw
+            return (key, compact)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    rolePill
+                    if !branchVariables.isEmpty {
+                        variablesPill
+                    }
+                    presetPill
+                    modelPill
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.vertical, 8)
+            }
+
+            Rectangle()
+                .fill(style.edge.opacity(0.55))
+                .frame(height: 0.6)
+                .accessibilityHidden(true)
+        }
+        .background(style.surface.opacity(0.90))
+        .accessibilityIdentifier("story.theater.statusBar")
+    }
+
+    private var rolePill: some View {
+        HStack(spacing: 5) {
+            Image(systemName: roleKind == .canon ? "person.crop.circle.badge.checkmark" : "sparkles")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(style.accent)
+                .accessibilityHidden(true)
+            Text(roleName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(style.foreground)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(style.subtleSurface.opacity(0.9), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+        .accessibilityLabel("当前角色：\(roleName)")
+    }
+
+    private var variablesPill: some View {
+        Button(action: onToggleVariables) {
+            HStack(spacing: 5) {
+                Image(systemName: "dial.low")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(style.sealAccent)
+                    .accessibilityHidden(true)
+                if variableSummaryItems.isEmpty {
+                    Text("变量 \(branchVariables.count)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                } else {
+                    Text(variableSummaryItems.map { "\($0.key) \($0.value)" }.joined(separator: " · "))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                Image(systemName: isVariablesExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(style.secondary)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(style.foreground.opacity(0.92))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(isVariablesExpanded ? style.sealSoft : style.subtleSurface.opacity(0.9), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isVariablesExpanded ? style.sealAccent.opacity(0.55) : style.edge.opacity(0.65),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("分支变量摘要")
+        .accessibilityHint(isVariablesExpanded ? "点按收起变量详情" : "点按展开变量详情")
+        .accessibilityIdentifier("story.theater.statusBar.variables")
+    }
+
+    private var presetPill: some View {
+        Button(action: onTapPreset) {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(presetName != nil ? style.accent : style.secondary)
+                    .accessibilityHidden(true)
+                Text(presetName ?? "无预设")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(presetName != nil ? style.accent : style.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(presetName != nil ? style.accentSoft : style.subtleSurface.opacity(0.9), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        presetName != nil ? style.accent.opacity(0.4) : style.edge.opacity(0.65),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(presetName.map { "当前预设：\($0)" } ?? "未选用预设")
+        .accessibilityHint("点按切换全局叙事预设")
+        .accessibilityIdentifier("story.theater.statusBar.preset")
+    }
+
+    private var modelPill: some View {
+        let trimmedModel = modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasModel = trimmedModel?.isEmpty == false
+        return Button(action: onTapModel) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(hasModel ? style.accent : style.secondary.opacity(0.5))
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(hasModel ? trimmedModel! : "未配置模型")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(hasModel ? style.foreground.opacity(0.9) : style.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(style.subtleSurface.opacity(0.9), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.65)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hasModel ? "当前模型：\(trimmedModel!)" : "尚未配置模型")
+        .accessibilityHint("点按打开模型接口配置")
+        .accessibilityIdentifier("story.theater.statusBar.model")
     }
 }

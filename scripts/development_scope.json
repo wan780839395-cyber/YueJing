@@ -24,44 +24,32 @@
       "name": "immersiveOpeningRoundTripsAndRemainsDistinctFromCanon"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteRepositoryMapsManifestAndRelativeScript"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "smallBlocksSeparateProseChoicesAndTips"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "requestPresetOverridesSessionWithoutRebinding"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "streamedToolCallsExecuteAndReturnLinkedResultsInSecondRequest"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "savedTavernSummaryReachesOnlyItsBranchRequest"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "immersiveQuestionsParseJSONAndFallBackOffline"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryLaunchTests.swift",
-      "name": "localStoryStartsFromImportedTextAndEPUBAndRestoresBothRoles"
+      "file": "ReaderDomainTests/StoryGenerationTests.swift",
+      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
     },
     {
       "file": "ReaderDomainTests/StoryMemoryTests.swift",
       "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
     },
     {
-      "file": "ReaderDomainTests/StoryRelayTests.swift",
-      "name": "editedActionAloneSurvivesAndRelayStaysPrivate"
-    },
-    {
-      "file": "ReaderDomainTests/StoryReunionTests.swift",
-      "name": "forkedReunionGetsOnlyItsPastInConfirmedRequest"
+      "file": "ReaderDomainTests/EPUBLibraryTests.swift",
+      "name": "epubOriginalArchiveAndValidatedResourcesSurviveReopen"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

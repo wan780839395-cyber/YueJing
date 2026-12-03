@@ -37,6 +37,9 @@ enum StoryGenerationRows {
         try db.execute(sql: """
             INSERT INTO storyModelOrigins(turnID,modelName) VALUES(?,?)
             """, arguments: [t.id.uuidString, d.model])
+        if let local = d.memoryWithoutSidecar {
+            try StoryMemoryRows.finishWithoutSidecar(sessionID: d.session.id, turn: t, local: local, in: db)
+        }
         for clip in d.recallClips {
             try db.execute(sql: "INSERT INTO storyRecallClips(turnID,entity,quote,byteStart) VALUES(?,?,?,?)",
                            arguments: [t.id.uuidString, clip.entity, clip.quote, clip.byteStart])
