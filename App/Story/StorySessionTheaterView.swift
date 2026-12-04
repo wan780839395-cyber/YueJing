@@ -377,7 +377,8 @@ struct StorySessionTheaterView: View {
     }
 
     private var shouldShowOnboardingOverlay: Bool {
-        turns.isEmpty && displayedCustomOpening == nil && !isOnboardingDismissed && hasLoadedTurns
+        ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == nil
+            && turns.isEmpty && displayedCustomOpening == nil && !isOnboardingDismissed && hasLoadedTurns
     }
 
     private var isFloatingStatusBarVisible: Bool {
