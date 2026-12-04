@@ -748,21 +748,63 @@ private struct StoryConfigBookPickerSheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("选择一本书架书籍作为「\(displayName)」的世界基底：")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
-                        .padding(.horizontal, 4)
+            bookPickerScrollBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(appearance.page.ignoresSafeArea())
+                .foregroundStyle(appearance.foreground)
+                .tint(appearance.accent)
+                .navigationTitle("选择开局书籍")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(appearance.page, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("取消") { dismiss() }
+                            .font(AppVisualStyle.actionFont)
+                            .foregroundStyle(appearance.accent)
+                    }
+                }
+        }
+        .accessibilityIdentifier("story.config.bookPickerSheet")
+    }
 
-                    VStack(spacing: 0) {
-                        ForEach(Array(books.enumerated()), id: \.element.id) { index, book in
-                            StoryConfigBookPickerRow(
-                                book: book,
-                                isRecommended: index == 0,
-                                appearance: appearance,
-                                onTap: { onSelectBook(book) }
-                            )
+    private var bookPickerScrollBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("选择一本书架书籍作为「\(displayName)」的世界基底：")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .padding(.horizontal, 4)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(books.enumerated()), id: \.element.id) { index, book in
+                        StoryConfigBookPickerRow(
+                            book: book,
+                            isRecommended: index == 0,
+                            appearance: appearance,
+                            onTap: { onSelectBook(book) }
+                        )
+                        if index + 1 < books.count {
+                            Divider()
+                                .overlay(appearance.edge.opacity(0.5))
+                                .padding(.leading, 48)
+                        }
+                    }
+                }
+                .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 16)
+            .padding(.bottom, 28)
+        }
+    }
+}
                             if index + 1 < books.count {
                                 Divider()
                                     .overlay(appearance.edge.opacity(0.5))

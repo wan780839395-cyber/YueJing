@@ -1302,6 +1302,7 @@ struct StorySessionTheaterView: View {
                         await handleSTscriptBridgeRequest(request)
                     }
                 )
+            }
 
             canonOpeningCard(style: style)
         }
