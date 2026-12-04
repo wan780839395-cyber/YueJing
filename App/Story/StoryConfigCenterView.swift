@@ -792,7 +792,7 @@ private struct StoryConfigBookPickerSheet: View {
                         }
                     }
                 }
-                .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
