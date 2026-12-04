@@ -805,44 +805,6 @@ private struct StoryConfigBookPickerSheet: View {
         }
     }
 }
-                            if index + 1 < books.count {
-                                Divider()
-                                    .overlay(appearance.edge.opacity(0.5))
-                                    .padding(.leading, 48)
-                            }
-                        }
-                    }
-                    .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .padding(.horizontal, LibraryAppearance.horizontalInset)
-                .padding(.top, 16)
-                .padding(.bottom, 28)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(appearance.page.ignoresSafeArea())
-            .foregroundStyle(appearance.foreground)
-            .tint(appearance.accent)
-            .navigationTitle("选择开局书籍")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(appearance.page, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("取消") { dismiss() }
-                        .font(AppVisualStyle.actionFont)
-                        .foregroundStyle(appearance.accent)
-                }
-            }
-        }
-        .accessibilityIdentifier("story.config.bookPickerSheet")
-    }
-}
 
 private struct StoryConfigBookPickerRow: View {
     let book: LibraryBook
