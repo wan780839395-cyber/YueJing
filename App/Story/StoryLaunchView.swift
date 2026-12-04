@@ -355,6 +355,7 @@ struct StoryLaunchView: View {
             let forkSuffix = StorySessionTheaterView.forkBadgeLabel(for: target.forkSequence).map { " · \($0)" } ?? ""
             Text("《\(target.bookTitle)》 · \(Self.roleKindTitle(target.roleKind))「\(target.roleName)」\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合，不会删除书架中的原书或阅读书签。")
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.screen")
         .onAppear {
             isViewActive = true
