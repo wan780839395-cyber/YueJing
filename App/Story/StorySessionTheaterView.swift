@@ -1814,6 +1814,7 @@ struct StorySessionTheaterView: View {
                 isImmersiveChromeVisible = false
             }
         }
+        Task { @MainActor in
             await Task.yield()
             if isViewActive && isRouteActive && !isImmersiveReading && !isBusyWithTurn {
                 isActionFocused = true
