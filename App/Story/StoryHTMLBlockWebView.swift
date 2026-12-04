@@ -1273,12 +1273,60 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         var updatedAt: Date
     }
 
+    private struct PersistedRecord: Codable, Sendable {
+        let id: UUID
+        let sessionID: UUID?
+        var prompt: String
+        var fileName: String
+        var updatedAt: Date
+    }
+
     static let shared = StoryGeneratedImageGalleryStore()
 
     @Published private(set) var items: [Item] = []
 
+    private let ioQueue = DispatchQueue(label: "com.yuejing.story.imageGallery.io", qos: .utility)
+    private var loadedSessionIDs: Set<UUID> = []
+    private var loadingSessionIDs: Set<UUID> = []
+    private var fileNamesByID: [UUID: String] = [:]
+
     func items(for sessionID: UUID) -> [Item] {
         items.filter { $0.sessionID == sessionID }
+    }
+
+    func ensureLoaded(for sessionID: UUID) {
+        guard !loadedSessionIDs.contains(sessionID), !loadingSessionIDs.contains(sessionID) else { return }
+        loadingSessionIDs.insert(sessionID)
+        let directory = Self.sessionDirectoryURL(for: sessionID)
+        ioQueue.async { [weak self] in
+            let loaded = Self.loadRecordsFromDisk(in: directory)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.loadingSessionIDs.remove(sessionID)
+                self.loadedSessionIDs.insert(sessionID)
+                guard !loaded.isEmpty else { return }
+                var existingIDs = Set(self.items.map(\.id))
+                var appended = false
+                for entry in loaded {
+                    self.fileNamesByID[entry.record.id] = entry.record.fileName
+                    guard !existingIDs.contains(entry.record.id) else { continue }
+                    existingIDs.insert(entry.record.id)
+                    self.items.append(
+                        Item(
+                            id: entry.record.id,
+                            sessionID: entry.record.sessionID ?? sessionID,
+                            prompt: entry.record.prompt,
+                            image: entry.image,
+                            updatedAt: entry.record.updatedAt
+                        )
+                    )
+                    appended = true
+                }
+                if appended {
+                    self.items.sort { $0.updatedAt > $1.updatedAt }
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -1291,6 +1339,9 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
             updatedAt: Date()
         )
         items.insert(item, at: 0)
+        let fileName = "\(item.id.uuidString).jpg"
+        fileNamesByID[item.id] = fileName
+        persistSnapshot(for: sessionID, changedItem: item, fileName: fileName)
         return item
     }
 
@@ -1299,6 +1350,82 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         items[index].prompt = prompt
         items[index].image = image
         items[index].updatedAt = Date()
+        let updated = items[index]
+        let fileName = fileNamesByID[id] ?? "\(id.uuidString).jpg"
+        fileNamesByID[id] = fileName
+        persistSnapshot(for: updated.sessionID, changedItem: updated, fileName: fileName)
+    }
+
+    private func persistSnapshot(for sessionID: UUID?, changedItem: Item, fileName: String) {
+        let directory = Self.sessionDirectoryURL(for: sessionID)
+        let records: [PersistedRecord] = items
+            .filter { $0.sessionID == sessionID }
+            .map { item in
+                PersistedRecord(
+                    id: item.id,
+                    sessionID: item.sessionID,
+                    prompt: item.prompt,
+                    fileName: fileNamesByID[item.id] ?? "\(item.id.uuidString).jpg",
+                    updatedAt: item.updatedAt
+                )
+            }
+        let imageToWrite = changedItem.image
+        ioQueue.async {
+            Self.writeToDisk(
+                directory: directory,
+                image: imageToWrite,
+                fileName: fileName,
+                records: records
+            )
+        }
+    }
+
+    nonisolated private static func sessionDirectoryURL(for sessionID: UUID?) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let folderName = sessionID?.uuidString ?? "unassigned"
+        return base
+            .appendingPathComponent("YueJing", isDirectory: true)
+            .appendingPathComponent("StoryImageGallery", isDirectory: true)
+            .appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    nonisolated private static func writeToDisk(
+        directory: URL,
+        image: UIImage,
+        fileName: String,
+        records: [PersistedRecord]
+    ) {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let imageURL = directory.appendingPathComponent(fileName)
+            if let data = image.jpegData(compressionQuality: 0.9) ?? image.pngData() {
+                try data.write(to: imageURL, options: .atomic)
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let indexData = try encoder.encode(records)
+            let indexURL = directory.appendingPathComponent("index.json")
+            try indexData.write(to: indexURL, options: .atomic)
+        } catch {
+            // Best-effort persistence; never crash or block main thread.
+        }
+    }
+
+    nonisolated private static func loadRecordsFromDisk(in directory: URL) -> [(record: PersistedRecord, image: UIImage)] {
+        let indexURL = directory.appendingPathComponent("index.json")
+        guard let data = try? Data(contentsOf: indexURL) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let records = try? decoder.decode([PersistedRecord].self, from: data) else { return [] }
+        return records
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .compactMap { record in
+                let imageURL = directory.appendingPathComponent(record.fileName)
+                guard let image = UIImage(contentsOfFile: imageURL.path) else { return nil }
+                return (record: record, image: image)
+            }
     }
 }
 
@@ -1601,6 +1728,9 @@ struct StoryImageGallerySheet: View {
             }
         }
         .accessibilityIdentifier("story.imageGallery.sheet")
+        .onAppear {
+            gallery.ensureLoaded(for: sessionID)
+        }
     }
 }
 

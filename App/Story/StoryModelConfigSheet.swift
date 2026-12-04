@@ -1740,6 +1740,13 @@ struct StoryImageModelConfigCard: View {
     @State private var apiKeyText: String = ""
     @State private var approvedHTTPEndpoint: String?
     @State private var feedback: (isError: Bool, text: String)?
+    @State private var fetchedModels: [String] = []
+    @State private var modelFilterText: String = ""
+    @State private var isFetchingModels = false
+    @State private var catalogFeedback: (isError: Bool, text: String)?
+    @State private var activeFetchID: UUID?
+    @State private var fetchTask: Task<Void, Never>?
+    @State private var isViewActive = false
 
     private var trimmedEndpoint: String {
         endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1756,6 +1763,50 @@ struct StoryImageModelConfigCard: View {
     private var normalizedEndpoint: String? {
         guard !trimmedEndpoint.isEmpty else { return nil }
         return StoryImageModelVault.normalizedEndpoint(trimmedEndpoint)
+    }
+    private static func catalogEndpoint(from normalizedImageEndpoint: String) -> String {
+        let trimmed = normalizedImageEndpoint.hasSuffix("/")
+            ? String(normalizedImageEndpoint.dropLast())
+            : normalizedImageEndpoint
+        for suffix in ["/images/generations", "/images/edits", "/images/variations", "/images"] {
+            if trimmed.hasSuffix(suffix) {
+                return String(trimmed.dropLast(suffix.count)) + "/chat/completions"
+            }
+        }
+        if trimmed.hasSuffix("/chat/completions") {
+            return trimmed
+        }
+        return trimmed + "/chat/completions"
+    }
+
+    private var catalogCompatibleEndpoint: String? {
+        guard let normalized = normalizedEndpoint else { return nil }
+        return Self.catalogEndpoint(from: normalized)
+    }
+
+    private var catalogApprovedHTTPEndpoint: String? {
+        guard isPlaintextHTTP,
+              let normalized = normalizedEndpoint,
+              approvedHTTPEndpoint == normalized else { return nil }
+        return Self.catalogEndpoint(from: normalized)
+    }
+
+    private var resolvedCatalogURL: URL? {
+        guard let endpoint = catalogCompatibleEndpoint else { return nil }
+        return try? StoryModelCatalog.url(
+            endpoint: endpoint,
+            approvedLANEndpoint: catalogApprovedHTTPEndpoint
+        )
+    }
+
+    private var isFetchReady: Bool {
+        resolvedCatalogURL != nil
+    }
+
+    private var filteredModels: [String] {
+        let query = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return fetchedModels }
+        return fetchedModels.filter { $0.localizedCaseInsensitiveContains(query) }
     }
 
     private var isPlaintextHTTP: Bool {
@@ -1803,7 +1854,18 @@ struct StoryImageModelConfigCard: View {
                 .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .onAppear(perform: loadConfig)
+        .onAppear {
+            isViewActive = true
+            loadConfig()
+        }
+        .onDisappear {
+            isViewActive = false
+            cancelModelFetch(clearResults: false)
+        }
+        .onChange(of: endpointText) { _ in
+            cancelModelFetch(clearResults: true)
+            catalogFeedback = nil
+        }
         .accessibilityIdentifier("story.imageModel.card")
     }
 
@@ -1866,9 +1928,46 @@ struct StoryImageModelConfigCard: View {
 
     private var modelField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("模型")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(appearance.secondary)
+            HStack(spacing: 8) {
+                Text("模型")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                if isFetchingModels {
+                    Button {
+                        cancelModelFetch(clearResults: false)
+                        catalogFeedback = (false, "已取消获取模型列表。")
+                    } label: {
+                        Label("取消", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(appearance.sealSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.imageModel.cancelFetch")
+                } else {
+                    Button {
+                        triggerFetchModels()
+                    } label: {
+                        Label("获取模型列表", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isFetchReady ? appearance.accent : appearance.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                isFetchReady ? appearance.accentSoft : appearance.subtleSurface.opacity(0.75),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isFetchReady)
+                    .accessibilityLabel("主动获取当前生图接口的模型列表")
+                    .accessibilityIdentifier("story.imageModel.fetchModels")
+                }
+            }
+
             TextField("", text: $modelText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
@@ -1881,7 +1980,101 @@ struct StoryImageModelConfigCard: View {
                         .allowsHitTesting(false)
                 }
                 .accessibilityIdentifier("story.imageModel.model")
+
+            if let catalogURL = resolvedCatalogURL {
+                Text("GET \(catalogURL.absoluteString)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if isFetchingModels {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(appearance.accent)
+                        .scaleEffect(0.85)
+                    Text("正在获取模型列表…")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                }
+                .padding(.top, 2)
+                .accessibilityIdentifier("story.imageModel.fetching")
+            }
+
+            if let catalogFeedback {
+                Text(catalogFeedback.text)
+                    .font(.caption)
+                    .foregroundStyle(catalogFeedback.isError ? appearance.sealAccent : appearance.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("story.imageModel.catalogFeedback")
+            }
+
+            if !fetchedModels.isEmpty {
+                fetchedModelsPickerBlock
+            }
         }
+    }
+
+    private var fetchedModelsPickerBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if fetchedModels.count > 6 {
+                TextField("筛选模型名", text: $modelFilterText)
+                    .font(.caption)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(appearance.subtleSurface.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityIdentifier("story.imageModel.filter")
+            }
+
+            if filteredModels.isEmpty {
+                Text("没有匹配的模型名，可清空筛选或在上方直接手动填写。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(filteredModels, id: \.self) { candidate in
+                            let selected = trimmedModel == candidate
+                            Button {
+                                modelText = candidate
+                                StoryHaptics.selection()
+                                catalogFeedback = (false, "已填入「\(candidate)」，保存后生效。")
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(candidate)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(selected ? appearance.accent : appearance.foreground)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(appearance.accent)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .background(
+                                    selected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.55),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("选择生图模型 \(candidate)")
+                            .accessibilityValue(selected ? "已填入" : "未选择")
+                        }
+                    }
+                }
+                .frame(maxHeight: 180)
+                .accessibilityIdentifier("story.imageModel.catalogList")
+            }
+        }
+        .padding(10)
+        .background(appearance.subtleSurface.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var apiKeyField: some View {
@@ -1992,6 +2185,78 @@ struct StoryImageModelConfigCard: View {
             feedback = (false, "已清除生图模型配置。")
         } catch {
             feedback = (true, "清除生图配置失败。")
+        }
+    }
+
+    private func cancelModelFetch(clearResults: Bool) {
+        activeFetchID = nil
+        fetchTask?.cancel()
+        fetchTask = nil
+        isFetchingModels = false
+        if clearResults {
+            fetchedModels = []
+            modelFilterText = ""
+        }
+    }
+
+    private func triggerFetchModels() {
+        guard let endpoint = catalogCompatibleEndpoint else {
+            catalogFeedback = (true, "请先填写有效的生图接口地址。")
+            return
+        }
+        let approved = catalogApprovedHTTPEndpoint
+        if isPlaintextHTTP && approved == nil {
+            catalogFeedback = (true, "请先勾选确认使用明文 HTTP。")
+            return
+        }
+        let requestedKey = trimmedKey
+        let requestID = UUID()
+        activeFetchID = requestID
+        isFetchingModels = true
+        catalogFeedback = nil
+        fetchedModels = []
+        modelFilterText = ""
+        fetchTask?.cancel()
+
+        fetchTask = Task { @MainActor in
+            defer {
+                if activeFetchID == requestID {
+                    isFetchingModels = false
+                    activeFetchID = nil
+                    fetchTask = nil
+                }
+            }
+            do {
+                let models = try await StoryModelCatalog.fetch(
+                    endpoint: endpoint,
+                    apiKey: requestedKey,
+                    approvedLANEndpoint: approved
+                )
+                guard !Task.isCancelled,
+                      activeFetchID == requestID,
+                      isViewActive,
+                      catalogCompatibleEndpoint == endpoint,
+                      trimmedKey == requestedKey else {
+                    return
+                }
+                fetchedModels = models
+                if models.isEmpty {
+                    catalogFeedback = (true, "未返回可用模型，可手动填写。")
+                } else {
+                    catalogFeedback = (false, "已获取 \(models.count) 个模型，点击即可填入。")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      activeFetchID == requestID,
+                      isViewActive,
+                      catalogCompatibleEndpoint == endpoint,
+                      trimmedKey == requestedKey else {
+                    return
+                }
+                catalogFeedback = (true, "获取模型列表失败：\(error.localizedDescription)")
+            }
         }
     }
 }

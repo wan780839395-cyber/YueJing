@@ -11,6 +11,7 @@ struct StoryConfigCenterView: View {
     var sessionID: UUID? = nil
     var onModelConfigUpdated: ((StoryModelConfiguration?) -> Void)? = nil
     var onPresetChanged: (() -> Void)? = nil
+    var onSessionCreated: ((StorySession) -> Void)? = nil
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @State private var textModelName: String?
@@ -28,6 +29,10 @@ struct StoryConfigCenterView: View {
     @State private var importFeedbackMessage: String?
     @State private var importErrorMessage: String?
     @State private var importTask: Task<Void, Never>?
+    @State private var importedCard: StoryTavernCard?
+    @State private var isStartingCardStory = false
+    @State private var isPresentingCardBookPicker = false
+    @State private var cardStartTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
     private var modelSummaryText: String {
@@ -125,6 +130,19 @@ struct StoryConfigCenterView: View {
                 coordinator: pickerHandoff.coordinator(for: attempt)
             )
         }
+        .sheet(isPresented: $isPresentingCardBookPicker) {
+            if let card = importedCard {
+                StoryConfigBookPickerSheet(
+                    appearance: appearance,
+                    books: model.books,
+                    cardName: card.name,
+                    onSelectBook: { book in
+                        isPresentingCardBookPicker = false
+                        startStory(from: card, book: book)
+                    }
+                )
+            }
+        }
         .onAppear {
             refreshLocalSummaries()
             refreshActivePresetSummary()
@@ -134,6 +152,8 @@ struct StoryConfigCenterView: View {
             presetRefreshTask = nil
             importTask?.cancel()
             importTask = nil
+            cardStartTask?.cancel()
+            cardStartTask = nil
             pickerHandoff.reset()
         }
         .onChange(of: globalPresetID) { _ in
@@ -292,6 +312,19 @@ struct StoryConfigCenterView: View {
                         message: feedback,
                         isError: false
                     )
+                    if let card = importedCard {
+                        Divider()
+                            .overlay(appearance.edge.opacity(0.45))
+                        StoryConfigCardQuickStartBar(
+                            appearance: appearance,
+                            cardName: card.name,
+                            hasFirstMessage: !card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                            isStarting: isStartingCardStory,
+                            onStart: {
+                                handleQuickStartFromImportedCard(card)
+                            }
+                        )
+                    }
                 } else if let error = importErrorMessage {
                     Divider()
                         .overlay(appearance.edge.opacity(0.45))
@@ -310,6 +343,7 @@ struct StoryConfigCenterView: View {
     private func presentCharacterCardPicker() {
         importFeedbackMessage = nil
         importErrorMessage = nil
+        importedCard = nil
         pickerHandoff.present(
             kind: .characterCard,
             allowedExtensions: ["png", "json"]
@@ -364,6 +398,7 @@ struct StoryConfigCenterView: View {
                             sessionID: targetSessionID
                         )
                     }
+                    importedCard = card
                     let displayName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let nameLabel = displayName.isEmpty ? "未命名角色" : displayName
                     if importedCount > 0 {
@@ -376,6 +411,73 @@ struct StoryConfigCenterView: View {
                 } catch {
                     importErrorMessage = "角色卡解析或导入失败：\(error.localizedDescription)"
                 }
+            }
+        }
+    }
+
+    private func handleQuickStartFromImportedCard(_ card: StoryTavernCard) {
+        guard !isStartingCardStory else { return }
+        guard model.service != nil else {
+            importErrorMessage = "故事服务尚未就绪，请稍后重试。"
+            return
+        }
+        guard !model.books.isEmpty else {
+            importErrorMessage = "书架暂无可用书籍，请先在书架导入一本书后再用角色卡开局。"
+            return
+        }
+        if model.books.count == 1, let onlyBook = model.books.first {
+            startStory(from: card, book: onlyBook)
+        } else {
+            isPresentingCardBookPicker = true
+        }
+    }
+
+    private func startStory(from card: StoryTavernCard, book: LibraryBook) {
+        guard let service = model.service else {
+            importErrorMessage = "故事服务尚未就绪，请稍后重试。"
+            return
+        }
+        let trimmedName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roleName = trimmedName.isEmpty ? "未命名角色" : trimmedName
+        let premiseParts = [
+            card.scenario.trimmingCharacters(in: .whitespacesAndNewlines),
+            card.description.trimmingCharacters(in: .whitespacesAndNewlines),
+            card.personality.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].filter { !$0.isEmpty }
+        let premise = premiseParts.isEmpty ? "以角色卡「\(roleName)」展开故事" : premiseParts.joined(separator: "\n")
+        let openingRaw = card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customOpening: String? = openingRaw.isEmpty ? nil : openingRaw
+        let trimmedPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetID: String? = trimmedPreset.isEmpty ? nil : trimmedPreset
+
+        isStartingCardStory = true
+        importErrorMessage = nil
+        cardStartTask?.cancel()
+        cardStartTask = Task { @MainActor in
+            defer {
+                isStartingCardStory = false
+                cardStartTask = nil
+            }
+            do {
+                let created = try await service.startStory(
+                    book: book,
+                    roleKind: .original,
+                    roleName: roleName,
+                    premise: premise,
+                    presetID: presetID,
+                    profile: nil,
+                    customOpening: customOpening
+                )
+                if let onSessionCreated {
+                    dismiss()
+                    onSessionCreated(created)
+                } else {
+                    importFeedbackMessage = "已用角色卡「\(roleName)」在《\(book.title)》开局，可在故事大厅进入。"
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                importErrorMessage = "角色卡开局失败：\(error.localizedDescription)"
             }
         }
     }
@@ -576,5 +678,173 @@ private struct StoryConfigImportBanner: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(isError ? appearance.sealSoft.opacity(0.55) : appearance.accentSoft.opacity(0.45))
+    }
+}
+
+private struct StoryConfigCardQuickStartBar: View {
+    let appearance: LibraryAppearance
+    let cardName: String
+    let hasFirstMessage: Bool
+    let isStarting: Bool
+    let onStart: () -> Void
+
+    private var displayName: String {
+        let trimmed = cardName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "当前角色卡" : trimmed
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("直接用「\(displayName)」开局")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text(hasFirstMessage ? "将带入角色卡首条开场白（first_mes）" : "将按角色卡设定创建新故事")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
+            Spacer(minLength: 8)
+            Button(action: onStart) {
+                HStack(spacing: 5) {
+                    if isStarting {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(isStarting ? "建局中…" : "用此角色卡直接开局")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(appearance.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isStarting)
+            .accessibilityIdentifier("story.config.quickStartFromCard")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(appearance.subtleSurface.opacity(0.65))
+    }
+}
+
+@MainActor
+private struct StoryConfigBookPickerSheet: View {
+    let appearance: LibraryAppearance
+    let books: [LibraryBook]
+    let cardName: String
+    let onSelectBook: (LibraryBook) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var displayName: String {
+        let trimmed = cardName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "角色卡" : trimmed
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("选择一本书架书籍作为「\(displayName)」的世界基底：")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .padding(.horizontal, 4)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(books.enumerated()), id: \.element.id) { index, book in
+                            StoryConfigBookPickerRow(
+                                book: book,
+                                isRecommended: index == 0,
+                                appearance: appearance,
+                                onTap: { onSelectBook(book) }
+                            )
+                            if index + 1 < books.count {
+                                Divider()
+                                    .overlay(appearance.edge.opacity(0.5))
+                                    .padding(.leading, 48)
+                            }
+                        }
+                    }
+                    .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 16)
+                .padding(.bottom, 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
+            .navigationTitle("选择开局书籍")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("取消") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                }
+            }
+        }
+        .accessibilityIdentifier("story.config.bookPickerSheet")
+    }
+}
+
+private struct StoryConfigBookPickerRow: View {
+    let book: LibraryBook
+    let isRecommended: Bool
+    let appearance: LibraryAppearance
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Image(systemName: "book.closed")
+                    .font(.subheadline)
+                    .foregroundStyle(appearance.accent)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(book.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                        .lineLimit(1)
+                    Text(book.format == .epub ? "EPUB 书籍" : "TXT 书籍")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if isRecommended {
+                    Text("推荐")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(appearance.accentSoft, in: Capsule())
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary.opacity(0.6))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

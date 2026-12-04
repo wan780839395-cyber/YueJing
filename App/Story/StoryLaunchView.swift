@@ -188,6 +188,10 @@ struct StoryLaunchView: View {
             return "故事剧场"
         }
     }
+    private var isSessionRoute: Bool {
+        if case .session = route { return true }
+        return false
+    }
 
     private var activeTheaterStyle: StoryResolvedStyle? {
         guard case .session(let active) = route else { return nil }
@@ -250,8 +254,9 @@ struct StoryLaunchView: View {
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(route != .hub)
+        .toolbar(isSessionRoute ? .hidden : .visible, for: .navigationBar)
         .toolbarBackground(navigationBarBackgroundColor, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarBackground(isSessionRoute ? .hidden : .visible, for: .navigationBar)
         .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
         .toolbar {
             if route == .setup {
@@ -309,6 +314,16 @@ struct StoryLaunchView: View {
                 appearance: appearance,
                 onModelConfigUpdated: { updated in
                     modelConfig = updated
+                },
+                onSessionCreated: { created in
+                    isPresentingConfigCenter = false
+                    sessions.removeAll { $0.id == created.id }
+                    sessions.insert(created, at: 0)
+                    hasLoadedSessions = true
+                    loadErrorMessage = nil
+                    sessionNavigationRecipe = StoryTheaterRecipeStore.load(sessionID: created.id)
+                        ?? StoryResolvedStyle.celestialDefaultRecipe
+                    route = .session(created)
                 }
             )
         }
