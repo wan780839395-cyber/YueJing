@@ -16,6 +16,7 @@ struct StoryPresetWorkshopView: View {
     let appearance: LibraryAppearance
     let mode: Mode
 
+    @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @State private var presets: [StoryPresetSummary] = []
     @State private var isLoading = false
     @State private var loadErrorMessage: String?
@@ -48,7 +49,8 @@ struct StoryPresetWorkshopView: View {
         if case .pick(let selectedID, _) = mode {
             return selectedID
         }
-        return nil
+        let trimmed = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private var canImportPreset: Bool {
@@ -171,7 +173,6 @@ struct StoryPresetWorkshopView: View {
     private var presetListContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                workshopHeaderCard
                 importActionCard
 
                 if let importFeedback {
@@ -199,13 +200,6 @@ struct StoryPresetWorkshopView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-    }
-
-    private var workshopHeaderCard: some View {
-        Text("ST Chat Completion JSON · 本地离线解析，开局绑定后生效")
-            .font(.footnote)
-            .foregroundStyle(appearance.secondary)
-            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var importActionCard: some View {
@@ -367,6 +361,8 @@ struct StoryPresetWorkshopView: View {
                     inspectButton(summary)
                     if case .pick(_, let onSelect) = mode {
                         choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                    } else if summary.canSelect {
+                        toggleGlobalPresetButton(summary, isSelected: isSelected)
                     }
                     deletePresetRowButton(summary)
                 }
@@ -375,6 +371,8 @@ struct StoryPresetWorkshopView: View {
                         inspectButton(summary)
                         if case .pick(_, let onSelect) = mode {
                             choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                        } else if summary.canSelect {
+                            toggleGlobalPresetButton(summary, isSelected: isSelected)
                         }
                     }
                     deletePresetRowButton(summary, fullWidth: true)
@@ -388,6 +386,25 @@ struct StoryPresetWorkshopView: View {
             cardBorder(isSelected ? appearance.accent : appearance.edge.opacity(0.8))
         }
         .accessibilityIdentifier("story.preset.row.\(Self.shortHash(summary.id))")
+    }
+
+    private func toggleGlobalPresetButton(_ summary: StoryPresetSummary, isSelected: Bool) -> some View {
+        Button {
+            globalPresetID = isSelected ? "" : summary.id
+            StoryHaptics.selection()
+        } label: {
+            Label(isSelected ? "已默认启用" : "设为启用", systemImage: isSelected ? "checkmark.circle.fill" : "circle")
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 38)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: isSelected ? primaryButtonForeground : appearance.accent,
+            surface: isSelected ? appearance.accent : appearance.accentSoft,
+            border: isSelected ? .clear : appearance.accent.opacity(0.28),
+            cornerRadius: 11
+        ))
+        .disabled(deletingPresetID != nil)
+        .accessibilityIdentifier("story.preset.enable.\(Self.shortHash(summary.id))")
     }
 
     private func inspectButton(_ summary: StoryPresetSummary) -> some View {
@@ -657,7 +674,16 @@ struct StoryPresetWorkshopView: View {
                 presets.insert(version.summary, at: 0)
                 loadErrorMessage = nil
                 if version.summary.canSelect {
-                    importFeedback = (false, "已导入「\(version.summary.name)」")
+                    let hadNoGlobalPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hadNoGlobalPreset {
+                        globalPresetID = version.summary.id
+                    }
+                    importFeedback = (
+                        false,
+                        hadNoGlobalPreset
+                            ? "已导入并默认启用「\(version.summary.name)」"
+                            : "已导入「\(version.summary.name)」"
+                    )
                 } else {
                     importFeedback = (true, "已导入「\(version.summary.name)」，检出 \(version.issues.count) 项问题，暂不可选用。")
                 }
@@ -707,6 +733,10 @@ struct StoryPresetWorkshopView: View {
         } else {
             presets.insert(updated.summary, at: 0)
         }
+        if updated.summary.canSelect,
+           globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            globalPresetID = updated.summary.id
+        }
     }
 
     private func confirmDeletePreset(_ target: StoryPresetSummary) {
@@ -737,6 +767,9 @@ struct StoryPresetWorkshopView: View {
                 }
                 if case .pick(let selectedID, let onSelect) = mode, selectedID == target.id {
                     onSelect(nil)
+                }
+                if globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines) == target.id {
+                    globalPresetID = ""
                 }
                 StoryHaptics.selection()
                 importFeedback = (false, "已删除预设「\(target.name)」，不影响已创建故事的历史记录。")
@@ -1675,7 +1708,7 @@ struct StoryPresetEntryEditorSheet: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.secondary)
 
-                TextField("留空将回退显示标识符", text: $name)
+                TextField("", text: $name)
                     .font(.subheadline)
                     .foregroundStyle(appearance.foreground)
                     .disabled(isSaving)

@@ -284,16 +284,13 @@ struct StoryModelConfigSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("OpenAI 兼容接口 · 仅在手动触发时联网")
-                        .font(.footnote)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                     if let existingConfig {
                         activeConfigCard(existingConfig)
                     }
                     formCard
                     runtimeSettingsCard
                     directStorySendCard
+                    StoryImageModelConfigCard(appearance: appearance)
                     if let feedbackMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -464,7 +461,7 @@ struct StoryModelConfigSheet: View {
                     .accessibilityIdentifier("story.model.lanHelpToggle")
                 }
 
-                TextField("如 api.example.com/v1", text: $endpointText)
+                TextField("", text: $endpointText)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -556,7 +553,7 @@ struct StoryModelConfigSheet: View {
                         .accessibilityIdentifier("story.model.fetchModels")
                     }
                 }
-                TextField("如 gpt-4o-mini", text: $modelNameText)
+                TextField("", text: $modelNameText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($focusedField, equals: .model)
@@ -624,12 +621,7 @@ struct StoryModelConfigSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("API Key（可选）")
                     .font(.subheadline.weight(.medium))
-                SecureField(
-                    matchesSavedEndpointExactly
-                        ? "留空沿用已存密钥"
-                        : "留空则不发送密钥",
-                    text: $apiKeyText
-                )
+                SecureField("", text: $apiKeyText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($focusedField, equals: .apiKey)
@@ -1136,7 +1128,7 @@ struct StoryModelConfigSheet: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField(placeholder, text: text)
+            TextField("", text: text)
                 .font(.subheadline.monospacedDigit())
                 .keyboardType(keyboard)
                 .textInputAutocapitalization(.never)
@@ -1215,7 +1207,7 @@ struct StoryModelConfigSheet: View {
     private var fetchedModelsPickerBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
             if fetchedModels.count > 6 {
-                TextField("筛选模型名（共 \(fetchedModels.count) 个）", text: $modelFilterText)
+                TextField("", text: $modelFilterText)
                     .font(.caption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -1733,5 +1725,273 @@ struct StoryGenerationConfirmSheet: View {
         RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
             .strokeBorder(color, lineWidth: 0.75)
             .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 生图模型独立配置卡（可选）
+
+@MainActor
+struct StoryImageModelConfigCard: View {
+    let appearance: LibraryAppearance
+
+    @State private var existingConfig: StoryImageModelConfiguration?
+    @State private var endpointText: String = ""
+    @State private var modelText: String = ""
+    @State private var apiKeyText: String = ""
+    @State private var approvedHTTPEndpoint: String?
+    @State private var feedback: (isError: Bool, text: String)?
+
+    private var trimmedEndpoint: String {
+        endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedModel: String {
+        modelText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedKey: String {
+        apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedEndpoint: String? {
+        guard !trimmedEndpoint.isEmpty else { return nil }
+        return StoryImageModelVault.normalizedEndpoint(trimmedEndpoint)
+    }
+
+    private var isPlaintextHTTP: Bool {
+        guard let normalized = normalizedEndpoint else { return false }
+        return URL(string: normalized)?.scheme?.lowercased() == "http"
+    }
+
+    private var matchesSavedEndpoint: Bool {
+        guard let saved = existingConfig?.endpoint.absoluteString,
+              let normalized = normalizedEndpoint else { return false }
+        return saved == normalized
+    }
+
+    private var canSave: Bool {
+        guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty else { return false }
+        if isPlaintextHTTP {
+            return approvedHTTPEndpoint == normalized
+        }
+        return true
+    }
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerRow
+            endpointField
+            modelField
+            apiKeyField
+            if let feedback {
+                Text(feedback.text)
+                    .font(.caption)
+                    .foregroundStyle(feedback.isError ? appearance.sealAccent : appearance.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actionButtonsRow
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onAppear(perform: loadConfig)
+        .accessibilityIdentifier("story.imageModel.card")
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .accessibilityHidden(true)
+            Text("生图模型（可选）")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+            Spacer(minLength: 4)
+            if let existingConfig {
+                Text(existingConfig.model)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(appearance.accent)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var endpointField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("接口地址")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(appearance.secondary)
+            TextField("", text: $endpointText)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            (!trimmedEndpoint.isEmpty && normalizedEndpoint == nil) ? appearance.sealAccent : appearance.edge.opacity(0.85),
+                            lineWidth: 0.85
+                        )
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.imageModel.endpoint")
+
+            if let normalized = normalizedEndpoint, isPlaintextHTTP {
+                let approved = approvedHTTPEndpoint == normalized
+                Toggle(isOn: Binding(
+                    get: { approved },
+                    set: { approvedHTTPEndpoint = $0 ? normalized : nil }
+                )) {
+                    Text("确认使用明文 HTTP：\(normalized)")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .tint(appearance.sealAccent)
+            }
+        }
+    }
+
+    private var modelField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("模型")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(appearance.secondary)
+            TextField("", text: $modelText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.imageModel.model")
+        }
+    }
+
+    private var apiKeyField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("API Key（可选）")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(appearance.secondary)
+            SecureField("", text: $apiKeyText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.imageModel.apiKey")
+        }
+    }
+
+    private var actionButtonsRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                saveConfig()
+            } label: {
+                Text("保存生图配置")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 38)
+            }
+            .buttonStyle(AppControlButtonStyle(
+                foreground: primaryButtonForeground,
+                surface: appearance.accent,
+                cornerRadius: 11
+            ))
+            .disabled(!canSave)
+            .accessibilityIdentifier("story.imageModel.save")
+
+            if existingConfig != nil {
+                Button {
+                    clearConfig()
+                } label: {
+                    Text("清除")
+                        .font(.caption.weight(.medium))
+                        .frame(minWidth: 64, minHeight: 38)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: appearance.sealAccent,
+                    surface: appearance.sealSoft,
+                    border: appearance.sealAccent.opacity(0.35),
+                    cornerRadius: 11
+                ))
+                .accessibilityIdentifier("story.imageModel.clear")
+            }
+        }
+    }
+
+    private func loadConfig() {
+        guard let saved = try? StoryImageModelVault.load() else { return }
+        existingConfig = saved
+        endpointText = saved.endpoint.absoluteString
+        modelText = saved.model
+        if saved.endpoint.scheme?.lowercased() == "http" {
+            approvedHTTPEndpoint = saved.endpoint.absoluteString
+        }
+    }
+
+    private func saveConfig() {
+        feedback = nil
+        guard let normalized = normalizedEndpoint else {
+            feedback = (true, "请输入有效的接口地址。")
+            return
+        }
+        let approved = isPlaintextHTTP ? approvedHTTPEndpoint : nil
+        do {
+            if trimmedKey.isEmpty && matchesSavedEndpoint {
+                try StoryImageModelVault.saveKeepingKey(
+                    endpoint: normalized,
+                    model: trimmedModel,
+                    approvedLANEndpoint: approved
+                )
+            } else {
+                try StoryImageModelVault.save(
+                    endpoint: normalized,
+                    model: trimmedModel,
+                    apiKey: trimmedKey,
+                    approvedLANEndpoint: approved
+                )
+            }
+            existingConfig = try? StoryImageModelVault.load()
+            apiKeyText = ""
+            feedback = (false, "已保存生图模型配置。")
+        } catch {
+            feedback = (true, "保存生图配置失败，请检查地址与参数。")
+        }
+    }
+
+    private func clearConfig() {
+        feedback = nil
+        do {
+            try StoryImageModelVault.clear()
+            existingConfig = nil
+            endpointText = ""
+            modelText = ""
+            apiKeyText = ""
+            approvedHTTPEndpoint = nil
+            feedback = (false, "已清除生图模型配置。")
+        } catch {
+            feedback = (true, "清除生图配置失败。")
+        }
     }
 }

@@ -1234,6 +1234,12 @@ extension LibraryStore {
         try queue.write { try entry.save($0) }
     }
 
+    func insertStoryWorldBookEntries(_ records: [StoryWorldBookRecord]) throws {
+        try queue.write { db in
+            for row in records { try row.insert(db) }
+        }
+    }
+
     func applyStoryAnalysis(_ entries: [StoryBranchAnalysis.Entry], originals: [StoryWorldBookRecord],
                             sessionID: UUID, summary: StorySummaryDraft?) throws {
         try queue.write { db in

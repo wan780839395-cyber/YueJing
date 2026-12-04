@@ -16,6 +16,7 @@ struct StoryDocumentFilePicker: UIViewControllerRepresentable {
     enum Kind: String, Equatable, Hashable, Sendable {
         case presetJSON
         case worldBookJSON
+        case characterCard
         case quickRepliesJSON
         case pluginRuleJSON
         case pluginScript

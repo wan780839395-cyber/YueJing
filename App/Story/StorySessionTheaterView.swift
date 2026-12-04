@@ -33,6 +33,71 @@ struct StorySessionTheaterView: View {
         return "故事分支"
     }
 
+    /// Strips completed and unclosed trailing control/media tags (`<small`, `[img:`,
+    /// `<YJ_MEMORY_V1>`, `<YJ_RECALL_V1>`) during live streaming so raw markup never flickers
+    /// at the tail before the turn finishes and renders full interactive cards.
+    static func sanitizeStreamingDisplayText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var text = raw
+
+        // 1. Strip completed blocks during streaming.
+        let completedPatterns = [
+            #"(?is)<small\b[^>]*>.*?</small>"#,
+            #"(?is)<YJ_MEMORY_V1\b[^>]*>.*?</YJ_MEMORY_V1>"#,
+            #"(?is)<YJ_RECALL_V1\b[^>]*>.*?</YJ_RECALL_V1>"#,
+            #"(?is)\[img:[^\]]*\]"#
+        ]
+        for pattern in completedPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+            }
+        }
+
+        // 2. Strip any unclosed trailing tag block.
+        let unclosedOpeners = [
+            "<small",
+            "[img:",
+            "<yj_memory_v1",
+            "<yj_recall_v1"
+        ]
+        let lowered = text.lowercased()
+        var earliestCut: String.Index?
+        for opener in unclosedOpeners {
+            if let range = lowered.range(of: opener, options: .backwards) {
+                let offset = lowered.distance(from: lowered.startIndex, to: range.lowerBound)
+                if let idx = text.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex) {
+                    if earliestCut == nil || idx < earliestCut! {
+                        earliestCut = idx
+                    }
+                }
+            }
+        }
+        if let cut = earliestCut {
+            text = String(text[..<cut])
+        }
+
+        // 3. Strip partial tag prefixes at the very end (e.g. "<", "<sm", "<YJ_", "[im").
+        let partialTargets = ["<small", "[img:", "<yj_memory_v1>", "<yj_recall_v1>"]
+        let trimmedTail = text.lowercased()
+        let maxPrefix = 14
+        let tailCount = min(trimmedTail.count, maxPrefix)
+        if tailCount > 0 {
+            let tailStart = trimmedTail.index(trimmedTail.endIndex, offsetBy: -tailCount)
+            let tail = String(trimmedTail[tailStart...])
+            for length in stride(from: tail.count, through: 1, by: -1) {
+                let suffix = String(tail.suffix(length))
+                if partialTargets.contains(where: { $0.hasPrefix(suffix) }) {
+                    let cutIndex = text.index(text.endIndex, offsetBy: -length)
+                    text = String(text[..<cutIndex])
+                    break
+                }
+            }
+        }
+
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func isToolCallingUnsupportedError(_ error: Error) -> Bool {
         if let transportError = error as? StoryModelTransportError,
            transportError == .toolCallingUnsupported {
@@ -133,6 +198,12 @@ struct StorySessionTheaterView: View {
     @State private var hasSyncedCustomOpening = false
     @State private var syncedSession: StorySession?
     @State private var isPresentingOpeningEditor = false
+    @State private var isPresentingBranchGraph = false
+    @State private var isPresentingImageGallery = false
+    @State private var isPresentingSettingsSheet = false
+    @State private var isPresentingTavernWorkshop = false
+    @State private var isPresentingConfigCenter = false
+    @State private var isOnboardingDismissed = false
     @FocusState private var isActionFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -294,36 +365,6 @@ struct StorySessionTheaterView: View {
             theaterBackdrop(style: style)
 
             VStack(spacing: 0) {
-                if !isImmersiveReading {
-                    StoryTheaterStatusBar(
-                        roleName: session.roleName,
-                        roleKind: session.roleKind,
-                        branchVariables: branchVariables,
-                        isVariablesExpanded: isVariablesExpanded,
-                        presetName: activePresetName,
-                        modelName: modelConfig?.model,
-                        style: style,
-                        onToggleVariables: {
-                            StoryHaptics.selection()
-                            if reduceMotion {
-                                isVariablesExpanded.toggle()
-                            } else {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                    isVariablesExpanded.toggle()
-                                }
-                            }
-                        },
-                        onTapPreset: {
-                            isActionFocused = false
-                            isPresentingPresetPicker = true
-                        },
-                        onTapModel: {
-                            isActionFocused = false
-                            isPresentingModelConfig = true
-                        }
-                    )
-                    .transition(.opacity)
-                }
                 theaterScrollColumn(style: style)
                 if !isImmersiveReading {
                     theaterBottomComposer(style: style)
@@ -590,6 +631,142 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
+        .sheet(isPresented: $isPresentingSettingsSheet) {
+            StoryTheaterSettingsSheet(
+                appearance: appearance,
+                style: resolvedStyle,
+                activePresetName: activePresetName,
+                modelName: modelConfig?.model,
+                imageModelName: (try? StoryImageModelVault.load())?.model,
+                pendingMemoryCount: pendingMemoryTurns.count,
+                generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: session.id).count,
+                hasCustomOpening: displayedCustomOpening != nil,
+                isImmersiveReading: isImmersiveReading,
+                canDelete: canDeleteInTheater && onRequestDelete != nil,
+                isBusyWithTurn: isBusyWithTurn,
+                onOpenConfigCenter: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingConfigCenter = true
+                    }
+                },
+                onSelectPreset: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingPresetPicker = true
+                    }
+                },
+                onOpenModelConfig: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingModelConfig = true
+                    }
+                },
+                onOpenTavernWorkshop: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingTavernWorkshop = true
+                    }
+                },
+                onOpenVisualStyle: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingStyleSheet = true
+                    }
+                },
+                onRefreshTurns: {
+                    isPresentingSettingsSheet = false
+                    triggerLoadTurns()
+                },
+                onToggleImmersive: {
+                    isPresentingSettingsSheet = false
+                    toggleImmersiveReading()
+                },
+                onOpenMemory: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        openMemorySheet(highlighting: nil)
+                    }
+                },
+                onOpenBranchGraph: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingBranchGraph = true
+                    }
+                },
+                onOpenImageGallery: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingImageGallery = true
+                    }
+                },
+                onOpenOpeningEditor: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingOpeningEditor = true
+                    }
+                },
+                onDeleteSession: onRequestDelete.map { handler in
+                    {
+                        isPresentingSettingsSheet = false
+                        Task { @MainActor in
+                            await Task.yield()
+                            handler()
+                        }
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingBranchGraph) {
+            StoryBranchGraphSheet(
+                currentSession: session,
+                currentTurns: turns,
+                model: model,
+                appearance: appearance,
+                isBusyWithTurn: isBusyWithTurn,
+                onSwitchBranch: { targetSession in
+                    onForkedSession?(targetSession)
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingImageGallery) {
+            StoryImageGallerySheet(
+                sessionID: session.id,
+                appearance: appearance
+            )
+        }
+        .environment(\.storyCurrentSessionID, session.id)
+        .sheet(isPresented: $isPresentingTavernWorkshop) {
+            StoryTavernWorkshopView(
+                model: model,
+                appearance: appearance
+            )
+        }
+        .sheet(isPresented: $isPresentingConfigCenter) {
+            StoryConfigCenterView(
+                model: model,
+                appearance: appearance,
+                sessionID: session.id,
+                onModelConfigUpdated: { updated in
+                    modelConfig = updated
+                    if updated != nil {
+                        submitBannerMessage = nil
+                    }
+                },
+                onPresetChanged: {
+                    refreshActivePresetName()
+                }
+            )
+        }
     }
 
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
@@ -682,91 +859,11 @@ struct StorySessionTheaterView: View {
                 .accessibilityLabel("返回故事列表")
                 .accessibilityIdentifier("story.nav.back")
             }
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
-                    toggleImmersiveReading()
-                } label: {
-                    Image(systemName: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(resolvedStyle.accent)
-                        .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(isImmersiveReading ? "退出专注阅读并显示行动栏" : "开启专注阅读，收起外围控件")
-                .accessibilityValue(isImmersiveReading ? "专注阅读中" : "标准模式")
-                .accessibilityIdentifier("story.session.immersiveToggle")
-
-                Menu {
-                    Button {
-                        isActionFocused = false
-                        isPresentingStyleSheet = true
-                    } label: {
-                        Label("书境视觉风格", systemImage: "wand.and.stars")
-                    }
-                    .disabled(isDeletingSession)
-
-                    Button {
-                        isActionFocused = false
-                        isPresentingModelConfig = true
-                    } label: {
-                        Label("BYOK 模型配置", systemImage: "key")
-                    }
-                    .disabled(isBusyWithTurn)
-
-                    Button {
-                        openMemorySheet(highlighting: nil)
-                    } label: {
-                        Label(
-                            pendingMemoryTurns.isEmpty
-                                ? "本局记忆"
-                                : "本局记忆（\(pendingMemoryTurns.count) 幕待补记）",
-                            systemImage: pendingMemoryTurns.isEmpty ? "bookmark" : "exclamationmark.bubble"
-                        )
-                    }
-                    .disabled(isDeletingSession)
-
-                    Button {
-                        isActionFocused = false
-                        isPresentingOpeningEditor = true
-                    } label: {
-                        Label(
-                            displayedCustomOpening == nil ? "编撰沉浸开场白" : "编辑沉浸开场白",
-                            systemImage: "sparkles"
-                        )
-                    }
-                    .disabled(isBusyWithTurn || isDirectingStyle)
-
-                    Button {
-                        isActionFocused = false
-                        isPresentingPresetPicker = true
-                    } label: {
-                        Label(
-                            activePresetName.map { "切换预设（\($0)）" } ?? "切换叙事预设",
-                            systemImage: "slider.horizontal.3"
-                        )
-                    }
-                    .disabled(isBusyWithTurn || isDirectingStyle)
-
-                    if activeRecipe != .standard {
-                        Button {
-                            StoryHaptics.selection()
-                            applyExplicitRecipe(.standard)
-                        } label: {
-                            Label("还原默认风格", systemImage: "arrow.uturn.backward")
-                        }
-                        .disabled(isDirectingStyle || isDeletingSession)
-                    }
-
-                    if let onRequestDelete {
-                        Divider()
-                        Button(role: .destructive) {
-                            isActionFocused = false
-                            onRequestDelete()
-                        } label: {
-                            Label("删除本局故事", systemImage: "trash")
-                        }
-                        .disabled(!canDeleteInTheater)
-                    }
+                    isActionFocused = false
+                    StoryHaptics.selection()
+                    isPresentingSettingsSheet = true
                 } label: {
                     Group {
                         if isDeletingSession {
@@ -774,7 +871,7 @@ struct StorySessionTheaterView: View {
                                 .tint(resolvedStyle.sealAccent)
                                 .scaleEffect(0.85)
                         } else {
-                            Image(systemName: "ellipsis.circle")
+                            Image(systemName: "gearshape")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(resolvedStyle.accent)
                         }
@@ -782,13 +879,8 @@ struct StorySessionTheaterView: View {
                     .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel("更多故事操作")
-                .accessibilityHint(
-                    onRequestDelete == nil
-                        ? "包含视觉风格、模型配置与还原风格"
-                        : (canDeleteInTheater ? "包含视觉风格、模型配置、还原风格与删除本局故事" : "生成或确认预览进行中，暂不可删除")
-                )
-                .accessibilityIdentifier("story.session.more")
+                .accessibilityLabel("故事设置")
+                .accessibilityIdentifier("story.session.settings")
             }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -1119,6 +1211,24 @@ struct StorySessionTheaterView: View {
                         await handleSTscriptBridgeRequest(request)
                     }
                 )
+            } else if turns.isEmpty && !isOnboardingDismissed && hasLoadedTurns {
+                StoryInTheaterOnboardingCard(
+                    session: effectiveSession,
+                    model: model,
+                    style: style,
+                    globalPresetID: effectiveGlobalPresetID,
+                    onOpeningReady: { updatedSession in
+                        syncedSession = updatedSession
+                        activeCustomOpening = Self.normalizedOptionalText(updatedSession.customOpening)
+                        hasSyncedCustomOpening = true
+                        isOpeningExpanded = false
+                        refreshActionSuggestions()
+                        StoryHaptics.success()
+                    },
+                    onSkip: {
+                        isOnboardingDismissed = true
+                    }
+                )
             }
 
             canonOpeningCard(style: style)
@@ -1327,13 +1437,19 @@ struct StorySessionTheaterView: View {
                     .accessibilityIdentifier("story.streaming.cancel")
                 }
 
+                let sanitizedStreaming = Self.sanitizeStreamingDisplayText(streamingNarration)
                 if streamingNarration.isEmpty {
                     Text("正在等待远端模型返回首个片段…")
                         .font(style.proseFont)
                         .foregroundStyle(style.secondary)
                         .accessibilityIdentifier("story.streaming.text")
+                } else if sanitizedStreaming.isEmpty {
+                    Text("正在整理叙事片段…")
+                        .font(style.proseFont)
+                        .foregroundStyle(style.secondary)
+                        .accessibilityIdentifier("story.streaming.text")
                 } else {
-                    let streamed = Self.formatProse(streamingNarration)
+                    let streamed = Self.formatProse(sanitizedStreaming)
                     VStack(alignment: .leading, spacing: 12) {
                         if let heading = streamed.chapterHeading {
                             Text(heading)
@@ -1659,6 +1775,13 @@ struct StorySessionTheaterView: View {
                 ? StoryActionSuggestions.choices(for: lastTurn.narration, player: session.roleName)
                 : smallBlock.choices
             extractedTips = smallBlock.tips
+        } else if let customOpening = displayedCustomOpening {
+            let displayed = displayRegexPipeline.displayText(customOpening)
+            let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
+            rawChoices = smallBlock.choices.isEmpty
+                ? StoryActionSuggestions.openingChoices(for: effectiveSession)
+                : smallBlock.choices
+            extractedTips = smallBlock.tips
         } else {
             rawChoices = StoryActionSuggestions.openingChoices(for: effectiveSession)
             extractedTips = nil
@@ -1806,6 +1929,21 @@ struct StorySessionTheaterView: View {
                         .foregroundStyle(style.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    Button {
+                        triggerLoadTurns()
+                        self.submitBannerMessage = nil
+                    } label: {
+                        Text("刷新")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(style.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("刷新最新回合")
+                    .accessibilityIdentifier("story.session.banner.refresh")
+
                     Button {
                         self.submitBannerMessage = nil
                     } label: {
@@ -2121,6 +2259,7 @@ struct StorySessionTheaterView: View {
         pendingMemoryTurns = []
         isPresentingPresetPicker = false
         isPresentingModelConfig = false
+        isPresentingConfigCenter = false
         isPresentingStyleSheet = false
         isPresentingMemorySheet = false
         isPresentingOpeningEditor = false
@@ -2632,6 +2771,14 @@ struct StorySessionTheaterView: View {
                 }
             } catch is CancellationError {
                 return
+            } catch let turnError as StoryTurnError where turnError == .staleCount {
+                guard !Task.isCancelled,
+                      activePrepareID == reqID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == currentSession.id else { return }
+                triggerLoadTurns()
+                submitBannerMessage = "已自动同步最新回合，请再次发送。"
             } catch {
                 guard !Task.isCancelled,
                       activePrepareID == reqID,
@@ -2650,7 +2797,7 @@ struct StorySessionTheaterView: View {
                         if sorted.count != turns.count {
                             turns = sorted
                             refreshActionSuggestions()
-                            submitBannerMessage = "存档已更新，已同步最新回合；请重新发送。"
+                            submitBannerMessage = "已自动同步最新回合，请再次发送。"
                             return
                         }
                     }
@@ -3579,8 +3726,9 @@ private struct StoryImmersiveOpeningCard: View {
                 .accessibilityIdentifier("story.session.customOpening.profileTags")
             }
 
+            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: openingText).prose
             StoryTurnNarrationContentView(
-                renderedNarration: openingText,
+                renderedNarration: strippedOpening.isEmpty ? openingText : strippedOpening,
                 turnSequence: 0,
                 latestFloor: 0,
                 style: style,
@@ -4126,172 +4274,545 @@ private struct StoryOpeningEditorSheet: View {
     }
 }
 
-// MARK: - Compact Theater Top Status Bar
+// MARK: - Unified Story Settings Sheet
 
 @MainActor
-private struct StoryTheaterStatusBar: View {
-    let roleName: String
-    let roleKind: StoryRoleKind
-    let branchVariables: [String: String]
-    let isVariablesExpanded: Bool
-    let presetName: String?
-    let modelName: String?
+private struct StoryTheaterSettingsSheet: View {
+    let appearance: LibraryAppearance
     let style: StoryResolvedStyle
-    let onToggleVariables: () -> Void
-    let onTapPreset: () -> Void
-    let onTapModel: () -> Void
+    let activePresetName: String?
+    let modelName: String?
+    let imageModelName: String?
+    let pendingMemoryCount: Int
+    let generatedImageCount: Int
+    let hasCustomOpening: Bool
+    let isImmersiveReading: Bool
+    let canDelete: Bool
+    let isBusyWithTurn: Bool
+    let onOpenConfigCenter: () -> Void
+    let onSelectPreset: () -> Void
+    let onOpenModelConfig: () -> Void
+    let onOpenTavernWorkshop: () -> Void
+    let onOpenVisualStyle: () -> Void
+    let onRefreshTurns: () -> Void
+    let onToggleImmersive: () -> Void
+    let onOpenMemory: () -> Void
+    let onOpenBranchGraph: () -> Void
+    let onOpenImageGallery: () -> Void
+    let onOpenOpeningEditor: () -> Void
+    let onDeleteSession: (() -> Void)?
 
-    private var variableSummaryItems: [(key: String, value: String)] {
-        branchVariables.keys.sorted().prefix(2).compactMap { key in
-            guard let raw = branchVariables[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else { return nil }
-            let compact = raw.count > 12 ? String(raw.prefix(11)) + "…" : raw
-            return (key, compact)
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    settingsRow(
+                        icon: "gearshape",
+                        title: "故事配置中心",
+                        detail: "模型 · 预设 · 扩展与酒馆",
+                        disabled: isBusyWithTurn,
+                        action: onOpenConfigCenter
+                    )
+                    Divider()
+                        .overlay(appearance.edge.opacity(0.6))
+                        .padding(.vertical, 4)
+                    settingsRow(
+                        icon: "slider.horizontal.3",
+                        title: "切换全局预设",
+                        detail: activePresetName ?? "未绑定",
+                        disabled: isBusyWithTurn,
+                        action: onSelectPreset
+                    )
+                    settingsRow(
+                        icon: "key",
+                        title: "模型配置",
+                        detail: modelName ?? "未配置",
+                        disabled: isBusyWithTurn,
+                        action: onOpenModelConfig
+                    )
+                    settingsRow(
+                        icon: "photo.on.rectangle.angled",
+                        title: "生图模型配置",
+                        detail: imageModelName ?? "可选",
+                        disabled: isBusyWithTurn,
+                        action: onOpenModelConfig
+                    )
+                    settingsRow(
+                        icon: "wrench.and.screwdriver",
+                        title: "内置酒馆工坊",
+                        detail: "世界书 · 正则 · 快捷行动",
+                        disabled: false,
+                        action: onOpenTavernWorkshop
+                    )
+                    settingsRow(
+                        icon: "wand.and.stars",
+                        title: "剧场视觉风格",
+                        detail: "色板 · 字体 · 氛围",
+                        disabled: false,
+                        action: onOpenVisualStyle
+                    )
+
+                    Divider()
+                        .overlay(appearance.edge.opacity(0.6))
+                        .padding(.vertical, 4)
+
+                    settingsRow(
+                        icon: "arrow.clockwise",
+                        title: "刷新回合",
+                        detail: "同步本地最新存档",
+                        disabled: isBusyWithTurn,
+                        action: onRefreshTurns
+                    )
+                    settingsRow(
+                        icon: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed",
+                        title: isImmersiveReading ? "退出专注阅读" : "专注阅读模式",
+                        detail: isImmersiveReading ? "恢复底部行动栏" : "收起外围控件",
+                        disabled: false,
+                        action: onToggleImmersive
+                    )
+                    settingsRow(
+                        icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
+                        title: "本局记忆",
+                        detail: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看与整理",
+                        disabled: false,
+                        action: onOpenMemory
+                    )
+                    settingsRow(
+                        icon: "arrow.triangle.branch",
+                        title: "分支图谱与回溯",
+                        detail: "查看分支或回溯分叉",
+                        disabled: isBusyWithTurn,
+                        action: onOpenBranchGraph
+                    )
+                    settingsRow(
+                        icon: "photo.stack",
+                        title: "生图画廊",
+                        detail: generatedImageCount > 0 ? "已生成 \(generatedImageCount) 张" : "暂无插画",
+                        disabled: false,
+                        action: onOpenImageGallery
+                    )
+                    settingsRow(
+                        icon: "sparkles",
+                        title: hasCustomOpening ? "编辑沉浸开场白" : "编撰沉浸开场白",
+                        detail: hasCustomOpening ? "修改或重新生成" : "自定义序幕",
+                        disabled: isBusyWithTurn,
+                        action: onOpenOpeningEditor
+                    )
+
+                    if let onDeleteSession {
+                        Divider()
+                            .overlay(appearance.edge.opacity(0.6))
+                            .padding(.vertical, 4)
+                        Button(role: .destructive, action: onDeleteSession) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "trash")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("删除本局故事")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer(minLength: 0)
+                            }
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canDelete)
+                        .opacity(canDelete ? 1 : 0.45)
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .navigationTitle("故事设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                }
+            }
         }
+        .accessibilityIdentifier("story.settings.sheet")
+    }
+
+    private func settingsRow(
+        icon: String,
+        title: String,
+        detail: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 6)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary.opacity(0.6))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+    }
+}
+
+// MARK: - In-Theater Conversational AI Onboarding Card
+
+@MainActor
+private struct StoryInTheaterOnboardingCard: View {
+    let session: StorySession
+    let model: LibraryViewModel
+    let style: StoryResolvedStyle
+    let globalPresetID: String?
+    let onOpeningReady: (StorySession) -> Void
+    let onSkip: () -> Void
+
+    @State private var questions: [StoryImmersiveOpeningGenerator.Question] = []
+    @State private var answers: [String] = []
+    @State private var currentIndex = 0
+    @State private var isLoadingQuestions = false
+    @State private var isGeneratingOpening = false
+    @State private var streamingPreview: String = ""
+    @State private var errorMessage: String?
+    @State private var activeTask: Task<Void, Never>?
+
+    private var currentAnswerBinding: Binding<String> {
+        Binding(
+            get: { answers.indices.contains(currentIndex) ? answers[currentIndex] : "" },
+            set: { newValue in
+                while answers.count <= currentIndex { answers.append("") }
+                answers[currentIndex] = newValue
+            }
+        )
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    rolePill
-                    if !branchVariables.isEmpty {
-                        variablesPill
-                    }
-                    presetPill
-                    modelPill
+        VStack(alignment: .leading, spacing: 14) {
+            headerRow
+
+            if isGeneratingOpening {
+                generatingOpeningView
+            } else if isLoadingQuestions && questions.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(style.accent)
+                    Text("正在结合《\(session.bookTitle)》开篇准备防剧透提问…")
+                        .font(.footnote)
+                        .foregroundStyle(style.secondary)
                 }
-                .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.vertical, 8)
+            } else if questions.indices.contains(currentIndex) {
+                questionCardBody(questions[currentIndex])
             }
 
-            Rectangle()
-                .fill(style.edge.opacity(0.55))
-                .frame(height: 0.6)
-                .accessibilityHidden(true)
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(style.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .background(style.surface.opacity(0.90))
-        .accessibilityIdentifier("story.theater.statusBar")
-    }
-
-    private var rolePill: some View {
-        HStack(spacing: 5) {
-            Image(systemName: roleKind == .canon ? "person.crop.circle.badge.checkmark" : "sparkles")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(style.accent)
-                .accessibilityHidden(true)
-            Text(roleName)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(style.foreground)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(style.subtleSurface.opacity(0.9), in: Capsule())
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(style.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
         .overlay {
-            Capsule()
-                .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.65)
+            RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                .strokeBorder(style.accent.opacity(0.32), lineWidth: 0.9)
                 .allowsHitTesting(false)
         }
-        .accessibilityLabel("当前角色：\(roleName)")
+        .onAppear {
+            if questions.isEmpty && !isLoadingQuestions {
+                loadQuestions()
+            }
+        }
+        .onDisappear {
+            activeTask?.cancel()
+            activeTask = nil
+        }
+        .accessibilityIdentifier("story.theater.onboarding.card")
     }
 
-    private var variablesPill: some View {
-        Button(action: onToggleVariables) {
-            HStack(spacing: 5) {
-                Image(systemName: "dial.low")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(style.sealAccent)
-                    .accessibilityHidden(true)
-                if variableSummaryItems.isEmpty {
-                    Text("变量 \(branchVariables.count)")
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                } else {
-                    Text(variableSummaryItems.map { "\($0.key) \($0.value)" }.joined(separator: " · "))
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                }
-                Image(systemName: isVariablesExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Label("入戏问答", systemImage: "bubble.left.and.text.bubble.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(style.accentSoft, in: Capsule())
+
+            if !questions.isEmpty && !isGeneratingOpening {
+                Text("\(currentIndex + 1) / \(questions.count)")
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(style.secondary)
-                    .accessibilityHidden(true)
             }
-            .foregroundStyle(style.foreground.opacity(0.92))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(isVariablesExpanded ? style.sealSoft : style.subtleSurface.opacity(0.9), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        isVariablesExpanded ? style.sealAccent.opacity(0.55) : style.edge.opacity(0.65),
-                        lineWidth: 0.65
-                    )
-                    .allowsHitTesting(false)
+
+            Spacer(minLength: 4)
+
+            Button("跳过") {
+                activeTask?.cancel()
+                onSkip()
             }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(style.secondary)
+            .buttonStyle(.plain)
+            .disabled(isGeneratingOpening)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("分支变量摘要")
-        .accessibilityHint(isVariablesExpanded ? "点按收起变量详情" : "点按展开变量详情")
-        .accessibilityIdentifier("story.theater.statusBar.variables")
     }
 
-    private var presetPill: some View {
-        Button(action: onTapPreset) {
-            HStack(spacing: 5) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(presetName != nil ? style.accent : style.secondary)
-                    .accessibilityHidden(true)
-                Text(presetName ?? "无预设")
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
+    private func questionCardBody(_ item: StoryImmersiveOpeningGenerator.Question) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(item.question)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(style.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !item.suggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(item.suggestions, id: \.self) { chip in
+                            Button {
+                                currentAnswerBinding.wrappedValue = chip
+                                StoryHaptics.selection()
+                            } label: {
+                                Text(chip)
+                                    .font(.caption)
+                                    .foregroundStyle(style.accent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(style.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
-            .foregroundStyle(presetName != nil ? style.accent : style.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(presetName != nil ? style.accentSoft : style.subtleSurface.opacity(0.9), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        presetName != nil ? style.accent.opacity(0.4) : style.edge.opacity(0.65),
-                        lineWidth: 0.65
-                    )
-                    .allowsHitTesting(false)
+
+            TextEditor(text: currentAnswerBinding)
+                .scrollContentBackground(.hidden)
+                .font(.subheadline)
+                .foregroundStyle(style.foreground)
+                .padding(8)
+                .frame(minHeight: 68, maxHeight: 120)
+                .background(style.subtleSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.theater.onboarding.answer")
+
+            HStack(spacing: 10) {
+                if currentIndex > 0 {
+                    Button("上一题") {
+                        currentIndex -= 1
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(style.secondary)
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+                if currentIndex + 1 < questions.count {
+                    Button {
+                        StoryHaptics.selection()
+                        currentIndex += 1
+                    } label: {
+                        Text("下一题")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.primaryButtonForeground)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(style.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        StoryHaptics.selection()
+                        generateCustomOpening()
+                    } label: {
+                        Text("生成专属开场白")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.primaryButtonForeground)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(style.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(presetName.map { "当前预设：\($0)" } ?? "未选用预设")
-        .accessibilityHint("点按切换全局叙事预设")
-        .accessibilityIdentifier("story.theater.statusBar.preset")
     }
 
-    private var modelPill: some View {
-        let trimmedModel = modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasModel = trimmedModel?.isEmpty == false
-        return Button(action: onTapModel) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(hasModel ? style.accent : style.secondary.opacity(0.5))
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(hasModel ? trimmedModel! : "未配置模型")
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
+    private var generatingOpeningView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(style.accent)
+                    .scaleEffect(0.85)
+                Text("正在为你编撰专属序幕…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(style.secondary)
             }
-            .foregroundStyle(hasModel ? style.foreground.opacity(0.9) : style.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(style.subtleSurface.opacity(0.9), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.65)
-                    .allowsHitTesting(false)
+            if !streamingPreview.isEmpty {
+                Text(StorySessionTheaterView.sanitizeStreamingDisplayText(streamingPreview))
+                    .font(.footnote)
+                    .lineSpacing(style.proseLineSpacing)
+                    .foregroundStyle(style.foreground.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(hasModel ? "当前模型：\(trimmedModel!)" : "尚未配置模型")
-        .accessibilityHint("点按打开模型接口配置")
-        .accessibilityIdentifier("story.theater.statusBar.model")
+    }
+
+    private func loadQuestions() {
+        guard let service = model.service else {
+            questions = StoryImmersiveOpeningGenerator.offlineQuestions
+            answers = Array(repeating: "", count: questions.count)
+            return
+        }
+        guard let config = try? StoryModelVault.load() else {
+            questions = StoryImmersiveOpeningGenerator.offlineQuestions
+            answers = Array(repeating: "", count: questions.count)
+            return
+        }
+        isLoadingQuestions = true
+        errorMessage = nil
+        activeTask?.cancel()
+        activeTask = Task { @MainActor in
+            defer { isLoadingQuestions = false }
+            do {
+                guard let book = try await service.store.book(id: session.bookID) else {
+                    questions = StoryImmersiveOpeningGenerator.offlineQuestions
+                    answers = Array(repeating: "", count: questions.count)
+                    return
+                }
+                let digest = try await service.storyBookContextDigest(for: book)
+                guard !Task.isCancelled else { return }
+                let draft = try StoryImmersiveOpeningGenerator.prepareQuestionsDraft(
+                    book: book,
+                    excerpt: digest.excerpt,
+                    chapterTitles: digest.chapterTitles,
+                    roleKind: session.roleKind,
+                    roleName: session.roleName,
+                    configuration: config
+                )
+                let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
+                guard !Task.isCancelled else { return }
+                questions = generated
+                answers = Array(repeating: "", count: generated.count)
+                currentIndex = 0
+            } catch is CancellationError {
+                return
+            } catch {
+                questions = StoryImmersiveOpeningGenerator.offlineQuestions
+                answers = Array(repeating: "", count: questions.count)
+                currentIndex = 0
+            }
+        }
+    }
+
+    private func generateCustomOpening() {
+        guard let service = model.service else { return }
+        isGeneratingOpening = true
+        errorMessage = nil
+        streamingPreview = ""
+        activeTask?.cancel()
+
+        let qaNotes = zip(questions, answers)
+            .map { q, a in (q.question, a.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { !$0.1.isEmpty }
+            .map { "\($0.0)：\($0.1)" }
+            .joined(separator: "\n")
+
+        let mergedPremise = [session.premise, qaNotes]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n")
+
+        activeTask = Task { @MainActor in
+            defer { isGeneratingOpening = false }
+            do {
+                let generatedText: String
+                if let config = try? StoryModelVault.load() {
+                    let presetVersion: StoryPresetVersion?
+                    if let presetID = globalPresetID ?? session.presetID {
+                        presetVersion = try? await service.store.storyPreset(id: presetID)
+                    } else {
+                        presetVersion = nil
+                    }
+                    let draft: StoryImmersiveOpeningGenerator.Draft
+                    if let book = try? await service.store.book(id: session.bookID) {
+                        draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(
+                            book: book,
+                            excerpt: session.opening,
+                            roleKind: session.roleKind,
+                            roleName: session.roleName,
+                            premise: mergedPremise,
+                            profile: session.profile,
+                            configuration: config,
+                            preset: presetVersion
+                        )
+                    } else {
+                        draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(
+                            session: session,
+                            configuration: config,
+                            preset: presetVersion
+                        )
+                    }
+                    generatedText = try await StoryImmersiveOpeningGenerator.generateOpening(draft) { partial in
+                        await MainActor.run {
+                            if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                streamingPreview = partial
+                            }
+                        }
+                    }
+                } else {
+                    generatedText = StoryImmersiveOpeningGenerator.composeOfflineOpening(
+                        excerpt: session.opening,
+                        roleName: session.roleName,
+                        premise: mergedPremise,
+                        profile: session.profile
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                let updated = try await service.updateStoryOpening(
+                    sessionID: session.id,
+                    customOpening: generatedText
+                )
+                guard !Task.isCancelled else { return }
+                onOpeningReady(updated)
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = "生成开场白失败：\(error.localizedDescription)"
+            }
+        }
     }
 }

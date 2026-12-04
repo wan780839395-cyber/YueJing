@@ -63,7 +63,7 @@ struct StoryImmersiveTests {
         let result = try await StoryTavernRemoteInstaller.install(from: "https://github.com/example/LittleWhiteBox") { url in
             Data((url.pathExtension == "json" ? #"{"js":"dist.js"}"# : "window.alert('host');").utf8)
         }
-        #expect(Set(result.spec.tools.map(\.name)) == ["xb_get_var", "xb_set_var", "xb_list_worldbook", "xb_upsert_worldbook"])
+        #expect(Set(result.spec.tools.map(\.name)) == ["xb_get_var", "xb_set_var", "xb_list_worldbook", "xb_upsert_worldbook", "xb_generate_image"])
         #expect(result.spec.rules.count == 3 && result.spec.enabled)
         let d = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "进门", configuration: config,
             tavern: .init(declarativePlugins: [result.spec]))
@@ -210,5 +210,128 @@ struct StoryImmersiveTests {
         let fallback = try await G.generateQuestions(d) { _, _ in "不是 JSON" }
         #expect(fallback == G.offlineQuestions && (3...4).contains(fallback.count))
         await #expect(throws: CancellationError.self) { try await G.generateQuestions(d) { _, _ in throw CancellationError() } }
+    }
+
+    @Test func imageEndpointsNormalizeWithoutTransferringHTTPApproval() throws {
+        let endpoint = "https://fixture.invalid/v1/images/generations"
+        for input in ["fixture.invalid", "https://fixture.invalid/", "https://fixture.invalid/v1/",
+                      "https://fixture.invalid/chat/completions", "https://fixture.invalid/v1/chat/completions/", endpoint] {
+            #expect(StoryImageModelVault.normalizedEndpoint(input) == endpoint)
+        }
+        #expect(StoryImageModelVault.normalizedEndpoint("https://fixture.invalid/gateway/v1") == "https://fixture.invalid/gateway/v1/images/generations")
+        #expect(StoryImageModelVault.normalizedEndpoint("https://name@fixture.invalid") == nil)
+        let local = "http://localhost:8080/v1/images/generations"
+        #expect(StoryImageModelVault.normalizedEndpoint("localhost:8080") == local)
+        let cfg = StoryImageModelConfiguration(endpoint: URL(string: local)!, model: "fixture")
+        func approved(_ approval: String?) throws -> StoryImageModelConfiguration {
+            try StoryImageModelVault.Record(configuration: cfg, apiKey: "fixture", approvedLANEndpoint: approval).validated()
+        }
+        #expect(throws: StoryModelVaultError.self) { try approved(nil) }
+        #expect(throws: StoryModelVaultError.self) { try approved("http://localhost:8080/v1/chat/completions") }
+        #expect(try approved(local) == cfg)
+    }
+
+    @Test func imageTagsSeparatePromptsWithoutChangingProse() {
+        #expect(StoryImageTagParser.split("门开了。\n[img: 1girl, black hair, [rain] ][img: 夜色] 风起。") ==
+                [.text("门开了。\n"), .imagePrompt("1girl, black hair, [rain]"), .imagePrompt("夜色"), .text(" 风起。")])
+        let malformed = "前[img: ]后[img: 未完"
+        #expect(StoryImageTagParser.split(malformed) == [.text(malformed)])
+        let literal = #"a]b\c["#
+        #expect(StoryImageTagParser.split(StoryImageTagParser.tag(for: literal)) == [.imagePrompt(literal)])
+    }
+
+    @Test func imageGenerationDecodesBase64FromCompatibleProvider() async throws {
+        let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/images/generations")!, model: "fixture", quality: "high", style: "vivid")
+        let result = try await StoryImageGenerator.generate(prompt: "细雨", configuration: cfg) { request in
+            #expect(request.url == cfg.endpoint && request.httpMethod == "POST")
+            let body = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+            #expect(body == ["model": "fixture", "prompt": "细雨", "size": "1024x1024", "quality": "high", "style": "vivid"])
+            return Data(#"{"created":1,"data":[{"b64_json":"AP8B","provider_extension":true}]}"#.utf8)
+        }
+        #expect(result == Data([0, 255, 1]))
+    }
+
+    @Test func imageURLDownloadIsCredentialFreeAndRejectsHTTPDowngrade() async throws {
+        let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/images/generations")!, model: "fixture")
+        let cdn = "https://cdn.invalid/scene.png?signature=fixture"
+        let result = try await StoryImageGenerator.generate(prompt: "夜色", configuration: cfg) { request in
+            if request.httpMethod == "POST" { return Data("{\"data\":[{\"url\":\"\(cdn)\"}]}".utf8) }
+            #expect(request.httpMethod == "GET" && request.url?.absoluteString == cdn && request.httpBody == nil)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil && !request.httpShouldHandleCookies)
+            return Data([42])
+        }
+        #expect(result == Data([42]))
+        await #expect(throws: StoryModelTransportError.malformed) {
+            try await StoryImageGenerator.generate(prompt: "夜色", configuration: cfg) { request in
+                #expect(request.httpMethod == "POST")
+                return Data(#"{"data":[{"url":"http://cdn.invalid/image"}]}"#.utf8)
+            }
+        }
+    }
+
+    @Test func v2CardReadsCharacterAndEmbeddedBook() throws {
+        let data = Data(#"{"spec":"chara_card_v2","data":{"name":"阿禾","description":"引路人","personality":"寡言","scenario":"渡口","first_mes":"上船吧。","mes_example":"船往北走。","extensions":{"unknown":true},"character_book":{"entries":[{"keys":["北岸"],"content":"北岸有灯。"}]}}}"#.utf8)
+        let card = try StoryTavernCardParser.parse(data: data)
+        #expect([card.name, card.description, card.personality, card.scenario, card.firstMessage, card.mesExample] ==
+                ["阿禾", "引路人", "寡言", "渡口", "上船吧。", "船往北走。"])
+        #expect(card.worldBookEntries.map(\.content) == ["北岸有灯。"])
+        #expect(card.worldBookEntries.first?.keywords == ["北岸"])
+    }
+
+    @Test func pngReadsCharaAndPrefersCompressedInternationalV3() throws {
+        // Two 1x1 PNGs: tEXt(chara), then the same metadata plus zlib-compressed iTXt(ccv3).
+        let chara = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAAGnRFWHRjaGFyYQBleUp1WVcxbElqb2labXhoZENKOR0OCGQAAAAKSURBVHicY2AAAAACAAFIr6RxAAAAAElFTkSuQmCC"
+        let both = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAAGnRFWHRjaGFyYQBleUp1WVcxbElqb2labXhoZENKOR0OCGQAAABXaVRYdGNjdjMAAQBlbgBOYW1lAHicS630qkp2D8vyzMrPjDTKyEjOdUuLNHKrjHKzNPKt9Cz2zA3KSHF3zfTPK85MynUriQr2NPPMNc1JqfSyTAu0tQUA5G4WRZxonwMAAAAKSURBVHicY2AAAAACAAFIr6RxAAAAAElFTkSuQmCC"
+        for (fixture, expected) in [(chara, "flat"), (both, "new")] {
+            let png = try #require(Data(base64Encoded: fixture))
+            #expect(try StoryTavernCardParser.parse(data: png).name == expected)
+            #expect(throws: DecodingError.self) { try StoryTavernCardParser.parse(data: png.prefix(33 + 10)) }
+        }
+    }
+
+    @Test func standaloneWorldBooksAppendWithoutReplacingLibrary() async throws {
+        let array = Data(#"{"entries":[{"content":"旧地名","constant":true}]}"#.utf8)
+        let dictionary = Data(#"{"entries":{"7":{"key":["桥"],"content":"石桥","disable":true,"order":27,"depth":9}}}"#.utf8)
+        #expect(try StoryTavernCardParser.parseStandaloneWorldBook(data: array).first?.constant == true)
+        let rows = try StoryTavernCardParser.parseStandaloneWorldBook(data: dictionary)
+        #expect(rows.map(\.content) == ["石桥"] && rows.first?.keywords == ["桥"])
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "旅人", premise: "")
+        #expect(try await f.service.importTavernWorldBook(data: array) == 1)
+        #expect(try await f.service.importTavernWorldBook(data: dictionary, sessionID: session.id) == 1)
+        let fresh = try LibraryStore(root: f.managed)
+        let global = try await fresh.storyWorldBookEntries()
+        #expect(global.map(\.content) == ["旧地名"])
+        let saved = try await fresh.storyWorldBookEntries(sessionID: session.id)
+        #expect(saved.map(\.content) == ["旧地名", "石桥"])
+        let local = try #require(saved.last)
+        #expect(local.sessionID == session.id.uuidString && !local.enabled && local.priority == 27 && local.scanDepth == 9)
+    }
+
+    @Test func canonTimelineSeparatesPossibleEventsFromBindingChanges() throws {
+        let profile = StoryDivergenceProfile(level: 37, alteredCauses: ["信已送达"], pendingCanonEvents: [
+            .init(chapterTitle: "冬至", summary: "渡口封冻"),
+            .init(chapterTitle: "除夕", summary: "旧桥落成", status: .altered, note: "木料已改作渡船"),
+            .init(chapterTitle: "立秋", summary: "启程", status: .triggered)])
+        let block = StoryCanonTimeline.buildPromptBlock(from: profile)
+        let parts = block.components(separatedBy: "已被玩家改写的因果（必须严格遵守，不可回退原著）：")
+        try #require(parts.count == 2)
+        #expect(parts[0].contains("若未被前期因果破坏仍可能发生") && parts[0].contains("冬至：渡口封冻"))
+        #expect(!parts[0].contains("旧桥") && !parts[0].contains("信已送达"))
+        #expect(parts[1].contains("信已送达") && parts[1].contains("木料已改作渡船") && !parts[1].contains("封冻"))
+        #expect(block.contains("37") && !block.contains("启程"))
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "原书", roleKind: .canon,
+                                   roleName: "甲", premise: "", opening: "秋雨", presetID: nil, createdAt: Date())
+        func messages(_ profile: StoryDivergenceProfile?) throws -> [[String: String]] {
+            var tavern = StoryTavernConfiguration(); tavern.divergenceProfile = profile
+            let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: nil, action: "出门",
+                                                            configuration: config, tavern: tavern)
+            let json = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+            return try #require(json["messages"] as? [[String: String]])
+        }
+        #expect(try messages(profile).contains(["role": "system", "content": block]))
+        let baseline = try messages(nil)
+        #expect(try messages(.init(level: 37)) == baseline)
     }
 }

@@ -40,16 +40,44 @@
       "name": "immersiveQuestionsParseJSONAndFallBackOffline"
     },
     {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "imageEndpointsNormalizeWithoutTransferringHTTPApproval"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "imageTagsSeparatePromptsWithoutChangingProse"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "imageGenerationDecodesBase64FromCompatibleProvider"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "imageURLDownloadIsCredentialFreeAndRejectsHTTPDowngrade"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "v2CardReadsCharacterAndEmbeddedBook"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "pngReadsCharaAndPrefersCompressedInternationalV3"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "standaloneWorldBooksAppendWithoutReplacingLibrary"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "canonTimelineSeparatesPossibleEventsFromBindingChanges"
+    },
+    {
       "file": "ReaderDomainTests/StoryGenerationTests.swift",
       "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
     },
     {
       "file": "ReaderDomainTests/StoryMemoryTests.swift",
       "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
-    },
-    {
-      "file": "ReaderDomainTests/EPUBLibraryTests.swift",
-      "name": "epubOriginalArchiveAndValidatedResourcesSurviveReopen"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

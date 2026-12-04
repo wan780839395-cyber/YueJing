@@ -158,7 +158,8 @@ struct StoryPluginHost: Sendable {
         .init(name: "xb_get_var", description: "读取分支变量（点号路径）。", arguments: ["key": "变量路径"]),
         .init(name: "xb_set_var", description: "设置分支变量（点号路径）。", arguments: ["key": "变量路径", "value": "新值"]),
         .init(name: "xb_list_worldbook", description: "读取分支可用的世界书。", arguments: [:]),
-        .init(name: "xb_upsert_worldbook", description: "创建或更新分支世界书条目。", arguments: ["content": "条目正文"])
+        .init(name: "xb_upsert_worldbook", description: "创建或更新分支世界书条目。", arguments: ["content": "条目正文"]),
+        .init(name: "xb_generate_image", description: "准备剧场生图标签；不发送生图请求。", arguments: ["prompt": "生图提示词"])
     ]
 
     static func xbTool(_ name: String) -> StoryModelTool? {
@@ -172,6 +173,12 @@ struct StoryPluginHost: Sendable {
         return StoryModelTool(name: name, description: decl.description, parameters: try! JSONSerialization.data(withJSONObject: schema)) { args, state in
             guard let fields = try JSONSerialization.jsonObject(with: args) as? [String: Any] else { throw StoryModelTransportError.malformed }
             switch name {
+            case "xb_generate_image":
+                guard let raw = fields["prompt"] as? String else { throw StoryModelTransportError.malformed }
+                let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else { throw StoryModelTransportError.malformed }
+                guard try StoryImageModelVault.load() != nil else { return try JSONEncoder().encode(["status": "not_configured"]) }
+                return try JSONEncoder().encode(["status": "ready", "prompt": prompt, "tag": StoryImageTagParser.tag(for: prompt)])
             case "xb_list_worldbook":
                 var rows: [[String: Any]] = state.inheritedEntries.map { ["content": $0.content, "keywords": $0.keywords] }
                 for row in state.originals.merging(state.entryUpdates, uniquingKeysWith: { _, new in new }).values.sorted(by: { $0.id < $1.id }) {

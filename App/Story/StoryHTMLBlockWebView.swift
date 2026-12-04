@@ -1162,8 +1162,33 @@ struct StoryFormattedProseView: View {
     }
 
     var body: some View {
-        let formatted = Self.parse(text)
-        VStack(alignment: .leading, spacing: 13) {
+        let imageSegments = StoryImageTagParser.split(text)
+        let hasImagePrompt = imageSegments.contains {
+            if case .imagePrompt = $0 { return true }
+            return false
+        }
+        if hasImagePrompt {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(Array(imageSegments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let proseChunk):
+                        let trimmed = proseChunk.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            proseBlock(trimmed)
+                        }
+                    case .imagePrompt(let prompt):
+                        StoryInlineImageCard(prompt: prompt, style: style)
+                    }
+                }
+            }
+        } else {
+            proseBlock(text)
+        }
+    }
+
+    private func proseBlock(_ rawText: String) -> some View {
+        let formatted = Self.parse(rawText)
+        return VStack(alignment: .leading, spacing: 13) {
             if let heading = formatted.chapterHeading {
                 Text(heading)
                     .font(style.chapterHeadingFont)
@@ -1222,5 +1247,519 @@ struct StoryFormattedProseView: View {
             return true
         }
         return count <= 18 && !line.contains("，") && !line.contains("。")
+    }
+}
+
+// MARK: - Inline Image Generation Card ([img: ...])
+
+private struct StoryCurrentSessionIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var storyCurrentSessionID: UUID? {
+        get { self[StoryCurrentSessionIDKey.self] }
+        set { self[StoryCurrentSessionIDKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class StoryGeneratedImageGalleryStore: ObservableObject {
+    struct Item: Identifiable {
+        let id: UUID
+        let sessionID: UUID?
+        var prompt: String
+        var image: UIImage
+        var updatedAt: Date
+    }
+
+    static let shared = StoryGeneratedImageGalleryStore()
+
+    @Published private(set) var items: [Item] = []
+
+    func items(for sessionID: UUID) -> [Item] {
+        items.filter { $0.sessionID == sessionID }
+    }
+
+    @discardableResult
+    func record(sessionID: UUID?, prompt: String, image: UIImage) -> Item {
+        let item = Item(
+            id: UUID(),
+            sessionID: sessionID,
+            prompt: prompt,
+            image: image,
+            updatedAt: Date()
+        )
+        items.insert(item, at: 0)
+        return item
+    }
+
+    func update(id: UUID, prompt: String, image: UIImage) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].prompt = prompt
+        items[index].image = image
+        items[index].updatedAt = Date()
+    }
+}
+
+@MainActor
+struct StoryInlineImageCard: View {
+    let prompt: String
+    let style: StoryResolvedStyle
+
+    @Environment(\.storyCurrentSessionID) private var sessionID
+    @State private var customPrompt: String?
+    @State private var draftPrompt: String = ""
+    @State private var isEditingPrompt = false
+    @State private var generatedImage: UIImage?
+    @State private var galleryItemID: UUID?
+    @State private var isGenerating = false
+    @State private var errorMessage: String?
+    @State private var generateTask: Task<Void, Never>?
+
+    private var effectivePrompt: String {
+        let candidate = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return candidate.isEmpty ? prompt : candidate
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "photo.artframe")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.accent)
+                    .accessibilityHidden(true)
+                Text("画面生成")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.accent)
+                Spacer(minLength: 4)
+                if isGenerating {
+                    ProgressView()
+                        .tint(style.accent)
+                        .scaleEffect(0.75)
+                }
+            }
+
+            if let generatedImage {
+                Image(uiImage: generatedImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if isEditingPrompt {
+                promptEditorSection
+            } else {
+                Text(effectivePrompt)
+                    .font(.caption)
+                    .foregroundStyle(style.secondary)
+                    .lineLimit(generatedImage == nil ? 4 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption2)
+                    .foregroundStyle(style.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            actionBarSection
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(style.subtleSurface.opacity(style.isDark ? 0.65 : 0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onDisappear {
+            generateTask?.cancel()
+            generateTask = nil
+        }
+        .accessibilityIdentifier("story.inlineImage.card")
+    }
+
+    private var promptEditorSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("输入画面提示词…", text: $draftPrompt, axis: .vertical)
+                .font(.caption)
+                .foregroundStyle(style.foreground)
+                .lineLimit(2...5)
+                .padding(10)
+                .background(style.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(style.accent.opacity(0.55), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.inlineImage.promptField")
+
+            HStack(spacing: 8) {
+                Button {
+                    let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        customPrompt = trimmed
+                    }
+                    isEditingPrompt = false
+                    triggerGenerate()
+                } label: {
+                    Label("应用并重绘", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.primaryButtonForeground)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(style.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isGenerating || draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("story.inlineImage.applyPrompt")
+
+                Button("取消") {
+                    isEditingPrompt = false
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(style.secondary)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var actionBarSection: some View {
+        HStack(spacing: 8) {
+            Button {
+                triggerGenerate()
+            } label: {
+                Label(
+                    isGenerating ? "正在绘制…" : (generatedImage == nil ? "生成画面" : "重新生成"),
+                    systemImage: generatedImage == nil ? "sparkles" : "arrow.clockwise"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(style.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isGenerating)
+            .accessibilityIdentifier("story.inlineImage.generate")
+
+            if !isEditingPrompt {
+                Button {
+                    draftPrompt = effectivePrompt
+                    isEditingPrompt = true
+                } label: {
+                    Label("微调提示词", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(style.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(style.surface.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isGenerating)
+                .accessibilityIdentifier("story.inlineImage.tweakPrompt")
+            }
+
+            if isGenerating {
+                Button("取消") {
+                    generateTask?.cancel()
+                    generateTask = nil
+                    isGenerating = false
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(style.secondary)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func triggerGenerate() {
+        guard !isGenerating else { return }
+        errorMessage = nil
+        guard let config = try? StoryImageModelVault.load() else {
+            errorMessage = "尚未配置生图模型，请先在右上角「设置 → 模型配置」中填写生图模型。"
+            return
+        }
+        let promptToUse = effectivePrompt
+        isGenerating = true
+        generateTask?.cancel()
+        generateTask = Task { @MainActor in
+            defer {
+                isGenerating = false
+                generateTask = nil
+            }
+            do {
+                let data = try await StoryImageGenerator.generate(prompt: promptToUse, configuration: config)
+                guard !Task.isCancelled else { return }
+                guard let image = UIImage(data: data) else {
+                    errorMessage = "返回的图片数据无法解码。"
+                    return
+                }
+                generatedImage = image
+                if let existingID = galleryItemID {
+                    StoryGeneratedImageGalleryStore.shared.update(id: existingID, prompt: promptToUse, image: image)
+                } else {
+                    let recorded = StoryGeneratedImageGalleryStore.shared.record(
+                        sessionID: sessionID,
+                        prompt: promptToUse,
+                        image: image
+                    )
+                    galleryItemID = recorded.id
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = "画面生成失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+@MainActor
+struct StoryImageGallerySheet: View {
+    let sessionID: UUID
+    let appearance: LibraryAppearance
+
+    @ObservedObject private var gallery = StoryGeneratedImageGalleryStore.shared
+    @State private var selectedItemID: UUID?
+    @Environment(\.dismiss) private var dismiss
+
+    private var sessionItems: [StoryGeneratedImageGalleryStore.Item] {
+        gallery.items(for: sessionID)
+    }
+
+    private var selectedItem: StoryGeneratedImageGalleryStore.Item? {
+        guard let selectedItemID else { return nil }
+        return sessionItems.first(where: { $0.id == selectedItemID })
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if sessionItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo.stack")
+                            .font(.title2)
+                            .foregroundStyle(appearance.secondary.opacity(0.7))
+                            .accessibilityHidden(true)
+                        Text("本局暂无已生成插画")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("在剧情正文的画面卡片中点击「生成画面」后，插画会自动收录至此。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 56)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(sessionItems) { item in
+                            StoryGalleryGridCard(item: item, appearance: appearance) {
+                                selectedItemID = item.id
+                            }
+                        }
+                    }
+                    .padding(.horizontal, LibraryAppearance.horizontalInset)
+                    .padding(.top, 14)
+                    .padding(.bottom, 28)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
+            .navigationTitle("生图画廊")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                        .accessibilityIdentifier("story.imageGallery.close")
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { selectedItem != nil },
+            set: { if !$0 { selectedItemID = nil } }
+        )) {
+            if let item = selectedItem {
+                StoryGalleryDetailSheet(item: item, appearance: appearance)
+            }
+        }
+        .accessibilityIdentifier("story.imageGallery.sheet")
+    }
+}
+
+private struct StoryGalleryGridCard: View {
+    let item: StoryGeneratedImageGalleryStore.Item
+    let appearance: LibraryAppearance
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(uiImage: item.image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(height: 140)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                Text(item.prompt)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(8)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+@MainActor
+private struct StoryGalleryDetailSheet: View {
+    let item: StoryGeneratedImageGalleryStore.Item
+    let appearance: LibraryAppearance
+
+    @State private var draftPrompt: String
+    @State private var isRegenerating = false
+    @State private var errorMessage: String?
+    @State private var generateTask: Task<Void, Never>?
+    @Environment(\.dismiss) private var dismiss
+
+    init(item: StoryGeneratedImageGalleryStore.Item, appearance: LibraryAppearance) {
+        self.item = item
+        self.appearance = appearance
+        _draftPrompt = State(initialValue: item.prompt)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Image(uiImage: item.image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("提示词微调")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+
+                        TextField("输入画面提示词…", text: $draftPrompt, axis: .vertical)
+                            .font(.caption)
+                            .foregroundStyle(appearance.foreground)
+                            .lineLimit(3...6)
+                            .padding(10)
+                            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            }
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption2)
+                                .foregroundStyle(appearance.sealAccent)
+                        }
+
+                        Button {
+                            regenerate()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isRegenerating {
+                                    ProgressView()
+                                        .tint(appearance.accent)
+                                        .scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                }
+                                Text(isRegenerating ? "正在重绘…" : "微调重绘")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(appearance.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isRegenerating || draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+            .background(appearance.page.ignoresSafeArea())
+            .navigationTitle("插画详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                }
+            }
+        }
+        .onDisappear {
+            generateTask?.cancel()
+            generateTask = nil
+        }
+    }
+
+    private func regenerate() {
+        let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isRegenerating else { return }
+        errorMessage = nil
+        guard let config = try? StoryImageModelVault.load() else {
+            errorMessage = "尚未配置生图模型，请先在「模型配置」中填写生图模型。"
+            return
+        }
+        isRegenerating = true
+        generateTask?.cancel()
+        generateTask = Task { @MainActor in
+            defer {
+                isRegenerating = false
+                generateTask = nil
+            }
+            do {
+                let data = try await StoryImageGenerator.generate(prompt: trimmed, configuration: config)
+                guard !Task.isCancelled else { return }
+                guard let image = UIImage(data: data) else {
+                    errorMessage = "返回的图片数据无法解码。"
+                    return
+                }
+                StoryGeneratedImageGalleryStore.shared.update(id: item.id, prompt: trimmed, image: image)
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = "重绘失败：\(error.localizedDescription)"
+            }
+        }
     }
 }

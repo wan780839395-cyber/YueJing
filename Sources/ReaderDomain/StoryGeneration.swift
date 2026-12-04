@@ -39,6 +39,7 @@ public struct StoryTavernConfiguration: Sendable {
     public var characterName = "执笔者"
     public var branchVariables: [UUID: [String: String]] = [:]
     public var worldBook = StoryWorldBook()
+    public var divergenceProfile: StoryDivergenceProfile?
     var storedWorldBookEntries: [StoryWorldBookRecord] = []
     public var vectorMemory = StoryVectorMemoryConfig()
     public var regex = StoryRegexPipeline()
@@ -129,7 +130,11 @@ enum StoryGenerationBuilder {
         var worldBook = tavern.worldBook
         worldBook.entries += tavern.storedWorldBookEntries.map(\.entry)
         let info = worldBook.references(turns: turns, action: action)
-        let notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
+        var notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
+        if let profile = tavern.divergenceProfile {
+            let block = StoryCanonTimeline.buildPromptBlock(from: profile)
+            if !block.isEmpty { notes.append(.init(role: "system", content: block)) }
+        }
         let references: [StoryModelMessage] = vectorReferences.isEmpty ? [] : [
             .init(role: "user", content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n"))
         ]

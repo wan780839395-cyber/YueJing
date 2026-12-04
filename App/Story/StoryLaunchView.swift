@@ -55,7 +55,6 @@ struct StoryLaunchView: View {
     @State private var profileBackground: String = ""
     @State private var profileEntryHook: String = ""
     @State private var premise: String = ""
-    @State private var selectedPreset: StoryPresetSummary?
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @State private var setupStep: SetupStep = .bookAndRole
     @State private var aiQuestions: [StoryImmersiveOpeningGenerator.Question] = StoryImmersiveOpeningGenerator.offlineQuestions
@@ -72,10 +71,8 @@ struct StoryLaunchView: View {
     @State private var activeOpeningRequestID: UUID?
     @State private var openingTask: Task<Void, Never>?
     @State private var modelConfig: StoryModelConfiguration?
-    @State private var isPresentingPresetManage = false
-    @State private var isPresentingPresetPicker = false
+    @State private var isPresentingConfigCenter = false
     @State private var isPresentingModelConfig = false
-    @State private var isPresentingTavernWorkshop = false
     @State private var isStartingStory = false
     @State private var startErrorMessage: String?
     @State private var importStatusBanner: String?
@@ -281,108 +278,44 @@ struct StoryLaunchView: View {
             }
             if route == .hub {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 6) {
-                        Button {
-                            isPresentingModelConfig = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "key")
-                                    .font(.caption.weight(.semibold))
-                                    .accessibilityHidden(true)
-                                Text("模型")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 32)
-                            .contentShape(Rectangle())
+                    Button {
+                        isPresentingConfigCenter = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "gearshape")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text("配置")
+                                .font(.caption.weight(.semibold))
                         }
-                        .buttonStyle(AppControlButtonStyle(
-                            foreground: appearance.accent,
-                            surface: appearance.accentSoft.opacity(0.85),
-                            cornerRadius: 10
-                        ))
-                        .accessibilityLabel("配置 BYOK 模型接口")
-                        .accessibilityIdentifier("story.model.open")
-
-                        Button {
-                            isPresentingPresetManage = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.caption.weight(.semibold))
-                                    .accessibilityHidden(true)
-                                Text("预设")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 32)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(AppControlButtonStyle(
-                            foreground: appearance.accent,
-                            surface: appearance.accentSoft.opacity(0.85),
-                            cornerRadius: 10
-                        ))
-                        .disabled(model.service == nil)
-                        .accessibilityLabel("管理与导入叙事预设")
-                        .accessibilityIdentifier("story.presets.open")
-
-                        Button {
-                            isPresentingTavernWorkshop = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "books.vertical")
-                                    .font(.caption.weight(.semibold))
-                                    .accessibilityHidden(true)
-                                Text("酒馆")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 9)
-                            .frame(minHeight: 32)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(AppControlButtonStyle(
-                            foreground: appearance.accent,
-                            surface: appearance.accentSoft.opacity(0.85),
-                            cornerRadius: 10
-                        ))
-                        .disabled(model.service == nil)
-                        .accessibilityLabel("管理世界书与正则规则")
-                        .accessibilityIdentifier("story.tavern.open")
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.accent,
+                        surface: appearance.accentSoft.opacity(0.85),
+                        cornerRadius: 10
+                    ))
+                    .accessibilityLabel("打开故事配置中心")
+                    .accessibilityIdentifier("story.config.open")
                 }
             }
+        }
+        .sheet(isPresented: $isPresentingConfigCenter) {
+            StoryConfigCenterView(
+                model: model,
+                appearance: appearance,
+                onModelConfigUpdated: { updated in
+                    modelConfig = updated
+                }
+            )
         }
         .sheet(isPresented: $isPresentingModelConfig) {
             StoryModelConfigSheet(appearance: appearance) { updated in
                 modelConfig = updated
             }
-        }
-        .sheet(isPresented: $isPresentingPresetManage) {
-            StoryPresetWorkshopView(
-                model: model,
-                appearance: appearance,
-                mode: .manage
-            )
-        }
-        .sheet(isPresented: $isPresentingTavernWorkshop) {
-            StoryTavernWorkshopView(
-                model: model,
-                appearance: appearance
-            )
-        }
-        .sheet(isPresented: $isPresentingPresetPicker) {
-            StoryPresetWorkshopView(
-                model: model,
-                appearance: appearance,
-                mode: .pick(selectedID: selectedPreset?.id) { chosen in
-                    selectedPreset = chosen
-                    globalPresetID = chosen?.id ?? ""
-                }
-            )
         }
         .confirmationDialog(
             "删除这段故事？",
@@ -484,25 +417,12 @@ struct StoryLaunchView: View {
     }
 
     private var hubHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("AI 故事 · BYOK 模型生成")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(appearance.accentSoft, in: Capsule())
-                Spacer(minLength: 8)
-            }
+        VStack(alignment: .leading, spacing: 4) {
             Text("从书架开启 AI 故事")
                 .font(AppVisualStyle.sectionTitleFont)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text("选择书架小说并设定角色，即可开启本地故事；配置 BYOK 模型后可随时续写。")
-                .font(.subheadline)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -969,67 +889,12 @@ struct StoryLaunchView: View {
     private var setupContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                StorySetupStepProgressBar(
-                    currentStep: setupStep.rawValue,
-                    stepTitles: SetupStep.allCases.map(\.title),
-                    canJumpToQuestionnaire: selectedBook != nil && !trimmedRoleName.isEmpty,
-                    canJumpToOpening: selectedBook != nil && !trimmedRoleName.isEmpty,
-                    appearance: appearance,
-                    onSelectStep: { targetIndex in
-                        guard let target = SetupStep(rawValue: targetIndex) else { return }
-                        transitionToSetupStep(target)
-                    }
-                )
-
-                Group {
-                    switch setupStep {
-                    case .bookAndRole:
-                        VStack(alignment: .leading, spacing: 22) {
-                            bookSelectionSection
-                            roleSetupSection
-                            presetSelectionSection
-                            nextToQuestionnaireButton
-                        }
-                        .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .leading).combined(with: .opacity), removal: .opacity))
-
-                    case .questionnaire:
-                        StoryGuidedQuestionnaireStepView(
-                            bookTitle: selectedBook?.title ?? "",
-                            roleName: trimmedRoleName,
-                            questions: aiQuestions,
-                            answers: $aiAnswers,
-                            currentIndex: $currentQuestionIndex,
-                            isGeneratingQuestions: isGeneratingQuestions,
-                            statusMessage: questionStatusMessage,
-                            hasConfiguredModel: modelConfig != nil,
-                            appearance: appearance,
-                            reduceMotion: reduceMotion,
-                            onRegenerateQuestions: {
-                                beginGenerateRoleQuestions()
-                            },
-                            onBackToBookAndRole: {
-                                transitionToSetupStep(.bookAndRole)
-                            },
-                            onFinishQuestionnaire: {
-                                syncQuestionnaireAnswersToProfile()
-                                transitionToSetupStep(.opening)
-                                beginGenerateImmersiveOpening(offlineOnly: modelConfig == nil)
-                            }
-                        )
-                        .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
-
-                    case .opening:
-                        VStack(alignment: .leading, spacing: 20) {
-                            immersiveOpeningSection
-                            if let startErrorMessage {
-                                startErrorCard(message: startErrorMessage)
-                            }
-                            startActionSection
-                            backToQuestionnaireButton
-                        }
-                        .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
-                    }
+                bookSelectionSection
+                roleSetupSection
+                if let startErrorMessage {
+                    startErrorCard(message: startErrorMessage)
                 }
+                startActionSection
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
             .padding(.top, 12)
@@ -1087,95 +952,6 @@ struct StoryLaunchView: View {
         ))
         .disabled(isStartingStory || isGeneratingOpening)
         .accessibilityIdentifier("story.setup.backToQuestionnaire")
-    }
-
-    private var presetSelectionSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader(title: "3. 叙事预设（可选）", badge: selectedPreset == nil ? "已跳过" : "已选用")
-
-            VStack(alignment: .leading, spacing: 12) {
-                if let preset = selectedPreset {
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(preset.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(appearance.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text("指纹 \(StoryPresetWorkshopView.shortHash(preset.id)) · 全局生效，剧场内可随时切换")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(appearance.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                } else {
-                    Text("默认不使用预设，可从预设工坊导入并选用。")
-                        .font(.footnote)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        presetPickerTriggerButton
-                        if selectedPreset != nil {
-                            clearPresetButton
-                        }
-                    }
-                    VStack(spacing: 8) {
-                        presetPickerTriggerButton
-                        if selectedPreset != nil {
-                            clearPresetButton
-                        }
-                    }
-                }
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-            .overlay {
-                cardBorder(selectedPreset != nil ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.8))
-            }
-            .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
-        }
-    }
-
-    private var presetPickerTriggerButton: some View {
-        Button {
-            focusedField = nil
-            isPresentingPresetPicker = true
-        } label: {
-            Label(selectedPreset == nil ? "选择或导入预设" : "更换预设", systemImage: "slider.horizontal.3")
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
-        }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: appearance.accent,
-            surface: appearance.accentSoft,
-            border: appearance.accent.opacity(0.28),
-            cornerRadius: 14
-        ))
-        .disabled(isStartingStory || isGeneratingOpening || model.service == nil)
-        .accessibilityIdentifier("story.setup.selectPreset")
-    }
-
-    private var clearPresetButton: some View {
-        Button {
-            selectedPreset = nil
-            globalPresetID = ""
-        } label: {
-            Text("不使用")
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
-        }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: appearance.secondary,
-            surface: appearance.subtleSurface,
-            border: appearance.edge.opacity(0.8),
-            cornerRadius: 14
-        ))
-        .disabled(isStartingStory || isGeneratingOpening)
-        .accessibilityIdentifier("story.setup.clearPreset")
     }
 
     private var bookSelectionSection: some View {
@@ -1480,15 +1256,12 @@ struct StoryLaunchView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
 
-                    TextField(
-                        roleKind == .canon ? "输入书中原著角色名" : "输入你想扮演的原创角色名",
-                        text: $roleName
-                    )
+                    TextField("", text: $roleName)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(false)
                     .focused($focusedField, equals: .roleName)
-                    .submitLabel(.next)
-                    .onSubmit { focusedField = .identity }
+                    .submitLabel(.done)
+                    .onSubmit { focusedField = nil }
                     .disabled(isStartingStory || isGeneratingOpening)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 11)
@@ -1502,22 +1275,6 @@ struct StoryLaunchView: View {
                     .accessibilityIdentifier("story.setup.roleName")
                 }
 
-                StoryRoleGuidedPromptsCard(
-                    appearance: appearance,
-                    roleKind: roleKind,
-                    isDisabled: isStartingStory || isGeneratingOpening,
-                    identity: $profileIdentity,
-                    personality: $profilePersonality,
-                    background: $profileBackground,
-                    entryHook: $profileEntryHook,
-                    premise: $premise,
-                    focusedField: $focusedField,
-                    identityFocus: .identity,
-                    personalityFocus: .personality,
-                    backgroundFocus: .background,
-                    entryHookFocus: .entryHook,
-                    premiseFocus: .premise
-                )
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1808,7 +1565,6 @@ struct StoryLaunchView: View {
         profileBackground = ""
         profileEntryHook = ""
         premise = ""
-        selectedPreset = nil
         setupStep = .bookAndRole
         aiQuestions = StoryImmersiveOpeningGenerator.offlineQuestions
         aiAnswers = Array(repeating: "", count: 4)
@@ -2036,7 +1792,8 @@ struct StoryLaunchView: View {
         let kind = roleKind
         let summaryPremise = composedPremiseSummary
         let profile = composedProfile
-        let presetID = selectedPreset?.id
+        let trimmedGlobalPresetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetID: String? = trimmedGlobalPresetID.isEmpty ? nil : trimmedGlobalPresetID
         guard !name.isEmpty else {
             openingGenerationError = StoryLaunchError.invalidRole.errorDescription
             return
@@ -2135,7 +1892,8 @@ struct StoryLaunchView: View {
         let profile = composedProfile
         let openingOverride: String? = trimmedCustomOpening.isEmpty ? nil : trimmedCustomOpening
         let kind = roleKind
-        let presetID = selectedPreset?.id
+        let trimmedGlobalPresetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presetID: String? = trimmedGlobalPresetID.isEmpty ? nil : trimmedGlobalPresetID
         guard !name.isEmpty else {
             startErrorMessage = StoryLaunchError.invalidRole.errorDescription
             return
@@ -2427,11 +2185,7 @@ private struct StoryRoleGuidedPromptsCard<FocusValue: Hashable>: View {
                 .accessibilityIdentifier("story.setup.premise.toggle")
 
                 if isPremiseNoteExpanded || !premise.isEmpty {
-                    TextField(
-                        roleKind == .canon ? "可选：额外立场、禁区或补充想法" : "可选：额外背景或故事基调补充",
-                        text: $premise,
-                        axis: .vertical
-                    )
+                    TextField("", text: $premise, axis: .vertical)
                     .lineLimit(2...4)
                     .focused(focusedField, equals: premiseFocus)
                     .disabled(isDisabled)
@@ -2524,7 +2278,7 @@ private struct StoryRoleGuidedPromptsCard<FocusValue: Hashable>: View {
                 .padding(.vertical, 1)
             }
 
-            TextField(placeholder, text: text, axis: .vertical)
+            TextField("", text: text, axis: .vertical)
                 .font(.footnote)
                 .lineLimit(2...4)
                 .focused(focusedField, equals: focusValue)
@@ -2665,11 +2419,7 @@ private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
                         }
                     }
 
-                    TextField(
-                        "点击上方生成序幕，或在此直接写一段你想要的开场白（留空则沿用原著开篇）",
-                        text: $customOpeningText,
-                        axis: .vertical
-                    )
+                    TextField("", text: $customOpeningText, axis: .vertical)
                     .font(.system(.footnote, design: .serif))
                     .lineSpacing(4)
                     .lineLimit(4...10)
@@ -3001,7 +2751,7 @@ private struct StoryGuidedQuestionnaireStepView: View {
                 }
             }
 
-            TextField(question.placeholder, text: answerBinding, axis: .vertical)
+            TextField("", text: answerBinding, axis: .vertical)
                 .lineLimit(3...6)
                 .font(.subheadline)
                 .padding(12)

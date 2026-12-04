@@ -505,25 +505,16 @@ struct StoryTavernWorkshopView: View {
     }
 
     private var activePluginCount: Int {
-        (recurringAnalysisEnabled ? 1 : 0)
-            + (toolModeEnabled ? 1 : 0)
-            + (vectorMemoryEnabled ? 1 : 0)
+        StoryDeclarativePluginSettings.enabledPlugins().count
     }
 
     private var pluginsActiveSummary: String? {
-        let selectedInterval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
-        let selectedTopK = StoryVectorMemorySettings.normalizedTopK(vectorMemoryTopK)
-        var parts: [String] = []
-        if recurringAnalysisEnabled {
-            parts.append("每 \(selectedInterval) 幕分析")
+        let allPlugins = StoryDeclarativePluginSettings.loadAll()
+        guard !allPlugins.isEmpty else {
+            return "通过 URL 或文件导入兼容扩展"
         }
-        if toolModeEnabled {
-            parts.append("工具调用")
-        }
-        if vectorMemoryEnabled {
-            parts.append("召回 \(selectedTopK) 条")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        let enabledCount = allPlugins.filter(\.enabled).count
+        return "已装 \(allPlugins.count) 个 · 启用 \(enabledCount) 个"
     }
 
     private var pluginsEntryCard: some View {
@@ -1689,81 +1680,9 @@ struct StoryPluginListView: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionHeader("扩展")
-                    VStack(spacing: 0) {
-                        NavigationLink {
-                            StoryXiaoBaiXSettingsView(
-                                model: model,
-                                appearance: appearance,
-                                sessionID: sessionID
-                            )
-                        } label: {
-                            pluginRow(
-                                icon: "sparkles.rectangle.stack",
-                                iconForeground: appearance.accent,
-                                iconBackground: appearance.accentSoft,
-                                title: StoryXiaoBaiXRuntimeSettings.suiteDisplayName,
-                                subtitle: "渲染交互 · 变量系统 · 循环分析 · 工具调用",
-                                badgeText: xiaoBaiXStatusBadge.title,
-                                badgeForeground: xiaoBaiXStatusBadge.isHighlighted ? appearance.accent : appearance.secondary,
-                                badgeBackground: xiaoBaiXStatusBadge.isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
-                                showsChevron: true
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("story.tavern.plugins.xiaobaix")
-
-                        insetDivider
-
-                        NavigationLink {
-                            StoryVectorMemorySettingsView(appearance: appearance)
-                        } label: {
-                            pluginRow(
-                                icon: "doc.text.magnifyingglass",
-                                iconForeground: appearance.accent,
-                                iconBackground: appearance.accentSoft,
-                                title: "向量记忆增强",
-                                subtitle: "当前分支语义召回",
-                                badgeText: vectorMemoryStatusBadge.title,
-                                badgeForeground: vectorMemoryStatusBadge.isHighlighted ? appearance.accent : appearance.secondary,
-                                badgeBackground: vectorMemoryStatusBadge.isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
-                                showsChevron: true
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("story.tavern.plugins.vectorMemory")
-                    }
-                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
-                    }
-                }
 
                 declarativePluginsSection
 
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionHeader("内置")
-
-                    pluginRow(
-                        icon: "point.3.connected.trianglepath.dotted",
-                        iconForeground: appearance.sealAccent,
-                        iconBackground: appearance.sealSoft,
-                        title: "分支变量状态",
-                        subtitle: "自动维护角色状态与关键变量",
-                        badgeText: "已内置",
-                        badgeForeground: appearance.sealAccent,
-                        badgeBackground: appearance.sealSoft,
-                        showsChevron: false
-                    )
-                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
-                    }
-                    .accessibilityIdentifier("story.tavern.plugins.branchVariables")
-                }
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
             .padding(.top, 12)
