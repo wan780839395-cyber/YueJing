@@ -3706,6 +3706,7 @@ struct StorySessionTheaterView: View {
             return trimmed
         }
     }
+}
 
 // MARK: - Immersive Opening Prologue Card
 
