@@ -24,22 +24,22 @@ public enum EPUBPackageParser {
                 }
             }
 
-            guard let mimetypeEntry = extraction.entries["mimetype"],
-                  mimetypeEntry.byteCount >= 20, mimetypeEntry.byteCount <= 64 else {
+            guard let mimetypeEntry = extraction.entries["mimetype"] else {
                 throw EPUBError.invalidArchive
             }
+            guard mimetypeEntry.byteCount <= limits.xmlBytes else { throw EPUBError.limitExceeded }
             let mimeData = try readExtractedFile(at: "mimetype", under: destination, expectedSize: mimetypeEntry.byteCount)
             guard String(data: mimeData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     == "application/epub+zip" else { throw EPUBError.invalidArchive }
 
-            guard let containerEntry = extraction.entries["META-INF/container.xml"] else {
+            guard let containerEntry = extraction.entries.values.first(where: { $0.path.lowercased() == "meta-inf/container.xml" }) else {
                 throw EPUBError.invalidPackage
             }
             guard containerEntry.byteCount <= limits.xmlBytes else {
                 throw EPUBError.limitExceeded
             }
             let containerData = try readExtractedFile(
-                at: "META-INF/container.xml",
+                at: containerEntry.path,
                 under: destination,
                 expectedSize: containerEntry.byteCount
             )
@@ -85,7 +85,7 @@ public enum EPUBPackageParser {
                     item.properties.contains("layout-pre-paginated") {
                     throw EPUBError.unsupportedContent
                 }
-                guard item.mediaType == "application/xhtml+xml" else {
+                guard item.isHTMLDocument else {
                     throw EPUBError.unsupportedContent
                 }
                 guard extraction.entries[item.path] != nil else {
@@ -101,7 +101,7 @@ public enum EPUBPackageParser {
             let navCandidates = opf.manifestItems.filter { $0.properties.contains("nav") }
             let navItem = navCandidates.count == 1 ? navCandidates.first : nil
             var rawNavData: Data?
-            if let navItem, navItem.mediaType == "application/xhtml+xml",
+            if let navItem, navItem.isHTMLDocument,
                let entry = extraction.entries[navItem.path],
                entry.byteCount <= min(limits.xmlBytes, limits.xhtmlBytes) {
                 rawNavData = try readExtractedFile(at: navItem.path, under: destination, expectedSize: entry.byteCount)
@@ -234,15 +234,14 @@ public enum EPUBPackageParser {
             func optionalNavigation(_ body: () throws -> [EPUBNavigationItem]) throws -> [EPUBNavigationItem]? {
                 do { return try body() }
                 catch EPUBError.invalidPackage { return nil }
-                catch EPUBError.unsupportedContent { return nil }
                 catch EPUBError.limitExceeded { return nil }
             }
             var parsedNavigation: [EPUBNavigationItem]?
-            if let navItem, let rawNavData {
-                _ = try EPUBXMLSupport.prepareXMLData(rawNavData, limit: min(limits.xmlBytes, limits.xhtmlBytes))
+            if let navItem, let rawNavData,
+               let xml = try EPUBXMLSupport.prepareDecodableXMLData(rawNavData, limit: min(limits.xmlBytes, limits.xhtmlBytes)) {
                 parsedNavigation = try optionalNavigation {
-                    try EPUBNavigationParser.parseNavigationDocument(data: rawNavData, navPath: navItem.path,
-                        spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath, limits: limits)
+                    try EPUBNavigationParser.parsePreparedNavigationDocument(xml, navPath: navItem.path,
+                        spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath)
                 }
             }
             // Valid EPUB3 nav wins; an obsolete NCX is neither read nor required.
@@ -252,10 +251,11 @@ public enum EPUBPackageParser {
                ncxItem.mediaType == "application/x-dtbncx+xml",
                let entry = extraction.entries[ncxItem.path], entry.byteCount <= limits.xmlBytes {
                 let data = try readExtractedFile(at: ncxItem.path, under: destination, expectedSize: entry.byteCount)
-                _ = try EPUBXMLSupport.prepareXMLData(data, limit: limits.xmlBytes)
-                parsedNavigation = try optionalNavigation {
-                    try EPUBNavigationParser.parseNCX(data: data, ncxPath: ncxItem.path,
-                        spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath, limits: limits)
+                if let xml = try EPUBXMLSupport.prepareDecodableXMLData(data, limit: limits.xmlBytes) {
+                    parsedNavigation = try optionalNavigation {
+                        try EPUBNavigationParser.parsePreparedNCX(xml, ncxPath: ncxItem.path,
+                            spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath)
+                    }
                 }
             }
             let navigation: [EPUBNavigationItem]
@@ -405,6 +405,7 @@ public enum EPUBPackageParser {
         let path: String
         let mediaType: String
         let properties: Set<String>
+        var isHTMLDocument: Bool { mediaType == "application/xhtml+xml" || mediaType == "text/html" }
     }
 
     private struct ParsedOPF {
@@ -462,7 +463,7 @@ public enum EPUBPackageParser {
         }
         let resolved: (path: String, fragment: String?)
         do {
-            resolved = try EPUBResourcePath.resolve(rawFullPath, relativeTo: "")
+            resolved = try EPUBResourcePath.resolveBookReference(rawFullPath, relativeTo: "")
         } catch let error as EPUBError {
             throw error
         } catch {
@@ -516,7 +517,7 @@ public enum EPUBPackageParser {
                 }
                 if let mediaType = attributes["media-type"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !mediaType.isEmpty,
-                   mediaType != "application/oebps-package+xml" {
+                   mediaType.lowercased() != "application/oebps-package+xml" {
                     throw EPUBError.invalidPackage
                 }
                 if selectedFullPath == nil {
@@ -629,7 +630,7 @@ public enum EPUBPackageParser {
                 guard seenManifestIDs.insert(id).inserted else {
                     throw EPUBError.invalidPackage
                 }
-                let resolved = try EPUBResourcePath.resolve(rawHref, relativeTo: opfPath)
+                let resolved = try EPUBResourcePath.resolveBookReference(rawHref, relativeTo: opfPath)
                 guard resolved.fragment == nil else {
                     throw EPUBError.invalidPackage
                 }
@@ -646,7 +647,7 @@ public enum EPUBPackageParser {
                     ManifestItem(
                         id: id,
                         path: resolved.path,
-                        mediaType: mediaType,
+                        mediaType: mediaType == "image/jpg" ? "image/jpeg" : mediaType,
                         properties: propTokens
                     )
                 )

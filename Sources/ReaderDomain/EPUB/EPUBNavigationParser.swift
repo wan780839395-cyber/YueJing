@@ -9,8 +9,13 @@ public enum EPUBNavigationParser {
         limits: EPUBLimits = EPUBLimits()
     ) throws -> [EPUBNavigationItem] {
         try Task.checkCancellation()
-        let canonicalNavPath = try EPUBResourcePath.canonical(navPath)
         let xmlData = try EPUBXMLSupport.prepareXMLData(data, limit: min(limits.xmlBytes, limits.xhtmlBytes))
+        return try parsePreparedNavigationDocument(xmlData, navPath: navPath, spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath)
+    }
+
+    static func parsePreparedNavigationDocument(_ xmlData: Data, navPath: String, spineSet: Set<String>,
+                                                fragmentIDsByPath: [String: Set<String>]) throws -> [EPUBNavigationItem] {
+        let canonicalNavPath = try EPUBResourcePath.canonical(navPath)
         let delegate = NavDocumentDelegate(
             navPath: canonicalNavPath,
             spineSet: spineSet,
@@ -32,8 +37,13 @@ public enum EPUBNavigationParser {
         limits: EPUBLimits = EPUBLimits()
     ) throws -> [EPUBNavigationItem] {
         try Task.checkCancellation()
-        let canonicalNCXPath = try EPUBResourcePath.canonical(ncxPath)
         let xmlData = try EPUBXMLSupport.prepareXMLData(data, limit: limits.xmlBytes)
+        return try parsePreparedNCX(xmlData, ncxPath: ncxPath, spineSet: spineSet, fragmentIDsByPath: fragmentIDsByPath)
+    }
+
+    static func parsePreparedNCX(_ xmlData: Data, ncxPath: String, spineSet: Set<String>,
+                                 fragmentIDsByPath: [String: Set<String>]) throws -> [EPUBNavigationItem] {
+        let canonicalNCXPath = try EPUBResourcePath.canonical(ncxPath)
         let delegate = NCXDocumentDelegate(
             ncxPath: canonicalNCXPath,
             spineSet: spineSet,
@@ -68,12 +78,7 @@ public enum EPUBNavigationParser {
         if lower.hasPrefix("http:") || lower.hasPrefix("https:") || lower.hasPrefix("file:") || lower.hasPrefix("//") {
             throw EPUBError.invalidPackage
         }
-        let resolved: (path: String, fragment: String?)
-        do {
-            resolved = try EPUBResourcePath.resolve(trimmed, relativeTo: basePath)
-        } catch {
-            throw EPUBError.invalidPackage
-        }
+        let resolved = try EPUBResourcePath.resolveBookReference(trimmed, relativeTo: basePath)
         guard spineSet.contains(resolved.path) else {
             throw EPUBError.invalidPackage
         }
@@ -83,6 +88,12 @@ public enum EPUBNavigationParser {
             }
         }
         return resolved
+    }
+
+    private static func rejectActiveMarkup(_ localName: String, attributes: [String: String]) throws {
+        guard localName != "script", !attributes.keys.contains(where: { $0.lowercased().hasPrefix("on") }) else {
+            throw EPUBError.unsupportedContent
+        }
     }
 
     private final class NavDocumentDelegate: EPUBXMLBaseDelegate {
@@ -128,7 +139,9 @@ public enum EPUBNavigationParser {
             parser: XMLParser
         ) throws {
             let lower = localName.lowercased()
-            if lower == "script" || lower == "svg" || lower == "math" || lower == "iframe" || lower == "object" {
+            try EPUBNavigationParser.rejectActiveMarkup(lower, attributes: attributes)
+            if lower == "svg" || lower == "math" { throw EPUBError.invalidPackage } // Optional non-text TOC.
+            if lower == "iframe" || lower == "object" {
                 throw EPUBError.unsupportedContent
             }
             if lower == "html" {
@@ -304,6 +317,7 @@ public enum EPUBNavigationParser {
             parser: XMLParser
         ) throws {
             let lower = localName.lowercased()
+            try EPUBNavigationParser.rejectActiveMarkup(lower, attributes: attributes)
             if lower == "ncx" {
                 sawNCX = true
                 return

@@ -16,6 +16,22 @@ public actor LibraryService {
         try await store.deleteStoryPreset(id: id)
     }
 
+    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) async throws -> StoryTurn {
+        try await store.editStoryTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration)
+    }
+
+    public func popLastStoryTurn(sessionID: UUID, expectedCount: Int) async throws -> StoryTurn {
+        try await store.popLastStoryTurn(sessionID: sessionID, expectedCount: expectedCount)
+    }
+
+    public func updateStoryTurnNarration(sessionID: UUID, turnID: UUID, narration: String) async throws {
+        try await store.updateStoryTurnNarration(sessionID: sessionID, turnID: turnID, narration: narration)
+    }
+
+    public func deleteLatestStoryTurn(sessionID: UUID, turnID: UUID, expectedCount: Int) async throws {
+        try await store.deleteLatestStoryTurn(sessionID: sessionID, turnID: turnID, expectedCount: expectedCount)
+    }
+
     private let processor = TXTProcessor()
     private let derivedStorage = DerivedBookStorage()
     private let epubImporter = EPUBImportService()
@@ -45,6 +61,17 @@ public actor LibraryService {
                 embeddingProvider: (any StoryEmbeddingProvider)? = nil) {
         self.embeddingProvider = embeddingProvider
         self.store = store; processed = ProcessedBookCache(limit: processingCacheLimit)
+    }
+
+    /// Recall only from the action and scene prose, not unchosen suggestions or tips.
+    func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?) async throws -> [StoryBookSnippet] {
+        let scene = latestTurn?.narration ?? session.customOpening ?? ""
+        let prose = StoryActionSuggestions.extractSmallBlock(from: scene).prose
+        let keywords = StoryBookFactExtractor.extractKeywords(from: [action, prose], roleName: session.roleName)
+        // A missing local source must not block a saved branch, but cancellation must still propagate.
+        let snippets = (try? await storyBookSnippets(for: session, keywords: keywords)) ?? []
+        try Task.checkCancellation()
+        return snippets
     }
 
     func tavernSummary(sessionID: UUID, turns: [StoryTurn]) async throws -> String {

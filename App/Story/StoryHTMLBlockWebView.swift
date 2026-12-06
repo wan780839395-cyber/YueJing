@@ -365,17 +365,21 @@ enum StoryHTMLDocumentBuilder {
       function measure() {
         scheduled = false;
         var root = document.getElementById('__yj_root');
-        var h = 0;
+        var candidates = [0];
         if (root) {
           var rect = root.getBoundingClientRect();
-          h = Math.max(root.scrollHeight || 0, Math.ceil(rect.height || 0));
-        } else if (document.body) {
-          h = Math.max(document.body.scrollHeight || 0, document.body.offsetHeight || 0);
-        } else if (document.documentElement) {
-          h = document.documentElement.scrollHeight || 0;
+          candidates.push(root.scrollHeight || 0, root.offsetHeight || 0, Math.ceil(rect.height || 0));
         }
+        if (document.body) {
+          var bodyRect = document.body.getBoundingClientRect();
+          candidates.push(document.body.scrollHeight || 0, document.body.offsetHeight || 0, Math.ceil(bodyRect.height || 0));
+        }
+        if (document.documentElement) {
+          candidates.push(document.documentElement.scrollHeight || 0, document.documentElement.offsetHeight || 0);
+        }
+        var h = Math.max.apply(Math, candidates);
         if (isFinite(h) && h > 0) {
-          var rounded = Math.ceil(h);
+          var rounded = Math.ceil(h) + 4;
           if (Math.abs(rounded - lastSent) >= 1) {
             lastSent = rounded;
             try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
@@ -392,8 +396,10 @@ enum StoryHTMLDocumentBuilder {
       if (typeof ResizeObserver !== 'undefined') {
         try {
           var ro = new ResizeObserver(schedule);
-          var target = document.getElementById('__yj_root') || document.body || document.documentElement;
-          if (target) ro.observe(target);
+          var rootEl = document.getElementById('__yj_root');
+          if (rootEl) ro.observe(rootEl);
+          if (document.body) ro.observe(document.body);
+          if (document.documentElement) ro.observe(document.documentElement);
         } catch (_) {}
       }
       if (typeof MutationObserver !== 'undefined' && document.body) {
@@ -643,6 +649,9 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
             if webView.scrollView.isScrollEnabled != needsInternalScroll {
                 webView.scrollView.isScrollEnabled = needsInternalScroll
             }
+            if webView.scrollView.bounces != needsInternalScroll {
+                webView.scrollView.bounces = needsInternalScroll
+            }
         }
 
         func teardown(webView: WKWebView) {
@@ -809,7 +818,7 @@ struct StoryHTMLBlockWebView: View {
     var badgeTitle: String = "前端视图"
     var badgeIcon: String = "rectangle.3.group"
     var minHeight: CGFloat = 80
-    var maxHeight: CGFloat = 680
+    var maxHeight: CGFloat = 2400
     var accessibilityID: String? = nil
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
@@ -1294,6 +1303,54 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         items.filter { $0.sessionID == sessionID }
     }
 
+    func cachedItem(for sessionID: UUID?, prompt: String) -> Item? {
+        if let sessionID {
+            if !loadedSessionIDs.contains(sessionID) {
+                let directory = Self.sessionDirectoryURL(for: sessionID)
+                let loaded = Self.loadRecordsFromDisk(in: directory)
+                loadedSessionIDs.insert(sessionID)
+                loadingSessionIDs.remove(sessionID)
+                if !loaded.isEmpty {
+                    var existingIDs = Set(items.map(\.id))
+                    var appended = false
+                    for entry in loaded {
+                        fileNamesByID[entry.record.id] = entry.record.fileName
+                        guard !existingIDs.contains(entry.record.id) else { continue }
+                        existingIDs.insert(entry.record.id)
+                        items.append(
+                            Item(
+                                id: entry.record.id,
+                                sessionID: entry.record.sessionID ?? sessionID,
+                                prompt: entry.record.prompt,
+                                image: entry.image,
+                                updatedAt: entry.record.updatedAt
+                            )
+                        )
+                        appended = true
+                    }
+                    if appended {
+                        items.sort { $0.updatedAt > $1.updatedAt }
+                    }
+                }
+            } else {
+                ensureLoaded(for: sessionID)
+            }
+        }
+        let normalizedTarget = Self.normalizedPrompt(prompt)
+        guard !normalizedTarget.isEmpty else { return nil }
+        return items.first { item in
+            item.sessionID == sessionID && Self.normalizedPrompt(item.prompt) == normalizedTarget
+        }
+    }
+
+    private static func normalizedPrompt(_ raw: String) -> String {
+        raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
     func ensureLoaded(for sessionID: UUID) {
         guard !loadedSessionIDs.contains(sessionID), !loadingSessionIDs.contains(sessionID) else { return }
         loadingSessionIDs.insert(sessionID)
@@ -1443,6 +1500,7 @@ struct StoryInlineImageCard: View {
     @State private var isGenerating = false
     @State private var errorMessage: String?
     @State private var generateTask: Task<Void, Never>?
+    @State private var hasAutoTriggered = false
 
     private var effectivePrompt: String {
         let candidate = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1501,6 +1559,23 @@ struct StoryInlineImageCard: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
                 .allowsHitTesting(false)
+        }
+        .onAppear {
+            if generatedImage == nil,
+               let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: effectivePrompt) {
+                generatedImage = cached.image
+                galleryItemID = cached.id
+                hasAutoTriggered = true
+                return
+            }
+            if generatedImage == nil,
+               !isGenerating,
+               !hasAutoTriggered,
+               errorMessage == nil,
+               (try? StoryImageModelVault.load()) != nil {
+                hasAutoTriggered = true
+                triggerGenerate()
+            }
         }
         .onDisappear {
             generateTask?.cancel()

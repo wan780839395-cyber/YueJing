@@ -20,6 +20,7 @@ struct EPUBSettingsView: View {
     let appearance: ReaderToolAppearance
     let userFontID: String?
     let onUserFontChange: @MainActor (EPUBUserFont?) -> Void
+    let onStartAIStory: (@MainActor () -> Void)?
     @State private var draft: ReaderPreferences
     @State private var showDiagnostics = false
     @State private var showRestore = false
@@ -47,7 +48,8 @@ struct EPUBSettingsView: View {
         close: @escaping @MainActor () -> Void,
         appearance: ReaderToolAppearance,
         userFontID: String? = nil,
-        onUserFontChange: @escaping @MainActor (EPUBUserFont?) -> Void = { _ in }
+        onUserFontChange: @escaping @MainActor (EPUBUserFont?) -> Void = { _ in },
+        onStartAIStory: (@MainActor () -> Void)? = nil
     ) {
         _preferences = preferences
         _readingMode = readingMode
@@ -64,6 +66,7 @@ struct EPUBSettingsView: View {
         self.appearance = appearance
         self.userFontID = userFontID
         self.onUserFontChange = onUserFontChange
+        self.onStartAIStory = onStartAIStory
         _draft = State(initialValue: preferences.wrappedValue.validated)
     }
 
@@ -93,6 +96,42 @@ struct EPUBSettingsView: View {
                         commonContent
                     } else {
                         moreContent
+                        if let onStartAIStory {
+                            Button {
+                                close()
+                                onStartAIStory()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(appearance.accent)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("从此书开启 AI 故事")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(appearance.foreground)
+                                        Text("以当前书目为世界观直接进入故事剧场")
+                                            .font(.caption)
+                                            .foregroundStyle(appearance.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(appearance.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(appearance.accentSoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.75)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("reader.epub.settings.startAIStory")
+                        }
                     }
                     ReadingTimeSummary(scope: .currentBook)
                         .foregroundStyle(appearance.secondary)

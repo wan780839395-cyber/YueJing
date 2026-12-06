@@ -59,12 +59,17 @@ extension LibraryService {
         let detail = premise.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw StoryLaunchError.invalidRole }
         try Task.checkCancellation()
-        let excerpt = try await storyOpening(for: book).trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = try await storyBookContextDigest(for: book)
+        let excerpt = digest.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !excerpt.isEmpty else { throw StoryLaunchError.missingOpening }
         let session = StorySession(id: UUID(), bookID: book.id, versionID: book.versionID, bookTitle: book.title,
                                    roleKind: roleKind, roleName: name, premise: detail,
                                    opening: excerpt, presetID: presetID, createdAt: Date(), profile: profile, customOpening: customOpening)
-        try await store.commitStory(session, for: book)
+        let keywords = StoryBookFactExtractor.extractKeywords(from: [detail], roleName: name)
+        let snippets = try await localBookSnippets(for: keywords, book: book)
+        let outline = (digest.chapterTitles + [excerpt]).joined(separator: "\n")
+        let entries = StoryBookWorldBookDistiller.localEntries(keywords: keywords, snippets: [outline] + snippets)
+        try await store.commitStory(session, for: book, initialEntries: entries)
         return session
     }
 

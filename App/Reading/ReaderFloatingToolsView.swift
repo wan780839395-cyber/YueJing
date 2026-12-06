@@ -35,6 +35,7 @@ struct ReaderFloatingToolsView: View {
     // Unified chapter panel for TXT and EPUB; nil or blank falls back to neutral unconfirmed text.
     var chapterContext: String? = nil
     var returnFromSearch: (@MainActor () -> Void)? = nil
+    var onStartAIStory: (@MainActor () -> Void)? = nil
     @ObservedObject var autoRead: AutoReadSession
     let speech: ReaderSpeechSession
     let autoReadMode: AutoReadMode
@@ -68,7 +69,6 @@ struct ReaderFloatingToolsView: View {
                             appearance: appearance,
                             start: startAutoRead
                         )
-                        ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech)
                     }
                 }
                 .frame(maxWidth: ReaderVisualStyle.toolPanelMaximumWidth)
@@ -77,6 +77,24 @@ struct ReaderFloatingToolsView: View {
                     if canReturnFromSearch, let returnFromSearch {
                         dockSurface(cornerRadius: 26) {
                             returnFromSearchButton(action: returnFromSearch)
+                        }
+                        .transition(.opacity)
+                    }
+                    if let onStartAIStory, visible, state.canInteract, state.exitRequest == nil, !exitSaveFailed {
+                        dockSurface(cornerRadius: 26) {
+                            Button {
+                                onStartAIStory()
+                            } label: {
+                                Label("从此书开启 AI 故事", systemImage: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .frame(minHeight: 36)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("reader.tools.startAIStory")
                         }
                         .transition(.opacity)
                     }
@@ -344,77 +362,13 @@ private struct ReaderToolsPlaybackSection: View {
     let startSpeech: @MainActor () -> Void
 
     var body: some View {
-        if speech.isActive {
-            VStack(spacing: 0) {
-                ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech)
-                if autoReadAvailable {
-                    Button("切换为自动阅读", action: startAutoRead)
-                        .font(.footnote)
-                        .frame(minHeight: 44)
-                }
-            }
-        } else {
-            AdaptiveToolsRowLayout(horizontalSpacing: 2, verticalSpacing: 0) {
-                AutoReadControl(
-                    session: autoRead,
-                    mode: autoReadMode,
-                    available: autoReadAvailable,
-                    appearance: appearance,
-                    start: startAutoRead
-                )
-                ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech)
-            }
-        }
+        AutoReadControl(
+            session: autoRead,
+            mode: autoReadMode,
+            available: autoReadAvailable,
+            appearance: appearance,
+            start: startAutoRead
+        )
     }
 }
 
-private struct AdaptiveToolsRowLayout: Layout {
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard subviews.count == 2 else { return .zero }
-        let first = subviews[0].sizeThatFits(.unspecified)
-        let second = subviews[1].sizeThatFits(.unspecified)
-        let horizontalWidth = first.width + horizontalSpacing + second.width
-        if let proposedWidth = proposal.width, proposedWidth.isFinite, horizontalWidth > proposedWidth + 0.5 {
-            let wrappedFirst = subviews[0].sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
-            let wrappedSecond = subviews[1].sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
-            return CGSize(
-                width: min(proposedWidth, max(wrappedFirst.width, wrappedSecond.width)),
-                height: wrappedFirst.height + verticalSpacing + wrappedSecond.height
-            )
-        }
-        return CGSize(width: horizontalWidth, height: max(first.height, second.height))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard subviews.count == 2 else { return }
-        let first = subviews[0].sizeThatFits(.unspecified)
-        let second = subviews[1].sizeThatFits(.unspecified)
-        let horizontalWidth = first.width + horizontalSpacing + second.width
-        if horizontalWidth > bounds.width + 0.5 {
-            let wrappedFirst = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            let wrappedSecond = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            subviews[0].place(
-                at: CGPoint(x: bounds.midX - wrappedFirst.width / 2, y: bounds.minY),
-                proposal: ProposedViewSize(width: wrappedFirst.width, height: wrappedFirst.height)
-            )
-            subviews[1].place(
-                at: CGPoint(x: bounds.midX - wrappedSecond.width / 2, y: bounds.minY + wrappedFirst.height + verticalSpacing),
-                proposal: ProposedViewSize(width: wrappedSecond.width, height: wrappedSecond.height)
-            )
-        } else {
-            let totalWidth = first.width + horizontalSpacing + second.width
-            let startX = bounds.midX - totalWidth / 2
-            subviews[0].place(
-                at: CGPoint(x: startX, y: bounds.midY - first.height / 2),
-                proposal: ProposedViewSize(width: first.width, height: first.height)
-            )
-            subviews[1].place(
-                at: CGPoint(x: startX + first.width + horizontalSpacing, y: bounds.midY - second.height / 2),
-                proposal: ProposedViewSize(width: second.width, height: second.height)
-            )
-        }
-    }
-}

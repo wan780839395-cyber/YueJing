@@ -529,7 +529,7 @@ public enum EPUBContentPolicy {
                     styleCollector.recordIssue(.navigationUnavailable)
                 } else {
                     try rejectActiveOrExternalScheme(rawHref)
-                    let resolved = try EPUBResourcePath.resolve(rawHref, relativeTo: documentPath)
+                    let resolved = try EPUBResourcePath.resolveBookReference(rawHref, relativeTo: documentPath)
                     if spineSet.contains(resolved.path) {
                         referencedLinks.append(EPUBResolvedLink(path: resolved.path, fragment: resolved.fragment))
                         let href = resolved.path == documentPath && resolved.fragment != nil
@@ -755,7 +755,7 @@ public enum EPUBContentPolicy {
         private func imageAttributes(source: String?, alt: String) throws -> [(String, String)] {
             guard let raw = source?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { throw EPUBError.invalidPackage }
             try rejectActiveOrExternalScheme(raw)
-            let resolved = try EPUBResourcePath.resolve(raw, relativeTo: documentPath)
+            let resolved = try EPUBResourcePath.resolveBookReference(raw, relativeTo: documentPath)
             guard resolved.fragment == nil else { throw EPUBError.invalidPackage }
             if let mediaType = manifestByPath[resolved.path] {
                 guard ["image/jpeg", "image/png", "image/webp"].contains(mediaType) else { throw EPUBError.unsupportedContent }
@@ -832,17 +832,18 @@ public enum EPUBContentPolicy {
 
 enum EPUBXMLSupport {
     static func prepareXMLData(_ rawData: Data, limit: Int) throws -> Data {
+        guard let data = try prepareDecodableXMLData(rawData, limit: limit) else { throw EPUBError.invalidPackage }
+        return data
+    }
+
+    // Only absent/undecodable text is optional. Forbidden declarations still throw.
+    static func prepareDecodableXMLData(_ rawData: Data, limit: Int) throws -> Data? {
         try Task.checkCancellation()
-        guard !rawData.isEmpty else {
-            throw EPUBError.invalidPackage
-        }
         guard rawData.count <= limit else {
             throw EPUBError.limitExceeded
         }
 
-        guard let decoded = decodeStrictXMLString(rawData) else {
-            throw EPUBError.invalidPackage
-        }
+        guard !rawData.isEmpty, let decoded = decodeStrictXMLString(rawData) else { return nil }
         let inertXML = try EPUBCompatibility.removingStandardDoctype(from: decoded)
         try validateXMLCharactersAndProlog(in: inertXML)
         let normalized = normalizeXMLDeclaration(in: inertXML)

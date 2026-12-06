@@ -112,9 +112,9 @@ struct StoryModelExecutionTests {
         #expect(drafts.map(\.turnID) == [fourth.id])
         let reopened = LibraryService(store: try LibraryStore(root: f.managed))
         #expect(try await reopened.savedStorySummaries(sessionID: a.id).map(\.text) == ["桥已修好"])
-        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id)
+        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled
         #expect(rows.map(\.content) == ["新桥", "渡口有灯"] && rows.allSatisfy { $0.sessionID == a.id.uuidString })
-        #expect(try await reopened.storyWorldBookEntries(sessionID: b.id).isEmpty)
+        #expect(try await reopened.storyWorldBookEntries(sessionID: b.id).excludingAutoDistilled.isEmpty)
         #expect(try await reopened.savedStorySummaries(sessionID: b.id).isEmpty)
 
         _ = try await commit(4, enabled: true, analyze: unexpected)
@@ -315,6 +315,9 @@ struct StoryModelExecutionTests {
         let book = try await f.install(f.archive()).book
         let a = try await f.service.startStory(book: book, roleKind: .original, roleName: "渡客", premise: "")
         let sibling = try await f.service.forkStory(sessionID: a.id, after: 0, expectedCount: 0)
+        let seedKeys = try await f.service.storyWorldBookEntries(sessionID: a.id)
+            .filter { $0.groupName == StoryBookWorldBookDistiller.groupName && $0.enabled }.flatMap(\.keywords)
+        let expectedDescription = "渡口通" + Set(seedKeys + ["新桥"]).sorted().joined()
         let row = StoryWorldBookRecord(sessionID: a.id, keywords: ["旧桥"], content: "待修")
         try await f.service.saveStoryWorldBookEntry(row)
         try await f.service.importStoryVariables(.init(sessionID: a.id, values: ["地名": "渡口"]))
@@ -348,16 +351,16 @@ struct StoryModelExecutionTests {
                 #expect(values[0] == ["key": "桥", "value": "通"] && values[1] == ["id": row.id, "content": "已修"])
                 #expect(values[2]["id"].flatMap(UUID.init(uuidString:)) != nil && values[2]["content"] == "云散")
                 let description = try #require(values[3]["说明"])
-                #expect(description == "渡口通新桥")
+                #expect(description == expectedDescription)
                 return StoryModelReply(text: description + "。", calls: [])
             }
         }
-        #expect(turn.narration == "渡口通新桥。")
+        #expect(turn.narration == expectedDescription + "。")
         let reopened = LibraryService(store: try LibraryStore(root: f.managed))
-        #expect(try await reopened.exportStoryVariables(sessionID: a.id).values == ["桥": "通", "地名": "渡口", "说明": "渡口通新桥"])
-        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id)
+        #expect(try await reopened.exportStoryVariables(sessionID: a.id).values == ["桥": "通", "地名": "渡口", "说明": expectedDescription])
+        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled
         #expect(rows.map(\.content) == ["已修", "云散"] && rows.first?.id == row.id)
-        #expect(try await reopened.storyWorldBookEntries(sessionID: sibling.id).isEmpty)
+        #expect(try await reopened.storyWorldBookEntries(sessionID: sibling.id).excludingAutoDistilled.isEmpty)
         #expect(try await reopened.exportStoryVariables(sessionID: sibling.id).values.isEmpty)
     }
 
@@ -388,7 +391,7 @@ struct StoryModelExecutionTests {
             }
         }
         #expect(try await f.service.exportStoryVariables(sessionID: a.id).values == ["place": "渡口"])
-        #expect(try await f.service.storyWorldBookEntries(sessionID: a.id).isEmpty)
+        #expect(try await f.service.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled.isEmpty)
         let turn = try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: { _, _ in throw CancellationError() }) { _, body, tools in
             try await StoryModelTransport.conversation(body: body, tools: tools) { bytes in
                 let payload = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
@@ -409,13 +412,13 @@ struct StoryModelExecutionTests {
             }
         }
         let reopened = LibraryService(store: try LibraryStore(root: f.managed))
-        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id)
+        let rows = try await reopened.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled
         let row = try #require(rows.first)
         #expect(rows.count == 1 && row.content == "渡口：起雾" && row.keywords == ["天色"])
         #expect(turn.narration == "渡口：起雾，能见度：30。记录：\(row.id)")
         #expect(try await reopened.exportStoryVariables(sessionID: a.id).values == ["place": "渡口", "observed": row.content, "visibility": "30"])
         #expect(try await reopened.exportStoryVariables(sessionID: sibling.id).values.isEmpty)
-        #expect(try await reopened.storyWorldBookEntries(sessionID: sibling.id).isEmpty)
+        #expect(try await reopened.storyWorldBookEntries(sessionID: sibling.id).excludingAutoDistilled.isEmpty)
     }
 
     @Test func tavernMapperExecutesStaticVariableTool() async throws {
@@ -548,6 +551,6 @@ struct StoryModelExecutionTests {
         }
         _ = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in "改看渡口。" }
         #expect(try await f.service.exportStoryVariables(sessionID: session.id).values.isEmpty)
-        #expect(try await f.service.storyWorldBookEntries(sessionID: session.id).isEmpty)
+        #expect(try await f.service.storyWorldBookEntries(sessionID: session.id).excludingAutoDistilled.isEmpty)
     }
 }

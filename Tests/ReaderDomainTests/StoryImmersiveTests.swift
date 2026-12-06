@@ -56,6 +56,183 @@ struct StoryImmersiveTests {
         catch StoryPresetStorageError.unavailable { }
     }
 
+    @Test func editedStoryTurnPreservesOriginAcrossReopen() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .canon, roleName: "甲", premise: "")
+        let draft = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "问路", configuration: config)
+        let turn = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in "桥下无人。" }
+        let next = try await f.service.store.playStoryTurn(sessionID: s.id, expectedCount: 1, action: "过桥")
+        let action = String(repeating: "等潮水退去。", count: 500)
+        let edited = try await f.service.editStoryTurn(sessionID: s.id, turnID: turn.id, action: action, narration: nil)
+        #expect(edited.action == action && edited.narration == turn.narration)
+        let revised = try await f.service.editStoryTurn(sessionID: s.id, turnID: turn.id, action: nil, narration: "桥上有人。")
+        #expect(revised == StoryTurn(id: turn.id, sequence: turn.sequence, action: action, narration: "桥上有人。", modelName: config.model))
+        let fresh = try LibraryStore(root: f.managed)
+        #expect(try await fresh.storyTurns(sessionID: s.id) == [revised, next])
+    }
+
+    @Test func popLastStoryTurnChecksCountAndRemovesOnlyItsJob() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .canon, roleName: "甲", premise: "")
+        func pendingTurn(_ count: Int) async throws -> StoryTurn {
+            let draft = try await f.service.prepareStoryGeneration(session: s, expectedCount: count, action: "寻路", configuration: config)
+            return try await f.service.runConfirmedStoryGeneration(draft) { _, _ in "桥边起雾。" + StoryMemoryProtocol.marker + "{broken" }
+        }
+        let first = try await pendingTurn(0)
+        let last = try await pendingTurn(1)
+        do {
+            _ = try await f.service.popLastStoryTurn(sessionID: s.id, expectedCount: 1)
+            Issue.record("Stale pop removed a turn")
+        } catch StoryTurnError.staleCount { }
+        #expect(try await f.service.store.storyTurns(sessionID: s.id) == [first, last])
+        #expect(try await f.service.store.storyMemoryPending(sessionID: s.id) == [first, last])
+        let removed = try await f.service.popLastStoryTurn(sessionID: s.id, expectedCount: 2)
+        #expect(removed == last)
+        let fresh = try LibraryStore(root: f.managed)
+        #expect(try await fresh.storyTurns(sessionID: s.id) == [first])
+        #expect(try await fresh.storyMemoryPending(sessionID: s.id) == [first])
+        let replacement = try await fresh.playStoryTurn(sessionID: s.id, expectedCount: 1, action: removed.action)
+        #expect(replacement.sequence == last.sequence && replacement.id != last.id)
+    }
+
+    @Test func localFactSnippetsFindDistantMatchesAndRespectRequestedCount() {
+        let lines = ["阿宁在桥下等候。", "阿宁将铜钥匙交给船夫。"] + (1...5).map { "铜钥匙第\($0)次出现。" }
+        let text = String(repeating: "无关的开篇。", count: 16000) + "\n" + lines.joined(separator: "\n")
+        let keys = [" 阿宁 ", "", "铜钥匙", "阿宁"]
+        #expect(StoryBookFactExtractor.extractSnippets(for: keys, from: text) == Array(lines.prefix(5)))
+        #expect(StoryBookFactExtractor.extractSnippets(for: keys, from: text, maxSnippets: lines.count) == lines)
+        #expect(StoryBookFactExtractor.extractSnippets(for: keys, from: text, maxSnippets: 0).isEmpty)
+        #expect(StoryBookFactExtractor.extractSnippets(for: ["无人提及的线索", "  "], from: text).isEmpty)
+    }
+
+    @Test func localFactKeywordsSegmentChineseAndDeduplicateEnglish() {
+        let keys = StoryBookFactExtractor.extractKeywords(from: ["我们在北京寻找 Orion。", "The ORION and 北京"], roleName: " 阿宁 ")
+        #expect(keys.contains("北京") && keys.contains("阿宁"))
+        #expect(keys.filter { $0.lowercased() == "orion" }.count == 1)
+        #expect(Set(keys.map { $0.lowercased() }).count == keys.count)
+        #expect(Set(keys.map { $0.lowercased() }).isDisjoint(with: ["在", "我们", "the", "and"]))
+    }
+
+    @Test func continuationInjectsGuardedLocalFactsFromActionSceneAndRole() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("码头.txt")
+        let facts = ["Orion 守着东门。", "Sirius 留下铃铛。", "阿宁撑着竹筏。"]
+        let fourthHit = "阿宁后来去了山中。"
+        let bookText = (["第一章 初至", "雨停了。", "第二章 码头"] + facts + [fourthHit]).joined(separator: "\n")
+        try (Data([0xef, 0xbb, 0xbf]) + Data(bookText.utf8)).write(to: url)
+        let book = try await f.install(url).book
+        let s = try await f.service.startStory(book: book, roleKind: .canon, roleName: "阿宁", premise: "")
+        #expect(!s.opening.contains(facts[0]))
+        let first = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "等候", configuration: config)
+        _ = try await f.service.runConfirmedStoryGeneration(first) { _, _ in "Sirius。" }
+        let preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "节奏")
+        for selection: StoryPresetVersion? in [nil, preset] {
+            let draft = try await f.service.prepareStoryGeneration(session: s, expectedCount: 1, action: "orion", configuration: config, preset: selection)
+            let payload = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+            let wire = try #require(payload["messages"] as? [[String: String]])
+            let refs = wire.filter { $0["role"] == "system" && $0["content"]?.hasPrefix("【防穿帮保密红线") == true }
+            #expect(refs.count == 1)
+            let reference = try #require(refs.first?["content"])
+            #expect(facts.allSatisfy { reference.contains($0) } && !reference.contains(fourthHit))
+            #expect(reference.contains("以本分支为准") && reference.contains("严禁向玩家剧透") && reference.contains("严禁编造"))
+        }
+    }
+
+    @Test func defaultContinuationSendsGuardedExcerptsWithoutTheRestOfTheBook() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("来信.txt")
+        let actionFact = "Orion 收下了一封信。", sceneFact = "Lyra 认得信上的笔迹。"
+        let privateMarker = "UNRELATED_BOOK_TEXT_ONLY", unchosenFact = "Vega 拆开了第二封信。"
+        let text = ["第一章 雨夜", "雨落了下来。", "第二章 邮局", actionFact, sceneFact, unchosenFact, privateMarker].joined(separator: "\n")
+        try (Data([0xef, 0xbb, 0xbf]) + Data(text.utf8)).write(to: url)
+        let book = try await f.install(url).book
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "旅人", premise: "",
+                                                     customOpening: "Lyra。<small>1️⃣ Vega</small>")
+        let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "Orion", configuration: config)
+        let payload = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+        let messages = try #require(payload["messages"] as? [[String: String]])
+        let reference = try #require(messages.first { $0["role"] == "system" && $0["content"]?.contains(actionFact) == true }?["content"])
+        #expect(reference.contains(sceneFact) && reference.hasPrefix("【防穿帮保密红线"))
+        #expect(reference.contains("留白") && messages.contains { $0["content"]?.contains("未知事实留白协议") == true })
+        #expect(!messages.contains { $0["content"]?.contains(unchosenFact) == true })
+        #expect(!String(decoding: draft.body, as: UTF8.self).contains(privateMarker))
+    }
+
+    @Test func epubFactMissLeavesRequestMessagesUnchanged() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "")
+        let miss = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "Orion", configuration: config)
+        let baseline = try StoryGenerationBuilder.prepare(session: s, turns: [], preset: nil, action: "Orion", configuration: config)
+        #expect(miss.messages == baseline.messages)
+        let hit = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "second", configuration: config)
+        #expect(hit.messages.count == miss.messages.count + 1)
+        #expect(hit.messages.contains { $0.role == "system" && $0.content.hasPrefix("【防穿帮保密红线") && $0.content.contains("Second chapter") })
+        let reader = try await f.service.openEPUB(id: book.id)
+        let position = EPUBReadingPosition(bookID: book.id, versionID: book.versionID, path: "OPS/two.xhtml", node: 0, utf16Offset: 0)
+        let token = try await reader.beginNavigation(path: position.path)
+        #expect(try await reader.markReady(token))
+        try await reader.close(position: position, sequence: 1, token: token, preferences: reader.preferences)
+        let advanced = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "second", configuration: config)
+        #expect(advanced.messages.contains { $0.role == "system" && $0.content.hasPrefix("【原著已读参考】") && $0.content.contains("Second chapter") })
+    }
+
+    @Test func spoilerGuardPersistsAndRoutesOnlyMatchedLoreAcrossReopen() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "来客", premise: "")
+        let lore = StoryWorldBookRecord(sessionID: s.id, keywords: ["信封"], content: "真正的寄信人是守钟人。", position: .afterPreset, spoilerGuard: true)
+        let ordinary = StoryWorldBookRecord(sessionID: s.id, content: "邮局每天开门。", constant: true)
+        for row in [lore, ordinary] { try await f.service.saveStoryWorldBookEntry(row) }
+        let fresh = LibraryService(store: try LibraryStore(root: f.managed))
+        let rows = try await fresh.storyWorldBookEntries(sessionID: s.id)
+        #expect(rows.contains(lore) && rows.contains(ordinary) && !ordinary.spoilerGuard)
+        let miss = try await fresh.prepareStoryGeneration(session: s, expectedCount: 0, action: "听雨", configuration: config)
+        #expect(!miss.messages.contains { $0.content.contains(lore.content) })
+        // Both the stored secret and the unread EPUB hit share one red-line message.
+        let hit = try await fresh.prepareStoryGeneration(session: s, expectedCount: 0, action: "信封 second", configuration: config)
+        let wire = try JSONDecoder().decode(StoryRequestMessages.self, from: hit.body).messages
+        let guarded = wire.filter { $0.content.hasPrefix("【防穿帮保密红线") }
+        #expect(guarded.count == 1 && guarded.first?.role == "system")
+        #expect(guarded.first?.content.contains(lore.content) == true && guarded.first?.content.contains("Second chapter") == true)
+        #expect(wire.filter { $0.content.contains(lore.content) }.count == 1)
+        #expect(wire.contains { $0.role == "system" && $0.content == ordinary.content })
+    }
+
+    private struct StoryRequestMessages: Decodable { let messages: [StoryModelMessage] }
+
+    @Test func txtProgressRoutesOnlyMatchedExcerptsThroughCurrentChapter() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("钟楼.txt")
+        let first = "Orion 收到一枚铜钥匙。", current = "Orion 认得锁上的花纹。", future = "Orion 的母亲留下了锁。"
+        let marker = "UNMATCHED_PRIVATE_PARAGRAPH"
+        let prefix = "第一章 河岸\r\n🌙\r\n\(first)\r\n"
+        let text = prefix + ["第二章 钟楼", current, "第三章 真相", future, marker].joined(separator: "\r\n")
+        try (Data([0xef, 0xbb, 0xbf]) + Data(text.utf8)).write(to: url)
+        let book = try await f.install(url).book
+        let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "旅人", premise: "")
+        func verify(read: [String], secret: [String]) async throws {
+            let draft = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "Orion", configuration: config)
+            let wire = try JSONDecoder().decode(StoryRequestMessages.self, from: draft.body).messages
+            let ordinary = try #require(wire.first { $0.role == "system" && $0.content.hasPrefix("【原著已读参考】") })
+            let guarded = try #require(wire.first { $0.role == "system" && $0.content.hasPrefix("【防穿帮保密红线") })
+            for fact in read { #expect(ordinary.content.contains(fact) && !guarded.content.contains(fact)) }
+            for fact in secret {
+                #expect(guarded.content.contains(fact))
+                #expect(wire.filter { $0.content.contains(fact) }.count == 1)
+            }
+            #expect(!String(decoding: draft.body, as: UTF8.self).contains(marker))
+        }
+        try await verify(read: [first], secret: [current, future])
+        let reading = try await f.store.beginReading(bookID: book.id, versionID: book.versionID)
+        let anchor = ReadingAnchor(bookID: book.id, versionID: book.versionID, rawByteOffset: 3 + prefix.utf8.count)
+        try await f.store.finishReading(session: reading.session, anchor: anchor, sequence: 1)
+        try await verify(read: [first, current], secret: [future])
+        #expect(try await f.store.storyReadingAnchor(for: book) == anchor)
+    }
+
     @Test func littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState() async throws {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
@@ -215,8 +392,12 @@ struct StoryImmersiveTests {
     @Test func imageEndpointsNormalizeWithoutTransferringHTTPApproval() throws {
         let endpoint = "https://fixture.invalid/v1/images/generations"
         for input in ["fixture.invalid", "https://fixture.invalid/", "https://fixture.invalid/v1/",
-                      "https://fixture.invalid/chat/completions", "https://fixture.invalid/v1/chat/completions/", endpoint] {
+                      "https://fixture.invalid/images/generations", endpoint] {
             #expect(StoryImageModelVault.normalizedEndpoint(input) == endpoint)
+        }
+        for chat in ["https://fixture.invalid/chat/completions", "https://fixture.invalid/v1/chat/completions"] {
+            #expect(StoryImageModelVault.normalizedEndpoint(chat) == chat)
+            #expect(StoryImageModelVault.normalizedEndpoint(chat + "/") == chat)
         }
         #expect(StoryImageModelVault.normalizedEndpoint("https://fixture.invalid/gateway/v1") == "https://fixture.invalid/gateway/v1/images/generations")
         #expect(StoryImageModelVault.normalizedEndpoint("https://name@fixture.invalid") == nil)
@@ -269,6 +450,50 @@ struct StoryImmersiveTests {
         }
     }
 
+    @Test func chatImageGenerationReadsImagesBlocksAndMarkdown() async throws {
+        let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        for message in [
+            #"{"images":[{"image_url":{"url":"data:image/png;base64,AP8B"}}]}"#,
+            #"{"images":["data:image/png;base64,AP8B"]}"#,
+            #"{"images":[{"b64_json":"AP8B"}]}"#,
+            #"{"content":[{"type":"text","text":"done"},{"b64_json":"AP8B"}]}"#,
+            #"{"content":"完成：![场景](data:image/png;base64,AP8B)"}"#
+        ] {
+            let result = try await StoryImageGenerator.generate(prompt: "细雨", configuration: cfg) { request in
+                #expect(request.url == cfg.endpoint && request.httpMethod == "POST")
+                let rawBody = try #require(request.httpBody)
+                let body = try #require(JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
+                #expect(Set(body.keys) == ["model", "messages", "stream"])
+                #expect(body["model"] as? String == "fixture" && body["stream"] as? Bool == false)
+                #expect(body["messages"] as? [[String: String]] == [["role": "user", "content": "细雨"]])
+                return Data("{\"choices\":[{\"message\":\(message)}]}".utf8)
+            }
+            #expect(result == Data([0, 255, 1]))
+        }
+    }
+
+    @Test func chatImageLinksDownloadOnlyOverCredentialFreeHTTPS() async throws {
+        let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        for message in [#"{"images":[{"url":"https://cdn.invalid/scene"}]}"#,
+                        #"{"images":["https://cdn.invalid/scene"]}"#,
+                        #"{"content":[{"image_url":{"url":"https://cdn.invalid/scene"}}]}"#,
+                        #"{"content":"![图](https://cdn.invalid/scene)"}"#] {
+            let result = try await StoryImageGenerator.generate(prompt: "图", configuration: cfg) { request in
+                if request.httpMethod == "POST" { return Data("{\"choices\":[{\"message\":\(message)}]}".utf8) }
+                #expect(request.url?.absoluteString == "https://cdn.invalid/scene" && request.httpMethod == "GET")
+                #expect(request.httpBody == nil && request.value(forHTTPHeaderField: "Authorization") == nil && !request.httpShouldHandleCookies)
+                return Data([42])
+            }
+            #expect(result == Data([42]))
+        }
+        await #expect(throws: StoryModelTransportError.malformed) {
+            try await StoryImageGenerator.generate(prompt: "图", configuration: cfg) { request in
+                #expect(request.httpMethod == "POST")
+                return Data(#"{"choices":[{"message":{"images":["http://cdn.invalid/scene"]}}]}"#.utf8)
+            }
+        }
+    }
+
     @Test func v2CardReadsCharacterAndEmbeddedBook() throws {
         let data = Data(#"{"spec":"chara_card_v2","data":{"name":"阿禾","description":"引路人","personality":"寡言","scenario":"渡口","first_mes":"上船吧。","mes_example":"船往北走。","extensions":{"unknown":true},"character_book":{"entries":[{"keys":["北岸"],"content":"北岸有灯。"}]}}}"#.utf8)
         let card = try StoryTavernCardParser.parse(data: data)
@@ -298,13 +523,14 @@ struct StoryImmersiveTests {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "旅人", premise: "")
+        let initial = try await f.service.storyWorldBookEntries(sessionID: session.id)
         #expect(try await f.service.importTavernWorldBook(data: array) == 1)
         #expect(try await f.service.importTavernWorldBook(data: dictionary, sessionID: session.id) == 1)
         let fresh = try LibraryStore(root: f.managed)
         let global = try await fresh.storyWorldBookEntries()
         #expect(global.map(\.content) == ["旧地名"])
         let saved = try await fresh.storyWorldBookEntries(sessionID: session.id)
-        #expect(saved.map(\.content) == ["旧地名", "石桥"])
+        #expect(saved.map(\.content) == initial.map(\.content) + ["旧地名", "石桥"])
         let local = try #require(saved.last)
         #expect(local.sessionID == session.id.uuidString && !local.enabled && local.priority == 27 && local.scanDepth == 9)
     }
@@ -333,5 +559,44 @@ struct StoryImmersiveTests {
         #expect(try messages(profile).contains(["role": "system", "content": block]))
         let baseline = try messages(nil)
         #expect(try messages(.init(level: 37)) == baseline)
+    }
+
+    @Test func startStorySeedsLocalOutlineAndDistinctRoleAndPremiseFacts() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let url = f.root.appendingPathComponent("渡口.txt")
+        let roleFact = "阿宁掌管渡船。", premiseFact = "Orion 是东门的信使。"
+        let text = ["第一章 雨夜", "雨落在桥上。", "第二章 渡口", roleFact, premiseFact, roleFact, "无关正文。"].joined(separator: "\n")
+        try (Data([0xef, 0xbb, 0xbf]) + Data(text.utf8)).write(to: url)
+        let book = try await f.install(url).book
+        let session = try await f.service.startStory(book: book, roleKind: .canon, roleName: "阿宁", premise: "Orion")
+        let fresh = try LibraryStore(root: f.managed)
+        let rows = try await fresh.storyWorldBookEntries(sessionID: session.id)
+        #expect(rows.allSatisfy { $0.groupName == "原著自动提炼" && $0.sessionID == session.id.uuidString })
+        #expect(rows.contains { $0.content.contains("渡口") && $0.content.contains(session.opening) })
+        #expect(rows.contains { $0.content == premiseFact && $0.keywords.contains("Orion") })
+        #expect(rows.filter { $0.content == roleFact && $0.keywords.contains("阿宁") }.count == 1)
+        #expect(!rows.contains { $0.content.contains("无关正文") })
+        #expect(try await fresh.storyWorldBookEntries().isEmpty)
+        let epub = try await f.install(f.archive()).book
+        let hits = try await StoryBookWorldBookDistiller.extractLocalSnippets(for: ["second"], book: epub, store: fresh)
+        #expect(hits.contains { $0.contains("Second chapter") })
+    }
+
+    @Test func explicitDistillationParsesModelRowsAndFallsBackToDistinctSnippets() async throws {
+        let snippet = "阿宁掌管渡船。"
+        func run(_ fetch: @escaping StoryModelTransport.Fetch) async throws -> [StoryWorldBookEntry] {
+            try await StoryBookWorldBookDistiller.distill(bookTitle: "渡口", keywords: ["阿宁"], snippets: [snippet, snippet], configuration: config, fetch: fetch)
+        }
+        let parsed = try await run { model, body in
+            let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(payload["model"] as? String == model.model)
+            let messages = try #require(payload["messages"] as? [[String: String]])
+            let input = try #require(messages.last?["content"])
+            #expect(input.contains(snippet) && input.contains("渡口"))
+            return #"[{"name":"船主","content":"渡船归阿宁掌管","keywords":["渡船"],"extra":true}]"#
+        }
+        #expect(parsed.map(\.content) == ["渡船归阿宁掌管"] && parsed.first?.name == "船主" && parsed.first?.keywords == ["渡船"])
+        let fallback = try await run { _, _ in "不是 JSON" }
+        #expect(fallback.map(\.content) == [snippet] && fallback.first?.keywords == ["阿宁"])
     }
 }

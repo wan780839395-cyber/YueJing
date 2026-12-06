@@ -314,6 +314,12 @@ enum LibrarySchema {
                 ALTER TABLE storySessions ADD COLUMN profileJSON TEXT;
                 """)
         }
+        migrator.registerMigration("v21-world-book-groups") { db in
+            try db.execute(sql: "ALTER TABLE storyWorldBookEntries ADD COLUMN groupName TEXT")
+        }
+        migrator.registerMigration("v22-worldbook-spoiler-guard") { db in
+            try db.execute(sql: "ALTER TABLE storyWorldBookEntries ADD COLUMN spoilerGuard INTEGER NOT NULL DEFAULT 0")
+        }
         return migrator
     }
 }

@@ -95,8 +95,15 @@ public actor LibraryStore {
         }
     }
 
-    func commitStory(_ session: StorySession, for book: LibraryBook) throws {
-        try queue.write { db in try StoryRows.insert(session, for: book, in: db) }
+    func commitStory(_ session: StorySession, for book: LibraryBook, initialEntries: [StoryWorldBookEntry] = []) throws {
+        try queue.write { db in
+            try StoryRows.insert(session, for: book, in: db)
+            for entry in initialEntries {
+                try Task.checkCancellation()
+                try StoryWorldBookRecord(sessionID: session.id, keywords: entry.keywords, content: entry.content,
+                                         constant: entry.constant, groupName: entry.groupName, spoilerGuard: entry.spoilerGuard).insert(db)
+            }
+        }
     }
 
     public func books() throws -> [LibraryBook] {
@@ -189,6 +196,10 @@ public actor LibraryStore {
         let receipt = ImportReceipt(book: proposed, duplicate: false)
         tickets[ticket] = .committed(receipt)
         return receipt
+    }
+
+    func storyReadingAnchor(for book: LibraryBook) throws -> ReadingAnchor? {
+        try queue.read { try ProgressRow.fetchOne($0, key: book.id)?.anchor(matching: book) }
     }
 
     public func beginReading(bookID: String, versionID: String) throws -> ReadingStart {
@@ -760,6 +771,14 @@ extension LibraryStore {
         return position
     }
 
+    func storyReadingSpineIndex(in package: EPUBPackage) throws -> Int {
+        try queue.read { db in
+            guard let row = try Self.epubProgressRow(db, bookID: package.sourceSHA256),
+                  let position = try Self.checkedEPUBProgress(row, in: package) else { return 0 }
+            return package.spine.firstIndex(of: position.path) ?? 0
+        }
+    }
+
     func beginEPUB(_ permit: ReaderOpenPermit, snapshot: EPUBMetadataSnapshot) throws -> EPUBReadingStart {
         try beginEPUBMeasured(permit, snapshot: snapshot, requestedAt: ContinuousClock.now).start
     }
@@ -1119,6 +1138,68 @@ extension LibraryStore {
         }
     }
 
+    private static func savedTurn(sessionID: UUID, turnID: UUID, in db: Database) throws -> StoryTurn {
+        guard let row = try Row.fetchOne(db, sql: """
+            SELECT t.sequence, t.action, t.narration, o.modelName FROM storyTurns t
+            LEFT JOIN storyModelOrigins o ON o.turnID=t.id WHERE t.sessionID=? AND t.id=?
+            """, arguments: [sessionID.uuidString, turnID.uuidString]) else { throw StoryTurnError.staleCount }
+        return StoryTurn(id: turnID, sequence: row["sequence"], action: row["action"],
+                         narration: row["narration"], modelName: row["modelName"])
+    }
+
+    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) async throws -> StoryTurn {
+        try editTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration)
+    }
+
+    public func updateStoryTurnNarration(sessionID: UUID, turnID: UUID, narration: String) throws {
+        _ = try editTurn(sessionID: sessionID, turnID: turnID, action: nil, narration: narration)
+    }
+
+    private func editTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) throws -> StoryTurn {
+        for case let text? in [action, narration] where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw StoryTurnError.invalidAction
+        }
+        return try StoryTurnError.protect {
+            try queue.write { db in
+                try db.execute(sql: """
+                    UPDATE storyTurns SET action=COALESCE(?,action), narration=COALESCE(?,narration)
+                    WHERE sessionID=? AND id=?
+                    """, arguments: [action, narration, sessionID.uuidString, turnID.uuidString])
+                let turn = try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db)
+                try Task.checkCancellation()
+                return turn
+            }
+        }
+    }
+
+    public func popLastStoryTurn(sessionID: UUID, expectedCount: Int) async throws -> StoryTurn {
+        try popTurn(sessionID: sessionID, expectedCount: expectedCount, expectedID: nil)
+    }
+
+    public func deleteLatestStoryTurn(sessionID: UUID, turnID: UUID, expectedCount: Int) throws {
+        _ = try popTurn(sessionID: sessionID, expectedCount: expectedCount, expectedID: turnID)
+    }
+
+    private func popTurn(sessionID: UUID, expectedCount: Int, expectedID: UUID?) throws -> StoryTurn {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                let key = sessionID.uuidString
+                guard let id = try String.fetchOne(db, sql: """
+                    SELECT id FROM storyTurns WHERE sessionID=? AND ?=(SELECT COUNT(*) FROM storyTurns WHERE sessionID=?)
+                    ORDER BY sequence DESC LIMIT 1
+                    """, arguments: [key, expectedCount, key]) else { throw StoryTurnError.staleCount }
+                guard let turnID = UUID(uuidString: id) else { throw StoryTurnError.storage }
+                if let expectedID, expectedID != turnID { throw StoryTurnError.staleCount }
+                let turn = try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db)
+                // Deleting the owner cascades through storyModelOrigins to storyMemoryJobs.
+                try db.execute(sql: "DELETE FROM storyTurns WHERE sessionID=? AND id=?", arguments: [key, id])
+                guard db.changesCount == 1 else { throw StoryTurnError.staleCount }
+                try Task.checkCancellation()
+                return turn
+            }
+        }
+    }
+
     public func storyMemoryPending(sessionID: UUID) throws -> [StoryTurn] {
         try StoryTurnError.protect { try queue.read { try StoryMemoryRows.pending(sessionID, in: $0) } }
     }
@@ -1186,16 +1267,20 @@ public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, 
     public let sessionID: String?
     public var keywords: [String], content: String, constant: Bool, priority: Int, scanDepth: Int
     public var position: StoryWorldBook.Position, enabled: Bool
+    public var groupName: String?
+    public var spoilerGuard: Bool
 
     public init(id: String = UUID().uuidString, sessionID: UUID? = nil, keywords: [String] = [], content: String,
                 constant: Bool = false, priority: Int = 0, scanDepth: Int = 4,
-                position: StoryWorldBook.Position = .beforeHistory, enabled: Bool = true) {
+                position: StoryWorldBook.Position = .beforeHistory, enabled: Bool = true, groupName: String? = nil,
+                spoilerGuard: Bool = false) {
+        self.groupName = groupName; self.spoilerGuard = spoilerGuard
         self.id = id; self.sessionID = sessionID?.uuidString; self.keywords = keywords; self.content = content
         self.constant = constant; self.priority = priority; self.scanDepth = scanDepth; self.position = position; self.enabled = enabled
     }
 
     var entry: StoryWorldBook.Entry {
-        var value = StoryWorldBook.Entry(content, enabled: enabled, constant: constant, keywords: keywords, position: position, order: priority)
+        var value = StoryWorldBook.Entry(content, enabled: enabled, constant: constant, keywords: keywords, position: position, order: priority, groupName: groupName, spoilerGuard: spoilerGuard)
         value.scanDepth = scanDepth
         return value
     }

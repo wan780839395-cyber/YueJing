@@ -5,39 +5,39 @@
   "cases": [
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "runtimeRecordFreezesSamplingAndExplicitHistoryWindow"
+      "name": "editedStoryTurnPreservesOriginAcrossReopen"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "deletingPresetKeepsBranchAndTurnAcrossReopen"
+      "name": "popLastStoryTurnChecksCountAndRemovesOnlyItsJob"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState"
+      "name": "localFactSnippetsFindDistantMatchesAndRespectRequestedCount"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
+      "name": "localFactKeywordsSegmentChineseAndDeduplicateEnglish"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "immersiveOpeningRoundTripsAndRemainsDistinctFromCanon"
+      "name": "continuationInjectsGuardedLocalFactsFromActionSceneAndRole"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "smallBlocksSeparateProseChoicesAndTips"
+      "name": "defaultContinuationSendsGuardedExcerptsWithoutTheRestOfTheBook"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "requestPresetOverridesSessionWithoutRebinding"
+      "name": "epubFactMissLeavesRequestMessagesUnchanged"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "savedTavernSummaryReachesOnlyItsBranchRequest"
+      "name": "spoilerGuardPersistsAndRoutesOnlyMatchedLoreAcrossReopen"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "immersiveQuestionsParseJSONAndFallBackOffline"
+      "name": "txtProgressRoutesOnlyMatchedExcerptsThroughCurrentChapter"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
@@ -45,23 +45,15 @@
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "imageTagsSeparatePromptsWithoutChangingProse"
+      "name": "chatImageGenerationReadsImagesBlocksAndMarkdown"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "imageGenerationDecodesBase64FromCompatibleProvider"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "imageURLDownloadIsCredentialFreeAndRejectsHTTPDowngrade"
+      "name": "chatImageLinksDownloadOnlyOverCredentialFreeHTTPS"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
       "name": "v2CardReadsCharacterAndEmbeddedBook"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "pngReadsCharaAndPrefersCompressedInternationalV3"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
@@ -72,12 +64,32 @@
       "name": "canonTimelineSeparatesPossibleEventsFromBindingChanges"
     },
     {
-      "file": "ReaderDomainTests/StoryGenerationTests.swift",
-      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "startStorySeedsLocalOutlineAndDistinctRoleAndPremiseFacts"
     },
     {
-      "file": "ReaderDomainTests/StoryMemoryTests.swift",
-      "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "explicitDistillationParsesModelRowsAndFallsBackToDistinctSnippets"
+    },
+    {
+      "file": "ReaderDomainTests/EPUBPackageTests.swift",
+      "name": "epubPackageAcceptsLegacyReferencesAndUndecodableOptionalTOC"
+    },
+    {
+      "file": "ReaderDomainTests/EPUBPackageTests.swift",
+      "name": "epubPackageRejectsEncryptedFixedLayoutAndActiveContent"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "sqliteTavernReopenRestoresScopedRulesAndCommittedVariables"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "strictMissingHandlerAbortsWithoutReceiptOrLeakingWritesIntoRetry"
+    },
+    {
+      "file": "YueJingHostTests/ReaderSpeechSessionTests.swift",
+      "name": "builtAppDeclaresAudioBackgroundMode"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

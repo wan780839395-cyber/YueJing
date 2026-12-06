@@ -22,10 +22,13 @@ public struct StoryWorldBook: Sendable {
             didSet { probability = min(100, max(0, probability)) }
         }
         public var preventRecursion: Bool
+        public var spoilerGuard: Bool
 
         public init(_ content: String, enabled: Bool = true, constant: Bool = false, keywords: [String] = [],
                     pattern: NSRegularExpression? = nil, position: Position = .beforeHistory, order: Int = 0,
-                    groupName: String? = nil, probability: Int = 100, preventRecursion: Bool = false) {
+                    groupName: String? = nil, probability: Int = 100, preventRecursion: Bool = false,
+                    spoilerGuard: Bool = false) {
+            self.spoilerGuard = spoilerGuard
             self.content = content; self.enabled = enabled; self.constant = constant; self.keywords = keywords
             self.pattern = pattern; self.position = position; self.order = order
             self.groupName = groupName; self.probability = min(100, max(0, probability))
@@ -51,11 +54,17 @@ public struct StoryWorldBook: Sendable {
     func isEnabled(_ entry: Entry) -> Bool {
         entry.enabled && !(entry.groupName.map { disabledGroups.contains($0) } ?? false)
     }
+    struct References {
+        var ordinary: [Position: [StoryModelMessage]] = [:]
+        var guarded: [String] = []
+        subscript(position: Position) -> [StoryModelMessage]? { ordinary[position] }
+    }
+
 
     /// The action/history pass has first claim on the shared budget. Only accepted bodies seed the
     /// next pass. Each matching entry rolls at most once; emitted messages retain priority order.
     func references(turns: [StoryTurn], action: String,
-                    rollPercent: () -> Int = { Int.random(in: 0..<100) }) -> [Position: [StoryModelMessage]] {
+                    rollPercent: () -> Int = { Int.random(in: 0..<100) }) -> References {
         let ordered = entries.indices.filter { isEnabled(entries[$0]) && !entries[$0].content.isEmpty }
             .sorted { entries[$0].order < entries[$1].order }
         var remaining = max(0, characterBudget)
@@ -84,10 +93,11 @@ public struct StoryWorldBook: Sendable {
             if next.isEmpty || remaining == 0 { break }
             previous = next
         }
-        var result: [Position: [StoryModelMessage]] = [:]
+        var result = References()
         for index in ordered where accepted.contains(index) {
             let entry = entries[index]
-            result[entry.position, default: []].append(.init(role: "system", content: entry.content))
+            if entry.spoilerGuard { result.guarded.append(entry.content) }
+            else { result.ordinary[entry.position, default: []].append(.init(role: "system", content: entry.content)) }
         }
         return result
     }

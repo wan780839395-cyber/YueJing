@@ -26,6 +26,15 @@ public enum EPUBResourcePath {
         return segments.joined(separator: "/")
     }
 
+    /// Publication references can be archive-root-relative. Never apply this to ZIP names,
+    /// filesystem paths, or network-path references (//authority/path).
+    static func resolveBookReference(_ href: String, relativeTo base: String) throws -> (path: String, fragment: String?) {
+        let path = href.prefix { $0 != "#" }
+        guard !path.hasPrefix("//"), !path.hasSuffix("/") else { throw EPUBError.unsafePath }
+        let normalized = path.split(separator: "/").joined(separator: "/") + href.dropFirst(path.count)
+        return try resolve(normalized, relativeTo: path.hasPrefix("/") ? "" : base)
+    }
+
     /// Resolves a relative URI reference (`href`) against a canonical document path using one strict rule.
     public static func resolve(_ href: String, relativeTo path: String) throws -> (path: String, fragment: String?) {
         guard !href.isEmpty else { throw EPUBError.unsafePath }

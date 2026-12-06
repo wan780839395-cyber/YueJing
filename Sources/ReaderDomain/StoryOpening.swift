@@ -1,6 +1,12 @@
 import CryptoKit
 import Foundation
+import NaturalLanguage
 import TXTCore
+
+struct StoryBookSnippet: Sendable {
+    let text: String
+    let spoilerGuard: Bool
+}
 
 extension LibraryService {
     /// No reading lease or progress writes. Read from the managed catalog, not the Files URL.
@@ -78,6 +84,146 @@ extension LibraryService {
             }
         }
         throw StoryLaunchError.missingOpening
+    }
+
+    /// Search the managed version without opening a reading session or touching progress.
+    func storyBookSnippets(for session: StorySession, keywords: [String]) async throws -> [StoryBookSnippet] {
+        guard !keywords.isEmpty, let book = try await store.book(id: session.bookID),
+              book.versionID == session.versionID else { return [] }
+        return try await scanBookSnippets(for: keywords, book: book, maxSnippets: 3, opening: session.opening)
+    }
+
+    func localBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int? = nil) async throws -> [String] {
+        try await scanBookSnippets(for: keywords, book: book, maxSnippets: maxSnippets, opening: nil).map(\.text)
+    }
+
+    private func scanBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int?, opening: String?) async throws -> [StoryBookSnippet] {
+        guard !keywords.isEmpty else { return [] }
+        guard let current = try await store.book(id: book.id), current.versionID == book.versionID,
+              current.format == book.format, current.addedAt == book.addedAt else { throw LibraryError.missingBook }
+        var snippets: [StoryBookSnippet] = [], seen = Set<String>()
+        func collect(_ text: String, guarded: Bool) {
+            for hit in StoryBookFactExtractor.extractSnippets(for: keywords, from: text, maxSnippets: maxSnippets) where seen.insert(hit).inserted {
+                snippets.append(.init(text: hit, spoilerGuard: guarded))
+                if snippets.count == maxSnippets { break }
+            }
+        }
+        switch book.format {
+        case .epub:
+            let url = try await store.epubFileURL(bookID: book.id)
+            guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
+            let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
+            guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
+            let currentChapter = opening == nil ? 0 : try await store.storyReadingSpineIndex(in: snapshot.package)
+            for (index, path) in snapshot.package.spine.enumerated() {
+                try Task.checkCancellation()
+                if let nodes = try snapshot.package.nodes(at: path) { collect(nodes.joined(separator: "\n"), guarded: index > currentChapter) }
+                if snippets.count == maxSnippets { break }
+            }
+        case .txt:
+            let budget = try ReaderStoragePolicy.budget()
+            let source = try await openDerivedBook(id: book.id, budget: budget, rebuildIfNeeded: true)
+            do {
+                let total = source.metadata.utf16Count
+                var cursor = 0, partialLine = ""
+                guard source.metadata.versionID == book.versionID else { throw LibraryError.changedFile }
+                var readEnd = total
+                if let opening {
+                    let anchor = try await store.storyReadingAnchor(for: book)
+                    let chapter: TXTChapter?
+                    if let anchor, anchor.rawByteOffset >= source.metadata.bomByteCount {
+                        let page = try await ReadingDirectory.locate(anchor: anchor, chapterCount: source.metadata.chapterCount,
+                            byteCount: book.byteCount, load: { try await source.chapters(start: $0, limit: $1) })
+                        chapter = page.currentIndex.map { page.chapters[$0 - page.start] }
+                    } else {
+                        chapter = try await source.chapters(start: 0, limit: 1).first
+                    }
+                    if let chapter, chapter.title != nil {
+                        readEnd = chapter.utf16Range.end.value
+                    } else {
+                        // An unsectioned TXT is not one giant already-read chapter.
+                        let raw = max(anchor?.rawByteOffset ?? 0, source.metadata.bomByteCount)
+                        let offset = try await source.utf16Offset(for: RawByteOffset(raw)).value
+                        readEnd = try await source.composedStart(at: min(total, max(opening.utf16.count, offset)))
+                    }
+                }
+                while cursor < total {
+                    try Task.checkCancellation()
+                    let guarded = cursor >= readEnd
+                    let segmentEnd = guarded ? total : readEnd
+                    let end = try await source.composedStart(at: cursor + min(segmentEnd - cursor, budget.maximumReadUTF16))
+                    guard end > cursor else { throw DerivedStorageError.budgetExceeded }
+                    let range = try UTF16Range(location: UTF16Offset(cursor), length: end - cursor)
+                    let text = try await source.text(in: range).text
+                    // Preserve words and their excerpt context on either side of a read boundary.
+                    if end == segmentEnd { collect(partialLine + text, guarded: guarded); partialLine = "" }
+                    else if let newline = text.lastIndex(where: \.isNewline) {
+                        collect(partialLine + text[..<newline], guarded: guarded)
+                        partialLine = String(text[text.index(after: newline)...])
+                    } else { partialLine += text }
+                    if snippets.count == maxSnippets { break }
+                    cursor = end
+                }
+                await source.close()
+            } catch { await source.close(); throw error }
+        }
+        return snippets
+    }
+}
+
+public enum StoryBookFactExtractor {
+    private static let stopWords: Set<String> = [
+        "我", "你", "他", "她", "它", "我们", "你们", "他们", "自己", "这个", "那个", "这里", "那里", "什么", "一个", "一些",
+        "的", "了", "和", "在", "也", "然后", "于是", "因为", "所以", "但是", "如果", "已经", "还是", "没有", "可以", "看到", "看见",
+        "a", "an", "the", "and", "or", "but", "at", "by", "for", "from", "in", "of", "on", "to", "with", "is", "are", "was", "were",
+        "be", "been", "have", "has", "had", "i", "you", "he", "she", "it", "we", "they", "me", "my", "his", "her", "their", "this", "that", "then"
+    ]
+
+    public static func extractKeywords(from texts: [String], roleName: String) -> [String] {
+        var keys: [String] = [], seen = Set<String>()
+        func add(_ word: String) {
+            let key = word.lowercased()
+            guard word.contains(where: \.isLetter), !stopWords.contains(key), seen.insert(key).inserted else { return }
+            keys.append(word)
+        }
+        let tokenizer = NLTokenizer(unit: .word)
+        for text in texts {
+            tokenizer.string = text
+            tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+                let word = text[range]
+                if word.count > 1 { add(String(word)) }
+                return true
+            }
+        }
+        // Keep the explicit player name intact, even for single-character or multiword names.
+        add(roleName.trimmingCharacters(in: .whitespacesAndNewlines))
+        return keys
+    }
+
+    /// Local excerpts in keyword priority order, then occurrence order. The context window never clips the match.
+    public static func extractSnippets(for keywords: [String], from bookText: String, maxSnippets: Int? = 5) -> [String] {
+        if let maxSnippets, maxSnippets <= 0 { return [] }
+        guard !bookText.isEmpty else { return [] }
+        var searched = Set<String>(), seen = Set<String>(), snippets: [String] = []
+        for raw in keywords {
+            let keyword = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !keyword.isEmpty, searched.insert(keyword).inserted else { continue }
+            var start = bookText.startIndex
+            while start < bookText.endIndex,
+                  let hit = bookText.range(of: keyword, options: .caseInsensitive, range: start..<bookText.endIndex) {
+                let before = bookText[..<hit.lowerBound].suffix(40)
+                let after = bookText[hit.upperBound...].prefix(40)
+                let left = before.lastIndex(where: \.isNewline).map { bookText.index(after: $0) } ?? before.startIndex
+                let right = after.firstIndex(where: \.isNewline) ?? after.endIndex
+                let excerpt = bookText[left..<right].trimmingCharacters(in: .whitespacesAndNewlines)
+                if seen.insert(excerpt).inserted {
+                    snippets.append(excerpt)
+                    if snippets.count == maxSnippets { return snippets }
+                }
+                start = hit.upperBound
+            }
+        }
+        return snippets
     }
 }
 

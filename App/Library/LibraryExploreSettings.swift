@@ -68,7 +68,7 @@ struct LibrarySettingsContent<Options: View>: View {
                         .font(.system(.title2, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .accessibilityAddTraits(.isHeader)
-                    Text("切换三境外观光影与离线听书语音，查阅支持的书籍规范与本机信息。")
+                    Text("切换三境外观光影，查阅本机信息。")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -103,7 +103,6 @@ struct LibraryManagementOptions: View {
         VStack(alignment: .leading, spacing: 22) {
             readingTimeHeroBanner
             appearanceSection
-            LibraryKokoroVoiceSection(appearance: appearance, canChange: canChange)
             aboutSection
         }
     }

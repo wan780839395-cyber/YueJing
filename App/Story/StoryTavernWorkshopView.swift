@@ -293,6 +293,7 @@ struct StoryTavernWorkshopView: View {
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
+    var sessionTitle: String? = nil
 
     @State private var activeTab: SectionTab = .worldBook
     @State private var worldBookEntries: [StoryWorldBookRecord] = []
@@ -919,6 +920,12 @@ struct StoryTavernWorkshopView: View {
                     }
                 }
             }
+
+            StoryRegexAndMacroDebuggerCard(
+                appearance: appearance,
+                rules: regexRules,
+                sessionTitle: sessionTitle
+            )
         }
     }
 
@@ -3785,5 +3792,137 @@ private struct StoryRemotePluginInstallSheet: View {
             return "未能识别远端文件格式，请确认指向声明式插件 JSON 或酒馆扩展 manifest.json。"
         }
         return "安装失败：\(error.localizedDescription)"
+    }
+}
+
+// MARK: - Regex & Macro Visual Debugger Card
+
+@MainActor
+private struct StoryRegexAndMacroDebuggerCard: View {
+    let appearance: LibraryAppearance
+    let rules: [StoryRegexRecord]
+    let sessionTitle: String?
+
+    @State private var sampleInput = "<think>先检查人物动机与场景氛围…</think>\n{{user}} 推开 {{char}} 所在的书房门，檐下细雨未歇。"
+    @State private var charName = "沈砚"
+    @State private var userName = "读者"
+
+    private var enabledDisplayRules: [StoryRegexRecord] {
+        rules.filter { $0.enabled && $0.stage == .display }
+    }
+
+    private var regexPreviewOutput: String {
+        var output = sampleInput
+        for rule in enabledDisplayRules {
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) else {
+                continue
+            }
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: rule.replacement)
+        }
+        return output
+    }
+
+    private var macroExpandedOutput: String {
+        let now = Date()
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "zh_CN")
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "zh_CN")
+        timeFormatter.dateFormat = "HH:mm"
+
+        let replacements: [(String, String)] = [
+            ("{{char}}", charName.isEmpty ? "角色" : charName),
+            ("{{user}}", userName.isEmpty ? "读者" : userName),
+            ("{{session}}", sessionTitle ?? "当前剧场"),
+            ("{{date}}", dateFormatter.string(from: now)),
+            ("{{time}}", timeFormatter.string(from: now))
+        ]
+        return replacements.reduce(regexPreviewOutput) { partial, pair in
+            partial.replacingOccurrences(of: pair.0, with: pair.1)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "wand.and.rays")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityHidden(true)
+                Text("正则与宏实时调试")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                Text("生效 \(enabledDisplayRules.count) 条展示规则")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(appearance.accentSoft, in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                TextField("{{char}} 名称", text: $charName)
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                TextField("{{user}} 名称", text: $userName)
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("测试文本（支持 <think> 与 {{char}}/{{user}} 宏）")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                    Spacer(minLength: 4)
+                    Button("填入 <think> 样例") {
+                        sampleInput = "<think>内部推演：保持克制语调。</think>\n{{user}} 与 {{char}} 在 {{time}} 于书阁重逢。"
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .buttonStyle(.plain)
+                }
+
+                TextEditor(text: $sampleInput)
+                    .font(.caption.monospaced())
+                    .frame(minHeight: 72, maxHeight: 110)
+                    .padding(6)
+                    .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("正则清洗 + 宏展开实时预览")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                Text(macroExpandedOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "（清洗后为空）" : macroExpandedOutput)
+                    .font(.caption)
+                    .foregroundStyle(appearance.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.page.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.tavern.regex.debugger")
     }
 }

@@ -49,7 +49,7 @@ final class ReaderSpeechSession: ObservableObject {
     private var deferredLocation: (@MainActor () -> Void)?
     private var observers = Set<AnyCancellable>()
 
-    init(audio: any ReaderSpeechAudio = OfflineReaderSpeechAudio(),
+    init(audio: any ReaderSpeechAudio = SystemReaderSpeechAudio(),
          foreground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }) {
         self.audio = audio; self.foreground = foreground
         let center = NotificationCenter.default

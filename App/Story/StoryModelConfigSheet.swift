@@ -284,6 +284,22 @@ struct StoryModelConfigSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    StoryModelProfileSwitcherCard(
+                        appearance: appearance,
+                        currentEndpoint: trimmedEndpoint,
+                        currentModel: trimmedModel,
+                        currentAPIKey: trimmedKey,
+                        approvedHTTPEndpoint: approvedHTTPEndpoint,
+                        onActivated: { activatedRole in
+                            if activatedRole == .chat, let reloaded = try? StoryModelVault.load() {
+                                existingConfig = reloaded
+                                endpointText = reloaded.endpoint.absoluteString
+                                modelNameText = reloaded.model
+                                onSaved(reloaded)
+                            }
+                            feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/提问模型" : "生图模型"))配置档。")
+                        }
+                    )
                     if let existingConfig {
                         activeConfigCard(existingConfig)
                     }
@@ -1909,6 +1925,17 @@ struct StoryImageModelConfigCard: View {
                         .allowsHitTesting(false)
                 }
                 .accessibilityIdentifier("story.imageModel.endpoint")
+            if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
+                Text("请输入有效的接口地址，支持 /v1/chat/completions（对话出图）或 /v1/images/generations（标准生图）。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("支持 /v1/chat/completions（对话出图）与 /v1/images/generations（标准生图）两种端点。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let normalized = normalizedEndpoint, isPlaintextHTTP {
                 let approved = approvedHTTPEndpoint == normalized
@@ -2257,6 +2284,221 @@ struct StoryImageModelConfigCard: View {
                 }
                 catalogFeedback = (true, "获取模型列表失败：\(error.localizedDescription)")
             }
+        }
+    }
+}
+
+// MARK: - Multi-Model Profile Switcher Card
+
+@MainActor
+private struct StoryModelProfileSwitcherCard: View {
+    let appearance: LibraryAppearance
+    let currentEndpoint: String
+    let currentModel: String
+    let currentAPIKey: String
+    let approvedHTTPEndpoint: String?
+    let onActivated: (StoryModelProfileRole) -> Void
+
+    @State private var profiles: [StoryModelProfile] = []
+    @State private var activeSummaryModel: String?
+    @State private var newProfileName: String = ""
+    @State private var selectedSaveRole: StoryModelProfileRole = .chat
+    @State private var isShowingSaveRow = false
+    @State private var statusMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityHidden(true)
+                Text("多模型预设档")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                Button(isShowingSaveRow ? "收起" : "存为新档") {
+                    isShowingSaveRow.toggle()
+                    if isShowingSaveRow && newProfileName.isEmpty && !currentModel.isEmpty {
+                        newProfileName = currentModel
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.model.profiles.toggleSave")
+            }
+
+            if let activeSummaryModel, !activeSummaryModel.isEmpty {
+                Text("当前摘要/提问模型：\(activeSummaryModel)")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
+
+            if isShowingSaveRow {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("配置档名称（例如：主力对话 / 轻量摘要）", text: $newProfileName)
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    HStack(spacing: 8) {
+                        Picker("用途", selection: $selectedSaveRole) {
+                            Text("对话主模型").tag(StoryModelProfileRole.chat)
+                            Text("摘要/提问模型").tag(StoryModelProfileRole.summary)
+                        }
+                        .pickerStyle(.segmented)
+
+                        Button("保存") {
+                            saveCurrentAsProfile()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(appearance.accentSoft, in: Capsule())
+                        .buttonStyle(.plain)
+                        .disabled(currentEndpoint.isEmpty || currentModel.isEmpty)
+                    }
+                }
+                .padding(10)
+                .background(appearance.page.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if profiles.isEmpty {
+                Text("尚未保存多模型预设档。填写下方接口后可点击「存为新档」，快速切换对话主模型与摘要/提问模型。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(profiles) { profile in
+                            profileChip(profile)
+                        }
+                    }
+                }
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.sealAccent)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onAppear {
+            reloadProfiles()
+        }
+        .accessibilityIdentifier("story.model.profiles.card")
+    }
+
+    private func profileChip(_ profile: StoryModelProfile) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                activate(profile)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(profile.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                            .lineLimit(1)
+                        Text(roleBadge(profile.role))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    Text(profile.model)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                delete(profile)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除配置档 \(profile.name)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func roleBadge(_ role: StoryModelProfileRole) -> String {
+        switch role {
+        case .chat: return "对话"
+        case .summary: return "摘要"
+        case .image: return "生图"
+        }
+    }
+
+    private func reloadProfiles() {
+        profiles = (try? StoryModelVault.listProfiles()) ?? []
+        activeSummaryModel = (try? StoryModelVault.loadSummaryConfiguration())?.model
+    }
+
+    private func saveCurrentAsProfile() {
+        let trimmedName = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? currentModel : trimmedName
+        do {
+            _ = try StoryModelVault.saveProfile(
+                name: finalName,
+                role: selectedSaveRole,
+                endpoint: currentEndpoint,
+                model: currentModel,
+                apiKey: currentAPIKey,
+                approvedLANEndpoint: approvedHTTPEndpoint
+            )
+            newProfileName = ""
+            isShowingSaveRow = false
+            statusMessage = nil
+            reloadProfiles()
+        } catch {
+            statusMessage = "保存配置档失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func activate(_ profile: StoryModelProfile) {
+        do {
+            try StoryModelVault.activateProfile(id: profile.id)
+            statusMessage = nil
+            reloadProfiles()
+            onActivated(profile.role)
+        } catch {
+            statusMessage = "切换配置档失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func delete(_ profile: StoryModelProfile) {
+        do {
+            try StoryModelVault.deleteProfile(id: profile.id)
+            statusMessage = nil
+            reloadProfiles()
+        } catch {
+            statusMessage = "删除配置档失败：\(error.localizedDescription)"
         }
     }
 }

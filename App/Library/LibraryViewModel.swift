@@ -285,7 +285,7 @@ final class LibraryViewModel: ObservableObject {
         ticket = nil; importing = false; encodingChoice = nil
         importPresentation.finish(id)
         importDiagnostics.fail(error, for: id)
-        showImportMessage("未能导入：\(Self.safeImportFailureSummary(error))", id: id)
+        showImportMessage("未能导入：\(Self.safeImportFailureSummary(error, failedAfter: importDiagnostics.failedAfter))", id: id)
         await reload()
     }
 
@@ -310,24 +310,32 @@ final class LibraryViewModel: ObservableObject {
         message = value
     }
 
-    static func safeImportFailureSummary(_ error: Error) -> String {
+    static func safeImportFailureSummary(_ error: Error, failedAfter: ImportStage? = nil) -> String {
         if let epubError = error as? EPUBError {
+            let reason: String
             switch epubError {
             case .invalidArchive:
-                return "EPUB 归档结构无效或已损坏（EPUB）"
+                reason = "EPUB 归档结构无效或已损坏（归档异常）"
+            case .unsafePath:
+                reason = "EPUB 包含不安全的资源路径，已拒绝导入（路径安全）"
             case .limitExceeded:
-                return "EPUB 文件或资源超出安全体积限制（EPUB）"
-            case .corruptResource:
-                return "EPUB 资源校验未通过或已损坏（EPUB）"
+                reason = "EPUB 文件体积或条目数量超出安全限制（体积超限）"
             case .invalidPackage:
-                return "EPUB 元数据、目录或章节列表无效（EPUB）"
+                reason = "EPUB 元数据、目录或章节列表不完整（结构异常）"
+            case .unsupportedContent:
+                reason = "暂不支持该 EPUB 内容（如 DRM 加密、固定版式、脚本或外部资源）"
+            case .corruptResource:
+                reason = "EPUB 正文、字体或插图资源校验未通过（资源损坏）"
             case .invalidPosition:
-                return "EPUB 位置坐标无效（EPUB）"
+                reason = "EPUB 阅读位置坐标无效"
             case .staleSession:
-                return "EPUB 会话已过期（EPUB）"
-            default:
-                return "暂不支持该 EPUB 内容（如 DRM、固定版式、脚本或外部资源）（EPUB）"
+                reason = "EPUB 阅读会话已过期"
             }
+            if let stage = failedAfter,
+               stage == .epubArchive || stage == .epubChapters || stage == .epubNavigation || stage == .epubReady {
+                return "\(reason)（阶段：\(stage.label)）"
+            }
+            return reason
         }
         return ImportSafeFailure(error).summary
     }

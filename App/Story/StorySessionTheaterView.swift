@@ -133,6 +133,7 @@ struct StorySessionTheaterView: View {
     @State private var isOpeningExpanded = true
     @State private var isImmersiveReading = false
     @State private var isImmersiveChromeVisible = false
+    @State private var isChromeVisible = true
     @State private var isBranchVariablesExpanded = true
     @State private var isPresentingPresetPicker = false
     @State private var activePresetName: String?
@@ -205,6 +206,12 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingSettingsSheet = false
     @State private var isPresentingTavernWorkshop = false
     @State private var isPresentingConfigCenter = false
+    @State private var isPresentingWorldBookManager = false
+    @State private var editingTurn: StoryTurn?
+    @State private var swipeCandidates: [String] = []
+    @State private var swipeTurnSequence: Int?
+    @State private var swipeActiveIndex: Int = 0
+    @State private var isRegeneratingTurn = false
     @State private var isOnboardingDismissed = false
     @FocusState private var isActionFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -356,6 +363,7 @@ struct StorySessionTheaterView: View {
                         .tint(style.accent)
                         .navigationBarBackButtonHidden(true)
                         .toolbar(.hidden, for: .navigationBar)
+                        .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("story.session.screen")
                 )
             )
@@ -378,11 +386,25 @@ struct StorySessionTheaterView: View {
 
     private var shouldShowOnboardingOverlay: Bool {
         ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == nil
+            && ProcessInfo.processInfo.environment["YUEJING_UI_TEST_SESSION"] == nil
             && turns.isEmpty && displayedCustomOpening == nil && !isOnboardingDismissed && hasLoadedTurns
     }
 
+    private var isChromeForcedVisible: Bool {
+        isActionFocused
+            || isGeneratingRemote
+            || isPreparingDraft
+            || externalErrorMessage != nil
+            || submitBannerMessage != nil
+            || loadErrorMessage != nil
+    }
+
+    private var isNormalChromeVisible: Bool {
+        isChromeVisible || isChromeForcedVisible
+    }
+
     private var isFloatingStatusBarVisible: Bool {
-        !isImmersiveReading || isImmersiveChromeVisible
+        isImmersiveReading ? isImmersiveChromeVisible : isNormalChromeVisible
     }
 
     private var floatingVariableSummary: String? {
@@ -415,7 +437,7 @@ struct StorySessionTheaterView: View {
 
             VStack(spacing: 0) {
                 theaterScrollColumn(style: style)
-                if !isImmersiveReading {
+                if !isImmersiveReading && isNormalChromeVisible {
                     theaterBottomComposer(style: style)
                 }
             }
@@ -577,12 +599,18 @@ struct StorySessionTheaterView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                guard isImmersiveReading else { return }
+                let toggleChrome = {
+                    if isImmersiveReading {
+                        isImmersiveChromeVisible.toggle()
+                    } else if !isChromeForcedVisible {
+                        isChromeVisible.toggle()
+                    }
+                }
                 if reduceMotion {
-                    isImmersiveChromeVisible.toggle()
+                    toggleChrome()
                 } else {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        isImmersiveChromeVisible.toggle()
+                        toggleChrome()
                     }
                 }
             }
@@ -806,6 +834,13 @@ struct StorySessionTheaterView: View {
                         isPresentingTavernWorkshop = true
                     }
                 },
+                onOpenWorldBook: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingWorldBookManager = true
+                    }
+                },
                 onOpenVisualStyle: {
                     isPresentingSettingsSheet = false
                     Task { @MainActor in
@@ -857,6 +892,24 @@ struct StorySessionTheaterView: View {
                             handler()
                         }
                     }
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingWorldBookManager) {
+            StoryWorldBookManagerSheet(
+                appearance: appearance,
+                service: model.service,
+                sessionID: session.id,
+                sessionTitle: session.roleName,
+                preferredBookID: session.bookID
+            )
+        }
+        .sheet(item: $editingTurn) { turn in
+            StoryTurnEditSheet(
+                appearance: appearance,
+                turn: turn,
+                onSave: { newAction, newNarration in
+                    await saveEditedTurn(turn, action: newAction, narration: newNarration)
                 }
             )
         }
@@ -1638,6 +1691,7 @@ struct StorySessionTheaterView: View {
                         await handleSTscriptBridgeRequest(request)
                     }
                 )
+                turnFooterActionRow(turn: turn, isLatest: turn.id == turns.last?.id, style: style)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 20)
@@ -1652,6 +1706,165 @@ struct StorySessionTheaterView: View {
                     .allowsHitTesting(false)
             }
             .accessibilityIdentifier("story.turn.narration.\(turn.sequence)")
+        }
+    }
+
+    private func turnFooterActionRow(turn: StoryTurn, isLatest: Bool, style: StoryResolvedStyle) -> some View {
+        let hasSwipes = isLatest && swipeTurnSequence == turn.sequence && swipeCandidates.count > 1
+        return HStack(spacing: 10) {
+            if hasSwipes {
+                HStack(spacing: 4) {
+                    Button {
+                        switchSwipeCandidate(for: turn, delta: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(swipeActiveIndex <= 0 || isBusyWithTurn || isRegeneratingTurn)
+                    .accessibilityLabel("上一候选版本")
+
+                    Text("\(swipeActiveIndex + 1)/\(swipeCandidates.count)")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(style.secondary)
+
+                    Button {
+                        switchSwipeCandidate(for: turn, delta: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(swipeActiveIndex >= swipeCandidates.count - 1 || isBusyWithTurn || isRegeneratingTurn)
+                    .accessibilityLabel("下一候选版本")
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(style.subtleSurface.opacity(0.75), in: Capsule())
+            }
+
+            Spacer(minLength: 4)
+
+            if isLatest {
+                Button {
+                    triggerSwipeRegenerate(turn)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text(isRegeneratingTurn ? "重摇中…" : "重新生成")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(style.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: 28)
+                    .background(style.subtleSurface.opacity(0.65), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession)
+                .accessibilityIdentifier("story.turn.regenerate.\(turn.sequence)")
+            }
+
+            Button {
+                editingTurn = turn
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("编辑")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(style.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .frame(minHeight: 28)
+                .background(style.subtleSurface.opacity(0.65), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession)
+            .accessibilityIdentifier("story.turn.edit.\(turn.sequence)")
+        }
+        .padding(.top, 4)
+    }
+
+    private func saveEditedTurn(_ turn: StoryTurn, action: String, narration: String) async {
+        guard let service = model.service else { return }
+        let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNarration = narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let updated = try await service.editStoryTurn(
+                sessionID: session.id,
+                turnID: turn.id,
+                action: trimmedAction.isEmpty ? nil : trimmedAction,
+                narration: trimmedNarration.isEmpty ? nil : trimmedNarration
+            )
+            if let idx = turns.firstIndex(where: { $0.id == updated.id }) {
+                turns[idx] = updated
+            }
+            if swipeTurnSequence == updated.sequence,
+               swipeCandidates.indices.contains(swipeActiveIndex) {
+                swipeCandidates[swipeActiveIndex] = updated.narration
+            }
+            StoryHaptics.success()
+        } catch {
+            submitBannerMessage = "保存编辑失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func triggerSwipeRegenerate(_ turn: StoryTurn) {
+        guard !isBusyWithTurn, !isRegeneratingTurn, let service = model.service else { return }
+        guard turn.id == turns.last?.id else { return }
+        isRegeneratingTurn = true
+        if swipeTurnSequence != turn.sequence {
+            swipeTurnSequence = turn.sequence
+            swipeCandidates = [turn.narration]
+            swipeActiveIndex = 0
+        } else if !swipeCandidates.contains(turn.narration) {
+            swipeCandidates.append(turn.narration)
+        }
+        let originalAction = turn.action
+        let expectedCount = turns.count
+        Task { @MainActor in
+            defer { isRegeneratingTurn = false }
+            do {
+                _ = try await service.popLastStoryTurn(sessionID: session.id, expectedCount: expectedCount)
+                turns.removeAll { $0.id == turn.id }
+                actionDraft = originalAction
+                triggerPrepareRemoteGeneration()
+            } catch {
+                submitBannerMessage = "重新生成失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func switchSwipeCandidate(for turn: StoryTurn, delta: Int) {
+        let nextIndex = swipeActiveIndex + delta
+        guard swipeTurnSequence == turn.sequence,
+              swipeCandidates.indices.contains(nextIndex),
+              let service = model.service else { return }
+        let targetNarration = swipeCandidates[nextIndex]
+        swipeActiveIndex = nextIndex
+        StoryHaptics.selection()
+        Task { @MainActor in
+            do {
+                let updated = try await service.editStoryTurn(
+                    sessionID: session.id,
+                    turnID: turn.id,
+                    action: nil,
+                    narration: targetNarration
+                )
+                if let idx = turns.firstIndex(where: { $0.id == updated.id }) {
+                    turns[idx] = updated
+                }
+            } catch {
+                submitBannerMessage = "切换候选版本失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -2953,6 +3166,16 @@ struct StorySessionTheaterView: View {
                         }
                     }
                     turns.sort { $0.sequence < $1.sequence }
+                }
+                if swipeTurnSequence == newTurn.sequence {
+                    if !swipeCandidates.contains(newTurn.narration) {
+                        swipeCandidates.append(newTurn.narration)
+                    }
+                    swipeActiveIndex = max(0, swipeCandidates.count - 1)
+                } else {
+                    swipeTurnSequence = newTurn.sequence
+                    swipeCandidates = [newTurn.narration]
+                    swipeActiveIndex = 0
                 }
                 actionDraft = ""
                 atmospherePulse &+= 1
@@ -4371,6 +4594,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onSelectPreset: () -> Void
     let onOpenModelConfig: () -> Void
     let onOpenTavernWorkshop: () -> Void
+    let onOpenWorldBook: () -> Void
     let onOpenVisualStyle: () -> Void
     let onRefreshTurns: () -> Void
     let onToggleImmersive: () -> Void
@@ -4423,6 +4647,13 @@ private struct StoryTheaterSettingsSheet: View {
                         detail: "世界书 · 正则 · 快捷行动",
                         disabled: false,
                         action: onOpenTavernWorkshop
+                    )
+                    settingsRow(
+                        icon: "books.vertical",
+                        title: "世界书管理",
+                        detail: "开关与编辑本局 / 全局世界书",
+                        disabled: false,
+                        action: onOpenWorldBook
                     )
                     settingsRow(
                         icon: "wand.and.stars",
@@ -4602,8 +4833,6 @@ private struct StoryTheaterFloatingStatusBar: View {
             x: 0,
             y: 5
         )
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("story.theater.floatingStatusBar")
     }
 
     private var backButton: some View {
@@ -4698,5 +4927,70 @@ private struct StoryTheaterFloatingStatusBar: View {
         .buttonStyle(.plain)
         .accessibilityLabel("故事设置")
         .accessibilityIdentifier("story.session.settings")
+    }
+}
+
+// MARK: - Turn Edit Sheet
+
+@MainActor
+private struct StoryTurnEditSheet: View {
+    let appearance: LibraryAppearance
+    let turn: StoryTurn
+    let onSave: (String, String) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var actionText: String
+    @State private var narrationText: String
+    @State private var isSaving = false
+
+    init(
+        appearance: LibraryAppearance,
+        turn: StoryTurn,
+        onSave: @escaping (String, String) async -> Void
+    ) {
+        self.appearance = appearance
+        self.turn = turn
+        self.onSave = onSave
+        _actionText = State(initialValue: turn.action)
+        _narrationText = State(initialValue: turn.narration)
+    }
+
+    private var canSave: Bool {
+        !narrationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("第 \(turn.sequence) 幕 · 玩家行动") {
+                    TextEditor(text: $actionText)
+                        .frame(minHeight: 72)
+                        .font(.subheadline)
+                }
+                Section("第 \(turn.sequence) 幕 · AI 叙事正文") {
+                    TextEditor(text: $narrationText)
+                        .frame(minHeight: 200)
+                        .font(.subheadline)
+                }
+            }
+            .navigationTitle("编辑第 \(turn.sequence) 幕")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        isSaving = true
+                        Task {
+                            await onSave(actionText, narrationText)
+                            isSaving = false
+                            dismiss()
+                        }
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
     }
 }

@@ -23,6 +23,27 @@ public struct StoryDivergenceProfile: Codable, Equatable, Sendable {
     }
 }
 
+public enum StoryDivergenceStore {
+    private static func key(_ sessionID: UUID) -> String {
+        "YueJing.ReaderDomain.StoryDivergence.v1.\(sessionID.uuidString)"
+    }
+
+    public static func load(sessionID: UUID) -> StoryDivergenceProfile {
+        guard let data = UserDefaults.standard.data(forKey: key(sessionID)),
+              let profile = try? JSONDecoder().decode(StoryDivergenceProfile.self, from: data) else { return .init() }
+        return profile
+    }
+
+    public static func save(_ profile: StoryDivergenceProfile, sessionID: UUID) {
+        guard let data = try? JSONEncoder().encode(profile) else { return }
+        UserDefaults.standard.set(data, forKey: key(sessionID))
+    }
+
+    public static func clear(sessionID: UUID) {
+        UserDefaults.standard.removeObject(forKey: key(sessionID))
+    }
+}
+
 public enum StoryCanonTimeline {
     public static func buildPromptBlock(from profile: StoryDivergenceProfile) -> String {
         var pending: [String] = []

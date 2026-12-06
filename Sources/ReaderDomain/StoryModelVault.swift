@@ -36,6 +36,20 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     }
 }
 
+public enum StoryModelProfileRole: String, Codable, CaseIterable, Sendable {
+    case chat, summary, image
+}
+
+/// Displayable metadata; credentials and HTTP consent never leave the vault through this type.
+public struct StoryModelProfile: Codable, Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let name: String
+    public let role: StoryModelProfileRole
+    public let endpoint: String
+    public let model: String
+    public let size: String?
+}
+
 public struct StoryModelConfiguration: Equatable, Sendable {
     public let endpoint: URL
     public let model: String
@@ -216,16 +230,21 @@ public enum StoryModelVault {
     }
 
     static func read() throws -> Record? {
+        guard let data = try readData(identity) else { return nil }
+        guard data.count <= 64 * 1024, let record = try? JSONDecoder().decode(Record.self, from: data)
+        else { throw StoryModelVaultError.unavailable }
+        return record
+    }
+
+    private static func readData(_ identity: [String: Any]) throws -> Data? {
         var query = identity
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 64 * 1024,
-              let record = try? JSONDecoder().decode(Record.self, from: data)
-        else { throw StoryModelVaultError.unavailable }
-        return record
+        guard status == errSecSuccess, let data = result as? Data else { throw StoryModelVaultError.unavailable }
+        return data
     }
 
     public static func load() throws -> StoryModelConfiguration? {
@@ -274,6 +293,10 @@ public enum StoryModelVault {
                             approvedLANEndpoint: config.endpoint.scheme == "http" ? approvedLANEndpoint : nil, directStorySend: directStorySend, runtime: runtime)
         _ = try record.validated()
         guard let data = try? JSONEncoder().encode(record) else { throw StoryModelVaultError.unavailable }
+        try writeData(data, identity: identity)
+    }
+
+    private static func writeData(_ data: Data, identity: [String: Any]) throws {
         let values: [String: Any] = [kSecValueData as String: data,
                                      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         let query = identity as CFDictionary
@@ -289,5 +312,103 @@ public enum StoryModelVault {
     public static func clear() throws {
         let status = SecItemDelete(identity as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
+    }
+}
+
+extension StoryModelVault {
+    private struct SavedProfile: Codable {
+        let metadata: StoryModelProfile
+        let apiKey: String
+        let approvedLANEndpoint: String?
+
+        var textRecord: Record {
+            Record(endpoint: metadata.endpoint, model: metadata.model, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint)
+        }
+    }
+
+    private struct Profiles: Codable {
+        var entries: [SavedProfile] = []
+        // Activation takes a snapshot; editing a preset alone must not retarget a credential.
+        var activeSummary: SavedProfile?
+    }
+
+    private static var profilesIdentity: [String: Any] {
+        var query = identity
+        query[kSecAttrService as String] = "YueJing.ReaderDomain.StoryModelProfiles.v1"
+        return query
+    }
+
+    private static let profilesLock = NSLock()
+
+    private static func readProfiles() throws -> Profiles {
+        guard let data = try readData(profilesIdentity) else { return Profiles() }
+        guard let profiles = try? JSONDecoder().decode(Profiles.self, from: data) else { throw StoryModelVaultError.unavailable }
+        return profiles
+    }
+
+    private static func writeProfiles(_ profiles: Profiles) throws {
+        try writeData(JSONEncoder().encode(profiles), identity: profilesIdentity)
+    }
+
+    public static func listProfiles() throws -> [StoryModelProfile] {
+        try readProfiles().entries.map(\.metadata)
+    }
+
+    @discardableResult
+    public static func saveProfile(id: UUID = UUID(), name: String, role: StoryModelProfileRole, endpoint: String,
+                                   model: String, apiKey: String, approvedLANEndpoint: String? = nil, size: String? = nil) throws -> StoryModelProfile {
+        let url: URL
+        switch role {
+        case .chat, .summary:
+            url = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint).endpoint
+            if !apiKey.isEmpty { try validateKey(apiKey) }
+        case .image:
+            guard let value = StoryImageModelVault.normalizedEndpoint(endpoint), let normalized = URL(string: value) else {
+                throw StoryModelVaultError.invalidEndpoint
+            }
+            let image = StoryImageModelConfiguration(endpoint: normalized, model: model, size: size ?? "1024x1024")
+            url = try StoryImageModelVault.Record(configuration: image, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint).validated().endpoint
+        }
+        let metadata = StoryModelProfile(id: id, name: name, role: role, endpoint: url.absoluteString, model: model, size: size)
+        let entry = SavedProfile(metadata: metadata, apiKey: apiKey, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil)
+        profilesLock.lock(); defer { profilesLock.unlock() }
+        var profiles = try readProfiles()
+        if let index = profiles.entries.firstIndex(where: { $0.metadata.id == id }) {
+            profiles.entries[index] = entry
+        } else {
+            profiles.entries.append(entry)
+        }
+        try writeProfiles(profiles)
+        return metadata
+    }
+
+    public static func activateProfile(id: UUID) throws {
+        profilesLock.lock(); defer { profilesLock.unlock() }
+        var profiles = try readProfiles()
+        guard let saved = profiles.entries.first(where: { $0.metadata.id == id }) else { throw StoryModelVaultError.configurationChanged }
+        let p = saved.metadata
+        switch p.role {
+        case .chat:
+            try save(endpoint: p.endpoint, model: p.model, apiKey: saved.apiKey, approvedLANEndpoint: saved.approvedLANEndpoint)
+        case .image:
+            try StoryImageModelVault.save(endpoint: p.endpoint, model: p.model, apiKey: saved.apiKey,
+                                         approvedLANEndpoint: saved.approvedLANEndpoint, size: p.size ?? "1024x1024")
+        case .summary:
+            _ = try saved.textRecord.validated()
+            profiles.activeSummary = saved
+            try writeProfiles(profiles)
+        }
+    }
+
+    public static func deleteProfile(id: UUID) throws {
+        profilesLock.lock(); defer { profilesLock.unlock() }
+        var profiles = try readProfiles()
+        profiles.entries.removeAll { $0.metadata.id == id }
+        if profiles.activeSummary?.metadata.id == id { profiles.activeSummary = nil }
+        try writeProfiles(profiles)
+    }
+
+    public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {
+        try readProfiles().activeSummary?.textRecord.validated()
     }
 }

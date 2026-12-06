@@ -68,7 +68,9 @@ enum StoryModelConnectionError: LocalizedError {
     }
 }
 
-enum StoryModelTransport {
+public enum StoryModelTransport {
+    public typealias Fetch = @Sendable (StoryModelConfiguration, Data) async throws -> String
+
     static func request(configuration: StoryModelConfiguration, body: Data, record: StoryModelVault.Record?,
                         requireDirectApproval: Bool = false) throws -> URLRequest {
         let key = try StoryModelVault.credential(for: configuration, record: record, requireDirectApproval: requireDirectApproval)

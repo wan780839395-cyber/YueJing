@@ -2,6 +2,12 @@ import Foundation
 import Testing
 @testable import ReaderDomain
 
+extension Array where Element == StoryWorldBookRecord {
+    var excludingAutoDistilled: [Element] {
+        filter { $0.groupName != StoryBookWorldBookDistiller.groupName }
+    }
+}
+
 struct StoryTavernCoreTests {
     private let config = StoryModelConfiguration(endpoint: URL(string: "https://example.invalid/v1/chat/completions")!, model: "fixture")
 
@@ -405,8 +411,8 @@ struct StoryTavernCoreTests {
         _ = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in raw }
 
         let service = LibraryService(store: try LibraryStore(root: f.managed))
-        #expect(try await service.storyWorldBookEntries(sessionID: a.id) == [global, local])
-        #expect(try await service.storyWorldBookEntries(sessionID: b.id) == [global])
+        #expect(try await service.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled == [global, local])
+        #expect(try await service.storyWorldBookEntries(sessionID: b.id).excludingAutoDistilled == [global])
         #expect(try await service.storyRegexRules(sessionID: a.id) == [shared, privateRule])
         #expect(try await service.storyRegexRules(sessionID: b.id) == [shared])
         let variables = try await service.exportStoryVariables(sessionID: a.id)
@@ -423,7 +429,7 @@ struct StoryTavernCoreTests {
         try await service.deleteStoryWorldBookEntry(id: local.id)
         try await service.deleteStoryRegexRule(id: privateRule.id)
         try await service.deleteStoryVariables(sessionID: a.id)
-        #expect(try await service.storyWorldBookEntries(sessionID: a.id) == [global])
+        #expect(try await service.storyWorldBookEntries(sessionID: a.id).excludingAutoDistilled == [global])
         #expect(try await service.storyRegexRules(sessionID: a.id) == [shared])
         #expect(try await service.exportStoryVariables(sessionID: a.id).values.isEmpty)
         #expect(try await service.exportStoryVariables(sessionID: b.id) == sibling)

@@ -27,11 +27,19 @@ public enum StoryImageModelVault {
 
     /// Reuse the chat vault's literal authority/path validation and local scheme defaults, not its key or approvals.
     public static func normalizedEndpoint(_ input: String) -> String? {
+        normalizedEndpoint(input, preserveStoredPath: false)
+    }
+
+    // Never move an already-configured POST (or its credential) to a different path.
+    fileprivate static func normalizedEndpoint(_ input: String, preserveStoredPath: Bool) -> String? {
         guard let checked = StoryModelVault.normalizedEndpoint(input), var parts = URLComponents(string: checked) else { return nil }
         var path = parts.percentEncodedPath
         if path.hasSuffix("/") { path.removeLast() }
-        if !path.hasSuffix("/images/generations") {
-            let chat = "/chat/completions"
+        let chat = "/chat/completions"
+        // The chat vault also synthesizes that suffix for a bare host or /v1.
+        let explicitChat = input.hasSuffix(chat) || input.hasSuffix(chat + "/")
+        if !preserveStoredPath && path == "/images/generations" { path = "/v1" + path }
+        if !path.hasSuffix("/images/generations") && !(explicitChat && path.hasSuffix(chat)) {
             if path.hasSuffix(chat) { path.removeLast(chat.count) }
             if !path.hasSuffix("/v1") { path += "/v1" }
             path += "/images/generations"
@@ -48,7 +56,7 @@ public enum StoryImageModelVault {
         func validated() throws -> StoryImageModelConfiguration {
             let url = configuration.endpoint
             let value = url.absoluteString
-            guard url.baseURL == nil, normalizedEndpoint(value) == value,
+            guard url.baseURL == nil, normalizedEndpoint(value, preserveStoredPath: true) == value,
                   url.scheme?.lowercased() == "https" || approvedLANEndpoint?.utf8.elementsEqual(value.utf8) == true
             else { throw StoryModelVaultError.invalidEndpoint }
             guard !configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelVaultError.invalidModel }
@@ -156,7 +164,7 @@ public enum StoryImageGenerator {
     public static func generate(prompt: String, configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
-        guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString) == endpoint.absoluteString
+        guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
         else { throw StoryModelVaultError.invalidEndpoint }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
         let needsApproval = endpoint.scheme?.lowercased() == "http"
@@ -165,26 +173,72 @@ public enum StoryImageGenerator {
         var request = StoryModelSessionPolicy.request(to: endpoint, key: fetch == nil ? key : "")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body = ["prompt": prompt, "model": configuration.model, "size": configuration.size]
-        body["quality"] = configuration.quality
-        body["style"] = configuration.style
-        request.httpBody = try JSONEncoder().encode(body)
-        // Let each model use its default output format (some do not accept response_format).
-        struct Item: Decodable { let b64_json: String?; let url: URL? }
-        struct Result: Decodable { let data: [Item] }
+        let chat = endpoint.path.hasSuffix("/chat/completions")
+        if chat {
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": configuration.model, "messages": [["role": "user", "content": prompt]], "stream": false
+            ])
+        } else {
+            var body = ["prompt": prompt, "model": configuration.model, "size": configuration.size]
+            body["quality"] = configuration.quality
+            body["style"] = configuration.style
+            request.httpBody = try JSONEncoder().encode(body)
+        }
         let response = try await send(request)
         try Task.checkCancellation()
-        guard let result = try? JSONDecoder().decode(Result.self, from: response), let item = result.data.first
-        else { throw StoryModelTransportError.malformed }
+        let item: Item
+        if chat {
+            guard let extracted = chatImage(in: response) else { throw StoryModelTransportError.malformed }
+            item = extracted
+        } else {
+            struct Result: Decodable { let data: [Item] }
+            guard let result = try? JSONDecoder().decode(Result.self, from: response), let first = result.data.first
+            else { throw StoryModelTransportError.malformed }
+            item = first
+        }
         if let encoded = item.b64_json, let image = Data(base64Encoded: encoded), !image.isEmpty { return image }
         guard let url = item.url, !(url.host ?? "").isEmpty, url.user == nil, url.password == nil,
-              url.scheme?.lowercased() == "https" || (needsApproval && url.absoluteString == endpoint.absoluteString)
+              url.scheme?.lowercased() == "https" || (!chat && needsApproval && url.absoluteString == endpoint.absoluteString)
         else { throw StoryModelTransportError.malformed }
         // A URL response is a separate GET (often a signed CDN URL), never a replay of the authorized POST.
         let image = try await send(StoryModelSessionPolicy.request(to: url, key: ""))
         try Task.checkCancellation()
         guard !image.isEmpty else { throw StoryModelTransportError.malformed }
         return image
+    }
+
+    private struct Item: Decodable { let b64_json: String?; let url: URL? }
+
+    private static func chatImage(in data: Data) -> Item? {
+        typealias Object = [String: Any]
+        guard let result = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+              let choices = result["choices"] as? [Any], let choice = choices.first as? Object,
+              let message = choice["message"] as? Object else { return nil }
+
+        let dataURI = #"data:image/[a-zA-Z0-9+.\-]+;base64,[A-Za-z0-9+/]+=*"#
+        func reference(_ raw: String) -> Item? {
+            if raw.hasPrefix("data:image/"), raw.range(of: "^" + dataURI + "$", options: .regularExpression) != nil,
+               let comma = raw.firstIndex(of: ",") {
+                return Item(b64_json: String(raw[raw.index(after: comma)...]), url: nil)
+            }
+            guard raw.lowercased().hasPrefix("https://"), let url = URL(string: raw) else { return nil }
+            return Item(b64_json: nil, url: url)
+        }
+        for field in ["images", "content"] {
+            for block in message[field] as? [Any] ?? [] {
+                if let raw = block as? String, let image = reference(raw) { return image }
+                guard let object = block as? Object else { continue }
+                if let encoded = object["b64_json"] as? String, !encoded.isEmpty { return Item(b64_json: encoded, url: nil) }
+                if let raw = (object["image_url"] as? Object)?["url"] as? String ?? object["url"] as? String,
+                   let image = reference(raw) { return image }
+            }
+        }
+        guard let text = message["content"] as? String else { return nil }
+        if let range = text.range(of: dataURI, options: .regularExpression) { return reference(String(text[range])) }
+        let markdown = #"!\[[^\]]*\]\((https://[^\s)]+)\)"#
+        guard let match = (try? NSRegularExpression(pattern: markdown))?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let urlRange = Range(match.range(at: 1), in: text) else { return nil }
+        return reference(String(text[urlRange]))
     }
 
     private static func networkFetch(_ request: URLRequest) async throws -> Data {

@@ -111,6 +111,36 @@ struct EPUBPackageTests {
         try expectCorrectedRasterResources()
     }
 
+    @Test func epubPackageAcceptsLegacyReferencesAndUndecodableOptionalTOC() throws {
+        let root = try EPUBTestSupport.makeWorkspace(); defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("legacy.epub")
+        let container = #"<c:Container xmlns:c="urn:oasis:names:tc:opendocument:xmlns:container"><c:rootfiles><c:rootfile full-path="/OPS//book.opf" media-type="Application/OEBPS-Package+XML"/></c:rootfiles></c:Container>"#
+        let opf = """
+        <package version="3.0"><metadata><title>Legacy</title></metadata><manifest>
+        <item id="ch" href="Text//one.html" media-type="text/html"/>
+        <item id="pic" href="/OPS/pic.jpg" media-type="image/jpg"/>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        </manifest><spine toc="ncx"><itemref idref="ch"/></spine></package>
+        """
+        try EPUBTestSupport.writeZIP(at: archive, entries: [
+            ("meta-inf/Container.XML", Data([0xEF, 0xBB, 0xBF]) + Data(container.utf8), .deflate),
+            ("mimetype", Data((String(repeating: " ", count: 65) + "application/epub+zip\n").utf8), .none),
+            ("OPS/book.opf", Data(opf.utf8), .deflate),
+            ("OPS/Text/one.html", Data(#"<html><body><p>Legacy</p><img src="/OPS//pic.jpg"/></body></html>"#.utf8), .deflate),
+            ("OPS/pic.jpg", try EPUBTestSupport.jpegData(), .none),
+            ("OPS/nav.xhtml", Data([0xff]), .none), ("OPS/toc.ncx", Data(), .none)
+        ])
+        let package = try EPUBPackageParser.parse(archiveURL: archive, destination: root.appendingPathComponent("out"))
+        #expect(package.textNodes["OPS/Text/one.html"] == ["Legacy"])
+        #expect(package.resources.map(\.mediaType) == ["application/xhtml+xml", "image/jpeg"])
+        #expect(package.navigation == [EPUBNavigationItem(title: "Chapter 1", path: "OPS/Text/one.html", fragment: nil, depth: 0)])
+        #expect(package.styleCompatibility?.issues.contains(.navigationUnavailable) == true)
+        for unsafe in ["/../escape", "//host/path", "a//%2e%2e/escape", "a%2fb"] {
+            #expect(throws: EPUBError.unsafePath) { try EPUBResourcePath.resolveBookReference(unsafe, relativeTo: "OPS/book.opf") }
+        }
+    }
+
     @Test func epubPackageResolvesNavAndNCXHierarchyWithValidatedFragments() throws {
         let root = try EPUBTestSupport.makeWorkspace(); defer { try? FileManager.default.removeItem(at: root) }
         let chapters = [

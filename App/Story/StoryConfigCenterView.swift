@@ -23,6 +23,7 @@ struct StoryConfigCenterView: View {
     @State private var isPresentingModelConfig = false
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
+    @State private var isPresentingWorldBook = false
     @State private var presetRefreshTask: Task<Void, Never>?
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isImportingTavernFile = false
@@ -111,6 +112,14 @@ struct StoryConfigCenterView: View {
                 model: model,
                 appearance: appearance,
                 mode: .manage
+            )
+        }
+        .sheet(isPresented: $isPresentingWorldBook) {
+            StoryWorldBookManagerSheet(
+                appearance: appearance,
+                service: model.service,
+                sessionID: sessionID,
+                sessionTitle: nil
             )
         }
         .sheet(isPresented: $isPresentingTavernWorkshop, onDismiss: {
@@ -235,6 +244,27 @@ struct StoryConfigCenterView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.extensions")
+
+                Divider()
+                    .overlay(appearance.edge.opacity(0.55))
+                    .padding(.leading, 56)
+
+                Button {
+                    isPresentingWorldBook = true
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "books.vertical",
+                        title: "世界书管理",
+                        subtitle: "查看与开关全局或本局世界书条目",
+                        badgeText: "World Info",
+                        isHighlighted: false
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(model.service == nil)
+                .opacity(model.service == nil ? 0.55 : 1)
+                .accessibilityIdentifier("story.config.worldBook")
 
                 Divider()
                     .overlay(appearance.edge.opacity(0.55))
