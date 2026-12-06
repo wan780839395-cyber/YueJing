@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "active": "story-device-052",
+  "active": "story-device-053",
   "defaults": {
     "branch": "dev/workflow-optimization",
     "runner": "macos-15",
@@ -274,6 +274,13 @@
       "build": "54",
       "product": "04c694c18419e5915206bb61726e78ceaabb4bc6",
       "plan_sha256": "d26941a1cd577485c10323296e3c6f6f0219e7d1ba5aad56a301f1e8488cb534",
+      "runner": "macos-15-intel"
+    },
+    "story-device-053": {
+      "version": "0.2.53",
+      "build": "55",
+      "product": "0c9e4d400380880d96ce6dd15b59509513b1f53e",
+      "plan_sha256": "2cfc1a1c94ced7d4b782c1f6ae21e3626e32ec51f715fc226202fcb458de2e66",
       "runner": "macos-15-intel"
     }
   }
