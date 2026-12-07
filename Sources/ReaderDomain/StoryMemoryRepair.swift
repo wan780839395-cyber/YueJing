@@ -13,6 +13,13 @@ public struct StoryMemoryRepairDraft: Identifiable, Sendable {
     let body: Data
 }
 
+public struct StoryBatchMemoryRepairResult: Equatable, Sendable {
+    public let localRecoveredCount: Int
+    public let remoteRepairedCount: Int
+    public let failedSequences: [Int]
+    public let remainingPendingCount: Int
+}
+
 extension LibraryService {
     /// Local-only replay of fully understood prose; never guesses from the player's action.
     public func recoverLocalStoryMemory(sessionID: UUID) async throws {
@@ -50,5 +57,49 @@ extension LibraryService {
         let changes = try StoryMemoryProtocol.parseChanges(reply, narration: draft.narration)
         try Task.checkCancellation()
         try await store.applyMemory(sessionID:draft.sessionID, turnID:draft.turnID, narration:draft.narration, changes:changes)
+    }
+
+    /// User-confirmed batch repair of all pending memory jobs in a branch.
+    /// First recovers everything provable locally at zero cost, then repairs remaining turns sequentially.
+    public func batchRepairPendingMemories(
+        sessionID: UUID,
+        configuration: StoryModelConfiguration,
+        onProgress: @escaping @Sendable (Int, Int, Int) async -> Void = { _, _, _ in }
+    ) async throws -> StoryBatchMemoryRepairResult {
+        let beforeLocal = try await store.storyMemoryPending(sessionID: sessionID).count
+        try await recoverLocalStoryMemory(sessionID: sessionID)
+        let pendingAfterLocal = try await store.storyMemoryPending(sessionID: sessionID)
+        let localRecovered = max(0, beforeLocal - pendingAfterLocal.count)
+        guard !pendingAfterLocal.isEmpty else {
+            return StoryBatchMemoryRepairResult(
+                localRecoveredCount: localRecovered,
+                remoteRepairedCount: 0,
+                failedSequences: [],
+                remainingPendingCount: 0
+            )
+        }
+        var remoteRepaired = 0
+        var failedSequences: [Int] = []
+        let total = pendingAfterLocal.count
+        for (index, turn) in pendingAfterLocal.enumerated() {
+            try Task.checkCancellation()
+            await onProgress(index + 1, total, turn.sequence)
+            do {
+                let draft = try await prepareStoryMemoryRepair(sessionID: sessionID, turnID: turn.id, configuration: configuration)
+                try await repairStoryMemory(draft)
+                remoteRepaired += 1
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failedSequences.append(turn.sequence)
+            }
+        }
+        let remaining = (try? await store.storyMemoryPending(sessionID: sessionID).count) ?? failedSequences.count
+        return StoryBatchMemoryRepairResult(
+            localRecoveredCount: localRecovered,
+            remoteRepairedCount: remoteRepaired,
+            failedSequences: failedSequences,
+            remainingPendingCount: remaining
+        )
     }
 }

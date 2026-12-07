@@ -270,7 +270,12 @@ public enum StoryImageGenerator {
         // A URL response is a separate GET (often a signed CDN URL), never a replay of the authorized POST.
         var download = StoryModelSessionPolicy.request(to: url, key: "")
         download.timeoutInterval = 120
-        let image = try await send(download)
+        let image: Data
+        do { image = try await send(download) }
+        catch StoryModelTransportError.http(404) where probeKey != nil {
+            // The generation POST succeeded. A missing CDN asset is not a missing generation route.
+            throw ProbeDownloadError.notFound
+        }
         try Task.checkCancellation()
         guard !image.isEmpty else { throw StoryModelTransportError.malformed }
         return image
@@ -337,6 +342,7 @@ public enum StoryImageGenerator {
     }
 
     enum ProbeMismatch: Error { case chatRequired, standardRequired }
+    enum ProbeDownloadError: Error { case notFound }
 
     /// Only return a typed signal; never attach provider text to an error or report.
     static func probeMismatch(status: Int, endpoint: URL, body: Data) -> ProbeMismatch? {

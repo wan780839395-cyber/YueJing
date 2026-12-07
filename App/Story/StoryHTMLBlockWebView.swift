@@ -134,6 +134,7 @@ struct StoryHTMLStyleTokens: Equatable {
     let sealHex: String
     let edgeRGBA: String
     let fontStack: String
+    let baseFontSizePx: Int
 
     @MainActor
     init(style: StoryResolvedStyle) {
@@ -148,14 +149,43 @@ struct StoryHTMLStyleTokens: Equatable {
         self.accentSoftRGBA = Self.cssColor(style.accentSoft, traits: traits, fallback: style.isDark ? "rgba(229,183,94,0.18)" : "rgba(190,59,43,0.13)")
         self.sealHex = Self.cssColor(style.sealAccent, traits: traits, fallback: style.isDark ? "#7baab7" : "#2c646e")
         self.edgeRGBA = Self.cssColor(style.edge, traits: traits, fallback: style.isDark ? "rgba(229,183,94,0.32)" : "rgba(44,100,110,0.28)")
-        switch style.typography {
-        case .classicSerif, .calligraphicHeader:
-            self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
-        case .editorialSans:
-            self.fontStack = "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+        let reading = style.readingTypography.validated
+        if reading.followPresetHTMLFont {
+            self.baseFontSizePx = 15
+            switch style.typography {
+            case .classicSerif, .calligraphicHeader:
+                self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
+            case .editorialSans:
+                self.fontStack = "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+            }
+        } else {
+            self.baseFontSizePx = max(13, min(26, Int(reading.fontSize.rounded()) - 1))
+            switch reading.fontFamily {
+            case .followStyle:
+                switch style.typography {
+                case .classicSerif, .calligraphicHeader:
+                    self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
+                case .editorialSans:
+                    self.fontStack = "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+                }
+            case .systemSerif:
+                self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
+            case .systemSans:
+                self.fontStack = "-apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+            case .systemRounded:
+                self.fontStack = "ui-rounded, \"PingFang SC\", -apple-system, sans-serif"
+            case .kaiti:
+                self.fontStack = "\"Kaiti SC\", \"STKaiti\", \"Songti SC\", serif"
+            case .customImported:
+                if let custom = style.customFontName, !custom.isEmpty {
+                    let escaped = custom.replacingOccurrences(of: "\"", with: "")
+                    self.fontStack = "\"\(escaped)\", \"Songti SC\", -apple-system, sans-serif"
+                } else {
+                    self.fontStack = "\"Songti SC\", \"Noto Serif SC\", Georgia, ui-serif, serif"
+                }
+            }
         }
     }
-
     @MainActor
     private static func cssColor(_ color: Color, traits: UITraitCollection, fallback: String) -> String {
         let resolved = UIColor(color).resolvedColor(with: traits)
@@ -297,8 +327,7 @@ enum StoryHTMLDocumentBuilder {
             background: transparent;
             color: var(--yj-fg);
             font-family: \(tokens.fontStack);
-            font-size: 15px;
-            line-height: 1.65;
+            font-size: \(tokens.baseFontSizePx)px;
             -webkit-text-size-adjust: 100%;
             overflow-wrap: break-word;
             word-break: break-word;
@@ -1584,7 +1613,7 @@ struct StoryFormattedProseView: View {
 
     private func proseBlock(_ rawText: String) -> some View {
         let formatted = Self.parse(rawText)
-        return VStack(alignment: .leading, spacing: 13) {
+        return VStack(alignment: .leading, spacing: style.proseParagraphSpacing) {
             if let heading = formatted.chapterHeading {
                 Text(heading)
                     .font(style.chapterHeadingFont)
@@ -1654,10 +1683,19 @@ private struct StoryCurrentSessionIDKey: EnvironmentKey {
     static let defaultValue: UUID? = nil
 }
 
+private struct StoryWorldGenreKey: EnvironmentKey {
+    static let defaultValue: StoryWorldGenre = .general
+}
+
 extension EnvironmentValues {
     var storyCurrentSessionID: UUID? {
         get { self[StoryCurrentSessionIDKey.self] }
         set { self[StoryCurrentSessionIDKey.self] = newValue }
+    }
+
+    var storyWorldGenre: StoryWorldGenre {
+        get { self[StoryWorldGenreKey.self] }
+        set { self[StoryWorldGenreKey.self] = newValue }
     }
 }
 
@@ -1881,6 +1919,7 @@ struct StoryInlineImageCard: View {
     let style: StoryResolvedStyle
 
     @Environment(\.storyCurrentSessionID) private var sessionID
+    @Environment(\.storyWorldGenre) private var sessionWorldGenre
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var styleStore = StoryImageStyleObservableStore.shared
     @State private var customPrompt: String?
@@ -1889,6 +1928,9 @@ struct StoryInlineImageCard: View {
     @State private var overrideStyleID: String?
     @State private var isStyleStripExpanded = false
     @State private var isPresentingStyleManager = false
+    @State private var isPresentingVisualManager = false
+    @State private var visualSheets: [StoryCharacterVisualSheet] = []
+    @State private var worldVisualProfile = StoryWorldVisualProfile()
     @State private var generatedImage: UIImage?
     @State private var galleryItemID: UUID?
     @State private var lastGeneratedComposedPrompt: String?
@@ -1907,10 +1949,24 @@ struct StoryInlineImageCard: View {
         styleStore.preset(for: overrideStyleID)
     }
 
-    private var composedPrompt: String {
-        StoryImageStylePreset.composePrompt(base: effectivePrompt, style: activeStyle)
+    private var consistencyResult: StoryVisualConsistencyResult {
+        guard !visualSheets.isEmpty else {
+            return StoryVisualConsistencyResult(prompt: effectivePrompt, appliedNames: [], sceneAdaptedNames: [])
+        }
+        return StoryCharacterVisualStore.applyConsistencyDetailed(to: effectivePrompt, sheets: visualSheets)
     }
 
+    private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
+        StoryWorldVisualStore.applyWorldAnchor(
+            to: consistencyResult.prompt,
+            genre: sessionWorldGenre,
+            profile: worldVisualProfile
+        )
+    }
+
+    private var composedPrompt: String {
+        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: activeStyle)
+    }
     private var hasPendingStyleChange: Bool {
         generatedImage != nil
             && lastGeneratedComposedPrompt != nil
@@ -2042,13 +2098,51 @@ struct StoryInlineImageCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if worldAnchoredResult.appliedLabel != nil || !consistencyResult.appliedNames.isEmpty {
+                HStack(spacing: 6) {
+                    if let worldLabel = worldAnchoredResult.appliedLabel {
+                        HStack(spacing: 4) {
+                            Image(systemName: "globe.asia.australia")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(style.accent)
+                                .accessibilityHidden(true)
+                            Text("世界观：\(worldLabel)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(style.accent)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(style.accentSoft, in: Capsule())
+                        .accessibilityIdentifier("story.inlineImage.worldBadge")
+                    }
+
+                    if !consistencyResult.appliedNames.isEmpty {
+                        let adaptedSuffix = consistencyResult.sceneAdaptedNames.isEmpty ? "" : " · 装束随剧情"
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.2.crop.square.stack")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(style.accent)
+                                .accessibilityHidden(true)
+                            Text("形象：\(consistencyResult.appliedNames.joined(separator: " / "))\(adaptedSuffix)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(style.accent)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(style.accentSoft, in: Capsule())
+                        .accessibilityIdentifier("story.inlineImage.consistencyBadge")
+                    }
+                }
+            }
+
             if hasPendingStyleChange {
-                Text("已切换画风为「\(activeStyle.name)」，点击下方按钮按新画风重绘。")
+                Text("画风或角色形象已更新（当前「\(activeStyle.name)」），点击下方按钮按最新设定重绘。")
                     .font(.caption2)
                     .foregroundStyle(style.accent)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
             if let errorMessage {
                 Text(errorMessage)
                     .font(.caption2)
@@ -2074,7 +2168,28 @@ struct StoryInlineImageCard: View {
                 }
             )
         }
+        .sheet(isPresented: $isPresentingVisualManager) {
+            if let sid = sessionID {
+                StoryCharacterVisualManagerSheet(
+                    sessionID: sid,
+                    protagonistName: nil,
+                    appearance: modalAppearance,
+                    seedPrompt: effectivePrompt,
+                    defaultWorldGenre: sessionWorldGenre
+                )
+            }
+        }
+        .onChange(of: isPresentingVisualManager) { presented in
+            if !presented, let sid = sessionID {
+                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
+                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+            }
+        }
         .onAppear {
+            if let sid = sessionID {
+                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
+                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+            }
             let targetPrompt = composedPrompt
             if generatedImage == nil,
                let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: targetPrompt) {
@@ -2206,6 +2321,28 @@ struct StoryInlineImageCard: View {
                 .accessibilityIdentifier("story.inlineImage.tweakPrompt")
             }
 
+            if !isGenerating, sessionID != nil {
+                Button {
+                    StoryHaptics.selection()
+                    isPresentingVisualManager = true
+                } label: {
+                    Label(
+                        consistencyResult.appliedNames.isEmpty ? "角色形象" : "形象(\(consistencyResult.appliedNames.count))",
+                        systemImage: "person.2.crop.square.stack"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(consistencyResult.appliedNames.isEmpty ? style.secondary : style.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        consistencyResult.appliedNames.isEmpty ? style.surface.opacity(0.85) : style.accentSoft,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.inlineImage.visualSheets")
+            }
+
             if isGenerating {
                 Button {
                     StoryHaptics.selection()
@@ -2229,7 +2366,7 @@ struct StoryInlineImageCard: View {
     private func applySelectedStyle(_ picked: StoryImageStylePreset) {
         overrideStyleID = picked.id
         errorMessage = nil
-        let nextPrompt = StoryImageStylePreset.composePrompt(base: effectivePrompt, style: picked)
+        let nextPrompt = StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: picked)
         if let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: nextPrompt) {
             generatedImage = cached.image
             galleryItemID = cached.id
@@ -2311,9 +2448,10 @@ struct StoryInlineImageCard: View {
 struct StoryImageGallerySheet: View {
     let sessionID: UUID
     let appearance: LibraryAppearance
-
+    var defaultWorldGenre: StoryWorldGenre = .general
     @ObservedObject private var gallery = StoryGeneratedImageGalleryStore.shared
     @State private var selectedItemID: UUID?
+    @State private var isPresentingVisualManager = false
     @Environment(\.dismiss) private var dismiss
 
     private var sessionItems: [StoryGeneratedImageGalleryStore.Item] {
@@ -2373,6 +2511,16 @@ struct StoryImageGallerySheet: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        isPresentingVisualManager = true
+                    } label: {
+                        Label("形象库", systemImage: "person.2.crop.square.stack")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityIdentifier("story.imageGallery.visualSheets")
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
                         .font(AppVisualStyle.actionFont)
@@ -2381,12 +2529,24 @@ struct StoryImageGallerySheet: View {
                 }
             }
         }
+        .sheet(isPresented: $isPresentingVisualManager) {
+            StoryCharacterVisualManagerSheet(
+                sessionID: sessionID,
+                protagonistName: nil,
+                appearance: appearance,
+                defaultWorldGenre: defaultWorldGenre
+            )
+        }
         .sheet(isPresented: Binding(
             get: { selectedItem != nil },
             set: { if !$0 { selectedItemID = nil } }
         )) {
             if let item = selectedItem {
-                StoryGalleryDetailSheet(item: item, appearance: appearance)
+                StoryGalleryDetailSheet(
+                    item: item,
+                    appearance: appearance,
+                    defaultWorldGenre: defaultWorldGenre
+                )
             }
         }
         .accessibilityIdentifier("story.imageGallery.sheet")
@@ -2434,19 +2594,28 @@ private struct StoryGalleryGridCard: View {
 private struct StoryGalleryDetailSheet: View {
     let item: StoryGeneratedImageGalleryStore.Item
     let appearance: LibraryAppearance
+    let defaultWorldGenre: StoryWorldGenre
 
     @ObservedObject private var styleStore = StoryImageStyleObservableStore.shared
     @State private var selectedStyleID: String
     @State private var draftPrompt: String
     @State private var isPresentingStyleManager = false
+    @State private var isPresentingVisualManager = false
+    @State private var visualSheets: [StoryCharacterVisualSheet] = []
+    @State private var worldVisualProfile = StoryWorldVisualProfile()
     @State private var isRegenerating = false
     @State private var errorMessage: String?
     @State private var generateTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
-    init(item: StoryGeneratedImageGalleryStore.Item, appearance: LibraryAppearance) {
+    init(
+        item: StoryGeneratedImageGalleryStore.Item,
+        appearance: LibraryAppearance,
+        defaultWorldGenre: StoryWorldGenre = .general
+    ) {
         self.item = item
         self.appearance = appearance
+        self.defaultWorldGenre = defaultWorldGenre
         let parsed = StoryImageStyleObservableStore.splitExistingPrompt(
             item.prompt,
             presets: StoryImageStyleStore.allPresets()
@@ -2459,10 +2628,24 @@ private struct StoryGalleryDetailSheet: View {
         styleStore.preset(for: selectedStyleID)
     }
 
-    private var composedPromptPreview: String {
-        StoryImageStylePreset.composePrompt(base: draftPrompt, style: activeStyle)
+    private var consistencyResult: StoryVisualConsistencyResult {
+        guard !visualSheets.isEmpty else {
+            return StoryVisualConsistencyResult(prompt: draftPrompt, appliedNames: [], sceneAdaptedNames: [])
+        }
+        return StoryCharacterVisualStore.applyConsistencyDetailed(to: draftPrompt, sheets: visualSheets)
     }
 
+    private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
+        StoryWorldVisualStore.applyWorldAnchor(
+            to: consistencyResult.prompt,
+            genre: defaultWorldGenre,
+            profile: worldVisualProfile
+        )
+    }
+
+    private var composedPromptPreview: String {
+        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: activeStyle)
+    }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -2523,22 +2706,59 @@ private struct StoryGalleryDetailSheet: View {
                             }
                             .accessibilityIdentifier("story.imageGallery.detail.promptField")
 
-                        if !activeStyle.promptTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if let sid = item.sessionID {
+                            HStack(spacing: 8) {
+                                if let worldLabel = worldAnchoredResult.appliedLabel {
+                                    Label("世界观：\(worldLabel)", systemImage: "globe.asia.australia")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(appearance.accent)
+                                        .lineLimit(1)
+                                }
+                                if !consistencyResult.appliedNames.isEmpty {
+                                    Label(
+                                        "形象：\(consistencyResult.appliedNames.joined(separator: " / "))",
+                                        systemImage: "person.2.crop.square.stack"
+                                    )
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(appearance.accent)
+                                    .lineLimit(1)
+                                } else if worldAnchoredResult.appliedLabel == nil {
+                                    Text("配置世界观与角色形象，保持辨识度并贴合原著")
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Button("世界观与形象") {
+                                    _ = sid
+                                    isPresentingVisualManager = true
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(appearance.accentSoft, in: Capsule())
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if !activeStyle.promptTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || !consistencyResult.appliedNames.isEmpty
+                            || worldAnchoredResult.appliedLabel != nil {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("最终发送提示词（含画风）")
+                                Text("最终发送提示词（含世界观、角色形象与画风）")
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(appearance.secondary)
                                 Text(composedPromptPreview)
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(appearance.secondary.opacity(0.9))
-                                    .lineLimit(3)
+                                    .lineLimit(4)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
-
                         if let errorMessage {
                             Text(errorMessage)
                                 .font(.caption2)
@@ -2592,6 +2812,29 @@ private struct StoryGalleryDetailSheet: View {
                 }
             )
         }
+        .sheet(isPresented: $isPresentingVisualManager) {
+            if let sid = item.sessionID {
+                StoryCharacterVisualManagerSheet(
+                    sessionID: sid,
+                    protagonistName: nil,
+                    appearance: appearance,
+                    seedPrompt: draftPrompt,
+                    defaultWorldGenre: defaultWorldGenre
+                )
+            }
+        }
+        .onAppear {
+            if let sid = item.sessionID {
+                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
+                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+            }
+        }
+        .onChange(of: isPresentingVisualManager) { presented in
+            if !presented, let sid = item.sessionID {
+                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
+                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+            }
+        }
         .onDisappear {
             generateTask?.cancel()
             generateTask = nil
@@ -2601,7 +2844,13 @@ private struct StoryGalleryDetailSheet: View {
     private func regenerate() {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRegenerating else { return }
-        let finalPrompt = StoryImageStylePreset.composePrompt(base: trimmed, style: activeStyle)
+        let consistency = StoryCharacterVisualStore.applyConsistencyDetailed(to: trimmed, sheets: visualSheets)
+        let worldAnchored = StoryWorldVisualStore.applyWorldAnchor(
+            to: consistency.prompt,
+            genre: defaultWorldGenre,
+            profile: worldVisualProfile
+        )
+        let finalPrompt = StoryImageStylePreset.composePrompt(base: worldAnchored.prompt, style: activeStyle)
         errorMessage = nil
         guard let config = try? StoryImageModelVault.load() else {
             errorMessage = "尚未配置生图模型，请先在「模型配置」中填写生图模型。"

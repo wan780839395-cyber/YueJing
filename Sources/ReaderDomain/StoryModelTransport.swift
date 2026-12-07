@@ -225,7 +225,7 @@ public enum StoryModelTransport {
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,
                                  allowsTools: Bool, onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
-        let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.read(), requireDirectApproval: requireDirectApproval)
+        let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
         let firstOutput = StoryFirstOutput()
         do {
             return try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {

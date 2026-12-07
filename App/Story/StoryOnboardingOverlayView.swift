@@ -28,6 +28,7 @@ struct StoryOnboardingOverlayView: View {
     @State private var activeTask: Task<Void, Never>?
     @State private var atmospherePulse = 0
     @State private var glowBreathing = false
+    @State private var inferredGenre: StoryWorldGenre = .general
     @FocusState private var isEditorFocused: Bool
 
     private var currentAnswerBinding: Binding<String> {
@@ -253,12 +254,25 @@ struct StoryOnboardingOverlayView: View {
 
     private func questionStage(_ item: StoryImmersiveOpeningGenerator.Question) -> some View {
         VStack(alignment: .leading, spacing: 18) {
+            if let dimension = item.dimension?.trimmingCharacters(in: .whitespacesAndNewlines), !dimension.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "tag.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(dimension)
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(style.accentSoft, in: Capsule())
+            }
+
             Text(item.question)
                 .font(style.chapterHeadingFont)
                 .lineSpacing(6)
                 .foregroundStyle(style.foreground)
                 .fixedSize(horizontal: false, vertical: true)
-
             if !item.suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("灵感参考（点击填入）")
@@ -505,14 +519,29 @@ struct StoryOnboardingOverlayView: View {
 
     // MARK: - Data & Generation
 
+    private func defaultAdaptiveQuestions(excerpt: String, chapterTitles: [String] = []) -> [StoryImmersiveOpeningGenerator.Question] {
+        let genre = StoryImmersiveOpeningGenerator.inferWorldGenre(
+            bookTitle: session.bookTitle,
+            excerpt: excerpt,
+            chapterTitles: chapterTitles
+        )
+        inferredGenre = genre
+        return StoryImmersiveOpeningGenerator.adaptiveOfflineQuestions(
+            for: genre,
+            roleKind: session.roleKind,
+            roleName: session.roleName
+        )
+    }
+
     private func loadQuestions() {
+        let localFallback = defaultAdaptiveQuestions(excerpt: session.opening)
         guard let service = model.service else {
-            questions = StoryImmersiveOpeningGenerator.offlineQuestions
+            questions = localFallback
             answers = Array(repeating: "", count: questions.count)
             return
         }
         guard let config = try? StoryModelVault.load() else {
-            questions = StoryImmersiveOpeningGenerator.offlineQuestions
+            questions = localFallback
             answers = Array(repeating: "", count: questions.count)
             return
         }
@@ -523,12 +552,13 @@ struct StoryOnboardingOverlayView: View {
             defer { isLoadingQuestions = false }
             do {
                 guard let book = try await service.store.book(id: session.bookID) else {
-                    questions = StoryImmersiveOpeningGenerator.offlineQuestions
+                    questions = localFallback
                     answers = Array(repeating: "", count: questions.count)
                     return
                 }
                 let digest = try await service.storyBookContextDigest(for: book)
                 guard !Task.isCancelled else { return }
+                let genreFallback = defaultAdaptiveQuestions(excerpt: digest.excerpt, chapterTitles: digest.chapterTitles)
                 let draft = try StoryImmersiveOpeningGenerator.prepareQuestionsDraft(
                     book: book,
                     excerpt: digest.excerpt,
@@ -539,16 +569,50 @@ struct StoryOnboardingOverlayView: View {
                 )
                 let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
                 guard !Task.isCancelled else { return }
-                questions = generated
-                answers = Array(repeating: "", count: generated.count)
+                questions = generated.isEmpty ? genreFallback : generated
+                answers = Array(repeating: "", count: questions.count)
                 currentIndex = 0
             } catch is CancellationError {
                 return
             } catch {
-                questions = StoryImmersiveOpeningGenerator.offlineQuestions
+                questions = localFallback
                 answers = Array(repeating: "", count: questions.count)
                 currentIndex = 0
             }
+        }
+    }
+
+    private func buildCharacterProfile() -> StoryCharacterProfile? {
+        var profile = session.profile ?? StoryCharacterProfile()
+        var traits = profile.traits
+        var records: [StoryCharacterQA] = []
+        for (q, rawAnswer) in zip(questions, answers) {
+            let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty else { continue }
+            let dim = q.dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !dim.isEmpty {
+                traits[dim] = answer
+            }
+            records.append(StoryCharacterQA(dimension: dim, question: q.question, answer: answer))
+        }
+        guard !records.isEmpty || !traits.isEmpty else { return session.profile }
+        if profile.worldGenre.isEmpty && inferredGenre != .general {
+            profile.worldGenre = Self.genreDisplayTitle(inferredGenre)
+        }
+        profile.traits = traits
+        profile.qaRecords = records
+        return profile
+    }
+
+    private static func genreDisplayTitle(_ genre: StoryWorldGenre) -> String {
+        switch genre {
+        case .xianxia: return "修仙玄幻"
+        case .wuxiaHistorical: return "古代武侠"
+        case .urbanModern: return "都市现代"
+        case .westernFantasy: return "西幻魔法"
+        case .scifiCyber: return "科幻赛博"
+        case .mysterySuspense: return "悬疑推理"
+        case .general: return "通用叙事"
         }
     }
 
@@ -568,6 +632,7 @@ struct StoryOnboardingOverlayView: View {
         let mergedPremise = [session.premise, qaNotes]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
+        let builtProfile = buildCharacterProfile()
 
         activeTask = Task { @MainActor in
             defer { isGeneratingOpening = false }
@@ -588,13 +653,15 @@ struct StoryOnboardingOverlayView: View {
                             roleKind: session.roleKind,
                             roleName: session.roleName,
                             premise: mergedPremise,
-                            profile: session.profile,
+                            profile: builtProfile,
                             configuration: config,
                             preset: presetVersion
                         )
                     } else {
+                        var seeded = session
+                        seeded.profile = builtProfile
                         draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(
-                            session: session,
+                            session: seeded,
                             configuration: config,
                             preset: presetVersion
                         )
@@ -611,13 +678,14 @@ struct StoryOnboardingOverlayView: View {
                         excerpt: session.opening,
                         roleName: session.roleName,
                         premise: mergedPremise,
-                        profile: session.profile
+                        profile: builtProfile
                     )
                 }
                 guard !Task.isCancelled else { return }
                 let updated = try await service.updateStoryOpening(
                     sessionID: session.id,
-                    customOpening: generatedText
+                    customOpening: generatedText,
+                    profile: builtProfile
                 )
                 guard !Task.isCancelled else { return }
                 onOpeningReady(updated)

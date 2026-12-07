@@ -3,16 +3,52 @@ import GRDB
 
 public enum StoryRoleKind: String, Codable, Hashable, Sendable { case canon, original }
 
+public struct StoryCharacterQA: Codable, Equatable, Sendable {
+    public var dimension: String, question: String, answer: String
+
+    public init(dimension: String, question: String, answer: String) {
+        self.dimension = dimension; self.question = question; self.answer = answer
+    }
+}
+
 public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var identity: String, personality: String, background: String, entryHook: String
 
-    public init(identity: String = "", personality: String = "", background: String = "", entryHook: String = "") {
+    public var worldGenre: String = ""
+    public var traits: [String: String] = [:]
+    public var qaRecords: [StoryCharacterQA] = []
+
+    public init(identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
+                worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = []) {
+        self.worldGenre = worldGenre; self.traits = traits; self.qaRecords = qaRecords
         self.identity = identity; self.personality = personality
         self.background = background; self.entryHook = entryHook
     }
 
-    var promptText: String {
-        "身份：\(identity)\n性格：\(personality)\n来历：\(background)\n入场契机：\(entryHook)"
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try fields.decodeIfPresent(String.self, forKey: .identity) ?? ""
+        personality = try fields.decodeIfPresent(String.self, forKey: .personality) ?? ""
+        background = try fields.decodeIfPresent(String.self, forKey: .background) ?? ""
+        entryHook = try fields.decodeIfPresent(String.self, forKey: .entryHook) ?? ""
+        worldGenre = try fields.decodeIfPresent(String.self, forKey: .worldGenre) ?? ""
+        traits = try fields.decodeIfPresent([String: String].self, forKey: .traits) ?? [:]
+        qaRecords = try fields.decodeIfPresent([StoryCharacterQA].self, forKey: .qaRecords) ?? []
+    }
+
+    var promptText: String { formattedAnchorText }
+
+    public var formattedAnchorText: String {
+        let fields = [("世界观", worldGenre), ("身份", identity), ("性格", personality),
+                      ("来历", background), ("入场契机", entryHook)]
+        var lines = (fields + traits.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
+            .filter { !$0.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { "\($0.0)：\($0.1)" }
+        for qa in qaRecords where !qa.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("\(qa.dimension)｜问：\(qa.question)\n答：\(qa.answer)")
+        }
+        guard !lines.isEmpty else { return "" }
+        return (["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
     }
 }
 
@@ -75,6 +111,14 @@ extension LibraryService {
 
     public func updateStoryOpening(sessionID: UUID, customOpening: String?) async throws -> StorySession {
         try await store.updateStoryOpening(sessionID: sessionID, customOpening: customOpening)
+    }
+
+    public func updateStoryOpening(sessionID: UUID, customOpening: String?, profile: StoryCharacterProfile? = nil) async throws -> StorySession {
+        try await store.updateStoryProfileAndOpening(sessionID: sessionID, profile: profile, customOpening: customOpening)
+    }
+
+    public func updateStoryProfile(sessionID: UUID, profile: StoryCharacterProfile?) async throws -> StorySession {
+        try await store.updateStoryProfile(sessionID: sessionID, profile: profile)
     }
 }
 

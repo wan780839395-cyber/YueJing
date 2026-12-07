@@ -65,8 +65,27 @@ public actor LibraryStore {
     }
 
     func updateStoryOpening(sessionID: UUID, customOpening: String?) throws -> StorySession {
+        try updateStoryProfileAndOpening(sessionID: sessionID, profile: nil, customOpening: customOpening)
+    }
+
+    /// A nil profile edits only the prologue; never erase an existing character dossier implicitly.
+    public func updateStoryProfileAndOpening(sessionID: UUID, profile: StoryCharacterProfile?, customOpening: String?) throws -> StorySession {
         try queue.write { db in
-            try db.execute(sql: "UPDATE storySessions SET customOpening=? WHERE id=?", arguments: [customOpening, sessionID.uuidString])
+            let json = try profile.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+            try db.execute(sql: "UPDATE storySessions SET profileJSON=COALESCE(?,profileJSON), customOpening=? WHERE id=?",
+                           arguments: [json, customOpening, sessionID.uuidString])
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?", arguments: [sessionID.uuidString]) else {
+                throw StoryTurnError.unavailableSession
+            }
+            return try StoryRows.decode(row)
+        }
+    }
+
+    public func updateStoryProfile(sessionID: UUID, profile: StoryCharacterProfile?) throws -> StorySession {
+        try queue.write { db in
+            let json = try profile.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+            try db.execute(sql: "UPDATE storySessions SET profileJSON=? WHERE id=?",
+                           arguments: [json, sessionID.uuidString])
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?", arguments: [sessionID.uuidString]) else {
                 throw StoryTurnError.unavailableSession
             }

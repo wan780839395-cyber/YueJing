@@ -6,6 +6,7 @@ import SwiftUI
 /// and explicitly initiating user-confirmed memory repair without interrupting normal reading.
 @MainActor
 struct StoryMemoryRepairSheet: View {
+    let sessionID: UUID
     let bookTitle: String
     let pendingTurns: [StoryTurn]
     let highlightedTurnID: UUID?
@@ -14,6 +15,10 @@ struct StoryMemoryRepairSheet: View {
     let preparingTurnID: UUID?
     let isRepairing: Bool
     let repairingSequence: Int?
+    let isBatchRepairing: Bool
+    let batchRepairProgressText: String?
+    let latestStageSummary: String?
+    let isRunningStageSummary: Bool
     let isOtherNetworkBusy: Bool
     let statusMessage: String?
     let appearance: LibraryAppearance
@@ -23,10 +28,13 @@ struct StoryMemoryRepairSheet: View {
     let onConfirmRepair: (StoryMemoryRepairDraft) -> Void
     let onCancelDraft: () -> Void
     let onCancelRepair: () -> Void
+    let onBatchRepairAll: () -> Void
+    let onCancelBatchRepair: () -> Void
+    let onRunStageSummary: () -> Void
     let onOpenModelConfig: () -> Void
 
+    @State private var isConfirmingBatchRepair = false
     @Environment(\.dismiss) private var dismiss
-
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
     }
@@ -61,6 +69,10 @@ struct StoryMemoryRepairSheet: View {
                         repairingBanner
                     }
 
+                    if isBatchRepairing {
+                        batchRepairingBanner
+                    }
+
                     if !hasModelConfig {
                         unconfiguredModelCard
                     }
@@ -82,6 +94,16 @@ struct StoryMemoryRepairSheet: View {
                     } else {
                         pendingTurnsList
                     }
+
+                    StoryContinuityAndSummarySection(
+                        sessionID: sessionID,
+                        latestStageSummary: latestStageSummary,
+                        hasModelConfig: hasModelConfig,
+                        isRunningStageSummary: isRunningStageSummary,
+                        isOtherBusy: isOtherNetworkBusy || isRepairing || isBatchRepairing || preparingTurnID != nil,
+                        appearance: appearance,
+                        onRunStageSummary: onRunStageSummary
+                    )
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 12)
@@ -103,7 +125,7 @@ struct StoryMemoryRepairSheet: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.subheadline.weight(.medium))
                     }
-                    .disabled(isLoadingPending || preparingTurnID != nil || isRepairing)
+                    .disabled(isLoadingPending || preparingTurnID != nil || isRepairing || isBatchRepairing || isRunningStageSummary)
                     .accessibilityLabel("重新检查本地待补记幕次")
                     .accessibilityIdentifier("story.memory.refresh")
                 }
@@ -127,6 +149,14 @@ struct StoryMemoryRepairSheet: View {
                         onCancelDraft()
                     }
                 )
+            }
+            .alert("一键批量整理待补记幕次", isPresented: $isConfirmingBatchRepair) {
+                Button("取消", role: .cancel) {}
+                Button("开始整理") {
+                    onBatchRepairAll()
+                }
+            } message: {
+                Text("将先免费完成本地可判定的补记，再依次通过已配置模型（优先摘要模型档）补齐其余共 \(pendingTurns.count) 幕缺失记忆。不会改写已保存正文，可随时取消。")
             }
         }
         .accessibilityIdentifier("story.memory.sheet")
@@ -162,6 +192,35 @@ struct StoryMemoryRepairSheet: View {
         .accessibilityIdentifier("story.memory.repairingCard")
     }
 
+    private var batchRepairingBanner: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .tint(appearance.accent)
+                .scaleEffect(0.85)
+            Text(batchRepairProgressText ?? "正在批量整理本局待补记记忆…")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(appearance.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("停止") {
+                onCancelBatchRepair()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(appearance.sealAccent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(appearance.sealSoft, in: Capsule())
+            .accessibilityIdentifier("story.memory.batchCancel")
+        }
+        .padding(12)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.memory.batchRepairingCard")
+    }
     private var unconfiguredModelCard: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
@@ -222,11 +281,34 @@ struct StoryMemoryRepairSheet: View {
     }
 
     private var pendingTurnsList: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("待补记幕次（共 \(pendingTurns.count) 幕）")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(appearance.foreground)
-                .accessibilityAddTraits(.isHeader)
+        let canTriggerBatch = hasModelConfig
+            && preparingTurnID == nil
+            && !isRepairing
+            && !isBatchRepairing
+            && !isRunningStageSummary
+            && !isOtherNetworkBusy
+            && pendingDraft == nil
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("待补记幕次（共 \(pendingTurns.count) 幕）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Button {
+                    isConfirmingBatchRepair = true
+                } label: {
+                    Label("一键批量整理", systemImage: "wand.and.stars")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(appearance.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canTriggerBatch)
+                .accessibilityIdentifier("story.memory.batchRepair")
+            }
 
             ForEach(pendingTurns) { turn in
                 let isHighlighted = highlightedTurnID == turn.id
@@ -234,9 +316,10 @@ struct StoryMemoryRepairSheet: View {
                 let canTrigger = hasModelConfig
                     && preparingTurnID == nil
                     && !isRepairing
+                    && !isBatchRepairing
+                    && !isRunningStageSummary
                     && !isOtherNetworkBusy
                     && pendingDraft == nil
-
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 8) {
                         Text("第 \(turn.sequence) 幕")

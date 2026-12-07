@@ -87,6 +87,8 @@ struct StoryResolvedStyle: Equatable {
     let sealAccent: Color
     let sealSoft: Color
     let edge: Color
+    let readingTypography: StoryReadingTypography
+    let customFontName: String?
 
     var isStandard: Bool {
         recipe == .standard
@@ -122,27 +124,26 @@ struct StoryResolvedStyle: Equatable {
         }
     }
 
+    var proseParagraphSpacing: CGFloat {
+        CGFloat(readingTypography.validated.paragraphSpacing)
+    }
+
     var chapterHeadingFont: Font {
-        switch typography {
-        case .classicSerif:
-            return .system(.headline, design: .serif).weight(.bold)
-        case .editorialSans:
-            return .system(.headline, design: .default).weight(.semibold)
-        case .calligraphicHeader:
-            return .system(.title3, design: .serif).weight(.bold)
-        }
+        let baseSize = CGFloat(readingTypography.validated.fontSize)
+        let headingSize = max(16, baseSize + (typography == .calligraphicHeader ? 3 : 1.5))
+        return resolvedFont(size: headingSize, weight: typography == .editorialSans ? .semibold : .bold)
     }
 
     var proseFont: Font {
-        switch typography {
-        case .classicSerif, .calligraphicHeader:
-            return .system(.body, design: .serif)
-        case .editorialSans:
-            return .system(.body, design: .default)
-        }
+        let baseSize = CGFloat(readingTypography.validated.fontSize)
+        return resolvedFont(size: baseSize, weight: .regular)
     }
 
     var proseLineSpacing: CGFloat {
+        let custom = readingTypography.validated
+        if !custom.isDefault {
+            return CGFloat(custom.lineSpacing)
+        }
         switch typography {
         case .classicSerif: return 9.5
         case .editorialSans: return 7.5
@@ -171,23 +172,56 @@ struct StoryResolvedStyle: Equatable {
     }
 
     var innerThoughtFont: Font {
-        switch typography {
-        case .classicSerif, .calligraphicHeader:
-            return .system(.callout, design: .serif).italic()
-        case .editorialSans:
-            return .system(.callout, design: .default).italic()
-        }
+        let baseSize = max(12.5, CGFloat(readingTypography.validated.fontSize) - 1.0)
+        return resolvedFont(size: baseSize, weight: .regular).italic()
     }
 
+    private func resolvedFont(size: CGFloat, weight: Font.Weight) -> Font {
+        let custom = readingTypography.validated
+        switch custom.fontFamily {
+        case .followStyle:
+            switch typography {
+            case .classicSerif, .calligraphicHeader:
+                return .system(size: size, weight: weight, design: .serif)
+            case .editorialSans:
+                return .system(size: size, weight: weight, design: .default)
+            }
+        case .systemSerif:
+            return .system(size: size, weight: weight, design: .serif)
+        case .systemSans:
+            return .system(size: size, weight: weight, design: .default)
+        case .systemRounded:
+            return .system(size: size, weight: weight, design: .rounded)
+        case .kaiti:
+            if UIFont(name: "STKaiti", size: size) != nil {
+                return .custom("STKaiti", size: size)
+            }
+            if UIFont(name: "Kaiti SC", size: size) != nil {
+                return .custom("Kaiti SC", size: size)
+            }
+            return .system(size: size, weight: weight, design: .serif)
+        case .customImported:
+            if let customFontName, !customFontName.isEmpty {
+                return .custom(customFontName, size: size)
+            }
+            return .system(size: size, weight: weight, design: typography == .editorialSans ? .default : .serif)
+        }
+    }
     var colorSchemeOverride: ColorScheme? {
         palette == .default ? nil : (isDark ? .dark : .light)
     }
 
     @MainActor
-    static func resolve(recipe: StoryVisualRecipe, base: LibraryAppearance) -> StoryResolvedStyle {
+    static func resolve(
+        recipe: StoryVisualRecipe,
+        base: LibraryAppearance,
+        readingTypography: StoryReadingTypography = .default,
+        customFontName: String? = nil
+    ) -> StoryResolvedStyle {
         let p = PaletteKind(rawValue: recipe.palette) ?? .default
         let a = AtmosphereKind(rawValue: recipe.atmosphere) ?? .calm
         let t = TypographyKind(rawValue: recipe.typography) ?? .classicSerif
+        let validatedTypography = readingTypography.validated
 
         switch p {
         case .default:
@@ -206,7 +240,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: base.accentSoft,
                 sealAccent: base.sealAccent,
                 sealSoft: base.sealSoft,
-                edge: base.edge
+                edge: base.edge,
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         case .noirBrass:
             return StoryResolvedStyle(
@@ -224,7 +260,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: Color(red: 0.898, green: 0.718, blue: 0.369).opacity(0.18),
                 sealAccent: Color(red: 0.482, green: 0.667, blue: 0.718),
                 sealSoft: Color(red: 0.482, green: 0.667, blue: 0.718).opacity(0.18),
-                edge: Color(red: 0.898, green: 0.718, blue: 0.369).opacity(0.32)
+                edge: Color(red: 0.898, green: 0.718, blue: 0.369).opacity(0.32),
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         case .inkPaper:
             return StoryResolvedStyle(
@@ -242,7 +280,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: Color(red: 0.745, green: 0.231, blue: 0.169).opacity(0.13),
                 sealAccent: Color(red: 0.173, green: 0.392, blue: 0.431),
                 sealSoft: Color(red: 0.173, green: 0.392, blue: 0.431).opacity(0.14),
-                edge: Color(red: 0.173, green: 0.392, blue: 0.431).opacity(0.28)
+                edge: Color(red: 0.173, green: 0.392, blue: 0.431).opacity(0.28),
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         case .deepOrbit:
             return StoryResolvedStyle(
@@ -260,7 +300,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: Color(red: 0.267, green: 0.847, blue: 1.000).opacity(0.18),
                 sealAccent: Color(red: 1.000, green: 0.616, blue: 0.231),
                 sealSoft: Color(red: 1.000, green: 0.616, blue: 0.231).opacity(0.18),
-                edge: Color(red: 0.267, green: 0.847, blue: 1.000).opacity(0.34)
+                edge: Color(red: 0.267, green: 0.847, blue: 1.000).opacity(0.34),
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         case .warmAmber:
             return StoryResolvedStyle(
@@ -278,7 +320,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: Color(red: 0.831, green: 0.337, blue: 0.424).opacity(0.14),
                 sealAccent: Color(red: 0.310, green: 0.580, blue: 0.471),
                 sealSoft: Color(red: 0.310, green: 0.580, blue: 0.471).opacity(0.15),
-                edge: Color(red: 0.831, green: 0.337, blue: 0.424).opacity(0.26)
+                edge: Color(red: 0.831, green: 0.337, blue: 0.424).opacity(0.26),
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         case .crimsonMist:
             return StoryResolvedStyle(
@@ -296,7 +340,9 @@ struct StoryResolvedStyle: Equatable {
                 accentSoft: Color(red: 0.918, green: 0.357, blue: 0.396).opacity(0.20),
                 sealAccent: Color(red: 0.910, green: 0.690, blue: 0.420),
                 sealSoft: Color(red: 0.910, green: 0.690, blue: 0.420).opacity(0.18),
-                edge: Color(red: 0.918, green: 0.357, blue: 0.396).opacity(0.34)
+                edge: Color(red: 0.918, green: 0.357, blue: 0.396).opacity(0.34),
+                readingTypography: validatedTypography,
+                customFontName: customFontName
             )
         }
     }
@@ -831,8 +877,8 @@ struct StoryStyleCompareSheet: View {
     let onCancelAIDirect: () -> Void
     let onOpenModelConfig: () -> Void
 
+    @ObservedObject private var typographyStore = StoryTypographyObservableStore.shared
     @Environment(\.dismiss) private var dismiss
-
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
     }
@@ -841,8 +887,9 @@ struct StoryStyleCompareSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    aiDirectorCard
+                    StoryTypographySettingsSection(appearance: appearance, store: typographyStore)
 
+                    aiDirectorCard
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("一键视觉对照")

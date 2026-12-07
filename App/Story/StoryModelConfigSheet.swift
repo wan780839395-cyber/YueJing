@@ -19,6 +19,7 @@ struct StoryModelConfigSheet: View {
     @State private var apiKeyText: String = ""
     @State private var directStorySendEnabled = false
     @State private var streamEnabled = StoryModelRuntimeSettings.default.streamEnabled
+    @State private var mergeAdjacentSystemMessages = StoryModelRuntimeSettings.default.mergeAdjacentSystemMessages
     @State private var firstTokenTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.firstTokenTimeoutSeconds)
     @State private var totalTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.totalTimeoutSeconds)
     @State private var contextTurnLimitText: String = ""
@@ -261,7 +262,8 @@ struct StoryModelConfigSheet: View {
                 defaultTopP: topPParsed.value,
                 defaultMaxTokens: maxTokensParsed.value,
                 defaultFrequencyPenalty: freqParsed.value,
-                defaultPresencePenalty: presParsed.value
+                defaultPresencePenalty: presParsed.value,
+                mergeAdjacentSystemMessages: mergeAdjacentSystemMessages
             )
         } else {
             settings = nil
@@ -302,6 +304,7 @@ struct StoryModelConfigSheet: View {
                                 existingConfig = reloaded
                                 endpointText = reloaded.endpoint.absoluteString
                                 modelNameText = reloaded.model
+                                applyRuntimeSettings(reloaded.runtime)
                                 onSaved(reloaded)
                             }
                             feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/提问模型" : "生图模型"))配置档。")
@@ -860,6 +863,7 @@ struct StoryModelConfigSheet: View {
 
     private func applyRuntimeSettings(_ runtime: StoryModelRuntimeSettings) {
         streamEnabled = runtime.streamEnabled
+        mergeAdjacentSystemMessages = runtime.mergeAdjacentSystemMessages
         firstTokenTimeoutText = Self.formatDecimal(runtime.firstTokenTimeoutSeconds)
         totalTimeoutText = Self.formatDecimal(runtime.totalTimeoutSeconds)
         contextTurnLimitText = runtime.contextTurnLimit.map(String.init) ?? ""
@@ -889,7 +893,8 @@ struct StoryModelConfigSheet: View {
         let streamLabel = runtime.streamEnabled ? "流式输出" : "非流式"
         let timeoutLabel = "超时 \(formatDecimal(runtime.firstTokenTimeoutSeconds))/\(formatDecimal(runtime.totalTimeoutSeconds))s"
         let turnLabel = runtime.contextTurnLimit.map { "上下文最近 \($0) 幕" } ?? "上下文全部"
-        return "\(streamLabel) · \(timeoutLabel) · \(turnLabel)"
+        let mergeLabel = runtime.mergeAdjacentSystemMessages ? " · 合并系统消息" : ""
+        return "\(streamLabel) · \(timeoutLabel) · \(turnLabel)\(mergeLabel)"
     }
 
     private static func parseOptionalDouble(_ raw: String) -> OptionalParseResult<Double> {
@@ -952,6 +957,20 @@ struct StoryModelConfigSheet: View {
             }
             .tint(appearance.accent)
             .accessibilityIdentifier("story.model.runtime.stream")
+
+            Toggle(isOn: $mergeAdjacentSystemMessages) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("合并相邻系统消息（压缩请求条数）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Text("开启后将连续的 system 提示块无损合并，缓解预设/世界书消息过多导致的反代或思考超时；不删减任何预设与记忆内容。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .accessibilityIdentifier("story.model.runtime.mergeSystemMessages")
 
             runtimeHairline
             runtimeTimeoutSection(parsed: parsed)

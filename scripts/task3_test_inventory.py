@@ -11,6 +11,8 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 # Each file belongs to exactly one execution group. Names are frozen review input.
 FILES = {
+    "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift": """adjacentSystemMessagesMergeWithoutCrossingRoleBoundaries profileUpdatePreservesCustomOpeningAndReloads continuityLedgerInjectsAntiContradictionGuardInPresetAndDefaultModes branchAnalysisParsesFencedJSONAndMergesContinuityFacts actionTemplatesAppendWithoutOverwritingAndPersistFavorites visualSheetsKeepProtagonistAndSideCharacterDesignsWithWeapons worldVisualAnchorAdaptsChineseXianxiaAndPreventsWesternDrift layeredVisualConsistencyKeepsCoreIdentityWhileAdaptingOutfitAndWeaponToPlot""",
+    "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift": """imageProbeDistinguishesGenerationRouteFromCatalogAndDownload worldSignalsSelectSettingSpecificRoleQuestions questionDraftKeepsSixDimensionsAndGenreFallback legacyProfileDecodesAndAnchorsPlayerIdentity openingUpdateRestoresFullDossierAfterReopen typographyPersistsClampedValuesAndResetsToPreset""",
     "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift": """catalogReportsExactNearMissingAndEmptyNames healthChecksGateHTTPAndSanitizeFailures imageCatalogRepairsAuthorizationAndProtocol billableProbeClassifiesOnlyExplicitEndpointRejections limiterBoundsPeakAcrossFourOperations queuedCancellationDoesNotConsumeNextPermit imageRuntimeSettingsPersistClampedPreferences fingerprintTracksOnlyEnabledOrderedRuleSemantics presetDiagnosticsExerciseRealNyDisplayPipeline""",
     "ReaderDomainTests/StoryExperienceRepairTests.swift": """longHistoryUsesSnapshotInsteadOfFixedWindow imageKeyRetentionAndCatalogRespectOrigin chatImageDecodesWrappedAndInlineRepresentations transportSeparatesHandshakeAndTrust nativeReasoningPreservesStreamingAndJSON thinkingExtractionRespectsFencesAndStreaming inlineFormattingPreservesUnmatchedDelimiters imageStylesRoundTripAndComposeWithoutDuplicates""",
     "ReaderDomainTests/StoryGenerationTests.swift": """lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists""",
@@ -95,15 +97,15 @@ FILES = {
     "YueJingHostTests/EPUBWarningStateTests.swift": """epubWarningBadChapterToNormalRetainsOnlySessionHistory epubWarningReaderChoiceAndAuthorReturnDoNotInheritFallback epubWarningSuccessfulExplicitRetryClearsCurrentFallback epubWarningReopenRejectsPreviousSessionAndResetsRuntimeHistory epubWarningRevocationRejectsQueuedReadyAndOldToken epubWarningCurrentScrollReplacesFallbackAndRearmsNotice epubWarningBookIssuesStayInDetailsWithoutCurrentChapterVerdict epubWarningSummaryDistinguishesForcedLayoutFromUserChoice epubWarningPendingRestorationDoesNotRecordFallback""",
     "YueJingHostTests/EPUBFontLoadingHostTests.swift": """epubWebKitDecodesSyntheticFontServesResourceAndMeasuresGlyphMetrics userBodyFontInOriginalLayoutRestoresAnchorAndCanFollowBookAgain deletingActiveBodyFontRestoresLiveGlyphWidthAndAnchor deletingSharedBodyFontInvalidatesOnlyMatchingBooksAcrossReimport bodyFontPreferenceAndCapabilityCannotSelectAnotherBookOrFile epubWebKitLoadsReconstructedWOFF2ThroughFontCapability epubWebKitGatesReadinessOnFontDecodingAndRebindsCapabilityAcrossEpochs epubWebKitRetriesTimedOutFontOnWarmExplicitOpenWithoutLateReflow epubWebKitRejectsInitialBadImageAndDecodeFailureBeforeRetryReady epubWebKitIsolatesFailedCondensedFaceFromNormalFace"""
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 389, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 403, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 103,
           "YueJingUITests": 16, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 552  # Declaration identities; the Bool parameter adds one execution (553).
+TOTAL = 566  # Declaration identities; the Bool parameter adds one execution (567).
 PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
     "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 390}
-EXECUTION_TOTAL = 553
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 404}
+EXECUTION_TOTAL = 567
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

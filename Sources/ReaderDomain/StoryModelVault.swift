@@ -16,10 +16,12 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     public var defaultMaxTokens: Int?
     public var defaultFrequencyPenalty: Double?
     public var defaultPresencePenalty: Double?
+    public var mergeAdjacentSystemMessages = false
 
     public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 120, totalTimeoutSeconds: Double = 300,
                 contextTurnLimit: Int? = nil, defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
-                defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil) {
+                defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil,
+                mergeAdjacentSystemMessages: Bool = false) {
         self.streamEnabled = streamEnabled
         self.firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds)
         self.totalTimeoutSeconds = max(10, totalTimeoutSeconds)
@@ -27,7 +29,25 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
         self.defaultTemperature = defaultTemperature; self.defaultTopP = defaultTopP
         self.defaultMaxTokens = defaultMaxTokens; self.defaultFrequencyPenalty = defaultFrequencyPenalty
         self.defaultPresencePenalty = defaultPresencePenalty
+        self.mergeAdjacentSystemMessages = mergeAdjacentSystemMessages
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            streamEnabled: try c.decodeIfPresent(Bool.self, forKey: .streamEnabled) ?? true,
+            firstTokenTimeoutSeconds: try c.decodeIfPresent(Double.self, forKey: .firstTokenTimeoutSeconds) ?? 120,
+            totalTimeoutSeconds: try c.decodeIfPresent(Double.self, forKey: .totalTimeoutSeconds) ?? 300,
+            contextTurnLimit: try c.decodeIfPresent(Int.self, forKey: .contextTurnLimit),
+            defaultTemperature: try c.decodeIfPresent(Double.self, forKey: .defaultTemperature),
+            defaultTopP: try c.decodeIfPresent(Double.self, forKey: .defaultTopP),
+            defaultMaxTokens: try c.decodeIfPresent(Int.self, forKey: .defaultMaxTokens),
+            defaultFrequencyPenalty: try c.decodeIfPresent(Double.self, forKey: .defaultFrequencyPenalty),
+            defaultPresencePenalty: try c.decodeIfPresent(Double.self, forKey: .defaultPresencePenalty),
+            mergeAdjacentSystemMessages: try c.decodeIfPresent(Bool.self, forKey: .mergeAdjacentSystemMessages) ?? false
+        )
+    }
+
     public static let `default` = Self()
 
     func recentCount(_ count: Int) -> Int {
@@ -416,5 +436,22 @@ extension StoryModelVault {
 
     public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {
         try readProfiles().activeSummary?.textRecord.validated()
+    }
+
+    /// Resolves either the primary chat record or the explicitly activated summary profile record matching `expected`.
+    static func readRecord(matching expected: StoryModelConfiguration) throws -> Record? {
+        if let primary = try read(),
+           let validated = try? primary.validated(),
+           expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8),
+           expected.model.utf8.elementsEqual(validated.model.utf8) {
+            return primary
+        }
+        if let summary = try readProfiles().activeSummary?.textRecord,
+           let validated = try? summary.validated(),
+           expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8),
+           expected.model.utf8.elementsEqual(validated.model.utf8) {
+            return summary
+        }
+        return try read()
     }
 }

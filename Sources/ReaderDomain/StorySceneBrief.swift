@@ -64,7 +64,9 @@ public struct StorySceneBrief: Sendable {
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
          regex: StoryRegexPipeline = .init()) {
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
-        let identity = StoryBriefEntry(.playerIdentity, "我扮演\(session.roleKind == .canon ? "原著角色" : "原创角色")：\(session.roleName)。身份说明：\(session.premise)", "本局开局时由玩家指定，不是原著证据")
+        var identityText = "我扮演\(session.roleKind == .canon ? "原著角色" : "原创角色")：\(session.roleName)。身份说明：\(session.premise)"
+        if let anchor = session.profile?.formattedAnchorText, !anchor.isEmpty { identityText += "\n" + anchor }
+        let identity = StoryBriefEntry(.playerIdentity, identityText, "本局开局时由玩家指定，不是原著证据")
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
         var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]

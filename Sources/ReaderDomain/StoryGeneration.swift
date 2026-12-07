@@ -3,6 +3,30 @@ import Foundation
 public struct StoryModelMessage: Codable, Equatable, Sendable {
     public let role: String
     public let content: String
+
+    public init(role: String, content: String) {
+        self.role = role
+        self.content = content
+    }
+
+    /// Losslessly combines consecutive `system` messages with double-newline separators
+    /// while preserving all `user`/`assistant` boundaries and exact message order.
+    public static func mergeAdjacentSystemMessages(_ messages: [StoryModelMessage]) -> [StoryModelMessage] {
+        var merged: [StoryModelMessage] = []
+        merged.reserveCapacity(messages.count)
+        for message in messages {
+            if message.role == "system", let last = merged.last, last.role == "system" {
+                let combined: String
+                if last.content.isEmpty { combined = message.content }
+                else if message.content.isEmpty { combined = last.content }
+                else { combined = last.content + "\n\n" + message.content }
+                merged[merged.count - 1] = StoryModelMessage(role: "system", content: combined)
+            } else {
+                merged.append(message)
+            }
+        }
+        return merged
+    }
 }
 
 /// A request-local function and its native handler. Parameters is a JSON Schema object.
@@ -119,7 +143,10 @@ enum StoryGenerationBuilder {
                         configuration config: StoryModelConfiguration, memory: StorySceneMemory = .empty,
                         tavern: StoryTavernConfiguration = .init(), pluginHost: StoryPluginHost = .init(),
                         vectorReferences: [String] = [], tavernSummary: String = "", bookSnippets: [StoryBookSnippet]? = nil,
-                        includeTurnSidecars: Bool = true) throws -> StoryGenerationDraft {
+                        includeTurnSidecars: Bool = true,
+                        continuityFacts: [StoryContinuityFact] = [],
+                        visualSheets: [StoryCharacterVisualSheet] = [],
+                        worldVisualProfile: StoryWorldVisualProfile? = nil) throws -> StoryGenerationDraft {
         let action = try validatedAction(raw)
         let recent = turns.suffix(config.runtime.recentCount(turns.count))
         let specs = tavern.declarativePlugins.filter(\.enabled)
@@ -160,11 +187,29 @@ enum StoryGenerationBuilder {
             let block = StoryCanonTimeline.buildPromptBlock(from: profile)
             if !block.isEmpty { notes.append(.init(role: "system", content: block)) }
         }
+        let continuityBlock = StoryContinuityLedgerStore.buildPromptBlock(facts: continuityFacts)
+        if !continuityBlock.isEmpty {
+            notes.append(.init(role: "system", content: continuityBlock))
+        }
+        let resolvedWorldGenre = StoryWorldGenre.resolve(
+            profileGenre: session.profile?.worldGenre,
+            bookTitle: session.bookTitle,
+            excerpt: session.opening,
+            premise: session.premise
+        )
+        let visualGuidance = StoryCharacterVisualStore.buildPromptGuidance(
+            for: visualSheets,
+            worldGenre: resolvedWorldGenre,
+            worldProfile: worldVisualProfile
+        )
+        if !visualGuidance.isEmpty {
+            notes.append(.init(role: "system", content: visualGuidance))
+        }
         let references: [StoryModelMessage] = vectorReferences.isEmpty ? [] : [
             .init(role: "user", content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n"))
         ]
         let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
-            .init(role: "user", content: "本分支循环分析摘要（仅供回顾，不是原著或人物知情的证据）：\n" + tavernSummary)
+            .init(role: "user", content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary)
         ]
         let historyPrefix = notes + (info[.beforeHistory] ?? []) + references + summary
         var sceneHistory = brief.history
@@ -213,6 +258,9 @@ enum StoryGenerationBuilder {
         }
         messages += info[.afterPreset] ?? []
         let runtime = config.runtime
+        if runtime.mergeAdjacentSystemMessages {
+            messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
+        }
         var parameters: [String: String] = [:]
         parameters["temperature"] = runtime.defaultTemperature.map { String($0) }
         parameters["top_p"] = runtime.defaultTopP.map { String($0) }
@@ -326,9 +374,13 @@ extension LibraryService {
         if activeStoryGenerations.contains(session.id), !effective.plugins.isEmpty || effective.declarativePlugins.contains(where: \.enabled) {
             throw StoryGenerationError.busy
         }
+        let continuityFacts = StoryContinuityLedgerStore.load(sessionID: session.id)
+        let visualSheets = StoryCharacterVisualStore.load(sessionID: session.id)
+        let worldVisualProfile = StoryWorldVisualStore.load(sessionID: session.id)
         return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
-            vectorReferences: references, tavernSummary: summary, bookSnippets: snippets)
+            vectorReferences: references, tavernSummary: summary, bookSnippets: snippets,
+            continuityFacts: continuityFacts, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile)
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
@@ -387,8 +439,9 @@ extension LibraryService {
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys))
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
+            let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
             try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
-                                               customPromptTemplate: template, configuration: config, completion: analysisCompletion)
+                                               customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
         }
         // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
         if let changes {

@@ -96,6 +96,9 @@ public enum StoryModelHealthChecker: Sendable {
                 if url.path.hasSuffix("/chat/completions"), ["gpt-image-", "grok-imagine-", "dall-e-"].contains(where: name.hasPrefix) {
                     return mismatch(chatRequired: false, matched: exact)
                 }
+                if exact, name.hasPrefix("gpt-image-"), url.path.hasSuffix("/images/generations") {
+                    return report(.ok, "连通成功", "模型列表中有此模型；本次未生图。如需验证网关是否转发 /v1/images/generations，请点「试画测试」。", matched: true)
+                }
             }
             return exact ? report(.ok, "连通成功", "在模型列表中找到完全匹配的名称。", matched: true)
                          : report(.warning, "未找到此模型名", "模型列表可访问，请核对填写的模型名。", matched: false)
@@ -110,6 +113,10 @@ public enum StoryModelHealthChecker: Sendable {
             case StoryImageGenerator.ProbeMismatch.standardRequired: return mismatch(chatRequired: false)
             case let failure as StoryModelVaultError: return report(.failed, "配置不可用", failure.localizedDescription)
             case let failure as StoryModelCatalog.Failure: return report(.failed, "读取模型列表失败", failure.localizedDescription)
+            case StoryImageGenerator.ProbeDownloadError.notFound:
+                return report(.failed, "图像下载失败（HTTP 404）", "生图接口已响应，但返回的图像文件不可用。")
+            case StoryModelTransportError.http(404) where kind == .image && probeFetch != nil && url.path.hasSuffix("/images/generations"):
+                return report(.failed, "标准生图路径未开放（HTTP 404）", "当前域名或反向代理的 /v1/images/generations 路径返回 404。请求可能被网关或 Cloudflare 路径规则拦截，未到达反代后端。请检查反向代理或 Cloudflare Tunnel 是否转发 /v1/images/*（或根路径 *），或在同机局域网直连测试。")
             case StoryModelTransportError.http(let code): return report(.failed, "试画失败", "服务返回 HTTP \(code)。")
             case is StoryModelTransportError: return report(.failed, "试画失败", "未收到可读取的图像。")
             default:
