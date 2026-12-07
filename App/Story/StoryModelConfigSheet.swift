@@ -1460,12 +1460,12 @@ struct StoryModelConfigSheet: View {
     }
 
     private func applyChatHealthAction(_ action: StoryEndpointHealthReport.SuggestedAction) {
+        switch action {
         case .useModelSuggestion(let suggested):
             if modelNameText != suggested {
                 suppressHealthResetForModel = suggested
                 modelNameText = suggested
             }
-            triggerChatHealthCheck(modelOverride: suggested)
             triggerChatHealthCheck(modelOverride: suggested)
         case .approveHTTP:
             if let normalized = normalizedEndpoint {

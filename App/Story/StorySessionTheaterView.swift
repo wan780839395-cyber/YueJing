@@ -3150,6 +3150,7 @@ struct StorySessionTheaterView: View {
                     turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
+                if swipeTurnSequence == newTurn.sequence {
                     if !swipeCandidates.contains(newTurn.narration) {
                         swipeCandidates.append(newTurn.narration)
                     }
