@@ -440,8 +440,8 @@ extension LibraryService {
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys))
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
-            try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
-                                               customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
+            return try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
+                                                      customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
         }
         // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
         if let changes {
