@@ -217,6 +217,12 @@ public struct StoryVisualConsistencyResult: Equatable, Sendable {
     public let appliedNames: [String]
     /// Characters whose outfit and/or weapon dynamically yielded to plot-driven changes in the current scene prompt.
     public let sceneAdaptedNames: [String]
+
+    public init(prompt: String, appliedNames: [String], sceneAdaptedNames: [String]) {
+        self.prompt = prompt
+        self.appliedNames = appliedNames
+        self.sceneAdaptedNames = sceneAdaptedNames
+    }
 }
 
 public enum StoryCharacterVisualStore {

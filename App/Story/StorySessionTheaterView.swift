@@ -1054,7 +1054,7 @@ struct StorySessionTheaterView: View {
                 appearance: appearance
             ) { templateText, mode in
                 clearBlockedSuggestion()
-                actionDraft = StoryActionTemplate.insert(templateText, into: actionDraft, mode: mode)
+                actionDraft = StoryActionTemplateStore.insert(templateText, into: actionDraft, mode: mode)
                 focusComposerForDraftEdit()
             }
         }

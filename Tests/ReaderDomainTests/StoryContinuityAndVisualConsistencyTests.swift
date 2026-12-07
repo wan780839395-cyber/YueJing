@@ -43,7 +43,8 @@ struct StoryContinuityAndVisualConsistencyTests {
         #expect(updated.customOpening == "雨夜灯火未熄。")
         #expect(updated.profile == updatedProfile)
 
-        let reopened = try LibraryStore(databaseURL: f.dbURL).storySessions().first { $0.id == session.id }
+        let reopenedStore = try LibraryStore(root: f.managed)
+        let reopened = try await reopenedStore.storySessions().first { $0.id == session.id }
         #expect(reopened?.customOpening == "雨夜灯火未熄。")
         #expect(reopened?.profile?.traits["境界"] == "筑基初期")
     }
@@ -236,13 +237,14 @@ struct StoryContinuityAndVisualConsistencyTests {
         let xianxiaSession = StorySession(
             id: sid, bookID: "b1", versionID: "v1", bookTitle: "青云剑修传",
             roleKind: .original, roleName: "林青", premise: "宗门外门弟子",
-            opening: "灵气氤氲的山门前，飞剑划过云海。", createdAt: Date(), updatedAt: Date()
+            opening: "灵气氤氲的山门前，飞剑划过云海。", presetID: nil, createdAt: Date()
         )
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "m")
         let draft = try StoryGenerationBuilder.prepare(
             session: xianxiaSession, turns: [], preset: nil, action: "步入药园",
             configuration: config, worldVisualProfile: StoryWorldVisualProfile(enabled: true)
         )
-        let fullPrompt = draft.messages.map(\.content).joined(separator: "\n")
+        let fullPrompt = draft.messages.map { $0.content }.joined(separator: "\n")
         #expect(fullPrompt.contains("插画世界观与文化审美锚点"))
         #expect(fullPrompt.contains("东亚/中式面孔"))
     }
@@ -303,11 +305,13 @@ struct StoryContinuityAndVisualConsistencyTests {
         #expect(switchedWeapon.prompt.contains("calm dark eyes, tied black hair"))
 
         // 4) Plot-driven persistent visual evolution via StoryBranchAnalysis updates outfit/weapon while preserving core face, and registers new side character.
-        let f = try StoryFixture(); defer { f.remove() }
-        let book = try await f.install("林青进入秘境，斩获紫纹玄袍与墨玉笛。")
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "韩立", premise: "散修")
         StoryCharacterVisualStore.upsert(hero, sessionID: session.id, defaults: defaults)
-        let turn = try await f.service.store.appendStoryTurn(sessionID: session.id, expectedCount: 0, action: "更换秘境所得袍服与新法宝", narration: "韩立换上墨紫玄纹道袍，改以玄铁重尺御敌；一旁的银月首次现出银发狐眸真容。")
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "summary-m")
+        let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "更换秘境所得袍服与新法宝", configuration: config)
+        let turn = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in "韩立换上墨紫玄纹道袍，改以玄铁重尺御敌；一旁的银月首次现出银发狐眸真容。" }
         let analysisReply = """
         ```json
         {
@@ -325,7 +329,6 @@ struct StoryContinuityAndVisualConsistencyTests {
             turn: turn, interval: 5, sessionID: session.id, store: f.service.store,
             customPromptTemplate: nil, configuration: config, defaults: defaults
         ) { _, _ in analysisReply }
-
         let evolved = StoryCharacterVisualStore.load(sessionID: session.id, defaults: defaults)
         let updatedHero = try #require(evolved.first { $0.name == "韩立" })
         #expect(updatedHero.appearanceTokens.contains("calm dark eyes, tied black hair"))

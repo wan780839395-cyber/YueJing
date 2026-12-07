@@ -66,8 +66,8 @@ public struct StorySession: Identifiable, Equatable, Sendable {
     public let createdAt: Date
     public internal(set) var parentSessionID: UUID? = nil
     public internal(set) var forkSequence: Int? = nil
-    public internal(set) var profile: StoryCharacterProfile? = nil
-    public internal(set) var customOpening: String? = nil
+    public var profile: StoryCharacterProfile? = nil
+    public var customOpening: String? = nil
 }
 
 public enum StoryLaunchError: Error, LocalizedError {
