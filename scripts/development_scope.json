@@ -4,40 +4,72 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "editedStoryTurnPreservesOriginAcrossReopen"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "longHistoryUsesSnapshotInsteadOfFixedWindow"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "popLastStoryTurnChecksCountAndRemovesOnlyItsJob"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "imageKeyRetentionAndCatalogRespectOrigin"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "localFactSnippetsFindDistantMatchesAndRespectRequestedCount"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "chatImageDecodesWrappedAndInlineRepresentations"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "localFactKeywordsSegmentChineseAndDeduplicateEnglish"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "transportSeparatesHandshakeAndTrust"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "continuationInjectsGuardedLocalFactsFromActionSceneAndRole"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "nativeReasoningPreservesStreamingAndJSON"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "defaultContinuationSendsGuardedExcerptsWithoutTheRestOfTheBook"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "thinkingExtractionRespectsFencesAndStreaming"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "epubFactMissLeavesRequestMessagesUnchanged"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "inlineFormattingPreservesUnmatchedDelimiters"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "spoilerGuardPersistsAndRoutesOnlyMatchedLoreAcrossReopen"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "imageStylesRoundTripAndComposeWithoutDuplicates"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "txtProgressRoutesOnlyMatchedExcerptsThroughCurrentChapter"
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "catalogReportsExactNearMissingAndEmptyNames"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "healthChecksGateHTTPAndSanitizeFailures"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "imageCatalogRepairsAuthorizationAndProtocol"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "billableProbeClassifiesOnlyExplicitEndpointRejections"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "limiterBoundsPeakAcrossFourOperations"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "queuedCancellationDoesNotConsumeNextPermit"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "imageRuntimeSettingsPersistClampedPreferences"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "fingerprintTracksOnlyEnabledOrderedRuleSemantics"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "presetDiagnosticsExerciseRealNyDisplayPipeline"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
@@ -48,48 +80,16 @@
       "name": "chatImageGenerationReadsImagesBlocksAndMarkdown"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "chatImageLinksDownloadOnlyOverCredentialFreeHTTPS"
+      "file": "ReaderDomainTests/StoryGenerationTests.swift",
+      "name": "lockedPresetDrivesConfirmedPayloadAndOnlyCompletedModelTurnPersists"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "v2CardReadsCharacterAndEmbeddedBook"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "standaloneWorldBooksAppendWithoutReplacingLibrary"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "canonTimelineSeparatesPossibleEventsFromBindingChanges"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "startStorySeedsLocalOutlineAndDistinctRoleAndPremiseFacts"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "explicitDistillationParsesModelRowsAndFallsBackToDistinctSnippets"
-    },
-    {
-      "file": "ReaderDomainTests/EPUBPackageTests.swift",
-      "name": "epubPackageAcceptsLegacyReferencesAndUndecodableOptionalTOC"
-    },
-    {
-      "file": "ReaderDomainTests/EPUBPackageTests.swift",
-      "name": "epubPackageRejectsEncryptedFixedLayoutAndActiveContent"
+      "file": "ReaderDomainTests/StoryMemoryTests.swift",
+      "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "sqliteTavernReopenRestoresScopedRulesAndCommittedVariables"
-    },
-    {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "strictMissingHandlerAbortsWithoutReceiptOrLeakingWritesIntoRetry"
-    },
-    {
-      "file": "YueJingHostTests/ReaderSpeechSessionTests.swift",
-      "name": "builtAppDeclaresAudioBackgroundMode"
+      "name": "boundPresetRegexFiltersHistoryAndDisplayWithExplicitOverrides"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

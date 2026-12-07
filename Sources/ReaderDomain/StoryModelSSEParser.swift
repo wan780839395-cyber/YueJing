@@ -60,10 +60,13 @@ struct StoryModelSSEParser {
     private var stopped = false
     private let allowsTools: Bool
     private var calls: [Int: StoryToolCall] = [:]
+    var hasToolOutput: Bool { !calls.isEmpty }
     private var toolStop = false
     private var errorEvent = false
     private(set) var done = false
     private(set) var text = ""
+    private var inReasoning = false
+    private var hasProse = false
 
     init(format: Format, allowsTools: Bool = false) { self.format = format; self.allowsTools = allowsTools }
 
@@ -123,6 +126,7 @@ struct StoryModelSSEParser {
     private struct Message: Decodable {
         let role: String?
         let content: String?
+        let reasoning_content: String?, reasoning: String?
         let refusal: Present?
         let tool_calls: [Fragment]?
         let function_call: Present?
@@ -164,11 +168,22 @@ struct StoryModelSSEParser {
         }
         toolStop = choice.finish_reason == "tool_calls"
         stopped = choice.finish_reason == "stop" || toolStop
+        let reasoning = [message?.reasoning_content, message?.reasoning].compactMap { $0 }.first { !$0.isEmpty }
+        if let reasoning {
+            if !inReasoning { text += "<thinking>\n"; inReasoning = true }
+            text += reasoning
+        }
         if let content = message?.content, !content.isEmpty {
+            closeReasoning()
+            if !hasProse { hasProse = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             text.append(content)
             return true
         }
-        return false
+        return reasoning != nil
+    }
+
+    private mutating func closeReasoning() {
+        if inReasoning { text += "\n</thinking>\n\n"; inReasoning = false }
     }
 
     mutating func finish() throws -> String {
@@ -184,13 +199,14 @@ struct StoryModelSSEParser {
             throw StoryModelTransportError.truncated
         }
         guard stopped || done else { throw StoryModelTransportError.truncated }
+        closeReasoning()
         if !calls.isEmpty || toolStop {
             let ordered = (0..<calls.count).compactMap { calls[$0] }
             guard toolStop, !ordered.isEmpty, ordered.count == calls.count, Set(ordered.map(\.id)).count == ordered.count,
                   ordered.allSatisfy({ !$0.id.isEmpty && !$0.name.isEmpty }) else { throw StoryModelTransportError.malformed }
             return .init(text: text, calls: ordered)
         }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.empty }
+        guard hasProse else { throw StoryModelTransportError.empty }
         return .init(text: text, calls: [])
     }
 }

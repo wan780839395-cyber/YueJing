@@ -304,7 +304,7 @@ extension LibraryService {
         try Task.checkCancellation()
         try await recoverLocalStoryMemory(sessionID: session.id)
         let recentStart = turns.count - configuration.runtime.recentCount(turns.count) + 1
-        let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: recentStart)
+        let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: recentStart, expectedTurns: turns.count)
         let effective = try await store.storyTavernConfiguration(for: session.id, request: tavern)
         let query = try StoryGenerationBuilder.validatedAction(action)
         var references: [String] = []

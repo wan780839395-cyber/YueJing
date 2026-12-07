@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import os
 
 /// A request configuration, never a credential or proof of HTTP approval.
 public struct StoryImageModelConfiguration: Codable, Equatable, Sendable {
@@ -79,6 +80,32 @@ public enum StoryImageModelVault {
 
     public static func load() throws -> StoryImageModelConfiguration? { try read()?.validated() }
 
+    public static func hasSavedKey() -> Bool { (try? read()?.apiKey.isEmpty) == false }
+
+    public static func sameOrigin(_ lhs: String, _ rhs: String) -> Bool {
+        guard let left = StoryModelVault.normalizedEndpoint(lhs).flatMap(URL.init(string:)),
+              let right = StoryModelVault.normalizedEndpoint(rhs).flatMap(URL.init(string:)) else { return false }
+        return left.scheme?.lowercased() == right.scheme?.lowercased() &&
+            left.host?.lowercased() == right.host?.lowercased() && left.port == right.port
+    }
+
+    static func existingKey(sameOriginAs endpoint: URL) throws -> String? {
+        guard let record = try read(), !record.apiKey.isEmpty,
+              sameOrigin(record.configuration.endpoint.absoluteString, endpoint.absoluteString) else { return nil }
+        _ = try record.validated()
+        return record.apiKey
+    }
+
+    public static func saveReusingChatKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil,
+                                          size: String = "1024x1024") throws {
+        guard let chat = try StoryModelVault.read(), !chat.apiKey.isEmpty else { throw StoryModelVaultError.invalidKey }
+        let source = try chat.validated().endpoint
+        guard let target = normalizedEndpoint(endpoint), sameOrigin(source.absoluteString, target) else {
+            throw StoryModelVaultError.configurationChanged
+        }
+        try save(endpoint: endpoint, model: model, apiKey: chat.apiKey, approvedLANEndpoint: approvedLANEndpoint, size: size)
+    }
+
     public static func save(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String? = nil, size: String = "1024x1024") throws {
         guard let value = normalizedEndpoint(endpoint), let url = URL(string: value) else { throw StoryModelVaultError.invalidEndpoint }
         let record = Record(configuration: .init(endpoint: url, model: model, size: size), apiKey: apiKey,
@@ -96,9 +123,15 @@ public enum StoryImageModelVault {
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, size: String = "1024x1024") throws {
-        guard let value = normalizedEndpoint(endpoint), let record = try read(),
-              try record.validated().endpoint.absoluteString.utf8.elementsEqual(value.utf8) else { throw StoryModelVaultError.configurationChanged }
-        try save(endpoint: value, model: model, apiKey: record.apiKey, approvedLANEndpoint: approvedLANEndpoint, size: size)
+        guard let record = try read() else { throw StoryModelVaultError.configurationChanged }
+        let key = try retainedKey(for: endpoint, record: record)
+        try save(endpoint: endpoint, model: model, apiKey: key, approvedLANEndpoint: approvedLANEndpoint, size: size)
+    }
+
+    static func retainedKey(for endpoint: String, record: Record) throws -> String {
+        guard let value = normalizedEndpoint(endpoint), sameOrigin(try record.validated().endpoint.absoluteString, value)
+        else { throw StoryModelVaultError.configurationChanged }
+        return record.apiKey
     }
 
     public static func clear() throws {
@@ -161,16 +194,47 @@ public enum StoryImageGenerator {
     /// Injected transports receive credential-free requests. Only the built-in transport reads the image key for the POST.
     public typealias Fetch = @Sendable (URLRequest) async throws -> Data
 
-    public static func generate(prompt: String, configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
+    // Keep the original function type (including trailing-closure and function-reference clients).
+    public static func generate(prompt: String, configuration: StoryImageModelConfiguration, fetch: Fetch?) async throws -> Data {
+        try await generate(prompt: prompt, configuration: configuration, onQueueStateChange: nil, fetch: fetch)
+    }
+
+    public static func generate(prompt: String, configuration: StoryImageModelConfiguration,
+                                onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                fetch: Fetch? = nil) async throws -> Data {
+        if let fetch {
+            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch)
+        }
+        return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange) {
+            try await perform(prompt: prompt, configuration: configuration, fetch: nil)
+        }
+    }
+
+    /// A probe never writes to the vault or implicitly borrows the chat credential.
+    static func probe(_ configuration: StoryImageModelConfiguration, apiKey: String, approval: String?) async throws {
+        try await StoryImageGenerationLimiter.shared.run {
+            let key = apiKey.isEmpty ? try StoryImageModelVault.existingKey(sameOriginAs: configuration.endpoint) ?? "" : apiKey
+            let temporary = StoryImageModelVault.Record(configuration: configuration, apiKey: key, approvedLANEndpoint: approval)
+            _ = try temporary.validated()
+            _ = try await perform(prompt: "a simple warm lantern on a wooden desk", configuration: configuration,
+                                  fetch: nil, probeKey: key)
+        }
+    }
+
+    private static func perform(prompt: String, configuration: StoryImageModelConfiguration,
+                                fetch: Fetch?, probeKey: String? = nil) async throws -> Data {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
         guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
         else { throw StoryModelVaultError.invalidEndpoint }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
         let needsApproval = endpoint.scheme?.lowercased() == "http"
-        let key = fetch == nil || needsApproval ? try StoryImageModelVault.credential(for: configuration) : ""
-        let send: Fetch = fetch ?? networkFetch
+        let key = try probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
+        let send: Fetch = fetch ?? { request in
+            try await networkFetch(request, classifyMismatch: probeKey != nil && request.httpMethod == "POST")
+        }
         var request = StoryModelSessionPolicy.request(to: endpoint, key: fetch == nil ? key : "")
+        request.timeoutInterval = 120
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let chat = endpoint.path.hasSuffix("/chat/completions")
@@ -196,12 +260,17 @@ public enum StoryImageGenerator {
             else { throw StoryModelTransportError.malformed }
             item = first
         }
-        if let encoded = item.b64_json, let image = Data(base64Encoded: encoded), !image.isEmpty { return image }
+        if let encoded = item.b64_json {
+            let compact = encoded.filter { !$0.isWhitespace }
+            if let image = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), !image.isEmpty { return image }
+        }
         guard let url = item.url, !(url.host ?? "").isEmpty, url.user == nil, url.password == nil,
               url.scheme?.lowercased() == "https" || (!chat && needsApproval && url.absoluteString == endpoint.absoluteString)
         else { throw StoryModelTransportError.malformed }
         // A URL response is a separate GET (often a signed CDN URL), never a replay of the authorized POST.
-        let image = try await send(StoryModelSessionPolicy.request(to: url, key: ""))
+        var download = StoryModelSessionPolicy.request(to: url, key: "")
+        download.timeoutInterval = 120
+        let image = try await send(download)
         try Task.checkCancellation()
         guard !image.isEmpty else { throw StoryModelTransportError.malformed }
         return image
@@ -215,53 +284,184 @@ public enum StoryImageGenerator {
               let choices = result["choices"] as? [Any], let choice = choices.first as? Object,
               let message = choice["message"] as? Object else { return nil }
 
-        let dataURI = #"data:image/[a-zA-Z0-9+.\-]+;base64,[A-Za-z0-9+/]+=*"#
-        func reference(_ raw: String) -> Item? {
-            if raw.hasPrefix("data:image/"), raw.range(of: "^" + dataURI + "$", options: .regularExpression) != nil,
-               let comma = raw.firstIndex(of: ",") {
-                return Item(b64_json: String(raw[raw.index(after: comma)...]), url: nil)
+        func reference(_ value: String) -> Item? {
+            let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let header = raw.range(of: #"^data:image/[\w.+-]+;base64,"#, options: [.regularExpression, .caseInsensitive]) {
+                return Item(b64_json: String(raw[header.upperBound...]), url: nil)
             }
-            guard raw.lowercased().hasPrefix("https://"), let url = URL(string: raw) else { return nil }
+            guard raw.lowercased().hasPrefix("https://"), !raw.contains(where: { $0.isWhitespace }), let url = URL(string: raw) else { return nil }
             return Item(b64_json: nil, url: url)
         }
+        func fromText(_ text: String) -> Item? {
+            let pattern = #"!\[[^\]]*\]\(\s*(data:image/[^;)\s]+;base64,[A-Za-z0-9+/=\s]+|https://[^\s)]+)\s*\)"#
+            if let match = (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive))?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let range = Range(match.range(at: 1), in: text) { return reference(String(text[range])) }
+            if let direct = reference(text) { return direct }
+            // Preserve providers that embed a contiguous URI in unmarked prose.
+            if let range = text.range(of: #"data:image/[\w.+-]+;base64,[A-Za-z0-9+/]+=*"#, options: [.regularExpression, .caseInsensitive]) {
+                return reference(String(text[range]))
+            }
+            return nil
+        }
         for field in ["images", "content"] {
-            for block in message[field] as? [Any] ?? [] {
-                if let raw = block as? String, let image = reference(raw) { return image }
+            guard let value = message[field] else { continue }
+            for block in (value as? [Any]) ?? [value] {
+                if let raw = block as? String, let image = fromText(raw) { return image }
                 guard let object = block as? Object else { continue }
-                if let encoded = object["b64_json"] as? String, !encoded.isEmpty { return Item(b64_json: encoded, url: nil) }
-                if let raw = (object["image_url"] as? Object)?["url"] as? String ?? object["url"] as? String,
+                if let encoded = object["b64_json"] as? String ?? (object["inline_data"] as? Object)?["data"] as? String,
+                   !encoded.isEmpty { return Item(b64_json: encoded, url: nil) }
+                if let text = object["text"] as? String, let image = fromText(text) { return image }
+                if let raw = (object["image_url"] as? Object)?["url"] as? String ?? object["image_url"] as? String ?? object["url"] as? String,
                    let image = reference(raw) { return image }
             }
         }
-        guard let text = message["content"] as? String else { return nil }
-        if let range = text.range(of: dataURI, options: .regularExpression) { return reference(String(text[range])) }
-        let markdown = #"!\[[^\]]*\]\((https://[^\s)]+)\)"#
-        guard let match = (try? NSRegularExpression(pattern: markdown))?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let urlRange = Range(match.range(at: 1), in: text) else { return nil }
-        return reference(String(text[urlRange]))
+        return nil
     }
 
-    private static func networkFetch(_ request: URLRequest) async throws -> Data {
-        guard let target = request.url else { throw StoryModelVaultError.invalidEndpoint }
-        let session = URLSession(configuration: StoryModelSessionPolicy.settings(for: target), delegate: StoryModelSessionPolicy(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+    private static func networkFetch(_ request: URLRequest, classifyMismatch: Bool) async throws -> Data {
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw StoryModelTransportError.malformed }
-            guard (200..<300).contains(http.statusCode) else { throw StoryModelTransportError.http(http.statusCode) }
-            // Reuse the existing in-memory transport budget, including for chunked responses.
-            var data = Data()
-            guard response.expectedContentLength <= Int64(StoryBuffer.maxBytes) else { throw StoryModelTransportError.responseTooLarge }
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                guard data.count < StoryBuffer.maxBytes else { throw StoryModelTransportError.responseTooLarge }
-                data.append(byte)
+            return try await StoryModelSessionPolicy.withDeadline(seconds: 600) {
+                let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                let task = bytes.task
+                defer { task.cancel() }
+                return try await withTaskCancellationHandler {
+                    try await readImage(bytes, response: response, probeEndpoint: classifyMismatch ? request.url : nil)
+                } onCancel: { task.cancel() }
             }
-            return data
         } catch let error as StoryModelTransportError { throw error }
+        catch let error as ProbeMismatch { throw error }
         catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             throw StoryModelConnectionError(error)
+        }
+    }
+
+    enum ProbeMismatch: Error { case chatRequired, standardRequired }
+
+    /// Only return a typed signal; never attach provider text to an error or report.
+    static func probeMismatch(status: Int, endpoint: URL, body: Data) -> ProbeMismatch? {
+        guard status == 400 else { return nil }
+        let diagnostic: String
+        if let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            let fields = json["error"] as? [String: Any] ?? json
+            diagnostic = ["message", "detail", "error"].compactMap { fields[$0] as? String }.joined(separator: "\n")
+        } else { diagnostic = String(decoding: body, as: UTF8.self) }
+        let text = diagnostic.lowercased()
+        let chat = endpoint.path.hasSuffix("/chat/completions")
+        let route = chat ? "/chat/completions" : "/images/generations"
+        let path = "(?:/v1)?" + route
+        let pattern = #"(?:(?:model|模型)[^\n]*?(?:not supported|unsupported)\s+(?:on|by|for|at|with)\s+(?:the\s+)?|^not supported on\s+)"# + path
+            + "|" + path + #"[^.\n]*(?:does not support|doesn't support|不支持)[^.\n]*(?:model|模型)"#
+        guard text.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return chat ? .standardRequired : .chatRequired
+    }
+
+    private static func readImage(_ bytes: URLSession.AsyncBytes, response: URLResponse, probeEndpoint: URL?) async throws -> Data {
+        guard let http = response as? HTTPURLResponse else { throw StoryModelTransportError.malformed }
+        let classify = http.statusCode == 400 && probeEndpoint != nil
+        guard classify || (200..<300).contains(http.statusCode) else { throw StoryModelTransportError.http(http.statusCode) }
+        var data = Data()
+        guard response.expectedContentLength <= Int64(StoryBuffer.maxBytes) else { throw StoryModelTransportError.responseTooLarge }
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            guard data.count < StoryBuffer.maxBytes else { throw StoryModelTransportError.responseTooLarge }
+            data.append(byte)
+        }
+        if classify, let probeEndpoint {
+            if let mismatch = probeMismatch(status: http.statusCode, endpoint: probeEndpoint, body: data) { throw mismatch }
+            throw StoryModelTransportError.http(http.statusCode)
+        }
+        return data
+    }
+}
+
+public actor StoryImageGenerationLimiter {
+    public static let shared = StoryImageGenerationLimiter(maxConcurrent: StoryImageRuntimeSettings.maxConcurrent())
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+        let notification: Task<Void, Never>?
+        var ready: Bool
+    }
+    private var queue: [Waiter] = []
+    private var active = 0
+    private var limit: Int
+
+    public init(maxConcurrent: Int = 2) { limit = max(1, maxConcurrent) }
+    public func setLimit(_ newLimit: Int) { limit = max(1, newLimit); admit() }
+    public func currentLimit() -> Int { limit }
+    public func activeCount() -> Int { active }
+    public func waitingCount() -> Int { queue.count }
+
+    private func admit() {
+        while active < limit, queue.first?.ready == true {
+            active += 1
+            queue.removeFirst().continuation.resume()
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = queue.remove(at: index)
+        waiter.notification?.cancel()
+        waiter.continuation.resume(throwing: CancellationError())
+        admit()
+    }
+
+    public func run<T: Sendable>(onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                 _ operation: @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let queued = active >= limit || !queue.isEmpty
+        if queued {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                    // Register FIFO position before yielding to any UI callback.
+                    let notification = onQueueStateChange.map { notify in
+                        Task {
+                            await notify(true)
+                            guard let i = queue.firstIndex(where: { $0.id == id }) else { return }
+                            queue[i].ready = true
+                            admit()
+                        }
+                    }
+                    queue.append(.init(id: id, continuation: continuation, notification: notification, ready: notification == nil))
+                    admit()
+                }
+            } onCancel: { Task { await self.cancel(id) } }
+        } else { active += 1 }
+        defer { active -= 1; admit() }
+        if queued { await onQueueStateChange?(false) }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+}
+
+public enum StoryImageRuntimeSettings {
+    public static let autoGenerateKey = "story.image.autoGenerateEnabled"
+    public static let maxConcurrentKey = "story.image.maxConcurrent"
+
+    public static func autoGenerateEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: autoGenerateKey) == nil || defaults.bool(forKey: autoGenerateKey)
+    }
+    public static func setAutoGenerateEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: autoGenerateKey)
+    }
+    public static func maxConcurrent(defaults: UserDefaults = .standard) -> Int {
+        defaults.object(forKey: maxConcurrentKey) == nil ? 2 : min(4, max(1, defaults.integer(forKey: maxConcurrentKey)))
+    }
+    // Rapid consecutive writes must reach the actor in persistence order.
+    private static let pendingUpdate = OSAllocatedUnfairLock(initialState: Task<Void, Never>?.none)
+    public static func setMaxConcurrent(_ value: Int, defaults: UserDefaults = .standard) {
+        let limit = min(4, max(1, value))
+        pendingUpdate.withLockUnchecked { pending in
+            defaults.set(limit, forKey: maxConcurrentKey)
+            let previous = pending
+            pending = Task {
+                await previous?.value
+                await StoryImageGenerationLimiter.shared.setLimit(limit)
+            }
         }
     }
 }

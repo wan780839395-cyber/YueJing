@@ -37,6 +37,12 @@ struct StoryModelConfigSheet: View {
     @State private var catalogFeedback: (isError: Bool, text: String)?
     @State private var activeFetchID: UUID?
     @State private var fetchTask: Task<Void, Never>?
+    @State private var isCheckingHealth = false
+    @State private var healthReport: StoryEndpointHealthReport?
+    @State private var activeHealthCheckID: UUID?
+    @State private var healthCheckTask: Task<Void, Never>?
+    @State private var suppressHealthResetForModel: String?
+    @State private var highlightHTTPApprovalCard = false
     @State private var isViewActive = false
 
     @FocusState private var focusedField: Field?
@@ -292,6 +298,7 @@ struct StoryModelConfigSheet: View {
                         approvedHTTPEndpoint: approvedHTTPEndpoint,
                         onActivated: { activatedRole in
                             if activatedRole == .chat, let reloaded = try? StoryModelVault.load() {
+                                cancelChatHealthCheck(clearReport: true)
                                 existingConfig = reloaded
                                 endpointText = reloaded.endpoint.absoluteString
                                 modelNameText = reloaded.model
@@ -306,7 +313,10 @@ struct StoryModelConfigSheet: View {
                     formCard
                     runtimeSettingsCard
                     directStorySendCard
-                    StoryImageModelConfigCard(appearance: appearance)
+                    StoryImageModelConfigCard(
+                        appearance: appearance,
+                        hasChatModelConfigured: existingConfig != nil
+                    )
                     if let feedbackMessage {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -382,10 +392,13 @@ struct StoryModelConfigSheet: View {
         .onDisappear {
             isViewActive = false
             cancelModelFetch(clearResults: false)
+            cancelChatHealthCheck(clearReport: false)
         }
         .onChange(of: endpointText) { newValue in
+            highlightHTTPApprovalCard = false
             if programmaticEndpointSnapshot == newValue {
                 programmaticEndpointSnapshot = nil
+                cancelChatHealthCheck(clearReport: true)
                 return
             }
             programmaticEndpointSnapshot = nil
@@ -397,9 +410,17 @@ struct StoryModelConfigSheet: View {
                 apiKeyText = ""
             }
             cancelModelFetch(clearResults: true)
+            cancelChatHealthCheck(clearReport: true)
             catalogFeedback = nil
         }
         .onChange(of: modelNameText) { newValue in
+            if suppressHealthResetForModel == newValue {
+                suppressHealthResetForModel = nil
+                if directStorySendEnabled {
+                    directStorySendEnabled = false
+                }
+                return
+            }
             if programmaticModelSnapshot == newValue {
                 programmaticModelSnapshot = nil
                 return
@@ -408,9 +429,11 @@ struct StoryModelConfigSheet: View {
             if directStorySendEnabled {
                 directStorySendEnabled = false
             }
+            cancelChatHealthCheck(clearReport: true)
         }
         .onChange(of: apiKeyText) { _ in
             cancelModelFetch(clearResults: true)
+            cancelChatHealthCheck(clearReport: true)
             catalogFeedback = nil
         }
         .accessibilityIdentifier("story.model.sheet")
@@ -653,6 +676,9 @@ struct StoryModelConfigSheet: View {
                     }
                     .accessibilityIdentifier("story.model.apiKey")
             }
+
+            runtimeHairline
+            chatHealthCheckSection
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -743,8 +769,10 @@ struct StoryModelConfigSheet: View {
                 } else {
                     Button {
                         cancelModelFetch(clearResults: true)
+                        cancelChatHealthCheck(clearReport: true)
                         catalogFeedback = nil
                         approvedHTTPEndpoint = nil
+                        highlightHTTPApprovalCard = false
                     } label: {
                         Text("取消本次授权")
                             .font(.caption.weight(.semibold))
@@ -762,6 +790,7 @@ struct StoryModelConfigSheet: View {
                 Button {
                     StoryHaptics.selection()
                     approvedHTTPEndpoint = normalizedURL
+                    highlightHTTPApprovalCard = false
                     catalogFeedback = nil
                 } label: {
                     Text("确认风险并授权此地址")
@@ -786,8 +815,8 @@ struct StoryModelConfigSheet: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    (isApproved ? appearance.accent : appearance.sealAccent).opacity(0.35),
-                    lineWidth: 0.8
+                    (isApproved ? appearance.accent : appearance.sealAccent).opacity(highlightHTTPApprovalCard ? 0.85 : 0.35),
+                    lineWidth: highlightHTTPApprovalCard ? 1.4 : 0.8
                 )
                 .allowsHitTesting(false)
         }
@@ -1294,6 +1323,161 @@ struct StoryModelConfigSheet: View {
         }
     }
 
+    private var chatHealthCheckSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                if isCheckingHealth {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .tint(appearance.accent)
+                            .scaleEffect(0.8)
+                        Text("正在联通自检…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        StoryHaptics.selection()
+                        cancelChatHealthCheck(clearReport: false)
+                    } label: {
+                        Text("取消")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(appearance.sealSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.model.health.cancel")
+                } else {
+                    Button {
+                        StoryHaptics.selection()
+                        triggerChatHealthCheck()
+                    } label: {
+                        Label("联通自检", systemImage: "antenna.radiowaves.left.and.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(trimmedEndpoint.isEmpty ? appearance.secondary : appearance.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                trimmedEndpoint.isEmpty ? appearance.subtleSurface.opacity(0.75) : appearance.accentSoft,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(trimmedEndpoint.isEmpty)
+                    .accessibilityLabel("主对话模型一键联通自检")
+                    .accessibilityIdentifier("story.model.health.check")
+
+                    Spacer(minLength: 4)
+                    Text("零扣费 · 仅检查连通与目录")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if let healthReport {
+                StoryEndpointHealthReportCard(
+                    report: healthReport,
+                    appearance: appearance,
+                    accessibilityPrefix: "story.model.health"
+                ) { action in
+                    applyChatHealthAction(action)
+                }
+            }
+        }
+    }
+
+    private func cancelChatHealthCheck(clearReport: Bool) {
+        activeHealthCheckID = nil
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        isCheckingHealth = false
+        if clearReport {
+            healthReport = nil
+        }
+    }
+
+    private func triggerChatHealthCheck(
+        modelOverride: String? = nil,
+        approvedOverride: String? = nil
+    ) {
+        focusedField = nil
+        guard isViewActive else { return }
+        let requestedEndpoint = trimmedEndpoint
+        guard !requestedEndpoint.isEmpty else { return }
+        let requestedModel = (modelOverride ?? trimmedModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedKey = trimmedKey
+        let requestedApproved = approvedOverride ?? currentApprovedHTTPEndpoint
+        let requestID = UUID()
+
+        healthCheckTask?.cancel()
+        activeHealthCheckID = requestID
+        isCheckingHealth = true
+        healthReport = nil
+
+        healthCheckTask = Task { @MainActor in
+            defer {
+                if activeHealthCheckID == requestID {
+                    isCheckingHealth = false
+                    activeHealthCheckID = nil
+                    healthCheckTask = nil
+                }
+            }
+            do {
+                let report = try await StoryModelHealthChecker.checkChat(
+                    endpoint: requestedEndpoint,
+                    model: requestedModel,
+                    apiKey: requestedKey,
+                    approvedLANEndpoint: requestedApproved
+                )
+                guard !Task.isCancelled,
+                      activeHealthCheckID == requestID,
+                      isViewActive,
+                      trimmedEndpoint == requestedEndpoint,
+                      trimmedModel == requestedModel,
+                      trimmedKey == requestedKey else {
+                    return
+                }
+                healthReport = report
+                if report.suggestedAction == .approveHTTP {
+                    highlightHTTPApprovalCard = true
+                } else {
+                    highlightHTTPApprovalCard = false
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      activeHealthCheckID == requestID,
+                      isViewActive else {
+                    return
+                }
+                feedbackMessage = (true, "联通自检失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyChatHealthAction(_ action: StoryEndpointHealthReport.SuggestedAction) {
+        case .useModelSuggestion(let suggested):
+            if modelNameText != suggested {
+                suppressHealthResetForModel = suggested
+                modelNameText = suggested
+            }
+            triggerChatHealthCheck(modelOverride: suggested)
+            triggerChatHealthCheck(modelOverride: suggested)
+        case .approveHTTP:
+            if let normalized = normalizedEndpoint {
+                approvedHTTPEndpoint = normalized
+                highlightHTTPApprovalCard = false
+                catalogFeedback = nil
+                triggerChatHealthCheck(approvedOverride: normalized)
+            }
+        case .none, .switchImageToChatEndpoint, .switchImageToStandardEndpoint, .reuseChatKey:
+            break
+        }
+    }
     private static func formatCatalogFailure(_ error: Error, isHTTP: Bool) -> String {
         let desc = error.localizedDescription
         if desc.contains("HTTP 401") || desc.contains("HTTP 403") {
@@ -1451,6 +1635,8 @@ struct StoryModelConfigSheet: View {
     private func clearConfiguration() {
         focusedField = nil
         cancelModelFetch(clearResults: true)
+        cancelChatHealthCheck(clearReport: true)
+        highlightHTTPApprovalCard = false
         catalogFeedback = nil
         do {
             try StoryModelVault.clear()
@@ -1749,8 +1935,13 @@ struct StoryGenerationConfirmSheet: View {
 @MainActor
 struct StoryImageModelConfigCard: View {
     let appearance: LibraryAppearance
+    var hasChatModelConfigured: Bool = false
 
+    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @State private var existingConfig: StoryImageModelConfiguration?
+    @State private var hasSavedImageKey = false
+    @State private var reuseChatKeyOnSave = false
+    @State private var isPresentingStylePicker = false
     @State private var endpointText: String = ""
     @State private var modelText: String = ""
     @State private var apiKeyText: String = ""
@@ -1762,7 +1953,21 @@ struct StoryImageModelConfigCard: View {
     @State private var catalogFeedback: (isError: Bool, text: String)?
     @State private var activeFetchID: UUID?
     @State private var fetchTask: Task<Void, Never>?
+    @State private var isCheckingHealth = false
+    @State private var activeCheckIsProbe = false
+    @State private var healthReport: StoryEndpointHealthReport?
+    @State private var activeHealthCheckID: UUID?
+    @State private var healthCheckTask: Task<Void, Never>?
+    @State private var suppressHealthResetForEndpoint: String?
+    @State private var suppressHealthResetForApprovedNil = false
+    @State private var suppressHealthResetForModel: String?
+    @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
+    @State private var maxConcurrentImages: Int = StoryImageRuntimeSettings.maxConcurrent()
     @State private var isViewActive = false
+    private enum ImageEndpointMode: Equatable {
+        case standardImages
+        case chatCompletions
+    }
 
     private var trimmedEndpoint: String {
         endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1780,6 +1985,15 @@ struct StoryImageModelConfigCard: View {
         guard !trimmedEndpoint.isEmpty else { return nil }
         return StoryImageModelVault.normalizedEndpoint(trimmedEndpoint)
     }
+
+    private var currentEndpointMode: ImageEndpointMode {
+        let candidate = (normalizedEndpoint ?? trimmedEndpoint).lowercased()
+        if candidate.hasSuffix("/chat/completions") || candidate.hasSuffix("/chat/completions/") {
+            return .chatCompletions
+        }
+        return .standardImages
+    }
+
     private static func catalogEndpoint(from normalizedImageEndpoint: String) -> String {
         let trimmed = normalizedImageEndpoint.hasSuffix("/")
             ? String(normalizedImageEndpoint.dropLast())
@@ -1793,6 +2007,41 @@ struct StoryImageModelConfigCard: View {
             return trimmed
         }
         return trimmed + "/chat/completions"
+    }
+
+    private static func rewriteEndpoint(_ raw: String, to mode: ImageEndpointMode) -> String? {
+        let base = StoryImageModelVault.normalizedEndpoint(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, var components = URLComponents(string: base) else { return nil }
+        var path = components.percentEncodedPath
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        let removableSuffixes = [
+            "/images/generations",
+            "/images/edits",
+            "/images/variations",
+            "/images",
+            "/chat/completions",
+            "/models"
+        ]
+        for suffix in removableSuffixes where path.lowercased().hasSuffix(suffix) {
+            path.removeLast(suffix.count)
+            break
+        }
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if !path.lowercased().hasSuffix("/v1") {
+            path += "/v1"
+        }
+        switch mode {
+        case .standardImages:
+            path += "/images/generations"
+        case .chatCompletions:
+            path += "/chat/completions"
+        }
+        components.percentEncodedPath = path
+        return components.string
     }
 
     private var catalogCompatibleEndpoint: String? {
@@ -1830,10 +2079,18 @@ struct StoryImageModelConfigCard: View {
         return URL(string: normalized)?.scheme?.lowercased() == "http"
     }
 
-    private var matchesSavedEndpoint: Bool {
+    private var isSameOriginAsSaved: Bool {
         guard let saved = existingConfig?.endpoint.absoluteString,
               let normalized = normalizedEndpoint else { return false }
-        return saved == normalized
+        return StoryImageModelVault.sameOrigin(saved, normalized)
+    }
+
+    private var canKeepSavedKey: Bool {
+        trimmedKey.isEmpty && hasSavedImageKey && isSameOriginAsSaved
+    }
+
+    private var effectiveChatModelConfigured: Bool {
+        hasChatModelConfigured || ((try? StoryModelVault.load()) != nil)
     }
 
     private var canSave: Bool {
@@ -1854,6 +2111,9 @@ struct StoryImageModelConfigCard: View {
             endpointField
             modelField
             apiKeyField
+            defaultImageStyleRow
+            imageRuntimeControlsSection
+            imageHealthCheckSection
             if let feedback {
                 Text(feedback.text)
                     .font(.caption)
@@ -1870,17 +2130,53 @@ struct StoryImageModelConfigCard: View {
                 .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+        .sheet(isPresented: $isPresentingStylePicker) {
+            StoryImageStylePickerSheet(appearance: appearance)
+        }
         .onAppear {
             isViewActive = true
             loadConfig()
+            imageStyleStore.reload()
+            maxConcurrentImages = StoryImageRuntimeSettings.maxConcurrent()
         }
         .onDisappear {
             isViewActive = false
             cancelModelFetch(clearResults: false)
+            cancelHealthCheck(clearReport: false)
         }
-        .onChange(of: endpointText) { _ in
+        .onChange(of: endpointText) { newValue in
             cancelModelFetch(clearResults: true)
             catalogFeedback = nil
+            if suppressHealthResetForEndpoint == newValue {
+                suppressHealthResetForEndpoint = nil
+            } else {
+                cancelHealthCheck(clearReport: true)
+            }
+        }
+        .onChange(of: modelText) { newValue in
+            if suppressHealthResetForModel == newValue {
+                suppressHealthResetForModel = nil
+            } else {
+                cancelHealthCheck(clearReport: true)
+            }
+        }
+        .onChange(of: apiKeyText) { _ in
+            if !trimmedKey.isEmpty && reuseChatKeyOnSave {
+                reuseChatKeyOnSave = false
+            }
+            cancelHealthCheck(clearReport: true)
+        .onChange(of: approvedHTTPEndpoint) { newValue in
+            if newValue == nil {
+                if suppressHealthResetForApprovedNil {
+                    suppressHealthResetForApprovedNil = false
+                } else {
+                    cancelHealthCheck(clearReport: true)
+                }
+            }
+        }
+        }
+        .onChange(of: autoGenerateImages) { newValue in
+            StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
         }
         .accessibilityIdentifier("story.imageModel.card")
     }
@@ -1906,9 +2202,13 @@ struct StoryImageModelConfigCard: View {
 
     private var endpointField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("接口地址")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(appearance.secondary)
+            HStack(spacing: 6) {
+                Text("接口地址")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                endpointModeSwitcher
+            }
             TextField("", text: $endpointText)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
@@ -1926,12 +2226,24 @@ struct StoryImageModelConfigCard: View {
                 }
                 .accessibilityIdentifier("story.imageModel.endpoint")
             if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
-                Text("请输入有效的接口地址，支持 /v1/chat/completions（对话出图）或 /v1/images/generations（标准生图）。")
+                Text("请输入有效的接口地址，支持 /v1/images/generations（标准生图）或 /v1/chat/completions（对话出图）。")
                     .font(.caption2)
                     .foregroundStyle(appearance.sealAccent)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if let normalized = normalizedEndpoint, normalized != trimmedEndpoint {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("实际请求地址")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.secondary)
+                    Text(normalized)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(appearance.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
-                Text("支持 /v1/chat/completions（对话出图）与 /v1/images/generations（标准生图）两种端点。")
+                Text(currentEndpointMode == .chatCompletions
+                     ? "当前为对话出图模式（/v1/chat/completions），适用于多模态对话出图与反代。"
+                     : "当前为标准生图模式（/v1/images/generations），可一键切换至对话出图。")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1951,6 +2263,68 @@ struct StoryImageModelConfigCard: View {
                 .tint(appearance.sealAccent)
             }
         }
+    }
+
+    private var endpointModeSwitcher: some View {
+        let hasHost = normalizedEndpoint != nil
+        return HStack(spacing: 2) {
+            endpointModeChip(
+                title: "标准生图",
+                isSelected: currentEndpointMode == .standardImages,
+                disabled: !hasHost
+            ) {
+                switchEndpointMode(to: .standardImages)
+            }
+            .accessibilityIdentifier("story.imageModel.mode.standard")
+
+            endpointModeChip(
+                title: "对话出图",
+                isSelected: currentEndpointMode == .chatCompletions,
+                disabled: !hasHost
+            ) {
+                switchEndpointMode(to: .chatCompletions)
+            }
+            .accessibilityIdentifier("story.imageModel.mode.chat")
+        }
+        .padding(2)
+        .background(appearance.subtleSurface.opacity(0.75), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .opacity(hasHost ? 1 : 0.5)
+    }
+
+    private func endpointModeChip(
+        title: String,
+        isSelected: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? appearance.accent : appearance.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(isSelected ? appearance.accentSoft : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func switchEndpointMode(to mode: ImageEndpointMode) {
+        guard let rewritten = Self.rewriteEndpoint(trimmedEndpoint, to: mode) else { return }
+        guard rewritten != trimmedEndpoint else { return }
+        StoryHaptics.selection()
+        endpointText = rewritten
+        if URL(string: rewritten)?.scheme?.lowercased() == "http" {
+            approvedHTTPEndpoint = nil
+        }
+        feedback = nil
     }
 
     private var modelField: some View {
@@ -2045,7 +2419,7 @@ struct StoryImageModelConfigCard: View {
     private var fetchedModelsPickerBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
             if fetchedModels.count > 6 {
-                TextField("筛选模型名", text: $modelFilterText)
+                TextField("", text: $modelFilterText)
                     .font(.caption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -2106,9 +2480,35 @@ struct StoryImageModelConfigCard: View {
 
     private var apiKeyField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("API Key（可选）")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(appearance.secondary)
+            HStack(spacing: 6) {
+                Text("API Key（可选）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                if canKeepSavedKey {
+                    Text("已存密钥 · 留空保留")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(appearance.accentSoft, in: Capsule())
+                        .accessibilityIdentifier("story.imageModel.keyStatusSaved")
+                } else if hasSavedImageKey && trimmedKey.isEmpty && normalizedEndpoint != nil && !isSameOriginAsSaved {
+                    Text("已更换域名 · 需重填")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(appearance.sealSoft, in: Capsule())
+                } else if reuseChatKeyOnSave && trimmedKey.isEmpty {
+                    Text("保存时沿用主模型密钥")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(appearance.accentSoft, in: Capsule())
+                }
+            }
             SecureField("", text: $apiKeyText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
@@ -2121,9 +2521,399 @@ struct StoryImageModelConfigCard: View {
                         .allowsHitTesting(false)
                 }
                 .accessibilityIdentifier("story.imageModel.apiKey")
+
+            if canKeepSavedKey {
+                Text("留空保存将保持已存密钥（同源切换标准生图与对话出图路径同样保留）；填写新密钥则覆盖。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if hasSavedImageKey && trimmedKey.isEmpty && normalizedEndpoint != nil && !isSameOriginAsSaved {
+                Text("接口域名或端口与已存配置不同，不会自动携带旧密钥；请填写新密钥或开启下方沿用主模型密钥。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !canKeepSavedKey && effectiveChatModelConfigured && trimmedKey.isEmpty {
+                Toggle(isOn: $reuseChatKeyOnSave) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("沿用主模型密钥")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("保存时主动复制对话主模型已存密钥到生图配置")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .tint(appearance.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(appearance.subtleSurface.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("story.imageModel.reuseChatKey")
+            }
         }
     }
 
+    private var defaultImageStyleRow: some View {
+        let selected = imageStyleStore.selectedPreset
+        return Button {
+            StoryHaptics.selection()
+            isPresentingStylePicker = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "paintpalette")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .frame(width: 26, height: 26)
+                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("默认生图画风")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text(selected.subtitle.isEmpty ? "管理内置与自定义画风提示词" : selected.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Text(selected.name)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(appearance.accentSoft, in: Capsule())
+                    .lineLimit(1)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary.opacity(0.6))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.65)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("story.imageModel.defaultStyle")
+    }
+
+    private var imageRuntimeControlsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $autoGenerateImages) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正文自动生图")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("关闭后浏览历史或新幕不自动联网绘图；已缓存插画仍即时展示，未缓存可手动点「生成画面」。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .accessibilityIdentifier("story.imageModel.autoGenerate")
+
+            Rectangle()
+                .fill(appearance.edge.opacity(0.4))
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("同时绘制上限")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Text("最多 \(maxConcurrentImages) 张并发")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(1...4, id: \.self) { count in
+                        let selected = maxConcurrentImages == count
+                        Button {
+                            StoryHaptics.selection()
+                            maxConcurrentImages = count
+                            StoryImageRuntimeSettings.setMaxConcurrent(count)
+                        } label: {
+                            Text("\(count)")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                .frame(maxWidth: .infinity, minHeight: 32)
+                                .background(
+                                    selected ? appearance.accent : appearance.surface,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(
+                                            selected ? appearance.accent : appearance.edge.opacity(0.65),
+                                            lineWidth: 0.75
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("同时绘制上限 \(count) 张")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("story.imageModel.maxConcurrent.\(count)")
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.subtleSurface.opacity(0.48), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var imageHealthCheckSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isCheckingHealth {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(activeCheckIsProbe ? appearance.sealAccent : appearance.accent)
+                        .scaleEffect(0.8)
+                    Text(activeCheckIsProbe ? "正在试画测试（发起 1 次生图请求）…" : "正在联通自检…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        StoryHaptics.selection()
+                        cancelHealthCheck(clearReport: false)
+                    } label: {
+                        Text("取消")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(appearance.sealSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.imageModel.health.cancel")
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        imageZeroCostCheckButton
+                        imageProbeTestButton
+                    }
+                    VStack(spacing: 8) {
+                        imageZeroCostCheckButton
+                        imageProbeTestButton
+                    }
+                }
+                Text("联通自检零扣费；「试画测试」将发起 1 次真实生图请求并可能产生服务商计费。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let healthReport {
+                StoryEndpointHealthReportCard(
+                    report: healthReport,
+                    appearance: appearance,
+                    accessibilityPrefix: "story.imageModel.health",
+                    reuseChatKeyLabel: canSave ? "沿用主模型密钥并保存复测" : "启用「沿用主模型密钥」"
+                ) { action in
+                    applyImageHealthAction(action)
+                }
+            }
+        }
+    }
+
+    private var imageZeroCostCheckButton: some View {
+        Button {
+            StoryHaptics.selection()
+            triggerImageHealthCheck(runProbe: false)
+        } label: {
+            Label("联通自检", systemImage: "antenna.radiowaves.left.and.right")
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: trimmedEndpoint.isEmpty ? appearance.secondary : appearance.accent,
+            surface: trimmedEndpoint.isEmpty ? appearance.subtleSurface.opacity(0.65) : appearance.accentSoft,
+            border: trimmedEndpoint.isEmpty ? appearance.edge.opacity(0.55) : appearance.accent.opacity(0.32),
+            cornerRadius: 10
+        ))
+        .disabled(trimmedEndpoint.isEmpty)
+        .accessibilityLabel("生图模型联通自检（零扣费）")
+        .accessibilityIdentifier("story.imageModel.health.check")
+    }
+
+    private var imageProbeTestButton: some View {
+        let disabled = trimmedEndpoint.isEmpty || trimmedModel.isEmpty
+        return Button {
+            StoryHaptics.selection()
+            triggerImageHealthCheck(runProbe: true)
+        } label: {
+            Label("试画测试", systemImage: "paintbrush.pointed")
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 36)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: disabled ? appearance.secondary : appearance.sealAccent,
+            surface: disabled ? appearance.subtleSurface.opacity(0.65) : appearance.sealSoft,
+            border: disabled ? appearance.edge.opacity(0.55) : appearance.sealAccent.opacity(0.35),
+            cornerRadius: 10
+        ))
+        .disabled(disabled)
+        .accessibilityLabel("发起单次试画探测请求")
+        .accessibilityIdentifier("story.imageModel.health.probe")
+    }
+
+    private func cancelHealthCheck(clearReport: Bool) {
+        activeHealthCheckID = nil
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        isCheckingHealth = false
+        activeCheckIsProbe = false
+        if clearReport {
+            healthReport = nil
+        }
+    }
+
+    private func triggerImageHealthCheck(
+        runProbe: Bool,
+        endpointOverride: String? = nil,
+        modelOverride: String? = nil,
+        approvedOverride: String?? = nil
+    ) {
+        guard isViewActive else { return }
+        let requestedEndpoint = (endpointOverride ?? trimmedEndpoint).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !requestedEndpoint.isEmpty else { return }
+        let requestedModel = (modelOverride ?? trimmedModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedKey = trimmedKey
+        let requestedNormalized = StoryImageModelVault.normalizedEndpoint(requestedEndpoint)
+        let effectiveApproved: String? = {
+            if let approvedOverride { return approvedOverride }
+            guard let requestedNormalized,
+                  URL(string: requestedNormalized)?.scheme?.lowercased() == "http",
+                  approvedHTTPEndpoint == requestedNormalized else {
+                return nil
+            }
+            return requestedNormalized
+        }()
+        let requestID = UUID()
+
+        healthCheckTask?.cancel()
+        activeHealthCheckID = requestID
+        isCheckingHealth = true
+        activeCheckIsProbe = runProbe
+        healthReport = nil
+
+        healthCheckTask = Task { @MainActor in
+            defer {
+                if activeHealthCheckID == requestID {
+                    isCheckingHealth = false
+                    activeCheckIsProbe = false
+                    activeHealthCheckID = nil
+                    healthCheckTask = nil
+                }
+            }
+            do {
+                let report = try await StoryModelHealthChecker.checkImage(
+                    endpoint: requestedEndpoint,
+                    model: requestedModel,
+                    apiKey: requestedKey,
+                    approvedLANEndpoint: effectiveApproved,
+                    runMinimalGenerationProbe: runProbe
+                )
+                guard !Task.isCancelled,
+                      activeHealthCheckID == requestID,
+                      isViewActive,
+                      trimmedEndpoint == requestedEndpoint,
+                      trimmedModel == requestedModel,
+                      trimmedKey == requestedKey else {
+                    return
+                }
+                healthReport = report
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      activeHealthCheckID == requestID,
+                      isViewActive else {
+                    return
+                }
+                feedback = (true, "生图自检失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyImageHealthAction(_ action: StoryEndpointHealthReport.SuggestedAction) {
+        StoryHaptics.selection()
+        switch action {
+        case .switchImageToChatEndpoint:
+            applyEndpointRewriteAndRecheck(mode: .chatCompletions)
+        case .switchImageToStandardEndpoint:
+            applyEndpointRewriteAndRecheck(mode: .standardImages)
+        case .reuseChatKey:
+            reuseChatKeyOnSave = true
+            apiKeyText = ""
+            if canSave {
+                if let normalized = normalizedEndpoint, endpointText != normalized {
+                    suppressHealthResetForEndpoint = normalized
+                }
+                saveConfig()
+                if feedback?.isError != true {
+                    triggerImageHealthCheck(runProbe: false, endpointOverride: existingConfig?.endpoint.absoluteString)
+                }
+            } else {
+                cancelHealthCheck(clearReport: true)
+                feedback = (false, "已勾选「沿用主模型密钥」，请补全配置并点击「保存生图配置」后复测。")
+            }
+        case .useModelSuggestion(let suggested):
+            if modelText != suggested {
+                suppressHealthResetForModel = suggested
+                modelText = suggested
+            }
+            triggerImageHealthCheck(runProbe: false, modelOverride: suggested)
+        case .approveHTTP:
+            if let normalized = normalizedEndpoint {
+                approvedHTTPEndpoint = normalized
+                triggerImageHealthCheck(runProbe: false, approvedOverride: .some(normalized))
+            }
+        case .none:
+            break
+        }
+    }
+
+    private func applyEndpointRewriteAndRecheck(mode: ImageEndpointMode) {
+        guard let rewritten = Self.rewriteEndpoint(trimmedEndpoint, to: mode) else { return }
+        let isHTTP = URL(string: rewritten)?.scheme?.lowercased() == "http"
+        if isHTTP, approvedHTTPEndpoint != nil {
+            suppressHealthResetForApprovedNil = true
+            approvedHTTPEndpoint = nil
+        }
+        if endpointText != rewritten {
+            suppressHealthResetForEndpoint = rewritten
+            endpointText = rewritten
+        }
+        feedback = nil
+        triggerImageHealthCheck(
+            runProbe: false,
+            endpointOverride: rewritten,
+            approvedOverride: .some(nil)
+        )
+    }
     private var actionButtonsRow: some View {
         HStack(spacing: 10) {
             Button {
@@ -2161,6 +2951,7 @@ struct StoryImageModelConfigCard: View {
     }
 
     private func loadConfig() {
+        hasSavedImageKey = StoryImageModelVault.hasSavedKey()
         guard let saved = try? StoryImageModelVault.load() else { return }
         existingConfig = saved
         endpointText = saved.endpoint.absoluteString
@@ -2177,13 +2968,27 @@ struct StoryImageModelConfigCard: View {
             return
         }
         let approved = isPlaintextHTTP ? approvedHTTPEndpoint : nil
+        let savedEndpoint = existingConfig?.endpoint.absoluteString
+        let shouldKeepKey = trimmedKey.isEmpty
+            && StoryImageModelVault.hasSavedKey()
+            && savedEndpoint.map { StoryImageModelVault.sameOrigin($0, normalized) } == true
+
         do {
-            if trimmedKey.isEmpty && matchesSavedEndpoint {
+            let note: String
+            if shouldKeepKey {
                 try StoryImageModelVault.saveKeepingKey(
                     endpoint: normalized,
                     model: trimmedModel,
                     approvedLANEndpoint: approved
                 )
+                note = "已保存生图模型配置（已保留原有密钥）。"
+            } else if trimmedKey.isEmpty && reuseChatKeyOnSave {
+                try StoryImageModelVault.saveReusingChatKey(
+                    endpoint: normalized,
+                    model: trimmedModel,
+                    approvedLANEndpoint: approved
+                )
+                note = "已保存生图模型配置（已沿用主模型密钥）。"
             } else {
                 try StoryImageModelVault.save(
                     endpoint: normalized,
@@ -2191,20 +2996,33 @@ struct StoryImageModelConfigCard: View {
                     apiKey: trimmedKey,
                     approvedLANEndpoint: approved
                 )
+                note = "已保存生图模型配置。"
             }
-            existingConfig = try? StoryImageModelVault.load()
+            let reloaded = try? StoryImageModelVault.load()
+            existingConfig = reloaded
+            hasSavedImageKey = StoryImageModelVault.hasSavedKey()
+            if let reloaded {
+                endpointText = reloaded.endpoint.absoluteString
+                if reloaded.endpoint.scheme?.lowercased() == "http" {
+                    approvedHTTPEndpoint = reloaded.endpoint.absoluteString
+                }
+            }
             apiKeyText = ""
-            feedback = (false, "已保存生图模型配置。")
+            reuseChatKeyOnSave = false
+            feedback = (false, note)
         } catch {
-            feedback = (true, "保存生图配置失败，请检查地址与参数。")
+            feedback = (true, "保存生图配置失败：\(error.localizedDescription)")
         }
     }
 
     private func clearConfig() {
         feedback = nil
+        cancelHealthCheck(clearReport: true)
         do {
             try StoryImageModelVault.clear()
             existingConfig = nil
+            hasSavedImageKey = false
+            reuseChatKeyOnSave = false
             endpointText = ""
             modelText = ""
             apiKeyText = ""
@@ -2214,7 +3032,6 @@ struct StoryImageModelConfigCard: View {
             feedback = (true, "清除生图配置失败。")
         }
     }
-
     private func cancelModelFetch(clearResults: Bool) {
         activeFetchID = nil
         fetchTask?.cancel()
@@ -2257,7 +3074,8 @@ struct StoryImageModelConfigCard: View {
                 let models = try await StoryModelCatalog.fetch(
                     endpoint: endpoint,
                     apiKey: requestedKey,
-                    approvedLANEndpoint: approved
+                    approvedLANEndpoint: approved,
+                    preferImageVaultKey: true
                 )
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
@@ -2337,7 +3155,10 @@ private struct StoryModelProfileSwitcherCard: View {
 
             if isShowingSaveRow {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("配置档名称（例如：主力对话 / 轻量摘要）", text: $newProfileName)
+                    Text("配置档名称")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                    TextField("", text: $newProfileName)
                         .font(.caption)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
@@ -2499,6 +3320,140 @@ private struct StoryModelProfileSwitcherCard: View {
             reloadProfiles()
         } catch {
             statusMessage = "删除配置档失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Shared Endpoint Health Report Card
+
+@MainActor
+private struct StoryEndpointHealthReportCard: View {
+    let report: StoryEndpointHealthReport
+    let appearance: LibraryAppearance
+    let accessibilityPrefix: String
+    var reuseChatKeyLabel: String = "启用「沿用主模型密钥」"
+    let onApplySuggestedAction: (StoryEndpointHealthReport.SuggestedAction) -> Void
+
+    private var statusColor: Color {
+        switch report.status {
+        case .ok:
+            return appearance.isDarkSurface
+                ? Color(red: 0.34, green: 0.78, blue: 0.56)
+                : Color(red: 0.14, green: 0.54, blue: 0.36)
+        case .warning:
+            return appearance.sealAccent
+        case .failed:
+            return appearance.sealAccent
+        }
+    }
+
+    private var statusSurface: Color {
+        switch report.status {
+        case .ok:
+            return statusColor.opacity(appearance.isDarkSurface ? 0.16 : 0.11)
+        case .warning:
+            return appearance.sealSoft.opacity(0.78)
+        case .failed:
+            return appearance.sealSoft.opacity(0.95)
+        }
+    }
+
+    private var statusIcon: String {
+        switch report.status {
+        case .ok:
+            return "checkmark.circle.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .failed:
+            return "xmark.octagon.fill"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: statusIcon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(statusColor)
+                    .accessibilityHidden(true)
+
+                Text(report.headline)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .lineLimit(2)
+
+                Spacer(minLength: 4)
+
+                if let matched = report.matchedModelInCatalog {
+                    Text(matched ? "目录匹配" : "目录未命中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(matched ? statusColor : appearance.sealAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            matched ? statusColor.opacity(0.14) : appearance.sealSoft,
+                            in: Capsule()
+                        )
+                }
+
+                if let latencyMs = report.latencyMs {
+                    Text("\(latencyMs) ms")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(appearance.surface.opacity(0.85), in: Capsule())
+                        .accessibilityIdentifier("\(accessibilityPrefix).latency")
+                }
+            }
+
+            Text(report.detail)
+                .font(.caption)
+                .foregroundStyle(appearance.foreground.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let actionSpec = suggestedActionSpec {
+                Button {
+                    onApplySuggestedAction(report.suggestedAction)
+                } label: {
+                    Label(actionSpec.title, systemImage: actionSpec.icon)
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: appearance.accent,
+                    surface: appearance.surface,
+                    border: appearance.accent.opacity(0.45),
+                    cornerRadius: 10
+                ))
+                .accessibilityIdentifier("\(accessibilityPrefix).action.\(actionSpec.id)")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(statusSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(statusColor.opacity(0.38), lineWidth: 0.85)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("\(accessibilityPrefix).report")
+    }
+
+    private var suggestedActionSpec: (id: String, title: String, icon: String)? {
+        switch report.suggestedAction {
+        case .none:
+            return nil
+        case .useModelSuggestion(let suggested):
+            return ("useModel", "一键替换为 \(suggested) 并重测", "wand.and.stars")
+        case .approveHTTP:
+            return ("approveHTTP", "一键确认明文 HTTP 并重测", "checkmark.shield")
+        case .switchImageToChatEndpoint:
+            return ("switchToChat", "切换至 /v1/chat/completions 并复测", "arrow.triangle.swap")
+        case .switchImageToStandardEndpoint:
+            return ("switchToStandard", "切换至 /v1/images/generations 并复测", "arrow.triangle.swap")
+        case .reuseChatKey:
+            return ("reuseChatKey", reuseChatKeyLabel, "key.fill")
         }
     }
 }

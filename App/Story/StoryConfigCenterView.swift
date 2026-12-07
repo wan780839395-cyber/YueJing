@@ -21,6 +21,8 @@ struct StoryConfigCenterView: View {
     @State private var enabledPluginCount = 0
 
     @State private var isPresentingModelConfig = false
+    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
+    @State private var isPresentingImageStylePicker = false
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
     @State private var isPresentingWorldBook = false
@@ -104,6 +106,9 @@ struct StoryConfigCenterView: View {
                 refreshLocalSummaries()
             }
         }
+        .sheet(isPresented: $isPresentingImageStylePicker) {
+            StoryImageStylePickerSheet(appearance: appearance)
+        }
         .sheet(isPresented: $isPresentingPresetWorkshop, onDismiss: {
             refreshActivePresetSummary()
             onPresetChanged?()
@@ -175,24 +180,46 @@ struct StoryConfigCenterView: View {
     // MARK: - Sections
 
     private var modelGroupSection: some View {
-        StoryConfigGroupCard(
+        let activeStyle = imageStyleStore.selectedPreset
+        return StoryConfigGroupCard(
             title: "1. 文本与生图模型",
             appearance: appearance
         ) {
-            Button {
-                isPresentingModelConfig = true
-            } label: {
-                StoryConfigActionRow(
-                    appearance: appearance,
-                    icon: "key",
-                    title: "模型接口与生图配置",
-                    subtitle: "管理对话模型、API 密钥与场景生图模型",
-                    badgeText: modelSummaryText,
-                    isHighlighted: textModelName != nil
-                )
+            VStack(spacing: 0) {
+                Button {
+                    isPresentingModelConfig = true
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "key",
+                        title: "模型接口与生图配置",
+                        subtitle: "管理对话模型、API 密钥与场景生图模型",
+                        badgeText: modelSummaryText,
+                        isHighlighted: textModelName != nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.config.model")
+
+                Divider()
+                    .overlay(appearance.edge.opacity(0.55))
+                    .padding(.leading, 56)
+
+                Button {
+                    isPresentingImageStylePicker = true
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "paintpalette",
+                        title: "默认生图画风",
+                        subtitle: activeStyle.subtitle.isEmpty ? "管理内置 9 套与自定义生图画风提示词" : activeStyle.subtitle,
+                        badgeText: activeStyle.name,
+                        isHighlighted: activeStyle.id != "default"
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.config.imageStyle")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("story.config.model")
         }
     }
 
@@ -569,6 +596,7 @@ struct StoryConfigCenterView: View {
         let plugins = StoryDeclarativePluginSettings.loadAll()
         installedPluginCount = plugins.count
         enabledPluginCount = plugins.filter(\.enabled).count
+        imageStyleStore.reload()
     }
 
     private func refreshActivePresetSummary() {

@@ -1,6 +1,75 @@
 import Foundation
+import Security
 
-final class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate {
+// No response is not proof that a billable POST was never sent.
+private final class StoryHandshakeEvidence: StoryModelSessionPolicy, @unchecked Sendable {
+    private let lock = NSLock()
+    private var unsent = false
+    var confirmedUnsent: Bool { lock.withLock { unsent } }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let transactions = metrics.transactionMetrics
+        let preflight = !transactions.isEmpty && transactions.allSatisfy {
+            $0.secureConnectionStartDate != nil && $0.secureConnectionEndDate == nil && $0.requestStartDate == nil &&
+            $0.response == nil && $0.countOfRequestHeaderBytesSent == 0 && $0.countOfRequestBodyBytesSent == 0
+        }
+        lock.withLock { unsent = preflight }
+    }
+}
+
+private final class StoryFirstOutput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    func mark() { lock.withLock { started = true } }
+    var pending: Bool { lock.withLock { !started } }
+}
+
+class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static func makeSession(for target: URL) -> URLSession {
+        URLSession(configuration: settings(for: target), delegate: StoryModelSessionPolicy(), delegateQueue: nil)
+    }
+    static let sharedHTTPSSession = makeSession(for: URL(string: "https://localhost")!)
+    static let sharedHTTPSession = makeSession(for: URL(string: "http://localhost")!)
+
+    /// Only establishment can retry, never status checks, body iteration or parsing.
+    static func bytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        guard let target = request.url else { throw URLError(.badURL) }
+        let https = target.scheme?.lowercased() == "https"
+        let session = https ? sharedHTTPSSession : sharedHTTPSession
+        let evidence = StoryHandshakeEvidence()
+        return try await retryOpeningHandshake(https: https, safeToReplay: { request.httpMethod == "GET" || evidence.confirmedUnsent }) {
+            try await session.bytes(for: request, delegate: evidence)
+        } retry: {
+            let fresh = makeSession(for: target)
+            defer { fresh.finishTasksAndInvalidate() }
+            return try await fresh.bytes(for: request)
+        }
+    }
+
+    static func retryOpeningHandshake<T>(https: Bool, safeToReplay: () -> Bool,
+                                         open: () async throws -> T, retry: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        do { return try await open() } catch {
+            guard https, StoryModelConnectionError(error) == .tlsHandshake, safeToReplay() else { throw error }
+            try await Task.sleep(for: .milliseconds(350))
+            try Task.checkCancellation()
+            return try await retry()
+        }
+    }
+
+    static func withDeadline<T: Sendable>(seconds: Double, operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
+        }
+    }
+
     static func settings(for target: URL) -> URLSessionConfiguration {
         let settings = URLSessionConfiguration.ephemeral
         settings.httpCookieStorage = nil
@@ -8,6 +77,10 @@ final class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate {
         settings.urlCache = nil
         settings.requestCachePolicy = .reloadIgnoringLocalCacheData
         settings.urlCredentialStorage = nil
+        settings.tlsMinimumSupportedProtocolVersion = .TLSv12
+        settings.timeoutIntervalForRequest = 180
+        // Absolute timeouts are applied per operation, including to long user-configured generations.
+        settings.timeoutIntervalForResource = TimeInterval(Int32.max)
         if target.scheme == "http" {
             // Non-nil per-session CFNetwork proxy settings instead of system defaults.
             settings.connectionProxyDictionary = ["HTTPEnable": false, "HTTPSEnable": false, "SOCKSEnable": false,
@@ -19,6 +92,7 @@ final class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate {
     static func request(to target: URL, key: String) -> URLRequest {
         var request = URLRequest(url: target)
         request.httpShouldHandleCookies = false
+        if target.scheme?.lowercased() == "https" { request.assumesHTTP3Capable = false }
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         return request
@@ -40,27 +114,45 @@ final class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate {
 }
 
 // Classify only system error codes. Never surface the failing URL, userInfo or server body.
-enum StoryModelConnectionError: LocalizedError {
-    case ats, tls, dns, timeout, unreachable
+enum StoryModelConnectionError: LocalizedError, Equatable {
+    case ats, tlsHandshake, tlsCertificate, dns, timeout, unreachable
 
     init(_ error: Error) {
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else { self = .unreachable; return }
         switch URLError.Code(rawValue: ns.code) {
         case .appTransportSecurityRequiresSecureConnection: self = .ats
-        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+        case .secureConnectionFailed:
+            // A wrapped trust failure is not a transient handshake interruption.
+            var cause = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+            var seen = Set<ObjectIdentifier>()
+            while let current = cause, seen.insert(ObjectIdentifier(current)).inserted {
+                if current.domain == NSURLErrorDomain, Self.isCertificateCode(current.code) { self = .tlsCertificate; return }
+                cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+            self = .tlsHandshake
+        case .serverCertificateHasBadDate, .serverCertificateUntrusted,
              .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
-             .clientCertificateRejected, .clientCertificateRequired: self = .tls
+             .clientCertificateRejected, .clientCertificateRequired: self = .tlsCertificate
         case .cannotFindHost, .dnsLookupFailed: self = .dns
         case .timedOut: self = .timeout
         default: self = .unreachable
         }
     }
 
+    private static func isCertificateCode(_ code: Int) -> Bool {
+        switch URLError.Code(rawValue: code) {
+        case .serverCertificateHasBadDate, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired: return true
+        default: return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .ats: return "系统 ATS 拒绝此连接，请使用受信任的 HTTPS 接口。"
-        case .tls: return "TLS 握手或证书验证失败，请检查服务端证书及系统信任。"
+        case .tlsHandshake: return "TLS 握手中断，可能由网络抖动或代理链路不稳定引起，请稍后重试。"
+        case .tlsCertificate: return "服务端证书校验未通过，请检查服务端 HTTPS 证书及系统时间/信任设置。"
         case .dns: return "无法解析主机名，请检查地址与 DNS。"
         case .timeout: return "连接或响应超时，未自动重发。"
         case .unreachable: return "无法连接服务或连接已中断，请检查网络、地址和端口；未自动重发。"
@@ -134,21 +226,29 @@ public enum StoryModelTransport {
                                  allowsTools: Bool, onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
         let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.read(), requireDirectApproval: requireDirectApproval)
-        let settings = StoryModelSessionPolicy.settings(for: configuration.endpoint)
-        settings.timeoutIntervalForRequest = max(5, configuration.runtime.firstTokenTimeoutSeconds)
-        settings.timeoutIntervalForResource = max(10, configuration.runtime.totalTimeoutSeconds)
-        let session = URLSession(configuration: settings, delegate: StoryModelSessionPolicy(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        let firstOutput = StoryFirstOutput()
         do {
-            try Task.checkCancellation()
-            // The native async request handles cancellation while awaiting headers. Once it
-            // returns, explicitly cancel its task even if the byte reader/callback is suspended.
-            let (bytes, response) = try await session.bytes(for: request)
-            let task = bytes.task
-            return try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                return try await receiveReply(bytes, response: response, allowsTools: allowsTools, onPartial: onPartial)
-            } onCancel: { task.cancel() }
+            return try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {
+                try await withThrowingTaskGroup(of: StoryModelReply?.self) { group in
+                    defer { group.cancelAll() }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(request.timeoutInterval))
+                        if firstOutput.pending { throw URLError(.timedOut) }
+                        return nil
+                    }
+                    group.addTask {
+                        let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                        let task = bytes.task
+                        defer { task.cancel() }
+                        return try await withTaskCancellationHandler {
+                            try await receiveReply(bytes, response: response, allowsTools: allowsTools,
+                                                   onFirstOutput: { firstOutput.mark() }, onPartial: onPartial)
+                        } onCancel: { task.cancel() }
+                    }
+                    for try await reply in group { if let reply { return reply } }
+                    throw CancellationError()
+                }
+            }
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let safe = error as? StoryModelTransportError { throw safe }
@@ -157,6 +257,7 @@ public enum StoryModelTransport {
     }
 
     static func receiveReply<Bytes: AsyncSequence>(_ bytes: Bytes, response: URLResponse, allowsTools: Bool,
+                                                   onFirstOutput: @Sendable () -> Void = {},
                                                    onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
         if allowsTools, let http = response as? HTTPURLResponse, [400, 404, 415, 422, 500, 501].contains(http.statusCode) {
             var diagnostic = Data()
@@ -168,7 +269,8 @@ public enum StoryModelTransport {
             if StoryModelTransportError.rejectsTools(diagnostic) { throw StoryModelTransportError.toolCallingUnsupported }
             throw StoryModelTransportError.http(http.statusCode)
         }
-        return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools, onPartial: onPartial)
+        return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools,
+                               onFirstOutput: onFirstOutput, onPartial: onPartial)
     }
 
     static func responseFormat(_ response: URLResponse) throws -> StoryModelSSEParser.Format {
@@ -192,19 +294,28 @@ public enum StoryModelTransport {
     }
 
     private static func parse<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format, allowsTools: Bool,
+                                                   onFirstOutput: @Sendable () -> Void = {},
                                                    onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
         var parser = StoryModelSSEParser(format: format, allowsTools: allowsTools)
         var nextPreview = ContinuousClock.now
         var pending = false
+        var awaitingOutput = true
         for try await byte in bytes {
             try Task.checkCancellation()
-            if try parser.feed(byte) {
+            let appended = try parser.feed(byte)
+            // JSON has no delta framing; count its first body byte. SSE heartbeats do not
+            // satisfy the first-token deadline, but reasoning and tool deltas do.
+            if awaitingOutput && (format == .json || appended || parser.hasToolOutput) {
+                awaitingOutput = false
+                onFirstOutput()
+            }
+            if appended {
                 pending = true
                 let now = ContinuousClock.now
                 if now >= nextPreview {
                     await onPartial(parser.text)
                     pending = false
-                    nextPreview = now.advanced(by: .milliseconds(100))
+                    nextPreview = now.advanced(by: .milliseconds(66))
                 }
             }
             if parser.done { break }

@@ -8,7 +8,7 @@ import SwiftUI
 /// persisted legacy offline turns remain readable with honest source attribution.
 @MainActor
 struct StorySessionTheaterView: View {
-    private struct FormattedProse: Equatable {
+    struct FormattedProse: Equatable {
         let chapterHeading: String?
         let paragraphs: [String]
     }
@@ -147,8 +147,8 @@ struct StorySessionTheaterView: View {
     @State private var pendingDraft: StoryGenerationDraft?
     @State private var isPreparingDraft = false
     @State private var isGeneratingRemote = false
-    @State private var streamingActionText: String = ""
-    @State private var streamingNarration: String = ""
+    @StateObject private var streamingHolder = StoryStreamingStoreHolder()
+    @StateObject private var turnRenderCacheHolder = StoryTurnRenderCacheHolder()
     @State private var atmospherePulse = 0
     @State private var pendingMemoryTurns: [StoryTurn] = []
     @State private var isLoadingPendingMemory = false
@@ -186,6 +186,7 @@ struct StorySessionTheaterView: View {
     @State private var branchVariables: [String: String] = [:]
     @State private var isVariablesExpanded = false
     @State private var displayRegexPipeline = StoryRegexPipeline()
+    @State private var displayRegexFingerprint: String = StoryRegexPipeline().cacheFingerprint
     @State private var tavernLoadTask: Task<Void, Never>?
     @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
     @State private var quickActionVarTask: Task<Void, Never>?
@@ -197,6 +198,7 @@ struct StorySessionTheaterView: View {
     @AppStorage(StoryXiaoBaiXRuntimeSettings.immersiveTemplatePatternKey) private var xiaoBaiXImmersiveTemplatePattern = ""
     @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var xiaoBaiXVariablePanelEnabled = true
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage("story.showThinkingChain") private var showThinkingChain = false
     @State private var activeCustomOpening: String?
     @State private var hasSyncedCustomOpening = false
     @State private var syncedSession: StorySession?
@@ -616,7 +618,6 @@ struct StorySessionTheaterView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: turns.count) { _ in
-                scrollToBottom(proxy: proxy)
                 triggerLoadTavernState()
             }
             .onChange(of: isGeneratingRemote) { generating in
@@ -804,6 +805,7 @@ struct StorySessionTheaterView: View {
                 generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: session.id).count,
                 hasCustomOpening: displayedCustomOpening != nil,
                 isImmersiveReading: isImmersiveReading,
+                showThinkingChain: $showThinkingChain,
                 canDelete: canDeleteInTheater && onRequestDelete != nil,
                 isBusyWithTurn: isBusyWithTurn,
                 onOpenConfigCenter: {
@@ -1343,6 +1345,7 @@ struct StorySessionTheaterView: View {
                     roleName: effectiveSession.roleName,
                     profile: effectiveSession.profile,
                     style: style,
+                    showThinkingChain: showThinkingChain,
                     blockRenderEnabled: xiaoBaiXBlockRenderEnabled,
                     interactiveBridgeEnabled: xiaoBaiXInteractiveBridgeEnabled,
                     branchVariables: branchVariables,
@@ -1517,103 +1520,42 @@ struct StorySessionTheaterView: View {
             }
 
             if !turns.isEmpty {
-                VStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     ForEach(turns) { turn in
                         turnRow(turn)
                             .id(turn.id)
-                            .transition(reduceMotion ? .opacity : .asymmetric(
-                                insertion: .move(edge: .bottom).combined(with: .opacity),
-                                removal: .opacity
-                            ))
+                            .transition(.opacity)
                     }
                 }
                 .accessibilityIdentifier("story.turns.list")
             }
 
             if isGeneratingRemote {
-                streamingDraftCard
-            }
-        }
-    }
-
-    private var streamingDraftCard: some View {
-        let style = resolvedStyle
-        return VStack(alignment: .leading, spacing: 12) {
-            if !streamingActionText.isEmpty {
-                playerActionBlock(text: streamingActionText, subtitle: "\(session.roleName) · 落笔中")
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(style.accent)
-                        .scaleEffect(0.85)
-                    Text("模型续写中（未落盘）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(style.accent)
-                    Spacer(minLength: 4)
-                    Button("取消") {
+                StoryStreamingDraftCard(
+                    store: streamingHolder.store,
+                    roleName: session.roleName,
+                    style: resolvedStyle,
+                    showThinkingChain: showThinkingChain,
+                    onCancel: {
                         cancelRemoteGeneration(showBanner: true)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.sealAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(style.sealSoft, in: Capsule())
-                    .accessibilityLabel("取消本次模型生成")
-                    .accessibilityIdentifier("story.streaming.cancel")
-                }
-
-                let sanitizedStreaming = Self.sanitizeStreamingDisplayText(streamingNarration)
-                if streamingNarration.isEmpty {
-                    Text("正在等待远端模型返回首个片段…")
-                        .font(style.proseFont)
-                        .foregroundStyle(style.secondary)
-                        .accessibilityIdentifier("story.streaming.text")
-                } else if sanitizedStreaming.isEmpty {
-                    Text("正在整理叙事片段…")
-                        .font(style.proseFont)
-                        .foregroundStyle(style.secondary)
-                        .accessibilityIdentifier("story.streaming.text")
-                } else {
-                    let streamed = Self.formatProse(sanitizedStreaming)
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let heading = streamed.chapterHeading {
-                            Text(heading)
-                                .font(style.chapterHeadingFont)
-                                .foregroundStyle(style.foreground)
-                        }
-                        ForEach(Array(streamed.paragraphs.enumerated()), id: \.offset) { idx, p in
-                            let isLast = idx == streamed.paragraphs.count - 1
-                            Text(isLast ? "\(p) ▍" : p)
-                                .font(style.proseFont)
-                                .lineSpacing(style.proseLineSpacing)
-                                .foregroundStyle(style.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .accessibilityIdentifier("story.streaming.text")
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(style.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
-                    .strokeBorder(style.accent.opacity(0.55), lineWidth: 0.95)
-                    .allowsHitTesting(false)
+                )
+                .transition(.opacity)
             }
         }
-        .accessibilityIdentifier("story.streaming.card")
     }
 
     private func turnRow(_ turn: StoryTurn) -> some View {
         let remoteModel = turn.modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRemoteModel = (remoteModel?.isEmpty == false)
-        let renderedNarration = displayRegexPipeline.displayText(turn.narration)
-        let smallBlock = StoryActionSuggestions.extractSmallBlock(from: renderedNarration)
-        let proseNarration = smallBlock.prose
+        let cached = turnRenderCacheHolder.cache.render(
+            turnID: turn.id,
+            narration: turn.narration,
+            pipeline: displayRegexPipeline,
+            regexFingerprint: displayRegexFingerprint
+        )
+        let thinkingSplit = cached.thinkingSplit
+        let proseNarration = cached.proseNarration
         let isMemoryPending = pendingMemoryTurnIDs.contains(turn.id)
         let style = resolvedStyle
         let latestFloor = max(turns.count, turns.last?.sequence ?? turns.count)
@@ -1675,6 +1617,16 @@ struct StorySessionTheaterView: View {
                     }
                 }
 
+                if let thinking = thinkingSplit.thinking, !thinking.isEmpty {
+                    StoryThinkingChainCard(
+                        thinking: thinking,
+                        isStreaming: false,
+                        defaultExpanded: showThinkingChain,
+                        style: style,
+                        toggleAccessibilityID: "story.turn.thinking.\(turn.sequence)"
+                    )
+                }
+
                 StoryTurnNarrationContentView(
                     renderedNarration: proseNarration,
                     turnSequence: turn.sequence,
@@ -1687,6 +1639,7 @@ struct StorySessionTheaterView: View {
                     immersiveTemplateHTML: xiaoBaiXImmersiveTemplateHTML,
                     immersiveTemplatePattern: xiaoBaiXImmersiveTemplatePattern,
                     branchVariables: branchVariables,
+                    precomputedSegments: cached.segments,
                     onBridgeCommand: { request in
                         await handleSTscriptBridgeRequest(request)
                     }
@@ -2060,14 +2013,19 @@ struct StorySessionTheaterView: View {
         let rawChoices: [String]
         let extractedTips: String?
         if let lastTurn = turns.last {
-            let displayed = displayRegexPipeline.displayText(lastTurn.narration)
-            let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
-            rawChoices = smallBlock.choices.isEmpty
-                ? StoryActionSuggestions.choices(for: lastTurn.narration, player: session.roleName)
-                : smallBlock.choices
-            extractedTips = smallBlock.tips
+            let cached = turnRenderCacheHolder.cache.render(
+                turnID: lastTurn.id,
+                narration: lastTurn.narration,
+                pipeline: displayRegexPipeline,
+                regexFingerprint: displayRegexFingerprint
+            )
+            rawChoices = cached.smallBlock.choices.isEmpty
+                ? StoryActionSuggestions.choices(for: cached.thinkingSplit.prose, player: session.roleName)
+                : cached.smallBlock.choices
+            extractedTips = cached.smallBlock.tips
         } else if let customOpening = displayedCustomOpening {
-            let displayed = displayRegexPipeline.displayText(customOpening)
+            let split = StoryThinkingExtractor.extract(from: customOpening, allowUnclosed: false)
+            let displayed = displayRegexPipeline.displayText(split.prose)
             let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
             rawChoices = smallBlock.choices.isEmpty
                 ? StoryActionSuggestions.openingChoices(for: effectiveSession)
@@ -2473,7 +2431,7 @@ struct StorySessionTheaterView: View {
 
     // MARK: - Formatting & Helpers
 
-    private static func formatProse(_ raw: String) -> FormattedProse {
+    static func formatProse(_ raw: String) -> FormattedProse {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -2497,6 +2455,14 @@ struct StorySessionTheaterView: View {
     }
 
     private static func looksLikeChapterHeading(_ line: String) -> Bool {
+        guard !StoryProseInlineParser.isSceneBreak(line) else { return false }
+        if line.hasPrefix("`") || line.hasPrefix("*") {
+            return false
+        }
+        let lower = line.lowercased()
+        if lower.hasPrefix("<thought>") || lower.hasPrefix("<inner>") {
+            return false
+        }
         let count = line.count
         guard count >= 2, count <= 36 else { return false }
         // Exclude dialogue or full prose sentences ending in terminal punctuation
@@ -2510,7 +2476,6 @@ struct StorySessionTheaterView: View {
         if line.hasPrefix("序章") || line.hasPrefix("楔子") || line.hasPrefix("尾声") || line.hasPrefix("引子") {
             return true
         }
-        let lower = line.lowercased()
         if lower.hasPrefix("chapter ") || lower.hasPrefix("prologue") {
             return true
         }
@@ -2542,6 +2507,7 @@ struct StorySessionTheaterView: View {
     private func resetForSessionChange() {
         cancelAllAsyncWork()
         isActionFocused = false
+        turnRenderCacheHolder.cache.clear()
         turns = []
         hasLoadedTurns = false
         loadErrorMessage = nil
@@ -2616,8 +2582,7 @@ struct StorySessionTheaterView: View {
         pendingStyleDraft = nil
         pendingMemoryDraft = nil
         pendingForkTarget = nil
-        streamingActionText = ""
-        streamingNarration = ""
+        streamingHolder.store.reset()
         isLoadingTurns = false
         isLoadingPendingMemory = false
         isPreparingDraft = false
@@ -2979,8 +2944,7 @@ struct StorySessionTheaterView: View {
         generateTask?.cancel()
         generateTask = nil
         isGeneratingRemote = false
-        streamingActionText = ""
-        streamingNarration = ""
+        streamingHolder.store.reset()
         clearBlockedSuggestion()
         refreshActionSuggestions()
         if showBanner {
@@ -3068,8 +3032,27 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == currentSession.id else { return }
-                triggerLoadTurns()
-                submitBannerMessage = "已自动同步最新回合，请再次发送。"
+                if let store = model.service?.store,
+                   let refreshed = try? await store.storyTurns(sessionID: currentSession.id) {
+                    guard !Task.isCancelled,
+                          activePrepareID == reqID,
+                          isViewActive,
+                          isRouteActive,
+                          session.id == currentSession.id else { return }
+                    let sorted = refreshed.sorted { $0.sequence < $1.sequence }
+                    let changed = sorted.count != turns.count || sorted.map(\.id) != turns.map(\.id)
+                    if changed {
+                        turns = sorted
+                        hasLoadedTurns = true
+                        refreshActionSuggestions()
+                        triggerLoadPendingMemory()
+                        submitBannerMessage = "已自动同步最新回合（共 \(sorted.count) 幕），请再次发送。"
+                    } else {
+                        submitBannerMessage = "回合状态校验不一致（当前与存档均为 \(turns.count) 幕），请尝试刷新回合或重新进入本局后再试。"
+                    }
+                } else {
+                    submitBannerMessage = "未能同步最新回合状态，请稍后刷新回合后再试。"
+                }
             } catch {
                 guard !Task.isCancelled,
                       activePrepareID == reqID,
@@ -3111,8 +3094,7 @@ struct StorySessionTheaterView: View {
 
         activeGenerateID = reqID
         isGeneratingRemote = true
-        streamingActionText = trimmedAction
-        streamingNarration = ""
+        streamingHolder.store.begin(actionText: trimmedAction)
         submitBannerMessage = nil
         clearBlockedSuggestion()
         atmospherePulse &+= 1
@@ -3125,8 +3107,7 @@ struct StorySessionTheaterView: View {
                     isGeneratingRemote = false
                     activeGenerateID = nil
                     generateTask = nil
-                    streamingActionText = ""
-                    streamingNarration = ""
+                    streamingHolder.store.reset()
                 }
             }
             do {
@@ -3137,7 +3118,7 @@ struct StorySessionTheaterView: View {
                               isViewActive,
                               isRouteActive,
                               session.id == targetSessionID else { return }
-                        streamingNarration = cumulativeText
+                        streamingHolder.store.update(narration: cumulativeText)
                     }
                 }
                 let newTurn: StoryTurn
@@ -3157,17 +3138,18 @@ struct StorySessionTheaterView: View {
                       isRouteActive,
                       session.id == targetSessionID else { return }
 
+                // Atomically swap out the streaming draft card and insert the committed turn
+                // in one MainActor transaction to avoid flicker and scroll jumping.
+                if activeGenerateID == reqID {
+                    isGeneratingRemote = false
+                    activeGenerateID = nil
+                    generateTask = nil
+                    streamingHolder.store.reset()
+                }
                 if !turns.contains(where: { $0.id == newTurn.id || $0.sequence == newTurn.sequence }) {
-                    if reduceMotion {
-                        turns.append(newTurn)
-                    } else {
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                            turns.append(newTurn)
-                        }
-                    }
+                    turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
-                if swipeTurnSequence == newTurn.sequence {
                     if !swipeCandidates.contains(newTurn.narration) {
                         swipeCandidates.append(newTurn.narration)
                     }
@@ -3810,7 +3792,9 @@ struct StorySessionTheaterView: View {
                         enabled: record.enabled
                     )
                 }
-                displayRegexPipeline = StoryRegexPipeline(compiledRules)
+                let nextPipeline = StoryRegexPipeline(compiledRules)
+                displayRegexPipeline = nextPipeline
+                displayRegexFingerprint = nextPipeline.cacheFingerprint
             } catch {
                 guard !Task.isCancelled else { return }
             }
@@ -3940,6 +3924,7 @@ private struct StoryImmersiveOpeningCard: View {
     let roleName: String
     let profile: StoryCharacterProfile?
     let style: StoryResolvedStyle
+    var showThinkingChain: Bool = false
     let blockRenderEnabled: Bool
     let interactiveBridgeEnabled: Bool
     let branchVariables: [String: String]
@@ -4027,9 +4012,19 @@ private struct StoryImmersiveOpeningCard: View {
                 .accessibilityIdentifier("story.session.customOpening.profileTags")
             }
 
-            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: openingText).prose
+            let thinkingSplit = StoryThinkingExtractor.extract(from: openingText, allowUnclosed: false)
+            if let thinking = thinkingSplit.thinking, !thinking.isEmpty {
+                StoryThinkingChainCard(
+                    thinking: thinking,
+                    isStreaming: false,
+                    defaultExpanded: showThinkingChain,
+                    style: style,
+                    toggleAccessibilityID: "story.opening.thinking"
+                )
+            }
+            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: thinkingSplit.prose).prose
             StoryTurnNarrationContentView(
-                renderedNarration: strippedOpening.isEmpty ? openingText : strippedOpening,
+                renderedNarration: strippedOpening.isEmpty ? thinkingSplit.prose : strippedOpening,
                 turnSequence: 0,
                 latestFloor: 0,
                 style: style,
@@ -4588,6 +4583,7 @@ private struct StoryTheaterSettingsSheet: View {
     let generatedImageCount: Int
     let hasCustomOpening: Bool
     let isImmersiveReading: Bool
+    @Binding var showThinkingChain: Bool
     let canDelete: Bool
     let isBusyWithTurn: Bool
     let onOpenConfigCenter: () -> Void
@@ -4605,6 +4601,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onDeleteSession: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
 
     var body: some View {
         NavigationStack {
@@ -4681,6 +4678,67 @@ private struct StoryTheaterSettingsSheet: View {
                         disabled: false,
                         action: onToggleImmersive
                     )
+                    HStack(spacing: 12) {
+                        Image(systemName: "brain.head.profile")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        Toggle(isOn: $showThinkingChain) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("显示思维链（CoT）")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(appearance.foreground)
+                                Text("默认折叠隐藏，开启后自动展开模型思考过程")
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("story.settings.showThinkingChain")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    HStack(spacing: 12) {
+                        Image(systemName: "photo.artframe")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        Toggle(isOn: $autoGenerateImages) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("正文自动生图")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(appearance.foreground)
+                                Text("关闭后不自动触发网络绘图；本地画廊已缓存插画仍即时展示，未缓存可手动点击「生成画面」")
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .tint(appearance.accent)
+                        .onChange(of: autoGenerateImages) { newValue in
+                            StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
+                        }
+                        .accessibilityIdentifier("story.settings.autoGenerateImages")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
                     settingsRow(
                         icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
                         title: "本局记忆",
@@ -4992,5 +5050,261 @@ private struct StoryTurnEditSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Isolated High-Frequency Streaming State & Card
+
+@MainActor
+private final class StoryStreamingStore: ObservableObject {
+    @Published var actionText: String = ""
+    @Published var narration: String = ""
+
+    func begin(actionText: String) {
+        self.actionText = actionText
+        self.narration = ""
+    }
+
+    func update(narration: String) {
+        guard self.narration != narration else { return }
+        self.narration = narration
+    }
+
+    func reset() {
+        actionText = ""
+        narration = ""
+    }
+}
+
+/// Owns `StoryStreamingStore` without publishing changes to `StorySessionTheaterView`,
+/// isolating SSE token streaming updates strictly to `StoryStreamingDraftCard`.
+@MainActor
+private final class StoryStreamingStoreHolder: ObservableObject {
+    let store = StoryStreamingStore()
+}
+
+// MARK: - Lightweight Per-Turn Regex & Segment Render Cache
+
+private struct StoryTurnRenderCacheKey: Hashable {
+    let turnID: UUID
+    let narration: String
+    let regexFingerprint: String
+}
+
+private struct StorySmallBlock {
+    let prose: String
+    let choices: [String]
+    let tips: String?
+}
+
+private struct StoryCachedTurnRender {
+    let thinkingSplit: StoryThinkingSplit
+    let renderedNarration: String
+    let smallBlock: StorySmallBlock
+    let proseNarration: String
+    let segments: [StoryProseSegment]
+}
+
+/// Caches per-turn CoT extraction, display regex output, `<small>` action block extraction,
+/// and frontend HTML segmentation keyed by `(turnID, narration, regexFingerprint)`.
+/// Bounded at 300 entries to protect memory in ultra-long sessions without touching UI state.
+@MainActor
+private final class StoryTurnRenderCache {
+    private static let maxEntries = 300
+    private var storage: [StoryTurnRenderCacheKey: StoryCachedTurnRender] = [:]
+    private var insertionOrder: [StoryTurnRenderCacheKey] = []
+
+    func render(
+        turnID: UUID,
+        narration: String,
+        pipeline: StoryRegexPipeline,
+        regexFingerprint: String
+    ) -> StoryCachedTurnRender {
+        let key = StoryTurnRenderCacheKey(
+            turnID: turnID,
+            narration: narration,
+            regexFingerprint: regexFingerprint
+        )
+        if let cached = storage[key] {
+            return cached
+        }
+        // Extract CoT before display regex rules so presets that strip <thinking> never hide it from user opt-in.
+        let thinkingSplit = StoryThinkingExtractor.extract(from: narration, allowUnclosed: false)
+        let renderedNarration = pipeline.displayText(thinkingSplit.prose)
+        let extracted = StoryActionSuggestions.extractSmallBlock(from: renderedNarration)
+        let smallBlock = StorySmallBlock(
+            prose: extracted.prose,
+            choices: extracted.choices,
+            tips: extracted.tips
+        )
+        let proseNarration = smallBlock.prose
+        let segments = StoryFrontendBlockParser.split(proseNarration)
+        let computed = StoryCachedTurnRender(
+            thinkingSplit: thinkingSplit,
+            renderedNarration: renderedNarration,
+            smallBlock: smallBlock,
+            proseNarration: proseNarration,
+            segments: segments
+        )
+        storage[key] = computed
+        insertionOrder.append(key)
+        if storage.count > Self.maxEntries {
+            evictOldEntries()
+        }
+        return computed
+    }
+
+    func clear() {
+        storage.removeAll(keepingCapacity: false)
+        insertionOrder.removeAll(keepingCapacity: false)
+    }
+
+    private func evictOldEntries() {
+        let targetCount = Self.maxEntries / 2
+        while storage.count > targetCount, !insertionOrder.isEmpty {
+            let oldest = insertionOrder.removeFirst()
+            storage.removeValue(forKey: oldest)
+        }
+    }
+}
+
+/// Owns `StoryTurnRenderCache` with zero `@Published` properties so cache access never
+/// triggers redundant SwiftUI invalidations during scrolling or draft editing.
+@MainActor
+private final class StoryTurnRenderCacheHolder: ObservableObject {
+    let cache = StoryTurnRenderCache()
+}
+
+@MainActor
+private struct StoryStreamingDraftCard: View {
+    @ObservedObject var store: StoryStreamingStore
+    let roleName: String
+    let style: StoryResolvedStyle
+    let showThinkingChain: Bool
+    let onCancel: () -> Void
+
+    var body: some View {
+        let thinkingSplit = StoryThinkingExtractor.extract(from: store.narration, allowUnclosed: true)
+        let sanitizedStreaming = StorySessionTheaterView.sanitizeStreamingDisplayText(thinkingSplit.prose)
+        let hasThinkingSection = thinkingSplit.isStreamingThinking
+            || (thinkingSplit.thinking?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if !store.actionText.isEmpty {
+                streamingActionBlock(text: store.actionText, subtitle: "\(roleName) · 落笔中")
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(style.accent)
+                        .scaleEffect(0.85)
+                    Text(thinkingSplit.isStreamingThinking ? "模型思考中（未落盘）" : "模型续写中（未落盘）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.accent)
+                    Spacer(minLength: 4)
+                    Button("取消") {
+                        onCancel()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.sealAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(style.sealSoft, in: Capsule())
+                    .accessibilityLabel("取消本次模型生成")
+                    .accessibilityIdentifier("story.streaming.cancel")
+                }
+
+                if hasThinkingSection {
+                    StoryThinkingChainCard(
+                        thinking: thinkingSplit.thinking ?? "",
+                        isStreaming: thinkingSplit.isStreamingThinking,
+                        defaultExpanded: showThinkingChain,
+                        style: style,
+                        toggleAccessibilityID: "story.streaming.thinking"
+                    )
+                }
+
+                if store.narration.isEmpty {
+                    Text("正在等待远端模型返回首个片段…")
+                        .font(style.proseFont)
+                        .foregroundStyle(style.secondary)
+                        .accessibilityIdentifier("story.streaming.text")
+                } else if sanitizedStreaming.isEmpty {
+                    Text(thinkingSplit.isStreamingThinking ? "正在构思剧情，思考完成后开始续写正文…" : "正在整理叙事片段…")
+                        .font(style.proseFont)
+                        .foregroundStyle(style.secondary)
+                        .accessibilityIdentifier("story.streaming.text")
+                } else {
+                    let streamed = StorySessionTheaterView.formatProse(sanitizedStreaming)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let heading = streamed.chapterHeading {
+                            Text(heading)
+                                .font(style.chapterHeadingFont)
+                                .foregroundStyle(style.foreground)
+                        }
+                        ForEach(Array(streamed.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
+                            let isLast = idx == streamed.paragraphs.count - 1
+                            StoryProseParagraphView(
+                                paragraph: paragraph,
+                                style: style,
+                                trailingCursor: isLast,
+                                selectable: false
+                            )
+                        }
+                    }
+                    .accessibilityIdentifier("story.streaming.text")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(style.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                    .strokeBorder(style.accent.opacity(0.55), lineWidth: 0.95)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityIdentifier("story.streaming.card")
+    }
+
+    private func streamingActionBlock(text: String, subtitle: String) -> some View {
+        let cornerRadius = max(10, style.cardCornerRadius - 4)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "pencil.line")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(style.accent)
+                    .accessibilityHidden(true)
+                Text(subtitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.accent)
+                Spacer(minLength: 4)
+                Text("你的行动")
+                    .font(.caption2)
+                    .foregroundStyle(style.secondary.opacity(0.75))
+            }
+            Text(text)
+                .font(style.proseFont)
+                .lineSpacing(5)
+                .foregroundStyle(style.foreground.opacity(0.95))
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .padding(.vertical, 12)
+        .background(style.accentSoft.opacity(0.72), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(style.accent)
+                .frame(width: 2.5)
+                .padding(.vertical, 10)
+                .padding(.leading, 8)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

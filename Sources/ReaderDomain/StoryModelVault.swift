@@ -4,10 +4,10 @@ import Security
 
 public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     public var streamEnabled = true
-    public var firstTokenTimeoutSeconds: Double = 60 {
+    public var firstTokenTimeoutSeconds: Double = 120 {
         didSet { firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds) }
     }
-    public var totalTimeoutSeconds: Double = 180 {
+    public var totalTimeoutSeconds: Double = 300 {
         didSet { totalTimeoutSeconds = max(10, totalTimeoutSeconds) }
     }
     public var contextTurnLimit: Int?
@@ -17,7 +17,7 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     public var defaultFrequencyPenalty: Double?
     public var defaultPresencePenalty: Double?
 
-    public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 60, totalTimeoutSeconds: Double = 180,
+    public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 120, totalTimeoutSeconds: Double = 300,
                 contextTurnLimit: Int? = nil, defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
                 defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil) {
         self.streamEnabled = streamEnabled
@@ -265,6 +265,12 @@ public enum StoryModelVault {
         guard let record, record.endpoint.utf8.elementsEqual(endpoint.utf8) else { return nil }
         _ = try record.validated()
         return record.apiKey
+    }
+
+    static func hasSavedKey(sameOriginAs endpoint: String, readRecord: () throws -> Record? = read) -> Bool {
+        guard let record = try? readRecord(), !record.apiKey.isEmpty,
+              StoryImageModelVault.sameOrigin(record.endpoint, endpoint) else { return false }
+        return (try? record.validated()) != nil
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, directStorySend: Bool = false) throws {

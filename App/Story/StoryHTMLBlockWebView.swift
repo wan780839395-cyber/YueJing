@@ -194,7 +194,25 @@ struct StoryHTMLStyleTokens: Equatable {
 
 enum StoryHTMLDocumentBuilder {
     private static let headOpenRegex = try! NSRegularExpression(pattern: "(?i)<head\\b[^>]*>")
+    private static let headCloseRegex = try! NSRegularExpression(pattern: "(?i)</head\\s*>")
+    private static let bodyCloseRegex = try! NSRegularExpression(pattern: "(?i)</body\\s*>")
     private static let htmlOpenRegex = try! NSRegularExpression(pattern: "(?i)<html\\b[^>]*>")
+
+    /// Non-layered, high-specificity height protection inserted after author styles
+    /// so full-page templates using `body { min-height: 100vh; display: flex; align-items: center; }`
+    /// cannot trigger a viewport-height positive feedback loop inside an auto-sizing WKWebView.
+    private static let heightGuardStyle: String = """
+    <style id="__yj_height_guard">
+    :root, html, html body {
+      height: auto !important;
+      min-height: 0 !important;
+      max-height: none !important;
+    }
+    html body {
+      align-content: flex-start !important;
+    }
+    </style>
+    """
 
     static func wrap(html: String, tokens: StoryHTMLStyleTokens) -> String {
         let injectionHead = headPreamble(tokens: tokens)
@@ -205,14 +223,16 @@ enum StoryHTMLDocumentBuilder {
             let insertAt = NSMaxRange(headMatch.range)
             let prefix = nsHTML.substring(to: insertAt)
             let suffix = nsHTML.substring(from: insertAt)
-            return prefix + "\n" + injectionHead + "\n" + suffix
+            let withHead = prefix + "\n" + injectionHead + "\n" + suffix
+            return injectHeightGuard(into: withHead)
         }
 
         if let htmlMatch = htmlOpenRegex.firstMatch(in: html, range: fullRange) {
             let insertAt = NSMaxRange(htmlMatch.range)
             let prefix = nsHTML.substring(to: insertAt)
             let suffix = nsHTML.substring(from: insertAt)
-            return prefix + "\n<head>\n" + injectionHead + "\n</head>\n" + suffix
+            let withHead = prefix + "\n<head>\n" + injectionHead + "\n</head>\n" + suffix
+            return injectHeightGuard(into: withHead)
         }
 
         return """
@@ -221,6 +241,7 @@ enum StoryHTMLDocumentBuilder {
         <head>
         <meta charset="utf-8">
         \(injectionHead)
+        \(heightGuardStyle)
         </head>
         <body>
         <div id="__yj_root">
@@ -229,6 +250,20 @@ enum StoryHTMLDocumentBuilder {
         </body>
         </html>
         """
+    }
+
+    private static func injectHeightGuard(into document: String) -> String {
+        let nsDoc = document as NSString
+        let range = NSRange(location: 0, length: nsDoc.length)
+        if let bodyClose = bodyCloseRegex.firstMatch(in: document, range: range) {
+            let pos = bodyClose.range.location
+            return nsDoc.substring(to: pos) + "\n" + heightGuardStyle + "\n" + nsDoc.substring(from: pos)
+        }
+        if let headClose = headCloseRegex.firstMatch(in: document, range: range) {
+            let pos = headClose.range.location
+            return nsDoc.substring(to: pos) + "\n" + heightGuardStyle + "\n" + nsDoc.substring(from: pos)
+        }
+        return document + "\n" + heightGuardStyle
     }
 
     private static func headPreamble(tokens: StoryHTMLStyleTokens) -> String {
@@ -362,24 +397,80 @@ enum StoryHTMLDocumentBuilder {
       window.__yjHeightInstalled = true;
       var scheduled = false;
       var lastSent = -1;
+      var ignoredTags = {
+        SCRIPT: true, STYLE: true, LINK: true, META: true,
+        NOSCRIPT: true, TEMPLATE: true, TITLE: true, BASE: true
+      };
+      function isVisibleElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (ignoredTags[el.tagName]) return false;
+        try {
+          var cs = window.getComputedStyle(el);
+          if (!cs || cs.display === 'none') return false;
+        } catch (_) {}
+        return true;
+      }
+      function measureEnvelope(container) {
+        if (!container) return 0;
+        var cs = null;
+        try { cs = window.getComputedStyle(container); } catch (_) {}
+        var padTop = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+        var padBottom = cs ? (parseFloat(cs.paddingBottom) || 0) : 0;
+        var borderTop = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0;
+        var borderBottom = cs ? (parseFloat(cs.borderBottomWidth) || 0) : 0;
+
+        var minTop = Infinity;
+        var maxBottom = -Infinity;
+        var nodes = container.childNodes;
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (node.nodeType === 1) {
+            if (!isVisibleElement(node)) continue;
+            var rect = node.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0 && node.children.length === 0) continue;
+            var ncs = null;
+            try { ncs = window.getComputedStyle(node); } catch (_) {}
+            var mt = ncs ? Math.max(0, parseFloat(ncs.marginTop) || 0) : 0;
+            var mb = ncs ? Math.max(0, parseFloat(ncs.marginBottom) || 0) : 0;
+            var elHeight = rect.height || 0;
+            if (ncs && (ncs.overflowY === 'visible' || ncs.overflowY === '') && node.scrollHeight > elHeight + 1) {
+              elHeight = node.scrollHeight;
+            }
+            var top = rect.top - mt;
+            var bottom = rect.top + elHeight + mb;
+            if (top < minTop) minTop = top;
+            if (bottom > maxBottom) maxBottom = bottom;
+          } else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim().length > 0) {
+            try {
+              var range = document.createRange();
+              range.selectNodeContents(node);
+              var tr = range.getBoundingClientRect();
+              if (tr.height > 0) {
+                if (tr.top < minTop) minTop = tr.top;
+                if (tr.bottom > maxBottom) maxBottom = tr.bottom;
+              }
+            } catch (_) {}
+          }
+        }
+        if (isFinite(minTop) && isFinite(maxBottom) && maxBottom > minTop) {
+          return Math.ceil((maxBottom - minTop) + padTop + padBottom + borderTop + borderBottom);
+        }
+        var fallbackRect = container.getBoundingClientRect();
+        return Math.ceil(fallbackRect.height || 0);
+      }
       function measure() {
         scheduled = false;
         var root = document.getElementById('__yj_root');
-        var candidates = [0];
+        var h = 0;
         if (root) {
-          var rect = root.getBoundingClientRect();
-          candidates.push(root.scrollHeight || 0, root.offsetHeight || 0, Math.ceil(rect.height || 0));
+          var rootRect = root.getBoundingClientRect();
+          var envelope = measureEnvelope(root);
+          h = Math.max(Math.ceil(rootRect.height || 0), envelope);
+        } else if (document.body) {
+          h = measureEnvelope(document.body);
         }
-        if (document.body) {
-          var bodyRect = document.body.getBoundingClientRect();
-          candidates.push(document.body.scrollHeight || 0, document.body.offsetHeight || 0, Math.ceil(bodyRect.height || 0));
-        }
-        if (document.documentElement) {
-          candidates.push(document.documentElement.scrollHeight || 0, document.documentElement.offsetHeight || 0);
-        }
-        var h = Math.max.apply(Math, candidates);
         if (isFinite(h) && h > 0) {
-          var rounded = Math.ceil(h) + 4;
+          var rounded = Math.ceil(h);
           if (Math.abs(rounded - lastSent) >= 1) {
             lastSent = rounded;
             try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
@@ -393,23 +484,56 @@ enum StoryHTMLDocumentBuilder {
         }
       }
       window.__yjMeasureHeight = schedule;
+      var ro = null;
+      var observedSet = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
+      function attachResizeObservers() {
+        if (!ro) return;
+        try {
+          var rootEl = document.getElementById('__yj_root');
+          if (rootEl) {
+            if (!observedSet || !observedSet.has(rootEl)) {
+              if (observedSet) observedSet.add(rootEl);
+              ro.observe(rootEl);
+            }
+            return;
+          }
+          if (document.body) {
+            var children = document.body.children;
+            for (var i = 0; i < children.length; i++) {
+              var child = children[i];
+              if (!isVisibleElement(child)) continue;
+              if (!observedSet || !observedSet.has(child)) {
+                if (observedSet) observedSet.add(child);
+                ro.observe(child);
+              }
+            }
+          }
+        } catch (_) {}
+      }
       if (typeof ResizeObserver !== 'undefined') {
         try {
-          var ro = new ResizeObserver(schedule);
-          var rootEl = document.getElementById('__yj_root');
-          if (rootEl) ro.observe(rootEl);
-          if (document.body) ro.observe(document.body);
-          if (document.documentElement) ro.observe(document.documentElement);
+          ro = new ResizeObserver(schedule);
+          attachResizeObservers();
         } catch (_) {}
       }
       if (typeof MutationObserver !== 'undefined' && document.body) {
         try {
-          var mo = new MutationObserver(schedule);
+          var mo = new MutationObserver(function(mutations) {
+            for (var i = 0; i < mutations.length; i++) {
+              if (mutations[i].type === 'childList') {
+                attachResizeObservers();
+                break;
+              }
+            }
+            schedule();
+          });
           mo.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
         } catch (_) {}
       }
-      window.addEventListener('load', schedule);
-      window.addEventListener('resize', schedule);
+      window.addEventListener('load', function() {
+        attachResizeObservers();
+        schedule();
+      });
       if (document.fonts && document.fonts.ready) {
         document.fonts.ready.then(schedule).catch(function() {});
       }
@@ -1081,6 +1205,7 @@ struct StoryTurnNarrationContentView: View {
     let immersiveTemplateHTML: String
     let immersiveTemplatePattern: String
     let branchVariables: [String: String]
+    var precomputedSegments: [StoryProseSegment]? = nil
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     var body: some View {
@@ -1119,7 +1244,7 @@ struct StoryTurnNarrationContentView: View {
 
     @ViewBuilder
     private var segmentedContentBlock: some View {
-        let segments = StoryFrontendBlockParser.split(renderedNarration)
+        let segments = precomputedSegments ?? StoryFrontendBlockParser.split(renderedNarration)
         let hasHTMLSegment = segments.contains { segment in
             if case .html = segment { return true }
             return false
@@ -1158,7 +1283,269 @@ struct StoryTurnNarrationContentView: View {
     }
 }
 
-// MARK: - Shared Editorial Prose Renderer
+// MARK: - Chain-of-Thought (CoT) Collapsible Disclosure Card
+
+@MainActor
+struct StoryThinkingChainCard: View {
+    let thinking: String
+    var isStreaming: Bool = false
+    let defaultExpanded: Bool
+    let style: StoryResolvedStyle
+    var toggleAccessibilityID: String = "story.thinking.toggle"
+
+    @State private var localExpandedOverride: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isExpanded: Bool {
+        localExpandedOverride ?? defaultExpanded
+    }
+
+    private var trimmedThinking: String {
+        thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var headerTitle: String {
+        if isStreaming {
+            return trimmedThinking.isEmpty ? "深度思考中…" : "深度思考中 · \(trimmedThinking.count) 字"
+        }
+        return "思考过程 · \(trimmedThinking.count) 字"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                StoryHaptics.selection()
+                let next = !isExpanded
+                if reduceMotion {
+                    localExpandedOverride = next
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        localExpandedOverride = next
+                    }
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if isStreaming {
+                        ProgressView()
+                            .tint(style.secondary)
+                            .scaleEffect(0.68)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "brain.head.profile")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(style.secondary)
+                            .accessibilityHidden(true)
+                    }
+
+                    Text(headerTitle)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(style.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 3) {
+                        Text(isExpanded ? "收起" : "查看")
+                            .font(.caption2.weight(.medium))
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(style.accent.opacity(0.9))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "收起模型思考过程" : "展开查看模型思考过程")
+            .accessibilityIdentifier(toggleAccessibilityID)
+
+            if isExpanded {
+                Rectangle()
+                    .fill(style.edge.opacity(0.42))
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+
+                thinkingBodyView
+                    .transition(.opacity)
+            }
+        }
+        .background(
+            style.subtleSurface.opacity(style.isDark ? 0.48 : 0.62),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.55), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+        .onChange(of: defaultExpanded) { _ in
+            localExpandedOverride = nil
+        }
+        .accessibilityIdentifier("\(toggleAccessibilityID).card")
+    }
+
+    @ViewBuilder
+    private var thinkingBodyView: some View {
+        let displayText = trimmedThinking.isEmpty
+            ? (isStreaming ? "正在整理推理思路…" : "")
+            : trimmedThinking
+
+        let content = HStack(alignment: .top, spacing: 9) {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(style.secondary.opacity(0.38))
+                .frame(width: 2)
+                .accessibilityHidden(true)
+
+            Text(isStreaming && !trimmedThinking.isEmpty ? "\(displayText) ▍" : displayText)
+                .font(.footnote)
+                .lineSpacing(5)
+                .foregroundStyle(style.secondary.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+
+        if displayText.count > 480 || isStreaming {
+            ScrollView {
+                content
+            }
+            .frame(maxHeight: isStreaming ? 210 : 280)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Rich Inline Prose Helpers & Shared Editorial Renderer
+
+@MainActor
+enum StoryProseRichText {
+    static func isPureInnerThought(_ spans: [StoryProseInlineSpan]) -> Bool {
+        var hasThought = false
+        for span in spans {
+            switch span {
+            case .innerThought(let text):
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    hasThought = true
+                }
+            case .plain(let text):
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return false
+                }
+            case .italic, .bold, .boldItalic:
+                return false
+            }
+        }
+        return hasThought
+    }
+
+    static func inlineText(
+        from spans: [StoryProseInlineSpan],
+        style: StoryResolvedStyle,
+        trailingCursor: Bool = false
+    ) -> Text {
+        var combined = Text("")
+        for span in spans {
+            switch span {
+            case .plain(let value):
+                combined = combined + Text(value).foregroundColor(style.foreground)
+            case .innerThought(let value):
+                combined = combined + Text(value)
+                    .font(style.innerThoughtFont)
+                    .italic()
+                    .foregroundColor(style.innerThoughtColor)
+            case .italic(let value):
+                combined = combined + Text(value)
+                    .italic()
+                    .foregroundColor(style.foreground.opacity(0.92))
+            case .bold(let value):
+                combined = combined + Text(value)
+                    .bold()
+                    .foregroundColor(style.foreground)
+            case .boldItalic(let value):
+                combined = combined + Text(value)
+                    .bold()
+                    .italic()
+                    .foregroundColor(style.foreground)
+            }
+        }
+        if trailingCursor {
+            combined = combined + Text(" ▍").foregroundColor(style.accent)
+        }
+        return combined
+    }
+}
+
+@MainActor
+struct StoryProseParagraphView: View {
+    let paragraph: String
+    let style: StoryResolvedStyle
+    var trailingCursor: Bool = false
+    var selectable: Bool = true
+
+    var body: some View {
+        if StoryProseInlineParser.isSceneBreak(paragraph) {
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(style.edge.opacity(0.45))
+                    .frame(height: 0.6)
+                Text("✦")
+                    .font(.system(size: 9))
+                    .foregroundStyle(style.accent.opacity(0.65))
+                Rectangle()
+                    .fill(style.edge.opacity(0.45))
+                    .frame(height: 0.6)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 24)
+            .accessibilityHidden(true)
+        } else {
+            let spans = StoryProseInlineParser.parse(paragraph)
+            let richText = StoryProseRichText.inlineText(
+                from: spans,
+                style: style,
+                trailingCursor: trailingCursor
+            )
+            if StoryProseRichText.isPureInnerThought(spans) {
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(style.innerThoughtColor.opacity(0.52))
+                        .frame(width: 2)
+                        .padding(.vertical, 3)
+                        .accessibilityHidden(true)
+
+                    renderedText(richText)
+                }
+                .padding(.leading, 4)
+            } else {
+                renderedText(richText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderedText(_ text: Text) -> some View {
+        if selectable {
+            text
+                .font(style.proseFont)
+                .lineSpacing(style.proseLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        } else {
+            text
+                .font(style.proseFont)
+                .lineSpacing(style.proseLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
 
 @MainActor
 struct StoryFormattedProseView: View {
@@ -1205,12 +1592,7 @@ struct StoryFormattedProseView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(Array(formatted.paragraphs.enumerated()), id: \.offset) { _, paragraph in
-                Text(paragraph)
-                    .font(style.proseFont)
-                    .lineSpacing(style.proseLineSpacing)
-                    .foregroundStyle(style.foreground)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                StoryProseParagraphView(paragraph: paragraph, style: style)
             }
         }
     }
@@ -1239,6 +1621,14 @@ struct StoryFormattedProseView: View {
     }
 
     private static func looksLikeChapterHeading(_ line: String) -> Bool {
+        guard !StoryProseInlineParser.isSceneBreak(line) else { return false }
+        if line.hasPrefix("`") || line.hasPrefix("*") {
+            return false
+        }
+        let lower = line.lowercased()
+        if lower.hasPrefix("<thought>") || lower.hasPrefix("<inner>") {
+            return false
+        }
         let count = line.count
         guard count >= 2, count <= 36 else { return false }
         if line.hasSuffix("。") || line.hasSuffix("！") || line.hasSuffix("？")
@@ -1251,7 +1641,6 @@ struct StoryFormattedProseView: View {
         if line.hasPrefix("序章") || line.hasPrefix("楔子") || line.hasPrefix("尾声") || line.hasPrefix("引子") {
             return true
         }
-        let lower = line.lowercased()
         if lower.hasPrefix("chapter ") || lower.hasPrefix("prologue") {
             return true
         }
@@ -1492,19 +1881,50 @@ struct StoryInlineImageCard: View {
     let style: StoryResolvedStyle
 
     @Environment(\.storyCurrentSessionID) private var sessionID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var styleStore = StoryImageStyleObservableStore.shared
     @State private var customPrompt: String?
     @State private var draftPrompt: String = ""
     @State private var isEditingPrompt = false
+    @State private var overrideStyleID: String?
+    @State private var isStyleStripExpanded = false
+    @State private var isPresentingStyleManager = false
     @State private var generatedImage: UIImage?
     @State private var galleryItemID: UUID?
+    @State private var lastGeneratedComposedPrompt: String?
     @State private var isGenerating = false
+    @State private var isQueued = false
     @State private var errorMessage: String?
+    @State private var activeGenerateID: UUID?
     @State private var generateTask: Task<Void, Never>?
     @State private var hasAutoTriggered = false
-
     private var effectivePrompt: String {
         let candidate = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return candidate.isEmpty ? prompt : candidate
+    }
+
+    private var activeStyle: StoryImageStylePreset {
+        styleStore.preset(for: overrideStyleID)
+    }
+
+    private var composedPrompt: String {
+        StoryImageStylePreset.composePrompt(base: effectivePrompt, style: activeStyle)
+    }
+
+    private var hasPendingStyleChange: Bool {
+        generatedImage != nil
+            && lastGeneratedComposedPrompt != nil
+            && lastGeneratedComposedPrompt != composedPrompt
+    }
+
+    private var modalAppearance: LibraryAppearance {
+        let appAppearance = AppAppearance.restored(
+            from: UserDefaults.standard.string(forKey: AppAppearance.storageKey) ?? ""
+        )
+        return LibraryAppearance(
+            colorScheme: style.isDark ? .dark : .light,
+            appAppearance: appAppearance
+        )
     }
 
     var body: some View {
@@ -1517,12 +1937,91 @@ struct StoryInlineImageCard: View {
                 Text("画面生成")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.accent)
+
+                Button {
+                    StoryHaptics.selection()
+                    let toggle = { isStyleStripExpanded.toggle() }
+                    if reduceMotion {
+                        toggle()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88), toggle)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "paintpalette")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text(activeStyle.name)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: isStyleStripExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(activeStyle.id == "default" ? style.secondary : style.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        activeStyle.id == "default"
+                            ? style.surface.opacity(0.85)
+                            : style.accentSoft,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isGenerating)
+                .accessibilityLabel("当前生图画风：\(activeStyle.name)，点按切换")
+                .accessibilityIdentifier("story.inlineImage.styleToggle")
+
                 Spacer(minLength: 4)
                 if isGenerating {
-                    ProgressView()
-                        .tint(style.accent)
-                        .scaleEffect(0.75)
+                    HStack(spacing: 5) {
+                        if isQueued {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(style.secondary)
+                                .accessibilityHidden(true)
+                            Text("排队中")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(style.secondary)
+                        } else {
+                            ProgressView()
+                                .tint(style.accent)
+                                .scaleEffect(0.75)
+                            Text("绘制中")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(style.accent)
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        isQueued ? style.surface.opacity(0.85) : style.accentSoft,
+                        in: Capsule()
+                    )
+                    .accessibilityIdentifier("story.inlineImage.statusBadge")
                 }
+            }
+
+            if isStyleStripExpanded || isEditingPrompt {
+                StoryImageStyleStrip(
+                    selectedStyleID: activeStyle.id,
+                    foreground: style.foreground,
+                    secondary: style.secondary,
+                    accent: style.accent,
+                    accentSoft: style.accentSoft,
+                    surface: style.surface,
+                    edge: style.edge,
+                    isDark: style.isDark,
+                    disabled: isGenerating,
+                    onSelect: { picked in
+                        applySelectedStyle(picked)
+                    },
+                    onManage: {
+                        isPresentingStyleManager = true
+                    }
+                )
+                .transition(.opacity)
             }
 
             if let generatedImage {
@@ -1543,6 +2042,13 @@ struct StoryInlineImageCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if hasPendingStyleChange {
+                Text("已切换画风为「\(activeStyle.name)」，点击下方按钮按新画风重绘。")
+                    .font(.caption2)
+                    .foregroundStyle(style.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.caption2)
@@ -1560,15 +2066,26 @@ struct StoryInlineImageCard: View {
                 .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+        .sheet(isPresented: $isPresentingStyleManager) {
+            StoryImageStylePickerSheet(
+                appearance: modalAppearance,
+                mode: .localOverride(selectedID: activeStyle.id) { picked in
+                    applySelectedStyle(picked)
+                }
+            )
+        }
         .onAppear {
+            let targetPrompt = composedPrompt
             if generatedImage == nil,
-               let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: effectivePrompt) {
+               let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: targetPrompt) {
                 generatedImage = cached.image
                 galleryItemID = cached.id
+                lastGeneratedComposedPrompt = targetPrompt
                 hasAutoTriggered = true
                 return
             }
-            if generatedImage == nil,
+            if StoryImageRuntimeSettings.autoGenerateEnabled(),
+               generatedImage == nil,
                !isGenerating,
                !hasAutoTriggered,
                errorMessage == nil,
@@ -1578,15 +2095,21 @@ struct StoryInlineImageCard: View {
             }
         }
         .onDisappear {
-            generateTask?.cancel()
-            generateTask = nil
+            if isGenerating && generatedImage == nil {
+                hasAutoTriggered = false
+            }
+            cancelGeneration()
         }
         .accessibilityIdentifier("story.inlineImage.card")
     }
 
     private var promptEditorSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("输入画面提示词…", text: $draftPrompt, axis: .vertical)
+            Text("画面提示词（将自动拼接「\(activeStyle.name)」画风）")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(style.secondary)
+
+            TextField("", text: $draftPrompt, axis: .vertical)
                 .font(.caption)
                 .foregroundStyle(style.foreground)
                 .lineLimit(2...5)
@@ -1630,25 +2153,44 @@ struct StoryInlineImageCard: View {
     }
 
     private var actionBarSection: some View {
-        HStack(spacing: 8) {
+        let primaryTitle: String = {
+            if isGenerating {
+                return isQueued ? "排队等待绘制…" : "正在绘制…"
+            }
+            if hasPendingStyleChange { return "按「\(activeStyle.name)」重绘" }
+            return generatedImage == nil ? "生成画面" : "重新生成"
+        }()
+        let primaryIcon: String = {
+            if isGenerating {
+                return isQueued ? "clock" : "sparkles"
+            }
+            return generatedImage == nil || hasPendingStyleChange ? "sparkles" : "arrow.clockwise"
+        }()
+        return HStack(spacing: 8) {
             Button {
                 triggerGenerate()
             } label: {
-                Label(
-                    isGenerating ? "正在绘制…" : (generatedImage == nil ? "生成画面" : "重新生成"),
-                    systemImage: generatedImage == nil ? "sparkles" : "arrow.clockwise"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(style.accent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(style.accentSoft, in: Capsule())
+                Label(primaryTitle, systemImage: primaryIcon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(
+                        isGenerating && isQueued
+                            ? style.secondary
+                            : (hasPendingStyleChange ? style.primaryButtonForeground : style.accent)
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        isGenerating && isQueued
+                            ? style.surface.opacity(0.9)
+                            : (hasPendingStyleChange ? style.accent : style.accentSoft),
+                        in: Capsule()
+                    )
             }
             .buttonStyle(.plain)
             .disabled(isGenerating)
             .accessibilityIdentifier("story.inlineImage.generate")
 
-            if !isEditingPrompt {
+            if !isEditingPrompt && !isGenerating {
                 Button {
                     draftPrompt = effectivePrompt
                     isEditingPrompt = true
@@ -1661,21 +2203,46 @@ struct StoryInlineImageCard: View {
                         .background(style.surface.opacity(0.85), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isGenerating)
                 .accessibilityIdentifier("story.inlineImage.tweakPrompt")
             }
 
             if isGenerating {
-                Button("取消") {
-                    generateTask?.cancel()
-                    generateTask = nil
-                    isGenerating = false
+                Button {
+                    StoryHaptics.selection()
+                    hasAutoTriggered = true
+                    cancelGeneration()
+                } label: {
+                    Text("取消")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.sealAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(style.sealSoft, in: Capsule())
                 }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(style.secondary)
                 .buttonStyle(.plain)
+                .accessibilityLabel(isQueued ? "退出绘制队列" : "取消正在进行的画面绘制")
+                .accessibilityIdentifier("story.inlineImage.cancel")
             }
         }
+    }
+
+    private func applySelectedStyle(_ picked: StoryImageStylePreset) {
+        overrideStyleID = picked.id
+        errorMessage = nil
+        let nextPrompt = StoryImageStylePreset.composePrompt(base: effectivePrompt, style: picked)
+        if let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: nextPrompt) {
+            generatedImage = cached.image
+            galleryItemID = cached.id
+            lastGeneratedComposedPrompt = nextPrompt
+        }
+    }
+
+    private func cancelGeneration() {
+        activeGenerateID = nil
+        generateTask?.cancel()
+        generateTask = nil
+        isGenerating = false
+        isQueued = false
     }
 
     private func triggerGenerate() {
@@ -1685,23 +2252,40 @@ struct StoryInlineImageCard: View {
             errorMessage = "尚未配置生图模型，请先在右上角「设置 → 模型配置」中填写生图模型。"
             return
         }
-        let promptToUse = effectivePrompt
+        let promptToUse = composedPrompt
+        let requestID = UUID()
+        activeGenerateID = requestID
         isGenerating = true
+        isQueued = false
         generateTask?.cancel()
         generateTask = Task { @MainActor in
             defer {
-                isGenerating = false
-                generateTask = nil
+                if activeGenerateID == requestID {
+                    isGenerating = false
+                    isQueued = false
+                    activeGenerateID = nil
+                    generateTask = nil
+                }
             }
             do {
-                let data = try await StoryImageGenerator.generate(prompt: promptToUse, configuration: config)
-                guard !Task.isCancelled else { return }
+                let onQueueStateChange: @Sendable (Bool) async -> Void = { queued in
+                    await MainActor.run {
+                        guard !Task.isCancelled, activeGenerateID == requestID else { return }
+                        isQueued = queued
+                    }
+                }
+                let data = try await StoryImageGenerator.generate(
+                    prompt: promptToUse,
+                    configuration: config,
+                    onQueueStateChange: onQueueStateChange
+                )
+                guard !Task.isCancelled, activeGenerateID == requestID else { return }
                 guard let image = UIImage(data: data) else {
                     errorMessage = "返回的图片数据无法解码。"
                     return
                 }
                 generatedImage = image
-                if let existingID = galleryItemID {
+                if let existingID = galleryItemID, lastGeneratedComposedPrompt == promptToUse {
                     StoryGeneratedImageGalleryStore.shared.update(id: existingID, prompt: promptToUse, image: image)
                 } else {
                     let recorded = StoryGeneratedImageGalleryStore.shared.record(
@@ -1711,14 +2295,17 @@ struct StoryInlineImageCard: View {
                     )
                     galleryItemID = recorded.id
                 }
+                lastGeneratedComposedPrompt = promptToUse
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled, activeGenerateID == requestID else { return }
                 errorMessage = "画面生成失败：\(error.localizedDescription)"
             }
         }
     }
 }
+
 
 @MainActor
 struct StoryImageGallerySheet: View {
@@ -1848,7 +2435,10 @@ private struct StoryGalleryDetailSheet: View {
     let item: StoryGeneratedImageGalleryStore.Item
     let appearance: LibraryAppearance
 
+    @ObservedObject private var styleStore = StoryImageStyleObservableStore.shared
+    @State private var selectedStyleID: String
     @State private var draftPrompt: String
+    @State private var isPresentingStyleManager = false
     @State private var isRegenerating = false
     @State private var errorMessage: String?
     @State private var generateTask: Task<Void, Never>?
@@ -1857,7 +2447,20 @@ private struct StoryGalleryDetailSheet: View {
     init(item: StoryGeneratedImageGalleryStore.Item, appearance: LibraryAppearance) {
         self.item = item
         self.appearance = appearance
-        _draftPrompt = State(initialValue: item.prompt)
+        let parsed = StoryImageStyleObservableStore.splitExistingPrompt(
+            item.prompt,
+            presets: StoryImageStyleStore.allPresets()
+        )
+        _selectedStyleID = State(initialValue: parsed.styleID)
+        _draftPrompt = State(initialValue: parsed.basePrompt)
+    }
+
+    private var activeStyle: StoryImageStylePreset {
+        styleStore.preset(for: selectedStyleID)
+    }
+
+    private var composedPromptPreview: String {
+        StoryImageStylePreset.composePrompt(base: draftPrompt, style: activeStyle)
     }
 
     var body: some View {
@@ -1870,12 +2473,44 @@ private struct StoryGalleryDetailSheet: View {
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "paintpalette")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .accessibilityHidden(true)
+                            Text("画风预设")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.foreground)
+                            Spacer(minLength: 4)
+                            Text(activeStyle.name)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                        }
+
+                        StoryImageStyleStrip(
+                            selectedStyleID: activeStyle.id,
+                            foreground: appearance.foreground,
+                            secondary: appearance.secondary,
+                            accent: appearance.accent,
+                            accentSoft: appearance.accentSoft,
+                            surface: appearance.surface,
+                            edge: appearance.edge,
+                            isDark: appearance.isDarkSurface,
+                            disabled: isRegenerating,
+                            onSelect: { picked in
+                                selectedStyleID = picked.id
+                            },
+                            onManage: {
+                                isPresentingStyleManager = true
+                            }
+                        )
+
                         Text("提示词微调")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.foreground)
 
-                        TextField("输入画面提示词…", text: $draftPrompt, axis: .vertical)
+                        TextField("", text: $draftPrompt, axis: .vertical)
                             .font(.caption)
                             .foregroundStyle(appearance.foreground)
                             .lineLimit(3...6)
@@ -1886,6 +2521,23 @@ private struct StoryGalleryDetailSheet: View {
                                     .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
                                     .allowsHitTesting(false)
                             }
+                            .accessibilityIdentifier("story.imageGallery.detail.promptField")
+
+                        if !activeStyle.promptTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("最终发送提示词（含画风）")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(appearance.secondary)
+                                Text(composedPromptPreview)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(appearance.secondary.opacity(0.9))
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
 
                         if let errorMessage {
                             Text(errorMessage)
@@ -1904,7 +2556,7 @@ private struct StoryGalleryDetailSheet: View {
                                 } else {
                                     Image(systemName: "sparkles")
                                 }
-                                Text(isRegenerating ? "正在重绘…" : "微调重绘")
+                                Text(isRegenerating ? "正在重绘…" : "按「\(activeStyle.name)」微调重绘")
                                     .font(.subheadline.weight(.semibold))
                             }
                             .foregroundStyle(appearance.accent)
@@ -1914,6 +2566,7 @@ private struct StoryGalleryDetailSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isRegenerating || draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("story.imageGallery.detail.regenerate")
                     }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -1931,6 +2584,14 @@ private struct StoryGalleryDetailSheet: View {
                 }
             }
         }
+        .sheet(isPresented: $isPresentingStyleManager) {
+            StoryImageStylePickerSheet(
+                appearance: appearance,
+                mode: .localOverride(selectedID: activeStyle.id) { picked in
+                    selectedStyleID = picked.id
+                }
+            )
+        }
         .onDisappear {
             generateTask?.cancel()
             generateTask = nil
@@ -1940,6 +2601,7 @@ private struct StoryGalleryDetailSheet: View {
     private func regenerate() {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRegenerating else { return }
+        let finalPrompt = StoryImageStylePreset.composePrompt(base: trimmed, style: activeStyle)
         errorMessage = nil
         guard let config = try? StoryImageModelVault.load() else {
             errorMessage = "尚未配置生图模型，请先在「模型配置」中填写生图模型。"
@@ -1953,13 +2615,13 @@ private struct StoryGalleryDetailSheet: View {
                 generateTask = nil
             }
             do {
-                let data = try await StoryImageGenerator.generate(prompt: trimmed, configuration: config)
+                let data = try await StoryImageGenerator.generate(prompt: finalPrompt, configuration: config)
                 guard !Task.isCancelled else { return }
                 guard let image = UIImage(data: data) else {
                     errorMessage = "返回的图片数据无法解码。"
                     return
                 }
-                StoryGeneratedImageGalleryStore.shared.update(id: item.id, prompt: trimmed, image: image)
+                StoryGeneratedImageGalleryStore.shared.update(id: item.id, prompt: finalPrompt, image: image)
             } catch is CancellationError {
                 return
             } catch {

@@ -1212,10 +1212,10 @@ extension LibraryStore {
         } catch is DatabaseError { throw StoryTurnError.storage }
     }
 
-    func storyMemoryContext(sessionID: UUID, action: String, recentStart: Int) throws -> StorySceneMemory {
+    func storyMemoryContext(sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil) throws -> StorySceneMemory {
         do {
             return try queue.read { db in
-                try StoryMemoryRows.context(sessionID, action: action, recentStart: recentStart, in: db)
+                try StoryMemoryRows.context(sessionID, action: action, recentStart: recentStart, expectedTurns: expectedTurns, in: db)
             }
         } catch is DatabaseError { throw StoryTurnError.storage }
     }

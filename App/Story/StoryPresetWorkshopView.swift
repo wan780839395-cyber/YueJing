@@ -813,6 +813,8 @@ struct StoryPresetDetailView: View {
     @State private var toggleGeneration = UUID()
     @State private var toggleTask: Task<Void, Never>?
 
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var xiaoBaiXBlockRenderEnabled = true
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.interactiveBridgeEnabledKey) private var xiaoBaiXInteractiveBridgeEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var primaryButtonForeground: Color {
@@ -838,6 +840,13 @@ struct StoryPresetDetailView: View {
                 if !version.issues.isEmpty {
                     issuesCard
                 }
+
+                StoryPresetDiagnosticsCard(
+                    version: version,
+                    appearance: appearance,
+                    blockRenderEnabled: xiaoBaiXBlockRenderEnabled,
+                    interactiveBridgeEnabled: xiaoBaiXInteractiveBridgeEnabled
+                )
 
                 entriesTimelineSection
 
@@ -2042,6 +2051,472 @@ struct StoryLockedPresetSheet: View {
                 guard !Task.isCancelled, loadGeneration == gen, isViewActive else { return }
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+}
+
+// MARK: - Preset Compatibility Diagnostics & Live Sample Preview
+
+@MainActor
+private struct StoryPresetDiagnosticsCard: View {
+    let version: StoryPresetVersion
+    let appearance: LibraryAppearance
+    let blockRenderEnabled: Bool
+    let interactiveBridgeEnabled: Bool
+
+    private enum SamplePreviewMode: String {
+        case rendered
+        case raw
+    }
+
+    @State private var isExpanded = true
+    @State private var isSamplePreviewExpanded = true
+    @State private var previewMode: SamplePreviewMode = .rendered
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var okColor: Color {
+        appearance.isDarkSurface
+            ? Color(red: 0.34, green: 0.78, blue: 0.56)
+            : Color(red: 0.14, green: 0.54, blue: 0.36)
+    }
+
+    private var okSoft: Color {
+        okColor.opacity(appearance.isDarkSurface ? 0.18 : 0.12)
+    }
+
+    var body: some View {
+        let report = StoryPresetDiagnostics.diagnose(
+            version,
+            blockRenderEnabled: blockRenderEnabled,
+            interactiveBridgeEnabled: interactiveBridgeEnabled
+        )
+        let attentionCount = report.items.filter { $0.severity == .attention }.count
+        let okCount = report.items.filter { $0.severity == .ok }.count
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                StoryHaptics.selection()
+                let toggle = { isExpanded.toggle() }
+                if reduceMotion {
+                    toggle()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86), toggle)
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: attentionCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(attentionCount > 0 ? appearance.sealAccent : okColor)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("兼容性诊断与规则预览")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("纯本地实时分析 · 不联网、不执行脚本")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(attentionCount > 0 ? "\(attentionCount) 项需注意" : "\(okCount)/\(report.items.count) 项兼容")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(attentionCount > 0 ? appearance.sealAccent : okColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(attentionCount > 0 ? appearance.sealSoft : okSoft, in: Capsule())
+
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.secondary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.preset.diagnostics.toggle")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(report.items) { item in
+                        diagnosticItemRow(item)
+                    }
+                }
+
+                Rectangle()
+                    .fill(appearance.edge.opacity(0.45))
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+
+                samplePreviewSection(report.samplePreview)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(
+                    attentionCount > 0 ? appearance.sealAccent.opacity(0.42) : appearance.edge.opacity(0.8),
+                    lineWidth: attentionCount > 0 ? 0.9 : 0.75
+                )
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.preset.detail.diagnostics")
+    }
+
+    private func diagnosticItemRow(_ item: StoryPresetDiagnosticItem) -> some View {
+        let badge = severityBadgeSpec(item.severity)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 7) {
+                Image(systemName: categoryIcon(item.category))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(badge.tint)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+
+                Text(item.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3) {
+                    Image(systemName: badge.icon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(badge.label)
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(badge.tint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(badge.surface, in: Capsule())
+            }
+
+            Text(item.summary)
+                .font(.caption2)
+                .lineSpacing(3)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !item.matchedRuleNames.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("命中规则")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(appearance.secondary)
+                        ForEach(Array(item.matchedRuleNames.enumerated()), id: \.offset) { _, ruleName in
+                            Text(ruleName.isEmpty ? "未命名规则" : ruleName)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(item.severity == .attention ? appearance.sealAccent : appearance.accent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    item.severity == .attention ? appearance.sealSoft : appearance.accentSoft,
+                                    in: Capsule()
+                                )
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.subtleSurface.opacity(0.48), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    item.severity == .attention ? appearance.sealAccent.opacity(0.32) : appearance.edge.opacity(0.5),
+                    lineWidth: 0.65
+                )
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("story.preset.diagnostics.item.\(item.category.rawValue)")
+    }
+
+    private func samplePreviewSection(_ sample: StoryPresetSamplePreview) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                StoryHaptics.selection()
+                let toggle = { isSamplePreviewExpanded.toggle() }
+                if reduceMotion {
+                    toggle()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86), toggle)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "eye")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .accessibilityHidden(true)
+                    Text("实时样本预览")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Text(isSamplePreviewExpanded ? "收起" : "展开")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                    Image(systemName: isSamplePreviewExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.preset.diagnostics.preview.toggle")
+
+            if isSamplePreviewExpanded {
+                HStack(spacing: 4) {
+                    previewModePill(title: "渲染效果", mode: .rendered)
+                        .accessibilityIdentifier("story.preset.diagnostics.preview.mode.rendered")
+                    previewModePill(title: "原始样本", mode: .raw)
+                        .accessibilityIdentifier("story.preset.diagnostics.preview.mode.raw")
+                    Spacer(minLength: 4)
+                }
+
+                if previewMode == .rendered {
+                    renderedSamplePreview(sample)
+                } else {
+                    rawSamplePreview(sample)
+                }
+            }
+        }
+    }
+
+    private func previewModePill(title: String, mode: SamplePreviewMode) -> some View {
+        let selected = previewMode == mode
+        return Button {
+            guard previewMode != mode else { return }
+            StoryHaptics.selection()
+            previewMode = mode
+        } label: {
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? appearance.accent : appearance.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(selected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.65), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func renderedSamplePreview(_ sample: StoryPresetSamplePreview) -> some View {
+        let previewStyle = StoryResolvedStyle.resolve(recipe: .standard, base: appearance)
+        let segments = StoryFrontendBlockParser.split(sample.displayProse)
+        return VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if sample.extractedThinking != nil {
+                        sampleFactChip("思维链已提取", tint: appearance.accent, surface: appearance.accentSoft)
+                    }
+                    if sample.hasInnerThoughtSpans {
+                        sampleFactChip("内心想法高亮", tint: okColor, surface: okSoft)
+                    }
+                    if sample.hasFrontendHTMLBlock {
+                        sampleFactChip("正则转为 HTML 卡片", tint: appearance.sealAccent, surface: appearance.sealSoft)
+                    }
+                    if !sample.extractedChoices.isEmpty {
+                        sampleFactChip("行动选项 ×\(sample.extractedChoices.count)", tint: appearance.accent, surface: appearance.accentSoft)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 11) {
+                if let thinking = sample.extractedThinking, !thinking.isEmpty {
+                    StoryThinkingChainCard(
+                        thinking: thinking,
+                        isStreaming: false,
+                        defaultExpanded: false,
+                        style: previewStyle,
+                        toggleAccessibilityID: "story.preset.diagnostics.preview.thinking"
+                    )
+                }
+
+                if sample.hasFrontendHTMLBlock {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "rectangle.3.group")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text("当前预设正则会将部分样本输出转换为前端 HTML 卡片（此处仅静态标示结构，不执行脚本）。")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.foreground.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                            switch segment {
+                            case .prose(let text):
+                                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    StoryFormattedProseView(text: trimmed, style: previewStyle)
+                                }
+                            case .html(let htmlFragment):
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(appearance.accent)
+                                            .accessibilityHidden(true)
+                                        Text("前端 HTML 卡片块")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(appearance.accent)
+                                    }
+                                    Text(htmlFragment.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(appearance.secondary)
+                                        .lineLimit(4)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.7)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let trimmedProse = sample.displayProse.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedProse.isEmpty {
+                        StoryFormattedProseView(text: trimmedProse, style: previewStyle)
+                    } else {
+                        Text("当前展示正则下正文输出为空。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                }
+
+                if let tips = sample.extractedTips?.trimmingCharacters(in: .whitespacesAndNewlines), !tips.isEmpty {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "lightbulb.min")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(previewStyle.sealAccent)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(tips)
+                            .font(.caption)
+                            .foregroundStyle(previewStyle.foreground.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(previewStyle.sealSoft.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(previewStyle.sealAccent.opacity(0.3), lineWidth: 0.65)
+                            .allowsHitTesting(false)
+                    }
+                }
+
+                if !sample.extractedChoices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("提取到的行动选项")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(previewStyle.accent)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(sample.extractedChoices.enumerated()), id: \.offset) { idx, choice in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("\(idx + 1)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(previewStyle.accent)
+                                        .frame(width: 18, height: 18)
+                                        .background(previewStyle.accentSoft, in: Circle())
+                                    Text(choice)
+                                        .font(.caption)
+                                        .foregroundStyle(previewStyle.foreground.opacity(0.92))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(previewStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(previewStyle.edge.opacity(0.65), lineWidth: 0.65)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("当前规则下未提取到原生 <small> 行动选项（若规则将选项转为 HTML 卡片，将以卡片形式展示）。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(previewStyle.pageBackground.opacity(previewStyle.isDark ? 0.6 : 0.72), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(previewStyle.edge.opacity(0.65), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityIdentifier("story.preset.diagnostics.preview.rendered")
+    }
+
+    private func rawSamplePreview(_ sample: StoryPresetSamplePreview) -> some View {
+        Text(sample.rawSample)
+            .font(.system(.caption2, design: .monospaced))
+            .lineSpacing(4)
+            .foregroundStyle(appearance.foreground.opacity(0.9))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(appearance.subtleSurface.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.65)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityIdentifier("story.preset.diagnostics.preview.raw")
+    }
+
+    private func sampleFactChip(_ title: String, tint: Color, surface: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(surface, in: Capsule())
+    }
+
+    private func categoryIcon(_ category: StoryPresetDiagnosticItem.Category) -> String {
+        switch category {
+        case .innerThought: return "quote.bubble"
+        case .thinkingCoT: return "brain.head.profile"
+        case .actionChoices: return "list.bullet.rectangle"
+        case .frontendHTML: return "rectangle.3.group"
+        case .regexPipeline: return "wand.and.rays"
+        }
+    }
+
+    private func severityBadgeSpec(_ severity: StoryPresetDiagnosticItem.Severity) -> (label: String, icon: String, tint: Color, surface: Color) {
+        switch severity {
+        case .ok:
+            return ("兼容", "checkmark.circle.fill", okColor, okSoft)
+        case .attention:
+            return ("注意冲突", "exclamationmark.triangle.fill", appearance.sealAccent, appearance.sealSoft)
+        case .inactive:
+            return ("未启用", "minus.circle", appearance.secondary, appearance.surface)
         }
     }
 }

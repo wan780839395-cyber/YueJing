@@ -106,9 +106,11 @@ enum StoryMemoryRows {
         try Task.checkCancellation() // Throw inside the writer; never report cancellation after commit.
     }
 
-    static func context(_ sessionID: UUID, action: String, recentStart: Int, in db: Database) throws -> StorySceneMemory {
+    static func context(_ sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil, in db: Database) throws -> StorySceneMemory {
         let key = sessionID.uuidString, state = try snapshot(key, in: db)
-        guard recentStart == max(1, state.turns - 7) else { throw StoryTurnError.staleCount }
+        if let expectedTurns, state.turns != expectedTurns { throw StoryTurnError.staleCount }
+        let maxStart = max(1, state.turns)
+        guard (1...maxStart).contains(recentStart) else { throw StoryTurnError.staleCount }
         let sectionBytes = StoryBuffer.maxBytes
         var entries: [StoryBriefEntry] = []; var currentBytes = 0, gapBytes = 0, quoteBytes = 0
         // Pending facts are a pure projection of the persisted, branch-scoped original. No

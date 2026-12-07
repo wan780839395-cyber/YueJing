@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Native, precompiled rules. Each stage works on a string value, never a mutable turn.
@@ -27,6 +28,21 @@ public struct StoryRegexPipeline: Sendable {
     private(set) var rules: [Rule]
     public init(_ rules: [Rule] = []) {
         self.rules = rules.sorted { $0.order < $1.order }
+    }
+
+    /// Length-prefixed UTF-8 fields keep delimiters in patterns/templates unambiguous.
+    public var cacheFingerprint: String {
+        var hash = SHA256()
+        func field(_ value: String) {
+            hash.update(data: Data("\(value.utf8.count):".utf8))
+            hash.update(data: Data(value.utf8))
+        }
+        for rule in rules where rule.enabled {
+            field(rule.stage.rawValue); field(String(rule.order)); field(rule.pattern.pattern)
+            field(String(rule.pattern.options.rawValue)); field(rule.replacement)
+            field(rule.global ? "global" : "first"); field(rule.placement.map(String.init).joined(separator: ","))
+        }
+        return Data(hash.finalize()).base64EncodedString()
     }
 
     /// Explicit rules run first and shadow matching stage/pattern pairs, even when disabled.

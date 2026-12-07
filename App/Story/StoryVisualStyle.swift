@@ -150,6 +150,35 @@ struct StoryResolvedStyle: Equatable {
         }
     }
 
+    /// Distinct yet harmonious inner-monologue foreground color calibrated per palette and surface polarity.
+    var innerThoughtColor: Color {
+        switch palette {
+        case .default:
+            return isDark
+                ? Color(red: 0.67, green: 0.78, blue: 0.85)
+                : Color(red: 0.23, green: 0.41, blue: 0.47)
+        case .noirBrass:
+            return Color(red: 0.64, green: 0.80, blue: 0.86)
+        case .inkPaper:
+            return Color(red: 0.18, green: 0.43, blue: 0.47)
+        case .deepOrbit:
+            return Color(red: 0.64, green: 0.83, blue: 0.96)
+        case .warmAmber:
+            return Color(red: 0.25, green: 0.48, blue: 0.40)
+        case .crimsonMist:
+            return Color(red: 0.89, green: 0.74, blue: 0.56)
+        }
+    }
+
+    var innerThoughtFont: Font {
+        switch typography {
+        case .classicSerif, .calligraphicHeader:
+            return .system(.callout, design: .serif).italic()
+        case .editorialSans:
+            return .system(.callout, design: .default).italic()
+        }
+    }
+
     var colorSchemeOverride: ColorScheme? {
         palette == .default ? nil : (isDark ? .dark : .light)
     }
