@@ -2106,6 +2106,67 @@ struct StoryImageModelConfigCard: View {
     }
 
     var body: some View {
+        cardContent
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .sheet(isPresented: $isPresentingStylePicker) {
+                StoryImageStylePickerSheet(appearance: appearance)
+            }
+            .onAppear {
+                isViewActive = true
+                loadConfig()
+                imageStyleStore.reload()
+                maxConcurrentImages = StoryImageRuntimeSettings.maxConcurrent()
+            }
+            .onDisappear {
+                isViewActive = false
+                cancelModelFetch(clearResults: false)
+                cancelHealthCheck(clearReport: false)
+            }
+            .onChange(of: endpointText) { newValue in
+                cancelModelFetch(clearResults: true)
+                catalogFeedback = nil
+                if suppressHealthResetForEndpoint == newValue {
+                    suppressHealthResetForEndpoint = nil
+                } else {
+                    cancelHealthCheck(clearReport: true)
+                }
+            }
+            .onChange(of: modelText) { newValue in
+                if suppressHealthResetForModel == newValue {
+                    suppressHealthResetForModel = nil
+                } else {
+                    cancelHealthCheck(clearReport: true)
+                }
+            }
+            .onChange(of: apiKeyText) { _ in
+                if !trimmedKey.isEmpty && reuseChatKeyOnSave {
+                    reuseChatKeyOnSave = false
+                }
+                cancelHealthCheck(clearReport: true)
+            }
+            .onChange(of: approvedHTTPEndpoint) { newValue in
+                if newValue == nil {
+                    if suppressHealthResetForApprovedNil {
+                        suppressHealthResetForApprovedNil = false
+                    } else {
+                        cancelHealthCheck(clearReport: true)
+                    }
+                }
+            }
+            .onChange(of: autoGenerateImages) { newValue in
+                StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
+            }
+            .accessibilityIdentifier("story.imageModel.card")
+    }
+
+    private var cardContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerRow
             endpointField
@@ -2122,63 +2183,6 @@ struct StoryImageModelConfigCard: View {
             }
             actionButtonsRow
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .sheet(isPresented: $isPresentingStylePicker) {
-            StoryImageStylePickerSheet(appearance: appearance)
-        }
-        .onAppear {
-            isViewActive = true
-            loadConfig()
-            imageStyleStore.reload()
-            maxConcurrentImages = StoryImageRuntimeSettings.maxConcurrent()
-        }
-        .onDisappear {
-            isViewActive = false
-            cancelModelFetch(clearResults: false)
-            cancelHealthCheck(clearReport: false)
-        }
-        .onChange(of: endpointText) { newValue in
-            cancelModelFetch(clearResults: true)
-            catalogFeedback = nil
-            if suppressHealthResetForEndpoint == newValue {
-                suppressHealthResetForEndpoint = nil
-            } else {
-                cancelHealthCheck(clearReport: true)
-            }
-        }
-        .onChange(of: modelText) { newValue in
-            if suppressHealthResetForModel == newValue {
-                suppressHealthResetForModel = nil
-            } else {
-                cancelHealthCheck(clearReport: true)
-            }
-        }
-        .onChange(of: apiKeyText) { _ in
-            if !trimmedKey.isEmpty && reuseChatKeyOnSave {
-                reuseChatKeyOnSave = false
-            }
-            cancelHealthCheck(clearReport: true)
-        .onChange(of: approvedHTTPEndpoint) { newValue in
-            if newValue == nil {
-                if suppressHealthResetForApprovedNil {
-                    suppressHealthResetForApprovedNil = false
-                } else {
-                    cancelHealthCheck(clearReport: true)
-                }
-            }
-        }
-        }
-        .onChange(of: autoGenerateImages) { newValue in
-            StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
-        }
-        .accessibilityIdentifier("story.imageModel.card")
     }
 
     private var headerRow: some View {
