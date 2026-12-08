@@ -4448,6 +4448,7 @@ private struct StoryImmersiveOpeningCard: View {
                 .strokeBorder(style.accent.opacity(0.36), lineWidth: 0.85)
                 .allowsHitTesting(false)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.session.customOpening.card")
     }
 }
