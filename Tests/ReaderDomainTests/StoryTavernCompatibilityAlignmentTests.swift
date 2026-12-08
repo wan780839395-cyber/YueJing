@@ -36,7 +36,8 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(first.format == .tavernHelperScript)
         #expect(first.spec.id == "11111111-2222-3333-4444-555555555555")
         #expect(first.spec.name == "通用酒馆助手脚本")
-        #expect(first.spec.enabled == false)
+        #expect(first.spec.enabled)
+        #expect(first.spec.scriptSource?.contains("TavernHelper.injectPrompts") == true)
         #expect(first.scriptButtons == ["打开面板"])
         #expect(first.info == "社区标准导出格式")
         #expect(first.unmappedFeatures.contains("TavernHelper"))
@@ -87,27 +88,17 @@ struct StoryTavernCompatibilityAlignmentTests {
         let result = try await StoryTavernRemoteInstaller.inspect(from: source) { _ in Data(payload.utf8) }
         #expect(result.spec.id == "remote-helper")
         #expect(result.spec.name == "远端助手脚本")
-        #expect(!result.spec.enabled)
+        #expect(result.spec.enabled)
+        #expect(result.spec.scriptSource == "TavernHelper.getPreset('default');")
         #expect(result.unmappedFeatures.contains("TavernHelper"))
         #expect(result.format == .tavernHelperScript)
+        try result.requireInstallable()
+        let remote = try await StoryTavernRemoteInstaller.install(from: source) { _ in Data(payload.utf8) }
+        #expect(remote.spec.enabled && remote.spec.scriptSource == result.spec.scriptSource)
         let emptyScriptPayload = #"{"type":"script","id":"empty-helper","name":"空脚本","content":"   "}"#
         await #expect(throws: StoryPluginInstallError.self) {
             try await StoryTavernRemoteInstaller.install(from: source) { _ in Data(emptyScriptPayload.utf8) }
         }
-        let pureScriptSpec = StoryDeclarativePluginSpec(
-            id: "pure-js",
-            name: "纯脚本",
-            scriptSource: "eventOn('generation_started', function() { TavernHelper.setVar('ok', '1'); });"
-        )
-        let pureScriptResult = StoryTavernRemoteInstallResult(
-            spec: pureScriptSpec,
-            sourceURL: source,
-            version: nil,
-            unmappedFeatures: [],
-            isManifestPlugin: false,
-            matchedBuiltinSuite: nil
-        )
-        try pureScriptResult.requireInstallable()
         let installed = try await StoryTavernRemoteInstaller.install(from: source) { _ in
             Data(#"{"type":"script","name":"变量","content":"setVar('name', 'value');"}"#.utf8)
         }
@@ -278,7 +269,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         let multiGroupRefs = multiGroupBook.references(turns: [], action: "灵剑出鞘，剑气纵横")
         #expect(multiGroupRefs.ordinary.values.flatMap { $0 }.map(\.content) == ["高分多组内容"])
     }
-    @Test func tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs() {
+    @Test func tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs() throws {
         let script = """
         eventOn('generation_started', function() {
             TavernHelper.setVar('mood', '冷静');
@@ -312,6 +303,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         let contextPlugin = try StoryDeclarativePlugin(StoryDeclarativePluginSpec(
             id: "ctx-reader",
             name: "上下文读取",
+            enabled: true, tools: [], rules: [],
             scriptSource: """
             eventOn('generation_started', function() {
                 var msgs = getChatMessages();
