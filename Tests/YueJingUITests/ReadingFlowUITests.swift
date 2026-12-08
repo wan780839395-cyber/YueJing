@@ -119,7 +119,7 @@ final class ReadingFlowUITests: XCTestCase {
             self.revealSetting(hub, app, in: scroll); hub.tap()
             let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "story.session.item.", "合成画师")).firstMatch
             self.revealSetting(story, app, in: scroll); story.tap()
-            let theater = app.descendants(matching: .any)["story.session.screen"]
+            let theater = app.descendants(matching: .any)["story.screen"]
             XCTAssertTrue(theater.waitForExistence(timeout: 10))
             let proseScroll = theater.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
             let proseOpen = proseScroll.buttons["story.illustration.open"]
