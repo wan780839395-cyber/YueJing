@@ -1659,6 +1659,7 @@ struct StoryPluginListView: View {
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = StoryDeclarativePluginSettings.loadMetadataMap()
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
+    @State private var activeScriptWebViewPlugin: StoryDeclarativePluginSpec?
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsNotice = false
@@ -1729,6 +1730,55 @@ struct StoryPluginListView: View {
             StoryDocumentFilePicker(
                 attempt: attempt,
                 coordinator: pickerHandoff.coordinator(for: attempt)
+            )
+        }
+        .sheet(item: $activeScriptWebViewPlugin) { plugin in
+            let hostTask = StoryPresetScheduledTask(
+                id: plugin.id,
+                name: plugin.name,
+                commands: plugin.scriptSource ?? "",
+                interval: 0,
+                floorType: "all",
+                triggerTiming: "after_ai",
+                disabled: false,
+                buttonActivated: true,
+                autoEnabled: false,
+                extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+                scaffold: [],
+                specialIndex: nil,
+                specialRoleType: nil,
+                historyDepth: nil,
+                includeWorldInfo: false,
+                userPrefEnabled: false,
+                userPrefRole: "user",
+                userPrefBefore: "",
+                userPrefAfter: "",
+                userPrefInsertAt: nil,
+                userPrefText: "",
+                cleanAnchors: [],
+                cleanBlockTags: [],
+                cleanStripComments: false,
+                archiveCallEnabled: false,
+                archiveAutoSync: false,
+                archiveEntries: [:]
+            )
+            let emptyVersion = StoryPresetVersion(
+                summary: StoryPresetSummary(id: "tavern-script", name: plugin.name, canSelect: true),
+                entries: [],
+                issues: [],
+                parameters: [:],
+                ignoredFields: [],
+                regexRules: []
+            )
+            StoryTaskJSWebViewSheet(
+                sessionID: sessionID ?? UUID(),
+                task: hostTask,
+                version: emptyVersion,
+                variables: [:],
+                service: model.service,
+                appearance: appearance,
+                onVersionUpdated: { _ in },
+                onVariablesUpdated: { _ in }
             )
         }
         .sheet(isPresented: $isPresentingRemoteInstallSheet) {
@@ -2031,6 +2081,17 @@ struct StoryPluginListView: View {
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("story.tavern.plugins.imported.button.\(plugin.id).\(btnName)")
                                 }
+                                Button {
+                                    activeScriptWebViewPlugin = plugin
+                                } label: {
+                                    Label("打开脚本面板", systemImage: "terminal.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(appearance.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(appearance.accentSoft, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     } else {
