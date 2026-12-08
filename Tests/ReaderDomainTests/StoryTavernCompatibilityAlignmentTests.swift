@@ -263,20 +263,16 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(card.regexRules.count == 1 && card.regexRules[0].name == "卡内显示")
         var multiGroupBook = StoryWorldBook()
         var gEntry1 = StoryWorldBook.Entry(
-            name: "高分多组",
-            enabled: true,
-            constant: false,
-            keywords: ["灵剑", "剑气"],
-            content: "高分多组内容"
+            "高分多组内容",
+            keywords: ["灵剑", "剑气"]
         )
+        gEntry1.name = "高分多组"
         gEntry1.triggers.scoringGroups = ["alpha", "beta"]
         var gEntry2 = StoryWorldBook.Entry(
-            name: "低分单组",
-            enabled: true,
-            constant: false,
-            keywords: ["灵剑"],
-            content: "低分单组内容"
+            "低分单组内容",
+            keywords: ["灵剑"]
         )
+        gEntry2.name = "低分单组"
         gEntry2.triggers.scoringGroups = ["beta"]
         multiGroupBook.entries = [gEntry2, gEntry1]
         let multiGroupRefs = multiGroupBook.references(turns: [], action: "灵剑出鞘，剑气纵横")

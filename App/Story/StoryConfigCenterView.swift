@@ -381,7 +381,7 @@ struct StoryConfigCenterView: View {
                                 HStack(spacing: 8) {
                                     Text("开场白选择")
                                         .font(.caption.weight(.medium))
-                                        .foregroundStyle(appearance.ink)
+                                        .foregroundStyle(appearance.foreground)
                                     Spacer(minLength: 8)
                                     Picker("开场白选择", selection: $selectedGreetingIndex) {
                                         ForEach(Array(nonEmptyGreetings.enumerated()), id: \.offset) { index, _ in
@@ -399,7 +399,7 @@ struct StoryConfigCenterView: View {
                                 if !previewText.isEmpty {
                                     Text(previewText)
                                         .font(.caption2)
-                                        .foregroundStyle(appearance.secondaryInk)
+                                        .foregroundStyle(appearance.secondary)
                                         .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }

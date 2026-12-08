@@ -2063,6 +2063,8 @@ struct StoryPluginListView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
 
     @MainActor
     private func runPluginScriptButton(_ buttonName: String, scriptSource: String) async {
@@ -2076,8 +2078,8 @@ struct StoryPluginListView: View {
             variables: currentVariables
         )
         if let error = result.errorMessage, !error.isEmpty {
-            feedbackMessage = nil
-            errorMessage = "脚本按钮「\(buttonName)」执行失败：\(error)"
+            importFeedbackMessage = nil
+            importErrorMessage = "脚本按钮「\(buttonName)」执行失败：\(error)"
             return
         }
         if let sessionID,
@@ -2095,15 +2097,14 @@ struct StoryPluginListView: View {
                     StoryVariableSnapshot(sessionID: sessionID, values: merged)
                 )
             } catch {
-                feedbackMessage = nil
-                errorMessage = "脚本按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
+                importFeedbackMessage = nil
+                importErrorMessage = "脚本按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
                 return
             }
         }
-        errorMessage = nil
-        feedbackMessage = "已触发「\(buttonName)」"
-    }
-        .contentShape(Rectangle())
+        importErrorMessage = nil
+        importFeedbackIsNotice = false
+        importFeedbackMessage = "已触发「\(buttonName)」"
     }
 
     private func importStatusBanner(tone: FeedbackTone, message: String) -> some View {
