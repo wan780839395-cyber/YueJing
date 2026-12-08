@@ -225,11 +225,9 @@ private struct Preview {
             }
             if let rawName = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
                 name = rawName
-            if let content = object["content"] as? String {
-                let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedContent.isEmpty { capturedScriptSource = trimmedContent }
-                analyzeScript(content)
             }
+            info = (object["info"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let buttonObj = object["button"] as? [String: Any],
                let buttons = buttonObj["buttons"] as? [[String: Any]] {
                 scriptButtons = buttons.compactMap { row in
                     guard row["visible"] as? Bool != false,
@@ -279,10 +277,10 @@ private struct Preview {
                           arguments: row["arguments"] as? [String: String] ?? [:]))
         }
     }
+    mutating func analyzeScript(_ source: String) {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if capturedScriptSource == nil { capturedScriptSource = trimmed }
-        guard !trimmed.isEmpty else { return }
         var script = Script(trimmed)
         issues.formUnion(script.hostFeatures())
         do {
