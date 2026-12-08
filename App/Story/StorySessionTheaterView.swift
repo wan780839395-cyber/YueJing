@@ -651,8 +651,12 @@ struct StorySessionTheaterView: View {
                 triggerLoadTavernState()
             }
             .onChange(of: hasLoadedTurns) { loaded in
-                guard loaded, !turns.isEmpty, !hasRestoredInitialAnchor else { return }
-                hasRestoredInitialAnchor = true
+                guard loaded, !hasRestoredInitialAnchor else { return }
+                if turns.isEmpty {
+                    currentAnchorID = "bottom"
+                    hasRestoredInitialAnchor = true
+                    return
+                }
                 let saved = loadSavedAnchor()
                 DispatchQueue.main.async {
                     if let saved, saved != "bottom",
@@ -664,6 +668,7 @@ struct StorySessionTheaterView: View {
                         currentAnchorID = "bottom"
                         proxy.scrollTo("story.theater.bottom", anchor: .bottom)
                     }
+                    hasRestoredInitialAnchor = true
                 }
             }
             .onChange(of: isGeneratingRemote) { generating in
