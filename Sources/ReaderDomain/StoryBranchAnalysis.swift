@@ -17,11 +17,46 @@ struct StoryBranchAnalysis: Decodable, Sendable {
         let outfit: String?
         let weapon: String?
         let changeReason: String?
+        let roleTag: String?, notes: String?, favorabilityTier: StoryFavorabilityTier?
+        let favorabilityImpression: String?, favorabilityReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case name, aliases, isProtagonist, appearance, outfit, weapon, changeReason, roleTag, notes, favorabilityTier, favorabilityImpression, favorabilityReason
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            func text(_ key: CodingKeys) -> String? { try? c.decode(String.self, forKey: key) }
+            name = try c.decode(String.self, forKey: .name)
+            aliases = try? c.decode([String].self, forKey: .aliases)
+            isProtagonist = try? c.decode(Bool.self, forKey: .isProtagonist)
+            appearance = text(.appearance)
+            outfit = text(.outfit)
+            weapon = text(.weapon)
+            changeReason = text(.changeReason)
+            roleTag = text(.roleTag)
+            notes = text(.notes)
+            let tier = text(.favorabilityTier)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            favorabilityTier = StoryFavorabilityTier.allCases.first { $0.rawValue == tier || $0.displayTitle == tier }
+            favorabilityImpression = text(.favorabilityImpression)
+            favorabilityReason = text(.favorabilityReason)
+        }
+    }
+    struct AnchorItem: Decodable, Sendable {
+        let currentTime: String?, currentLocation: String?, presentCharacters: [String]?, keyItems: [String]?
+        private enum CodingKeys: String, CodingKey { case currentTime, currentLocation, presentCharacters, keyItems }
+        init(from decoder: Decoder) throws {
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+            currentTime = try? c?.decode(String.self, forKey: .currentTime)
+            currentLocation = try? c?.decode(String.self, forKey: .currentLocation)
+            presentCharacters = try? c?.decode([String].self, forKey: .presentCharacters)
+            keyItems = try? c?.decode([String].self, forKey: .keyItems)
+        }
     }
     let summary: String?
     let entries: [Entry]?
     let continuityFacts: [ContinuityItem]?
     let visualUpdates: [VisualUpdateItem]?
+    let stateAnchor: AnchorItem?
 
     static func cleanJSONPayload(_ raw: String) -> String {
         var text = StoryThinkingExtractor.extract(from: raw, allowUnclosed: false).prose
@@ -56,6 +91,7 @@ struct StoryBranchAnalysis: Decodable, Sendable {
                     "isProtagonist": $0.isProtagonist,
                     "appearance": $0.appearanceTokens,
                     "outfit": $0.outfitTokens,
+                    "roleTag": $0.roleTag, "favorabilityTier": $0.favorabilityTier.rawValue,
                     "weapon": $0.weaponAndPropsTokens
                 ] as [String: Any]
             },
@@ -66,6 +102,8 @@ struct StoryBranchAnalysis: Decodable, Sendable {
             根据上次摘要、既有事实账本、角色外观档案和本段已提交的行动与正文，整理本分支阶段摘要，提取防吃书事实与角色认知，并仅在主角或配角发生明确常驻换装、更换/获得标志武器法宝、持久容貌变化或新重要配角确立特征时记录视觉更新。
             仅返回 JSON（不要附加解释文字）：
             {"summary":"阶段剧情摘要（保留关键事件、真实因果与各角色已知真相）","entries":[{"content":"世界书事实","keywords":["触发词"]}],"continuityFacts":[{"kind":"establishedFact|characterBelief|causalAttribution|relationshipShift","subject":"角色名或事件名","detail":"已确立的事实、事件真实原因或该角色已经知晓/猜到的真相"}],"visualUpdates":[{"name":"角色名","aliases":["英文名或别称"],"isProtagonist":false,"appearance":"仅在新增角色或出现持久容貌变化（如留疤/白发）时填写，否则省略","outfit":"新的常驻服饰（一次性临时伪装或战损不必覆盖常驻）","weapon":"新的常用武器或法宝（未更换时省略）","changeReason":"变化原因简述"}]}
+            可选顶层 stateAnchor 对象：currentTime、currentLocation 为字符串；presentCharacters、keyItems 为本幕结束时的完整名单与重要随身物品数组，不含背景摆设。未知字段省略。
+            visualUpdates 也可单独记录角色定位 roleTag、备注 notes、印象 favorabilityImpression。好感变化需列明具体事件 favorabilityReason 和 favorabilityTier（hostile/wary/stranger/friendly/trusted/intimate）。
             更新已有世界书条目时附其 id；新增时省略 id。严禁编造或推翻前文已确立事实；visualUpdates 无变化时返回空数组 []。
             """
         let instruction = customPromptTemplate ?? defaultInstruction
@@ -103,25 +141,25 @@ struct StoryBranchAnalysis: Decodable, Sendable {
                 appearance: item.appearance,
                 outfit: item.outfit,
                 weapon: item.weapon,
-                changeReason: item.changeReason
+                changeReason: item.changeReason, roleTag: item.roleTag, notes: item.notes, favorabilityTier: item.favorabilityTier,
+                favorabilityImpression: item.favorabilityImpression, favorabilityReason: item.favorabilityReason
             )
         }
-        guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty else {
+        let anchor = result.stateAnchor
+        let hasAnchor = anchor?.currentTime != nil || anchor?.currentLocation != nil || anchor?.presentCharacters != nil || anchor?.keyItems != nil
+        guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor else {
             throw StoryGenerationError.incomplete
         }
         if draft != nil || !(result.entries ?? []).isEmpty {
             try await store.applyStoryAnalysis(result.entries ?? [], originals: local, sessionID: sessionID, summary: draft)
         }
-        if !extractedFacts.isEmpty {
-            StoryContinuityLedgerStore.mergeExtracted(extractedFacts, sessionID: sessionID, defaults: defaults)
+        if !extractedFacts.isEmpty || hasAnchor {
+            let delta = StoryContinuityLedgerDelta(facts: extractedFacts, currentTime: anchor?.currentTime, currentLocation: anchor?.currentLocation,
+                                                   presentCharacters: anchor?.presentCharacters, keyItems: anchor?.keyItems)
+            StoryContinuityLedgerStore.merge(sessionID: sessionID, delta: delta, effectiveTurnIndex: turn.sequence, defaults: defaults)
         }
         if !extractedVisuals.isEmpty {
-            StoryCharacterVisualStore.applyPlotVisualUpdates(
-                extractedVisuals,
-                turnSequence: turn.sequence,
-                sessionID: sessionID,
-                defaults: defaults
-            )
+            StoryCharacterVisualStore.merge(sessionID: sessionID, updates: extractedVisuals, effectiveTurnIndex: turn.sequence, defaults: defaults)
         }
         return draft
     }

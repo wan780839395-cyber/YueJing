@@ -24,6 +24,10 @@
       "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
     },
     {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "presetScheduledTasksParseExecuteAndSyncVariablesAndWorldBook"
+    },
+    {
       "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
       "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
     },
@@ -52,12 +56,8 @@
       "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "savedTavernSummaryReachesOnlyItsBranchRequest"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "immersiveQuestionsParseJSONAndFallBackOffline"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "stHostBridgeBroadcastsEventsAndRunsGenerateRawAndMutations"
     },
     {
       "file": "ReaderDomainTests/StoryPresetImportTests.swift",
@@ -72,12 +72,20 @@
       "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "tavernMapperExecutesStaticVariableTool"
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "sceneTransitionsRespectManualFieldsAndForkCutoff"
     },
     {
-      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
-      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "protectedFactsRejectRewritesAndForksRecoverPriorRevisions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "favorabilityRequiresEventAndCoexistsWithTavernAndPortraitBinding"
+    },
+    {
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

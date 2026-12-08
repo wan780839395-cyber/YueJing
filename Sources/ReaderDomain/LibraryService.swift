@@ -86,6 +86,26 @@ public actor LibraryService {
         }.joined(separator: "\n")
     }
 
+    public func runStoryHostRawGeneration(sessionID: UUID, prompt: String, systemPrompt: String? = nil,
+                                          transport: StoryModelTransport? = nil) async throws -> String {
+        try await store.runStoryHostRawGeneration(sessionID: sessionID, prompt: prompt, systemPrompt: systemPrompt, transport: transport)
+    }
+
+    public func updateStoryPresetEntryEnabled(presetID: String, identifier: String, enabled: Bool) async throws -> StoryPresetVersion {
+        try await store.updateStoryPresetEntryEnabled(presetID: presetID, identifier: identifier, enabled: enabled)
+    }
+
+    public func runStoryPresetScheduledTask(sessionID: UUID, taskID: String,
+                                            transport: StoryModelTransport? = nil) async throws -> [String: String] {
+        try await store.runStoryPresetScheduledTask(sessionID: sessionID, taskID: taskID, transport: transport)
+    }
+
+    public func runStoryPresetScheduledTask(sessionID: UUID, taskID: String, fallbackPresetID: String?,
+                                            transport: StoryModelTransport? = nil) async throws -> [String: String] {
+        try await store.runStoryPresetScheduledTask(sessionID: sessionID, taskID: taskID, fallbackPresetID: fallbackPresetID,
+                                                    transport: transport)
+    }
+
     public func storyWorldBookEntries(sessionID: UUID? = nil) async throws -> [StoryWorldBookRecord] {
         try await store.storyWorldBookEntries(sessionID: sessionID)
     }

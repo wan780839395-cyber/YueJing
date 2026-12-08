@@ -8,6 +8,65 @@ struct StoryTavernCompatibilityAlignmentTests {
         model: "fixture"
     )
 
+    @Test func presetScheduledTasksParseExecuteAndSyncVariablesAndWorldBook() async throws {
+        let json = #"""
+        {"prompts":[{"identifier":"main","role":"system","content":"Context: {{xbgetvar::EngineMain.summary}}"},
+                    {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}],
+           "xiaobai_ext":{"scheduledTasks":[{"id":"t1","name":"EngineMain","interval":3,"commands":"/echo test",
+             "x":{"LittleWhiteBox":{
+               "tpl":{"specialIndex":1,"historyDepth":1,"includeWorldInfo":true},
+               "tplRaw":{"scaffold":[{"role":"system","text":"Previously: {{xbgetvar::EngineMain.summary}}"}]},
+               "userPref":{"enabled":true,"role":"user","before":"begin","text":"for {{user}}","after":"end","insertAt":2},
+               "clean":{"anchors":["HIDDEN"],"blockTags":["note"],"stripComments":true},
+               "archiveCall":{"enabled":true,"autoSync":true,"entries":{"summary":{"enabled":true,"order":42},"style_guide":{"enabled":false}}}
+             }}}]}}],
+         "extensions":{"LittleWhiteBox":{"scheduledTasks":[{"id":"t1","name":"duplicate"}]},
+                       "xiaobai_ext":{"scheduledTasks":[{"name":"manual"}]}}}
+        """#
+        let parsed = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Fixture")
+        #expect(parsed.scheduledTasks.map(\.id) == ["t1", "manual"])
+        let task = try #require(parsed.scheduledTasks.first)
+        #expect(task.autoEnabled && task.floorType == "all" && task.triggerTiming == "after_ai")
+        #expect(task.commands == "/echo test" && task.interval == 3)
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let url = f.root.appendingPathComponent("tasks.json")
+        try Data(json.utf8).write(to: url)
+        var edited = try await f.service.importStoryPreset(from: url)
+        #expect(edited.scheduledTasks == parsed.scheduledTasks)
+        edited.scheduledTasks[0].interval = 1
+        _ = try await f.service.updateStoryPresetVersion(edited)
+        let reopened = try LibraryStore(root: f.managed)
+        let stored = try await reopened.storyPreset(id: edited.summary.id)
+        #expect(stored.scheduledTasks == edited.scheduledTasks)
+
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "", presetID: stored.summary.id)
+        try await f.service.importStoryVariables(.init(sessionID: session.id, values: ["keep": "yes", "EngineMain.summary": "seed"]))
+        try await f.service.saveStoryWorldBookEntry(.init(sessionID: session.id, content: "Local setting"))
+        let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "Explore", configuration: config)
+        struct Wire: Decodable { let messages: [StoryModelMessage] }
+        _ = try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: { _, body in
+            let messages = try JSONDecoder().decode(Wire.self, from: body).messages
+            try #require(messages.count == 3)
+            #expect(messages[0] == .init(role: "system", content: "Previously: seed"))
+            #expect(messages[1].content.contains("Local setting") && messages[1].content.contains("Player: Explore"))
+            #expect(messages[1].content.contains("Found a map") && !messages[1].content.contains("HIDDEN") && !messages[1].content.contains("secret"))
+            #expect(messages[2] == .init(role: "user", content: "begin\nfor Player\nend"))
+            return "[summary] A map [/summary][style_guide]short[/style_guide]"
+        }) { _, _ in "Found a mapHIDDEN<note>secret</note><!--secret-->" }
+        let variables = try await f.service.exportStoryVariables(sessionID: session.id).values
+        #expect(variables["keep"] == "yes" && variables["EngineMain.summary"] == "A map" && variables["EngineMain.style_guide"] == "short")
+        let next = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "Continue", configuration: config)
+        #expect(next.messages.contains { $0.content.contains("Context: A map") })
+        let manual = StoryModelTransport(configuration: config) { _, _ in "[summary]Updated[/summary]" }
+        let updates = try await f.service.runStoryPresetScheduledTask(sessionID: session.id, taskID: task.name, transport: manual)
+        #expect(updates == ["EngineMain.summary": "Updated"])
+        let archive = try await f.service.storyWorldBookEntries(sessionID: session.id).filter { $0.groupName == task.name }
+        #expect(archive.count == 1 && archive.first?.content == "Updated" && archive.first?.priority == 42)
+        #expect(archive.first?.sessionID == session.id.uuidString)
+    }
+
     @Test func pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies() throws {
         // 1) Standard SillyTavern / JS-Slash-Runner (TavernHelper) script export JSON with UTF-8 BOM.
         let scriptExport = """
@@ -324,6 +383,66 @@ struct StoryTavernCompatibilityAlignmentTests {
         )
         #expect(attempt.context.pendingVariables["msgCount"] == "1")
         #expect(attempt.context.pendingVariables["wbName"] == "青云门")
+    }
+
+    @Test func stHostBridgeBroadcastsEventsAndRunsGenerateRawAndMutations() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let service = f.service
+        let active = try await service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "")
+        let other = try await service.startStory(book: book, roleKind: .original, roleName: "Neighbor", premise: "")
+        try await service.importStoryVariables(.init(sessionID: other.id, values: ["private": "untouched"]))
+
+        struct Wire: Decodable { let model: String; let messages: [StoryModelMessage] }
+        let mock = StoryModelTransport(configuration: config) { config, body in
+            let wire = try JSONDecoder().decode(Wire.self, from: body)
+            #expect(wire.model == config.model)
+            if wire.messages == [.init(role: "user", content: "follow-up")] { return "quiet reply" }
+            #expect(wire.messages == [.init(role: "system", content: "instruction"), .init(role: "user", content: "question")])
+            return "raw reply"
+        }
+        let script = """
+        eventOn(tavern_events.MESSAGE_SENT, async function(text) {
+            setVar('sent', await TavernHelper.generateRaw(text, 'instruction'));
+            setVar('quiet', await TavernHelper.generateQuietPrompt('follow-up'));
+        });
+        eventOn('MESSAGE_RECEIVED', function(text) { TavernHelper.upsertWorldbookEntry('Harbor', text, ['port']); });
+        eventOn('GENERATION_ENDED', function() { TavernHelper.setPresetEntryEnabled('scene', false); });
+        """
+        await confirmation("worldbook upsert") { upsert in
+            await confirmation("preset toggle") { toggle in
+                let host = StoryTavernScriptRuntime.HostContext(generateRaw: { prompt, system in
+                    try await service.runStoryHostRawGeneration(sessionID: active.id, prompt: prompt, systemPrompt: system, transport: mock)
+                }, onUpsertWorldbookEntry: { title, content, keys in
+                    #expect(title == "Harbor" && content == "arrival" && keys == ["port"])
+                    upsert()
+                }, onSetPresetEntryEnabled: { identifier, enabled in
+                    #expect(identifier == "scene" && !enabled)
+                    toggle()
+                })
+                for (event, payload): (StoryTavernHostEvent, String) in [(.messageSent, "question"), (.messageReceived, "arrival"), (.generationEnded, "")] {
+                    let result = await StoryTavernScriptRuntime.run(scriptSource: script, eventName: event.rawValue,
+                                                                    eventPayload: payload, hostContext: host)
+                    #expect(result.errorMessage == nil)
+                    if event == .messageSent { #expect(result.variableUpdates == ["sent": "raw reply", "quiet": "quiet reply"]) }
+                }
+                let failed = await StoryTavernScriptRuntime.run(scriptSource: "TavernHelper.setPresetEntryEnabled('scene', false); throw 'abort';",
+                                                                hostContext: host)
+                #expect(failed.errorMessage != nil) // Must not publish the staged toggle a second time.
+            }
+        }
+        #expect(try await service.exportStoryVariables(sessionID: other.id).values == ["private": "untouched"])
+        #expect(try await f.store.storyTurns(sessionID: active.id).isEmpty)
+        #expect(try await f.store.storyTurns(sessionID: other.id).isEmpty)
+
+        let url = f.root.appendingPathComponent("bridge.json")
+        let json = #"{"prompts":[{"identifier":"scene","role":"system","content":"Setting"},{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"scene","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}"#
+        try Data(json.utf8).write(to: url)
+        let preset = try await service.importStoryPreset(from: url)
+        let updated = try await service.updateStoryPresetEntryEnabled(presetID: preset.summary.id, identifier: "scene", enabled: false)
+        #expect(updated.entries.first(where: { $0.identifier == "scene" })?.enabled == false)
+        #expect(updated.entries.filter(\.isHistory) == preset.entries.filter(\.isHistory))
+        #expect(try await f.store.storyPreset(id: preset.summary.id) == updated)
     }
 
 }

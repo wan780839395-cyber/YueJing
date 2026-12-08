@@ -124,7 +124,8 @@ enum StoryPresetRows {
         }) { issues.append(invalidEntry) }
         let summary = StoryPresetSummary(id: version.summary.id, name: version.summary.name, canSelect: issues.isEmpty)
         var updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
-                                         parameters: version.parameters, ignoredFields: version.ignoredFields, regexRules: version.regexRules)
+                                         parameters: version.parameters, ignoredFields: version.ignoredFields,
+                                         regexRules: version.regexRules, scheduledTasks: version.scheduledTasks)
         updated.snapshotRevision = version.snapshotRevision
         try db.execute(sql: "UPDATE storyPresetVersions SET name=?,canSelect=?,snapshot=? WHERE id=?",
                        arguments: [summary.name, summary.canSelect, try JSONEncoder().encode(updated), summary.id])

@@ -7,6 +7,30 @@ public struct StoryPresetSummary: Identifiable, Codable, Equatable, Sendable {
     public let canSelect: Bool
 }
 
+public struct StoryPresetTaskMessage: Codable, Hashable, Sendable, Identifiable {
+    public var role: String, text: String
+    public var id: Self { self }
+}
+
+public struct StoryPresetTaskArchiveRule: Codable, Hashable, Sendable, Identifiable {
+    public var enabled: Bool, position: String, role: String
+    public var order: Int, depth: Int, probability: Int
+    public var id: Self { self }
+}
+
+public struct StoryPresetScheduledTask: Codable, Equatable, Sendable, Identifiable {
+    public static let defaultExtractRegex = #"/\[([^\s\[\]\/]+)(?:\s[^\[\]]*?)?\]([\s\S]*?)\[\/\1\]/g"#
+    public var id: String, name: String, commands: String
+    public var interval: Int, floorType: String, triggerTiming: String
+    public var disabled: Bool, buttonActivated: Bool, autoEnabled: Bool
+    public var extractRegex: String, scaffold: [StoryPresetTaskMessage]
+    public var specialIndex: Int?, specialRoleType: String?, historyDepth: Int?, includeWorldInfo: Bool
+    public var userPrefEnabled: Bool, userPrefRole: String, userPrefBefore: String, userPrefAfter: String
+    public var userPrefInsertAt: Int?, userPrefText: String
+    public var cleanAnchors: [String], cleanBlockTags: [String], cleanStripComments: Bool
+    public var archiveCallEnabled: Bool, archiveAutoSync: Bool, archiveEntries: [String: StoryPresetTaskArchiveRule]
+}
+
 public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public let summary: StoryPresetSummary
     public var entries: [StoryPresetEntry]
@@ -14,8 +38,9 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public let parameters: [String: String]
     public let ignoredFields: [String]
     public let regexRules: [StoryRegexRule]
+    public var scheduledTasks: [StoryPresetScheduledTask] = []
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
-    var snapshotRevision = 2
+    var snapshotRevision = 3
 }
 
 extension StoryPresetVersion {
@@ -27,6 +52,7 @@ extension StoryPresetVersion {
                   parameters: try fields.decode([String: String].self, forKey: .parameters),
                   ignoredFields: try fields.decode([String].self, forKey: .ignoredFields),
                   regexRules: try fields.decodeIfPresent([StoryRegexRule].self, forKey: .regexRules) ?? [])
+        scheduledTasks = try fields.decodeIfPresent([StoryPresetScheduledTask].self, forKey: .scheduledTasks) ?? []
         snapshotRevision = try fields.decodeIfPresent(Int.self, forKey: .snapshotRevision) ?? 0
     }
 }
@@ -217,7 +243,8 @@ enum StoryPresetParser {
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let name = displayName(root["name"]?.string) ?? displayName(fallbackName) ?? "未命名预设"
         return .init(summary: .init(id: id, name: name, canSelect: issues.isEmpty), entries: entries,
-                     issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root))
+                     issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root),
+                     scheduledTasks: scheduledTasks(root, groups: groups))
     }
 
     private static func blank(_ value: StoryPresetJSON?) -> Bool {
@@ -236,6 +263,58 @@ enum StoryPresetParser {
         guard let body = definition["content"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               let first = body.first, "-=_─━".contains(first), body.count >= 3 else { return false }
         return body.allSatisfy { $0 == first }
+    }
+
+    private static func scheduledTasks(_ root: Object, groups: [StoryPresetJSON]) -> [StoryPresetScheduledTask] {
+        var sources = groups.compactMap { $0.object?["xiaobai_ext"]?.object }
+        for key in ["LittleWhiteBox", "xiaobai_ext"] {
+            if let source = root["extensions"]?.object?[key]?.object { sources.append(source) }
+        }
+        var result: [StoryPresetScheduledTask] = [], seen: Set<String> = []
+        for source in sources {
+            for value in source["scheduledTasks"]?.array ?? [] {
+                guard let row = value.object else { continue }
+                let rawID = row["id"]?.string ?? "", name = row["name"]?.string ?? rawID
+                let id = rawID.isEmpty ? name : rawID
+                guard !id.isEmpty, seen.insert(id).inserted else { continue }
+                result.append(scheduledTask(row, id: id, name: name.isEmpty ? id : name))
+            }
+        }
+        return result
+    }
+
+    private static func scheduledTask(_ row: Object, id: String, name: String) -> StoryPresetScheduledTask {
+        let box = row["x"]?.object?["LittleWhiteBox"]?.object ?? row["x.LittleWhiteBox"]?.object ?? row["LittleWhiteBox"]?.object ?? [:]
+        let tpl = box["tpl"]?.object ?? [:], raw = box["tplRaw"]?.object ?? [:]
+        let pref = box["userPref"]?.object ?? [:], clean = box["clean"]?.object ?? [:]
+        let archive = box["archiveCall"]?.object ?? [:], disabled = row["disabled"]?.bool ?? false
+        let messages = (tpl["scaffold"]?.array ?? raw["scaffold"]?.array ?? []).compactMap { item -> StoryPresetTaskMessage? in
+            guard let message = item.object, let text = message["text"]?.string else { return nil }
+            return .init(role: message["role"]?.string ?? "system", text: text)
+        }
+        let rules = (archive["entries"]?.object ?? [:]).compactMapValues { item -> StoryPresetTaskArchiveRule? in
+            guard let rule = item.object else { return nil }
+            return .init(enabled: rule["enabled"]?.bool ?? true, position: rule["position"]?.string ?? "beforeHistory",
+                         role: rule["role"]?.string ?? "system", order: rule["order"]?.integer ?? 100,
+                         depth: rule["depth"]?.integer ?? 4, probability: rule["probability"]?.integer ?? 100)
+        }
+        return .init(id: id, name: name, commands: row["commands"]?.string ?? "", interval: row["interval"]?.integer ?? 0,
+                     floorType: row["floorType"]?.string ?? "all", triggerTiming: row["triggerTiming"]?.string ?? "after_ai",
+                     disabled: disabled, buttonActivated: row["buttonActivated"]?.bool ?? false,
+                     autoEnabled: box["autoEnabled"]?.bool ?? !disabled,
+                     extractRegex: box["extractRegex"]?.string ?? StoryPresetScheduledTask.defaultExtractRegex, scaffold: messages,
+                     specialIndex: tpl["specialIndex"]?.integer ?? raw["specialIndex"]?.integer,
+                     specialRoleType: tpl["specialRoleType"]?.string ?? raw["specialRoleType"]?.string,
+                     historyDepth: tpl["historyDepth"]?.integer ?? raw["historyDepth"]?.integer,
+                     includeWorldInfo: tpl["includeWorldInfo"]?.bool ?? raw["includeWorldInfo"]?.bool ?? false,
+                     userPrefEnabled: pref["enabled"]?.bool ?? false, userPrefRole: pref["role"]?.string ?? "user",
+                     userPrefBefore: pref["before"]?.string ?? "", userPrefAfter: pref["after"]?.string ?? "",
+                     userPrefInsertAt: pref["insertAt"]?.integer, userPrefText: pref["text"]?.string ?? "",
+                     cleanAnchors: clean["anchors"]?.array?.compactMap(\.string) ?? [],
+                     cleanBlockTags: clean["blockTags"]?.array?.compactMap(\.string) ?? [],
+                     cleanStripComments: clean["stripComments"]?.bool ?? false,
+                     archiveCallEnabled: archive["enabled"]?.bool ?? false, archiveAutoSync: archive["autoSync"]?.bool ?? false,
+                     archiveEntries: rules)
     }
 
     private static func regexRules(_ root: Object) -> [StoryRegexRule] {
@@ -347,5 +426,101 @@ enum StoryPresetSampling {
         if let range = integers[key], let n = Int(raw), range.contains(n) { return NSNumber(value: n) }
         if let range = decimals[key], let n = Double(raw), n.isFinite, range.contains(n) { return NSNumber(value: n) }
         return nil
+    }
+}
+
+/// Interprets declarative task templates. Imported command strings are data, not native scripts.
+public enum StoryPresetTaskRunner {
+    private static let token = try! NSRegularExpression(pattern:
+        #"\{\$(worldInfo|historyN)\}|\{\{(char|user|description|personality|persona|(?:xbgetvar|getvar)::([^{}]+))\}\}"#, options: .caseInsensitive)
+
+    public static func buildMessages(for task: StoryPresetScheduledTask, session: StorySession, profile: StoryCharacterProfile,
+                                     turns: [StoryTurn], worldBookEntries: [StoryWorldBookRecord],
+                                     variables: [String: String]) -> [StoryModelMessage] {
+        let card = profile.tavernCard, user = session.roleName
+        let character = card?.name ?? StoryTavernConfiguration().characterName
+        let context = turns.suffix(max(0, task.historyDepth ?? turns.count)).map {
+            "\(user): \(clean($0.action, task))\n\(character): \(clean($0.narration, task))"
+        }.joined(separator: "\n")
+        let info = task.includeWorldInfo ? worldBookEntries.filter {
+            $0.enabled && ($0.sessionID == nil || $0.sessionID == session.id.uuidString)
+        }.map(\.content).joined(separator: "\n") : ""
+        let values = ["worldinfo": info, "historyn": context, "char": character, "user": user,
+                      "description": card?.description ?? profile.identity, "personality": card?.personality ?? profile.personality,
+                      "persona": profile.formattedAnchorText.isEmpty ? session.premise : profile.formattedAnchorText]
+
+        var slots = task.scaffold
+        if let index = task.specialIndex {
+            let text = task.includeWorldInfo ? "{$worldInfo}\n{$historyN}" : "{$historyN}"
+            slots.insert(.init(role: task.specialRoleType ?? "system", text: text), at: min(max(0, index), slots.count))
+        }
+        if task.userPrefEnabled, !task.userPrefText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let text = [task.userPrefBefore, task.userPrefText, task.userPrefAfter].joined(separator: "\n")
+            slots.insert(.init(role: task.userPrefRole, text: text), at: min(max(0, task.userPrefInsertAt ?? slots.count), slots.count))
+        }
+        // Expand once, from the template. Braces or dollar signs in history and variables stay literal.
+        var remaining = StoryBuffer.maxBytes, messages: [StoryModelMessage] = []
+        for slot in slots {
+            let source = slot.text as NSString
+            var offset = 0, result = ""
+            for m in token.matches(in: slot.text, range: NSRange(location: 0, length: source.length)) {
+                let literal = source.substring(with: NSRange(location: offset, length: m.range.location - offset))
+                let replacement: String
+                if m.range(at: 3).location != NSNotFound {
+                    replacement = StoryVariablePath.read(source.substring(with: m.range(at: 3)), in: variables) ?? ""
+                } else {
+                    let key = source.substring(with: m.range(at: m.range(at: 1).location == NSNotFound ? 2 : 1)).lowercased()
+                    replacement = values[key] ?? ""
+                }
+                remaining -= literal.utf8.count + replacement.utf8.count
+                guard remaining >= 0 else { return [] }
+                result += literal; result += replacement; offset = NSMaxRange(m.range)
+            }
+            let suffix = source.substring(from: offset)
+            remaining -= suffix.utf8.count
+            guard remaining >= 0 else { return [] }
+            messages.append(.init(role: slot.role, content: result + suffix))
+        }
+        return messages
+    }
+
+    private static func clean(_ text: String, _ task: StoryPresetScheduledTask) -> String {
+        var result = text
+        if task.cleanStripComments {
+            result = result.replacingOccurrences(of: #"(?s)<!--.*?-->"#, with: "", options: .regularExpression)
+        }
+        for tag in task.cleanBlockTags where !tag.isEmpty {
+            let t = NSRegularExpression.escapedPattern(for: tag)
+            for pattern in [#"(?is)<\#(t)(?:\s[^>]*)?>.*?</\#(t)>"#, #"(?is)\[\#(t)(?:\s[^\]]*)?\].*?\[/\#(t)\]"#] {
+                result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            }
+        }
+        for anchor in task.cleanAnchors where !anchor.isEmpty { result = result.replacingOccurrences(of: anchor, with: "") }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractionPattern(_ spelling: String) -> NSRegularExpression? {
+        var pattern = spelling, options: NSRegularExpression.Options = []
+        if spelling.first == "/", let end = spelling.lastIndex(of: "/"), end != spelling.startIndex {
+            pattern = String(spelling[spelling.index(after: spelling.startIndex)..<end])
+            let flags = spelling.suffix(from: spelling.index(after: end))
+            if flags.contains("i") { options.insert(.caseInsensitive) }
+            if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
+            if flags.contains("m") { options.insert(.anchorsMatchLines) }
+        }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options), regex.numberOfCaptureGroups >= 2 else { return nil }
+        return regex
+    }
+
+    public static func extractTaggedVariables(from output: String, task: StoryPresetScheduledTask) -> [String: String] {
+        guard let regex = extractionPattern(task.extractRegex) ?? extractionPattern(StoryPresetScheduledTask.defaultExtractRegex) else { return [:] }
+        let source = output as NSString
+        var values: [String: String] = [:]
+        for m in regex.matches(in: output, range: NSRange(location: 0, length: source.length)) {
+            guard m.range(at: 1).length > 0, m.range(at: 2).location != NSNotFound else { continue }
+            let tag = source.substring(with: m.range(at: 1))
+            values["\(task.name).\(tag)"] = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return values
     }
 }

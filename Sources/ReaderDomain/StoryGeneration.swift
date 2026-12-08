@@ -95,6 +95,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     public var endpoint: URL { configuration.endpoint }
     public var model: String { configuration.model }
     public let presetName: String?
+    let presetID: String?
     public let messages: [StoryModelMessage]
     public let parameters: [String: String]
     public let omittedTurns: Int
@@ -146,6 +147,7 @@ enum StoryGenerationBuilder {
                         vectorReferences: [String] = [], tavernSummary: String = "", bookSnippets: [StoryBookSnippet]? = nil,
                         includeTurnSidecars: Bool = true,
                         continuityFacts: [StoryContinuityFact] = [],
+                        stateAnchor: StoryStateAnchor? = nil,
                         visualSheets: [StoryCharacterVisualSheet] = [],
                         worldVisualProfile: StoryWorldVisualProfile? = nil) throws -> StoryGenerationDraft {
         let action = try validatedAction(raw)
@@ -210,9 +212,12 @@ enum StoryGenerationBuilder {
             let block = StoryCanonTimeline.buildPromptBlock(from: profile)
             if !block.isEmpty { notes.append(.init(role: "system", content: block)) }
         }
-        let continuityBlock = StoryContinuityLedgerStore.buildPromptBlock(facts: continuityFacts)
+        let continuityBlock = StoryContinuityLedgerStore.buildPromptBlock(facts: continuityFacts, stateAnchor: stateAnchor)
         if !continuityBlock.isEmpty {
             notes.append(.init(role: "system", content: continuityBlock))
+        }
+        if let block = StoryCharacterVisualStore.buildFavorabilityPromptBlock(sheets: visualSheets, presentCharacters: stateAnchor?.presentCharacters ?? [], tavernVariables: tavern.branchVariables[session.id] ?? [:]) {
+            notes.append(.init(role: "system", content: block))
         }
         let resolvedWorldGenre = StoryWorldGenre.resolve(
             profileGenre: session.profile?.worldGenre,
@@ -422,7 +427,7 @@ enum StoryGenerationBuilder {
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        return .init(id: UUID(), configuration: config, presetName: preset?.summary.name,
+        return .init(id: UUID(), configuration: config, presetName: preset?.summary.name, presetID: preset?.summary.id,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
                      worldBookActivations: hits.newActivations,
@@ -475,12 +480,13 @@ extension LibraryService {
             throw StoryGenerationError.busy
         }
         let continuityFacts = StoryContinuityLedgerStore.load(sessionID: session.id)
+        let stateAnchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: session.id)
         let visualSheets = StoryCharacterVisualStore.load(sessionID: session.id)
         let worldVisualProfile = StoryWorldVisualStore.load(sessionID: session.id)
         return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references, tavernSummary: summary, bookSnippets: snippets,
-            continuityFacts: continuityFacts, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile)
+            continuityFacts: continuityFacts, stateAnchor: stateAnchor, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile)
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
@@ -539,6 +545,10 @@ extension LibraryService {
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
             worldBookActivations: completed.worldBookActivations)
+        if let presetID = draft.presetID {
+            await store.runDuePresetTasks(session: draft.session, presetID: presetID, turn: turn,
+                                          transport: .init(configuration: config, fetch: analysisCompletion))
+        }
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
             return try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,

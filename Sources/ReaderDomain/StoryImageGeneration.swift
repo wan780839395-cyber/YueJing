@@ -190,6 +190,18 @@ public enum StoryImageTagParser {
     }
 }
 
+public struct StoryImagePromptRequest: Equatable, Sendable {
+    public var prompt: String
+    public var referenceImagePaths: [String]
+    public var referenceImageData: [Data]
+
+    public init(prompt: String, referenceImagePaths: [String] = [], referenceImageData: [Data] = []) {
+        self.prompt = prompt
+        self.referenceImagePaths = referenceImagePaths
+        self.referenceImageData = referenceImageData
+    }
+}
+
 public enum StoryImageGenerator {
     /// Injected transports receive credential-free requests. Only the built-in transport reads the image key for the POST.
     public typealias Fetch = @Sendable (URLRequest) async throws -> Data
@@ -210,6 +222,48 @@ public enum StoryImageGenerator {
         }
     }
 
+    public static func loadReferenceImageData(from paths: [String]) -> [Data] {
+        paths.compactMap { path in
+            guard !path.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else { return nil }
+            return data
+        }
+    }
+
+    public static func generate(request: StoryImagePromptRequest, configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
+        try await generate(prompt: request.prompt, referenceImagePaths: request.referenceImagePaths, referenceImageData: request.referenceImageData, configuration: configuration, fetch: fetch)
+    }
+
+    public static func generate(prompt: String, referenceImagePaths: [String], referenceImageData: [Data], configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
+        let operation: @Sendable () async throws -> Data = {
+            var seen = Set<Data>()
+            let images = (referenceImageData + loadReferenceImageData(from: referenceImagePaths)).filter { !$0.isEmpty && seen.insert($0).inserted }
+            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch, references: images)
+        }
+        if fetch != nil { return try await operation() }
+        return try await StoryImageGenerationLimiter.shared.run(operation)
+    }
+
+    public static func generateCharacterPortrait(for sheet: StoryCharacterVisualSheet, stylePrompt: String, configuration: StoryImageModelConfiguration,
+                                                sessionID: UUID, effectiveTurnIndex: Int, directory: URL, defaults: UserDefaults = .standard,
+                                                fetch: Fetch? = nil) async throws -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
+        let prompt = ["Character portrait of \(sheet.name)", sheet.combinedDescriptor, stylePrompt].filter { !$0.isEmpty }.joined(separator: ", ")
+        let data = try await generate(request: .init(prompt: prompt, referenceImagePaths: sheet.referenceImagePath.map { [$0] } ?? []), configuration: configuration, fetch: fetch)
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Immutable filenames: a new portrait must never overwrite an earlier fork's image.
+        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(imageFormat(data))
+        try data.write(to: url, options: .atomic)
+        let updated = StoryCharacterVisualStore.bindReferenceImage(to: sheet, sessionID: sessionID, path: url.path, turn: effectiveTurnIndex, defaults: defaults)
+        return (data, url.path, updated)
+    }
+
+    private static func imageFormat(_ data: Data) -> String {
+        if data.starts(with: [0xff, 0xd8]) { return "jpeg" }
+        if data.starts(with: "GIF".utf8) { return "gif" }
+        if data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WEBP".utf8) { return "webp" }
+        return "png"
+    }
+
     /// A probe never writes to the vault or implicitly borrows the chat credential.
     static func probe(_ configuration: StoryImageModelConfiguration, apiKey: String, approval: String?) async throws {
         try await StoryImageGenerationLimiter.shared.run {
@@ -222,7 +276,7 @@ public enum StoryImageGenerator {
     }
 
     private static func perform(prompt: String, configuration: StoryImageModelConfiguration,
-                                fetch: Fetch?, probeKey: String? = nil) async throws -> Data {
+                                fetch: Fetch?, probeKey: String? = nil, references: [Data] = []) async throws -> Data {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
         guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
@@ -238,17 +292,36 @@ public enum StoryImageGenerator {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let chat = endpoint.path.hasSuffix("/chat/completions")
-        if chat {
-            request.httpBody = try JSONSerialization.data(withJSONObject: [
-                "model": configuration.model, "messages": [["role": "user", "content": prompt]], "stream": false
-            ])
-        } else {
-            var body = ["prompt": prompt, "model": configuration.model, "size": configuration.size]
-            body["quality"] = configuration.quality
-            body["style"] = configuration.style
-            request.httpBody = try JSONEncoder().encode(body)
+        func body(including images: [Data]) throws -> Data {
+            let urls = images.map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
+            var json: [String: Any] = ["model": configuration.model]
+            if chat {
+                var content: Any = prompt
+                if !urls.isEmpty {
+                    var parts: [[String: Any]] = [["type": "text", "text": prompt]]
+                    for url in urls { parts.append(["type": "image_url", "image_url": ["url": url]]) }
+                    content = parts
+                }
+                json["messages"] = [["role": "user", "content": content]]
+                json["stream"] = false
+            } else {
+                json["prompt"] = prompt
+                json["size"] = configuration.size
+                json["quality"] = configuration.quality
+                json["style"] = configuration.style
+                if !urls.isEmpty { json["reference_images"] = urls }
+            }
+            return try JSONSerialization.data(withJSONObject: json)
         }
-        let response = try await send(request)
+        request.httpBody = try body(including: references)
+        let response: Data
+        do { response = try await send(request) }
+        catch StoryModelTransportError.http(let status) where !references.isEmpty && [400, 413, 415, 422].contains(status) {
+            // Only replay a rejected POST, never an ambiguous network failure or failed CDN download.
+            try Task.checkCancellation()
+            request.httpBody = try body(including: [])
+            response = try await send(request)
+        }
         try Task.checkCancellation()
         let item: Item
         if chat {

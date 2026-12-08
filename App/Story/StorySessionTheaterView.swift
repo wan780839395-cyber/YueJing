@@ -223,12 +223,24 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingCharacterProfile = false
     @State private var isPresentingCharacterVisuals = false
     @State private var isPresentingActionTemplates = false
+    @State private var isPresentingPresetTasksSheet = false
+    @State private var activePresetVersion: StoryPresetVersion?
+    @State private var activeQuickTaskJS: StoryPresetScheduledTask?
+    @State private var isExtensionQuickBarExpanded = true
     @State private var editingTurn: StoryTurn?
     @State private var swipeCandidates: [String] = []
     @State private var swipeTurnSequence: Int?
     @State private var swipeActiveIndex: Int = 0
     @State private var isRegeneratingTurn = false
     @State private var isOnboardingDismissed = false
+    @State private var stateAnchor = StoryStateAnchor()
+    @State private var favorabilityShifts: [StoryFavorabilityShiftSignal] = []
+    @State private var isStateAnchorExpanded = false
+    @State private var isEditingStateAnchor = false
+    @State private var draftAnchorTime = ""
+    @State private var draftAnchorLocation = ""
+    @State private var draftAnchorCharacters = ""
+    @State private var draftAnchorItems = ""
     @FocusState private var isActionFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -583,12 +595,17 @@ struct StorySessionTheaterView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     bookMasthead
+                    stateAnchorAndTransitionStrip(style: style)
                     if xiaoBaiXVariablePanelEnabled && !branchVariables.isEmpty && isBranchVariablesExpanded {
                         branchVariablesCard(style: style)
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
                     openingReadingSection
                     turnsSection
+                    if !quickExtensionTasks.isEmpty {
+                        extensionQuickBar(style: style)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
                     if let suggestionState = visibleActionSuggestions {
                         StoryActionSuggestionsStrip(
                             actLabel: suggestionState.scope.turnSequence > 0
@@ -649,6 +666,7 @@ struct StorySessionTheaterView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: turns.count) { _ in
                 triggerLoadTavernState()
+                refreshStateAnchorAndShifts()
             }
             .onChange(of: hasLoadedTurns) { loaded in
                 guard loaded, !hasRestoredInitialAnchor else { return }
@@ -999,6 +1017,13 @@ struct StorySessionTheaterView: View {
                         isPresentingCharacterVisuals = true
                     }
                 },
+                onOpenPresetTasks: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingPresetTasksSheet = true
+                    }
+                },
                 onDeleteSession: onRequestDelete.map { handler in
                     {
                         isPresentingSettingsSheet = false
@@ -1118,6 +1143,35 @@ struct StorySessionTheaterView: View {
                 focusComposerForDraftEdit()
             }
         }
+        .sheet(isPresented: $isPresentingPresetTasksSheet) {
+            StoryPresetScheduledTasksSheet(
+                sessionID: session.id,
+                presetID: effectiveSession.presetID ?? (globalPresetID.isEmpty ? nil : globalPresetID),
+                service: model.service,
+                appearance: appearance
+            )
+        }
+        .sheet(item: $activeQuickTaskJS) { scriptTask in
+            if let currentVersion = activePresetVersion {
+                StoryTaskJSWebViewSheet(
+                    sessionID: session.id,
+                    task: scriptTask,
+                    version: currentVersion,
+                    variables: branchVariables,
+                    service: model.service,
+                    appearance: appearance,
+                    onVersionUpdated: { updated in
+                        activePresetVersion = updated
+                        if let refreshed = updated.scheduledTasks.first(where: { $0.id == scriptTask.id }) {
+                            activeQuickTaskJS = refreshed
+                        }
+                    },
+                    onVariablesUpdated: { updatedVars in
+                        branchVariables = updatedVars
+                    }
+                )
+            }
+        }
     }
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
         content
@@ -1205,12 +1259,18 @@ struct StorySessionTheaterView: View {
             syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
             refreshModelConfig()
             refreshActivePresetName()
+            refreshStateAnchorAndShifts()
             triggerLoadTurns()
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
         }
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetName()
             triggerLoadTavernState()
+        }
+        .onChange(of: isPresentingPresetTasksSheet) { presented in
+            if !presented {
+                triggerLoadTavernState()
+            }
         }
         .onDisappear {
             isViewActive = false
@@ -1219,6 +1279,7 @@ struct StorySessionTheaterView: View {
         .onChange(of: session.id) { _ in
             resetForSessionChange()
             refreshModelConfig()
+            refreshStateAnchorAndShifts()
             triggerLoadTurns()
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
         }
@@ -1321,6 +1382,7 @@ struct StorySessionTheaterView: View {
                         styleControlPill
                         modelStatusPill
                         globalPresetPill
+                        presetTasksPill
                         Spacer(minLength: 0)
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -1328,7 +1390,10 @@ struct StorySessionTheaterView: View {
                             styleControlPill
                             modelStatusPill
                         }
-                        globalPresetPill
+                        HStack(spacing: 8) {
+                            globalPresetPill
+                            presetTasksPill
+                        }
                     }
                 }
                 .transition(.opacity)
@@ -1470,6 +1535,120 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private var quickExtensionTasks: [StoryPresetScheduledTask] {
+        guard let tasks = activePresetVersion?.scheduledTasks else { return [] }
+        return tasks.filter { task in
+            !task.disabled && (task.buttonActivated || task.commands.contains("<<taskjs>>"))
+        }
+    }
+
+    private func extensionQuickBar(style: StoryResolvedStyle) -> some View {
+        let tasks = quickExtensionTasks
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    let toggle = { isExtensionQuickBarExpanded.toggle() }
+                    if reduceMotion {
+                        toggle()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            toggle()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles.tv")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.accent)
+                        Text("扩展快捷栏")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.foreground)
+                        Text("\(tasks.count)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(style.accentSoft, in: Capsule())
+                        Image(systemName: isExtensionQuickBarExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.extensionQuickBar.toggle")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    isActionFocused = false
+                    isPresentingPresetTasksSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption2.weight(.semibold))
+                        Text("全部")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(style.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(style.subtleSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusyWithTurn || isDirectingStyle)
+                .accessibilityIdentifier("story.extensionQuickBar.manage")
+            }
+
+            if isExtensionQuickBarExpanded {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tasks) { task in
+                            Button {
+                                isActionFocused = false
+                                StoryHaptics.selection()
+                                if activePresetVersion != nil {
+                                    activeQuickTaskJS = task
+                                } else {
+                                    isPresentingPresetTasksSheet = true
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: task.commands.contains("<<taskjs>>") ? "terminal" : "bolt.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(style.accent)
+                                    Text(task.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(style.foreground)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(style.accentSoft.opacity(0.85), in: Capsule())
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusyWithTurn || isDirectingStyle)
+                            .accessibilityLabel("运行扩展脚本 \(task.name)")
+                            .accessibilityIdentifier("story.extensionQuickBar.task.\(task.id)")
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(style.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
     private var globalPresetPill: some View {
         Button {
             isActionFocused = false
@@ -1494,6 +1673,31 @@ struct StorySessionTheaterView: View {
         .accessibilityLabel("切换全局叙事预设")
         .accessibilityHint("选择或更换全局叙事预设，下一轮续写立即生效")
         .accessibilityIdentifier("story.session.globalPreset")
+    }
+
+    private var presetTasksPill: some View {
+        Button {
+            isActionFocused = false
+            isPresentingPresetTasksSheet = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles.tv")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text("预设任务")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(resolvedStyle.accent)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(minHeight: 34)
+            .background(resolvedStyle.accentSoft, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusyWithTurn || isDirectingStyle)
+        .accessibilityLabel("预设周期任务与脚本面板")
+        .accessibilityIdentifier("story.session.presetTasks")
     }
 
     // MARK: - Book-First Opening Reading Section
@@ -2733,6 +2937,8 @@ struct StorySessionTheaterView: View {
         isPresentingCharacterProfile = false
         isPresentingCharacterVisuals = false
         isPresentingActionTemplates = false
+        isPresentingPresetTasksSheet = false
+        activeQuickTaskJS = nil
         highlightedMemoryTurnID = nil
         memoryStatusMessage = nil
         latestStageSummaryText = nil
@@ -2745,6 +2951,9 @@ struct StorySessionTheaterView: View {
         isImmersiveReading = false
         actionDraft = ""
         syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
+        isStateAnchorExpanded = false
+        isEditingStateAnchor = false
+        refreshStateAnchorAndShifts()
     }
 
     private func restoreRecipeForCurrentSession() {
@@ -3735,6 +3944,430 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func refreshStateAnchorAndShifts() {
+        let anchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: session.id)
+        stateAnchor = anchor
+        favorabilityShifts = StoryCharacterVisualStore.lastFavorabilityShifts(sessionID: session.id)
+        if !isEditingStateAnchor {
+            syncStateAnchorDrafts(from: anchor)
+        }
+    }
+
+    private func syncStateAnchorDrafts(from anchor: StoryStateAnchor) {
+        draftAnchorTime = anchor.currentTime
+        draftAnchorLocation = anchor.currentLocation
+        draftAnchorCharacters = anchor.presentCharacters.joined(separator: "、")
+        draftAnchorItems = anchor.keyItems.joined(separator: "、")
+    }
+
+    private static func parseAnchorListDraft(_ raw: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",，、;；|\n")
+        return raw
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func saveManualStateAnchorEdit() {
+        let effectiveIndex = max(turns.last?.sequence ?? turns.count, stateAnchor.effectiveTurnIndex)
+        let updated = StoryContinuityLedgerStore.applyManualStateAnchorEdit(
+            sessionID: session.id,
+            effectiveTurnIndex: effectiveIndex,
+            currentTime: draftAnchorTime.trimmingCharacters(in: .whitespacesAndNewlines),
+            currentLocation: draftAnchorLocation.trimmingCharacters(in: .whitespacesAndNewlines),
+            presentCharacters: Self.parseAnchorListDraft(draftAnchorCharacters),
+            keyItems: Self.parseAnchorListDraft(draftAnchorItems)
+        )
+        stateAnchor = updated
+        syncStateAnchorDrafts(from: updated)
+        isEditingStateAnchor = false
+        StoryHaptics.success()
+    }
+
+    private func removeCarriedKeyItem(_ item: String) {
+        let remaining = stateAnchor.keyItems.filter { $0 != item }
+        let effectiveIndex = max(turns.last?.sequence ?? turns.count, stateAnchor.effectiveTurnIndex)
+        let updated = StoryContinuityLedgerStore.applyManualStateAnchorEdit(
+            sessionID: session.id,
+            effectiveTurnIndex: effectiveIndex,
+            keyItems: remaining
+        )
+        stateAnchor = updated
+        if !isEditingStateAnchor {
+            syncStateAnchorDrafts(from: updated)
+        } else {
+            draftAnchorItems = updated.keyItems.joined(separator: "、")
+        }
+        StoryHaptics.selection()
+    }
+
+    @ViewBuilder
+    private func stateAnchorAndTransitionStrip(style: StoryResolvedStyle) -> some View {
+        let newLocation = stateAnchor.lastTransitionSignal?.newlyVisitedLocation?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let newCharacters = (stateAnchor.lastTransitionSignal?.newlyMetCharacters ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let hasTransitions = (newLocation != nil && !(newLocation?.isEmpty ?? true))
+            || !newCharacters.isEmpty
+            || !favorabilityShifts.isEmpty
+
+        let trimmedTime = stateAnchor.currentTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLocation = stateAnchor.currentLocation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAnchorContent = !trimmedTime.isEmpty
+            || !trimmedLocation.isEmpty
+            || !stateAnchor.presentCharacters.isEmpty
+            || !stateAnchor.keyItems.isEmpty
+            || !turns.isEmpty
+            || isEditingStateAnchor
+
+        if hasTransitions || hasAnchorContent {
+            VStack(alignment: .leading, spacing: 10) {
+                if hasTransitions {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if let loc = newLocation, !loc.isEmpty {
+                                transitionSignalCapsule(
+                                    icon: "mappin.and.ellipse",
+                                    text: "初至 · \(loc)",
+                                    tint: style.accent,
+                                    background: style.accentSoft
+                                )
+                            }
+                            ForEach(newCharacters, id: \.self) { name in
+                                transitionSignalCapsule(
+                                    icon: "person.badge.plus",
+                                    text: "初遇 · \(name)",
+                                    tint: style.accent,
+                                    background: style.accentSoft
+                                )
+                            }
+                            ForEach(Array(favorabilityShifts.enumerated()), id: \.offset) { _, shift in
+                                let reasonSuffix = shift.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? ""
+                                    : "（\(shift.reason.trimmingCharacters(in: .whitespacesAndNewlines))）"
+                                transitionSignalCapsule(
+                                    icon: "heart.text.square",
+                                    text: "\(shift.characterName) · 好感→\(shift.currentTier.displayTitle)\(reasonSuffix)",
+                                    tint: style.sealAccent,
+                                    background: style.sealSoft
+                                )
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .accessibilityIdentifier("story.theater.transitionSignals")
+                }
+
+                if hasAnchorContent {
+                    stateAnchorStripCard(
+                        style: style,
+                        trimmedTime: trimmedTime,
+                        trimmedLocation: trimmedLocation
+                    )
+                }
+            }
+        }
+    }
+
+    private func transitionSignalCapsule(
+        icon: String,
+        text: String,
+        tint: Color,
+        background: Color
+    ) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(background, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(0.28), lineWidth: 0.6)
+        }
+    }
+
+    private func stateAnchorStripCard(
+        style: StoryResolvedStyle,
+        trimmedTime: String,
+        trimmedLocation: String
+    ) -> some View {
+        let innerRadius = max(10, style.cardCornerRadius - 6)
+        let summaryParts: [String] = [
+            trimmedLocation.isEmpty ? nil : trimmedLocation,
+            trimmedTime.isEmpty ? nil : trimmedTime,
+            stateAnchor.presentCharacters.isEmpty ? nil : "\(stateAnchor.presentCharacters.count) 人在场",
+            stateAnchor.keyItems.isEmpty ? nil : "\(stateAnchor.keyItems.count) 件随身"
+        ].compactMap { $0 }
+        let summaryLabel = summaryParts.isEmpty ? "暂无记录 · 可手动修订" : summaryParts.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    StoryHaptics.selection()
+                    if reduceMotion {
+                        isStateAnchorExpanded.toggle()
+                    } else {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            isStateAnchorExpanded.toggle()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "compass.drawing")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.accent)
+                            .frame(width: 22, height: 22)
+                            .background(style.accentSoft, in: Circle())
+                            .accessibilityHidden(true)
+
+                        Text("随身与场景小条")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(style.foreground)
+
+                        Text(summaryLabel)
+                            .font(.caption)
+                            .foregroundStyle(style.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.secondary)
+                            .rotationEffect(.degrees(isStateAnchorExpanded ? 180 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.theater.stateAnchor.toggle")
+
+                Button {
+                    StoryHaptics.selection()
+                    if !isEditingStateAnchor {
+                        syncStateAnchorDrafts(from: stateAnchor)
+                        isStateAnchorExpanded = true
+                    }
+                    if reduceMotion {
+                        isEditingStateAnchor.toggle()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            isEditingStateAnchor.toggle()
+                        }
+                    }
+                } label: {
+                    Text(isEditingStateAnchor ? "收起修订" : "修订")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isEditingStateAnchor ? style.sealAccent : style.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isEditingStateAnchor ? style.sealSoft : style.accentSoft,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.theater.stateAnchor.editToggle")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            if isStateAnchorExpanded || isEditingStateAnchor {
+                VStack(alignment: .leading, spacing: 10) {
+                    Rectangle()
+                        .fill(style.edge.opacity(0.55))
+                        .frame(height: 0.5)
+                        .accessibilityHidden(true)
+
+                    if isEditingStateAnchor {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                stateAnchorEditField(
+                                    title: "时辰 / 时间",
+                                    placeholder: "例：子夜、三日后清晨",
+                                    text: $draftAnchorTime,
+                                    style: style
+                                )
+                                stateAnchorEditField(
+                                    title: "当前地点",
+                                    placeholder: "例：青云山后山竹林",
+                                    text: $draftAnchorLocation,
+                                    style: style
+                                )
+                            }
+                            stateAnchorEditField(
+                                title: "在场角色（以顿号或逗号分隔）",
+                                placeholder: "例：陆雪琪、张小凡",
+                                text: $draftAnchorCharacters,
+                                style: style
+                            )
+                            stateAnchorEditField(
+                                title: "随身关键物（以顿号或逗号分隔）",
+                                placeholder: "例：噬魂棒、玄火鉴",
+                                text: $draftAnchorItems,
+                                style: style
+                            )
+                            HStack(spacing: 10) {
+                                Spacer(minLength: 0)
+                                Button("取消") {
+                                    syncStateAnchorDrafts(from: stateAnchor)
+                                    isEditingStateAnchor = false
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(style.secondary)
+                                .buttonStyle(.plain)
+
+                                Button("保存修订") {
+                                    saveManualStateAnchorEdit()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(style.primaryButtonForeground)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(style.accent, in: Capsule())
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("story.theater.stateAnchor.save")
+                            }
+                        }
+                        .padding(10)
+                        .background(
+                            style.subtleSurface.opacity(style.isDark ? 0.62 : 0.72),
+                            in: RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                        )
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !trimmedTime.isEmpty || !trimmedLocation.isEmpty {
+                                HStack(spacing: 12) {
+                                    if !trimmedTime.isEmpty {
+                                        Label(trimmedTime, systemImage: "clock")
+                                            .font(.caption)
+                                            .foregroundStyle(style.foreground)
+                                    }
+                                    if !trimmedLocation.isEmpty {
+                                        Label(trimmedLocation, systemImage: "location")
+                                            .font(.caption)
+                                            .foregroundStyle(style.foreground)
+                                    }
+                                }
+                            }
+
+                            if !stateAnchor.presentCharacters.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        Text("在场")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(style.secondary)
+                                        ForEach(stateAnchor.presentCharacters, id: \.self) { character in
+                                            Text(character)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(style.foreground)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3.5)
+                                                .background(style.subtleSurface, in: Capsule())
+                                                .overlay {
+                                                    Capsule()
+                                                        .strokeBorder(style.edge.opacity(0.6), lineWidth: 0.5)
+                                                }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !stateAnchor.keyItems.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        Text("随身")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(style.secondary)
+                                        ForEach(stateAnchor.keyItems, id: \.self) { item in
+                                            HStack(spacing: 4) {
+                                                Text(item)
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(style.accent)
+                                                Button {
+                                                    removeCarriedKeyItem(item)
+                                                } label: {
+                                                    Text("×")
+                                                        .font(.caption2.weight(.bold))
+                                                        .foregroundStyle(style.secondary)
+                                                        .padding(.horizontal, 2)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("移除随身物品 \(item)")
+                                            }
+                                            .padding(.leading, 8)
+                                            .padding(.trailing, 6)
+                                            .padding(.vertical, 3.5)
+                                            .background(style.accentSoft, in: Capsule())
+                                            .overlay {
+                                                Capsule()
+                                                    .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.5)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if trimmedTime.isEmpty
+                                && trimmedLocation.isEmpty
+                                && stateAnchor.presentCharacters.isEmpty
+                                && stateAnchor.keyItems.isEmpty {
+                                Text("当前尚无自动提取的场景与随身记录，可点右上「修订」手动补充。")
+                                    .font(.caption)
+                                    .foregroundStyle(style.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+        }
+        .background(
+            style.surface.opacity(style.isDark ? 0.86 : 0.92),
+            in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.72), lineWidth: 0.75)
+        }
+        .accessibilityIdentifier("story.theater.stateAnchor.card")
+    }
+
+    private func stateAnchorEditField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        style: StoryResolvedStyle
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(style.secondary)
+            TextField(placeholder, text: text)
+                .font(.caption)
+                .foregroundStyle(style.foreground)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    style.surface.opacity(style.isDark ? 0.9 : 0.96),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.6)
+                }
+        }
+    }
+
     @ViewBuilder
     private func branchVariablesCard(style: StoryResolvedStyle) -> some View {
         let items = parsedBranchVariables
@@ -4159,11 +4792,15 @@ struct StorySessionTheaterView: View {
             do {
                 let snapshot = try await service.exportStoryVariables(sessionID: targetSessionID)
                 let records = try await service.storyRegexRules(sessionID: targetSessionID)
-                let presetRules: [StoryRegexRule]
-                if let id = effectiveGlobalPresetID {
-                    presetRules = try await service.store.storyPreset(id: id).regexRules
-                } else { presetRules = [] }
+                let presetVersion: StoryPresetVersion?
+                if let id = effectiveSession.presetID ?? effectiveGlobalPresetID {
+                    presetVersion = try? await service.store.storyPreset(id: id)
+                } else {
+                    presetVersion = nil
+                }
+                let presetRules = presetVersion?.regexRules ?? []
                 guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
+                activePresetVersion = presetVersion
                 branchVariables = snapshot.values
                 let compiledRules: [StoryRegexPipeline.Rule] = records.compactMap { record in
                     guard record.stage == .display else { return nil }
@@ -4988,6 +5625,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onOpenOpeningEditor: () -> Void
     let onOpenCharacterProfile: () -> Void
     let onOpenCharacterVisuals: () -> Void
+    let onOpenPresetTasks: () -> Void
     let onDeleteSession: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
@@ -5155,6 +5793,13 @@ private struct StoryTheaterSettingsSheet: View {
                         detail: characterVisualCount > 0 ? "已锁定 \(characterVisualCount) 位角色" : "统一主角与配角形象及武器",
                         disabled: false,
                         action: onOpenCharacterVisuals
+                    )
+                    settingsRow(
+                        icon: "sparkles.tv",
+                        title: "预设任务",
+                        detail: "周期任务 · <<taskjs>> 脚本面板",
+                        disabled: isBusyWithTurn,
+                        action: onOpenPresetTasks
                     )
                     settingsRow(
                         icon: "photo.stack",

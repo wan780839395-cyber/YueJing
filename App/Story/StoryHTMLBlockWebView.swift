@@ -1517,6 +1517,11 @@ struct StoryProseParagraphView: View {
     var trailingCursor: Bool = false
     var selectable: Bool = true
 
+    private struct DialogueSegment {
+        let speaker: String?
+        let dialogueText: String
+    }
+
     var body: some View {
         if StoryProseInlineParser.isSceneBreak(paragraph) {
             HStack(spacing: 10) {
@@ -1551,10 +1556,114 @@ struct StoryProseParagraphView: View {
                     renderedText(richText)
                 }
                 .padding(.leading, 4)
+            } else if let sceneHeader = Self.parseSceneTransitionHeader(paragraph) {
+                HStack(spacing: 10) {
+                    Rectangle()
+                        .fill(style.edge.opacity(0.45))
+                        .frame(height: 0.6)
+                    Text(trailingCursor ? "\(sceneHeader)▍" : sceneHeader)
+                        .font(.system(size: max(11, style.fontSize - 3.5), weight: .medium))
+                        .foregroundStyle(style.accent)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(style.accentSoft)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(style.edge.opacity(0.55), lineWidth: 0.6)
+                        )
+                    Rectangle()
+                        .fill(style.edge.opacity(0.45))
+                        .frame(height: 0.6)
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 12)
+            } else if let dialogue = Self.parseDialogue(paragraph) {
+                let dialogueSpans = StoryProseInlineParser.parse(dialogue.dialogueText)
+                let dialogueRichText = StoryProseRichText.inlineText(
+                    from: dialogueSpans,
+                    style: style,
+                    trailingCursor: trailingCursor
+                )
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(style.accent.opacity(0.45))
+                        .frame(width: 2)
+                        .padding(.vertical, 3)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let speaker = dialogue.speaker {
+                            Text(speaker)
+                                .font(.system(size: max(11, style.fontSize - 4), weight: .semibold))
+                                .foregroundStyle(style.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(style.accentSoft)
+                                )
+                        }
+                        renderedText(dialogueRichText)
+                    }
+                }
+                .padding(.leading, 4)
             } else {
                 renderedText(richText)
             }
         }
+    }
+
+    private static func parseSceneTransitionHeader(_ paragraph: String) -> String? {
+        let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3, trimmed.count <= 42, !trimmed.contains("。") else {
+            return nil
+        }
+        let bracketPairs: [(Character, Character)] = [
+            ("【", "】"),
+            ("〖", "〗"),
+            ("〔", "〕")
+        ]
+        for (open, close) in bracketPairs {
+            if trimmed.first == open && trimmed.last == close {
+                let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !inner.isEmpty, !inner.contains(close) else {
+                    return nil
+                }
+                return inner
+            }
+        }
+        return nil
+    }
+
+    private static func parseDialogue(_ paragraph: String) -> DialogueSegment? {
+        let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("“") || trimmed.hasPrefix("「") {
+            return DialogueSegment(speaker: nil, dialogueText: trimmed)
+        }
+        let separators = ["：“", "：「", ":“", ":「"]
+        for separator in separators {
+            if let range = trimmed.range(of: separator) {
+                let speakerCandidate = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                guard (1...10).contains(speakerCandidate.count),
+                      isValidSpeakerPrefix(speakerCandidate) else {
+                    continue
+                }
+                let quoteStart = trimmed.index(before: range.upperBound)
+                let dialogueBody = String(trimmed[quoteStart...])
+                return DialogueSegment(speaker: speakerCandidate, dialogueText: dialogueBody)
+            }
+        }
+        return nil
+    }
+
+    private static func isValidSpeakerPrefix(_ text: String) -> Bool {
+        let forbidden = CharacterSet(charactersIn: "，。！？；：、“”‘’「」『』（）()【】[]《》<>—…,.!?;:\"' \t\r\n")
+        return text.unicodeScalars.allSatisfy { !forbidden.contains($0) }
     }
 
     @ViewBuilder
@@ -1956,11 +2065,12 @@ struct StoryInlineImageCard: View {
         styleStore.preset(for: overrideStyleID)
     }
 
+    private var sceneVisualContext: (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
+        StoryCharacterVisualStore.resolveSceneVisualContext(for: effectivePrompt, sheets: visualSheets)
+    }
+
     private var consistencyResult: StoryVisualConsistencyResult {
-        guard !visualSheets.isEmpty else {
-            return StoryVisualConsistencyResult(prompt: effectivePrompt, appliedNames: [], sceneAdaptedNames: [])
-        }
-        return StoryCharacterVisualStore.applyConsistencyDetailed(to: effectivePrompt, sheets: visualSheets)
+        sceneVisualContext.consistency
     }
 
     private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
@@ -2409,16 +2519,15 @@ struct StoryInlineImageCard: View {
                 }
             }
             do {
-                let onQueueStateChange: @Sendable (Bool) async -> Void = { queued in
-                    await MainActor.run {
-                        guard !Task.isCancelled, activeGenerateID == requestID else { return }
-                        isQueued = queued
-                    }
-                }
+                let sceneContext = StoryCharacterVisualStore.resolveSceneVisualContext(
+                    for: effectivePrompt,
+                    sheets: visualSheets
+                )
                 let data = try await StoryImageGenerator.generate(
                     prompt: promptToUse,
-                    configuration: config,
-                    onQueueStateChange: onQueueStateChange
+                    referenceImagePaths: sceneContext.referenceImagePaths,
+                    referenceImageData: [],
+                    configuration: config
                 )
                 guard !Task.isCancelled, activeGenerateID == requestID else { return }
                 guard let image = UIImage(data: data) else {
@@ -2846,7 +2955,8 @@ private struct StoryGalleryDetailSheet: View {
     private func regenerate() {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRegenerating else { return }
-        let consistency = StoryCharacterVisualStore.applyConsistencyDetailed(to: trimmed, sheets: visualSheets)
+        let sceneContext = StoryCharacterVisualStore.resolveSceneVisualContext(for: trimmed, sheets: visualSheets)
+        let consistency = sceneContext.consistency
         let worldAnchored = StoryWorldVisualStore.applyWorldAnchor(
             to: consistency.prompt,
             genre: defaultWorldGenre,
@@ -2866,7 +2976,12 @@ private struct StoryGalleryDetailSheet: View {
                 generateTask = nil
             }
             do {
-                let data = try await StoryImageGenerator.generate(prompt: finalPrompt, configuration: config)
+                let data = try await StoryImageGenerator.generate(
+                    prompt: finalPrompt,
+                    referenceImagePaths: sceneContext.referenceImagePaths,
+                    referenceImageData: [],
+                    configuration: config
+                )
                 guard !Task.isCancelled else { return }
                 guard let image = UIImage(data: data) else {
                     errorMessage = "返回的图片数据无法解码。"

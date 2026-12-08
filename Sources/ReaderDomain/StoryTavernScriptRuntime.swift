@@ -1,8 +1,16 @@
 import Foundation
 import JavaScriptCore
 
+public enum StoryTavernHostEvent: String, CaseIterable, Sendable {
+    case messageSent = "MESSAGE_SENT"
+    case messageReceived = "MESSAGE_RECEIVED"
+    case generationStarted = "GENERATION_STARTED"
+    case generationEnded = "GENERATION_ENDED"
+    case chatChanged = "CHAT_CHANGED"
+}
+
 /// Isolated, credential-free JavaScriptCore runtime for SillyTavern / JS-Slash-Runner (TavernHelper) scripts.
-/// - Exposes ONLY branch-scoped variables, read-only chat/worldbook snapshots, event subscriptions, and prompt injections.
+/// - Host capabilities are opt-in; scripts never receive a transport or credentials.
 /// - Never exposes file system, Keychain, API keys, network (`fetch`/`XMLHttpRequest`), or arbitrary native bridges.
 public struct StoryTavernScriptResult: Equatable, Sendable {
     public let variableUpdates: [String: String]
@@ -27,6 +35,33 @@ public struct StoryTavernScriptResult: Equatable, Sendable {
 }
 
 public enum StoryTavernScriptRuntime {
+    public struct HostContext: Sendable {
+        public var generateRaw: (@Sendable (_ prompt: String, _ systemPrompt: String?) async throws -> String)?
+        public var onUpsertWorldbookEntry: (@Sendable (_ title: String, _ content: String, _ keywords: [String]) -> Void)?
+        public var onSetPresetEntryEnabled: (@Sendable (_ identifier: String, _ enabled: Bool) -> Void)?
+
+        public init(generateRaw: (@Sendable (String, String?) async throws -> String)? = nil,
+                    onUpsertWorldbookEntry: (@Sendable (String, String, [String]) -> Void)? = nil,
+                    onSetPresetEntryEnabled: (@Sendable (String, Bool) -> Void)? = nil) {
+            self.generateRaw = generateRaw
+            self.onUpsertWorldbookEntry = onUpsertWorldbookEntry
+            self.onSetPresetEntryEnabled = onSetPresetEntryEnabled
+        }
+    }
+
+    // Owned by one run. Only plain strings cross the await into host code.
+    private final class Execution {
+        struct Request {
+            let prompt: String, systemPrompt: String?
+            let resolve: JSValue, reject: JSValue
+        }
+        var requests: [Request] = []
+        var deadline: Date
+        var error: String?
+        init(timeout: TimeInterval) { deadline = Date().addingTimeInterval(max(0.1, min(5, timeout))) }
+        var timedOut: Bool { Date() > deadline }
+    }
+
     /// Executes a script in a fresh isolated `JSContext` with a strict execution deadline.
     /// - Parameters:
     ///   - scriptSource: Raw JavaScript source (from `type: "script"` JSON or `.js` file).
@@ -45,21 +80,50 @@ public enum StoryTavernScriptRuntime {
         worldBookEntries: [(name: String, content: String, keywords: [String])] = [],
         timeoutSeconds: TimeInterval = 1.5
     ) -> StoryTavernScriptResult {
+        let execution = Execution(timeout: timeoutSeconds)
+        return start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, .init(), execution)()
+    }
+
+    /// Resolve JS generation promises on this run, without blocking a JS thread or sharing its context with the host.
+    public static func run(scriptSource: String, eventName: String = "generation_started", eventPayload: String? = nil,
+                           variables: [String: String] = [:], chatMessages: [(role: String, content: String)] = [],
+                           worldBookEntries: [(name: String, content: String, keywords: [String])] = [],
+                           hostContext: HostContext, timeoutSeconds: TimeInterval = 1.5) async -> StoryTavernScriptResult {
+        let execution = Execution(timeout: timeoutSeconds)
+        let finish = start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, hostContext, execution)
+        defer { execution.requests.removeAll() }
+        while let generate = hostContext.generateRaw, !execution.requests.isEmpty, execution.error == nil,
+              !execution.timedOut, !Task.isCancelled {
+            let request = execution.requests.removeFirst()
+            let waiting = Date()
+            do {
+                let text = try await generate(request.prompt, request.systemPrompt)
+                execution.deadline.addTimeInterval(Date().timeIntervalSince(waiting))
+                if !Task.isCancelled { request.resolve.call(withArguments: [text]) }
+            } catch {
+                execution.deadline.addTimeInterval(Date().timeIntervalSince(waiting))
+                if !Task.isCancelled { request.reject.call(withArguments: ["Host generation failed"]) }
+            }
+        }
+        if Task.isCancelled { execution.error = "Script cancelled" }
+        return finish()
+    }
+
+    private static func start(_ scriptSource: String, _ eventName: String, _ eventPayload: String?,
+                              _ variables: [String: String], _ chatMessages: [(role: String, content: String)],
+                              _ worldBookEntries: [(name: String, content: String, keywords: [String])],
+                              _ host: HostContext, _ execution: Execution) -> () -> StoryTavernScriptResult {
         let trimmed = scriptSource.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return StoryTavernScriptResult() }
+        guard !trimmed.isEmpty else { return { StoryTavernScriptResult() } }
 
         guard let vm = JSVirtualMachine(), let context = JSContext(virtualMachine: vm) else {
-            return StoryTavernScriptResult(errorMessage: "无法初始化 JavaScriptCore 隔离虚拟机。")
+            return { StoryTavernScriptResult(errorMessage: "无法初始化 JavaScriptCore 隔离虚拟机。") }
         }
 
-        var runtimeError: String?
         context.exceptionHandler = { _, exception in
-            runtimeError = exception?.toString() ?? "未知脚本异常"
+            execution.error = exception?.toString() ?? "未知脚本异常"
         }
-
-        // Cooperative + deadline guard: abort long-running loops cleanly.
-        let deadline = Date().addingTimeInterval(max(0.1, min(5.0, timeoutSeconds)))
-        let isTimedOut: @Sendable () -> Bool = { Date() > deadline }
+        var mutations: [() -> Void] = []
 
         // Mutable branch-local state collected during this single isolated run.
         var currentVars = variables
@@ -89,14 +153,21 @@ public enum StoryTavernScriptRuntime {
         var fetch = function() { throw new Error('Network access is disabled in YueJing script sandbox'); };
         var XMLHttpRequest = function() { throw new Error('Network access is disabled in YueJing script sandbox'); };
         var WebSocket = function() { throw new Error('Network access is disabled in YueJing script sandbox'); };
-        var __yj_listeners = {};
+        var __yj_listeners = Object.create(null);
+        var tavern_events = Object.freeze(__yj_eventNames);
+        window.tavern_events = tavern_events;
+        function __yj_eventKey(name) {
+            return Object.prototype.hasOwnProperty.call(tavern_events, name.toUpperCase()) ? name.toUpperCase() : name;
+        }
         function eventOn(name, fn) {
             if (typeof name !== 'string' || typeof fn !== 'function') return;
+            name = __yj_eventKey(name);
             if (!__yj_listeners[name]) __yj_listeners[name] = [];
             __yj_listeners[name].push(fn);
         }
         function eventOnce(name, fn) {
             if (typeof name !== 'string' || typeof fn !== 'function') return;
+            name = __yj_eventKey(name);
             var wrapped = function() {
                 __yj_listeners[name] = (__yj_listeners[name] || []).filter(function(f) { return f !== wrapped; });
                 return fn.apply(null, arguments);
@@ -104,10 +175,11 @@ public enum StoryTavernScriptRuntime {
             eventOn(name, wrapped);
         }
         function __yj_emit(name, payload) {
+            name = __yj_eventKey(name);
             var list = __yj_listeners[name] || [];
             for (var i = 0; i < list.length; i++) {
                 if (__yj_isTimedOut()) throw new Error('Script execution timed out');
-                list[i](payload);
+                __yj_observe(list[i](payload));
             }
         }
         function getButtonEvent(name) { return 'button:' + String(name || ''); }
@@ -119,7 +191,9 @@ public enum StoryTavernScriptRuntime {
         };
         """
 
-        let timeoutBlock: @convention(block) () -> Bool = { isTimedOut() }
+        let names = StoryTavernHostEvent.allCases.map(\.rawValue)
+        context.setObject(Dictionary(uniqueKeysWithValues: names.map { ($0, $0) }), forKeyedSubscript: "__yj_eventNames" as NSString)
+        let timeoutBlock: @convention(block) () -> Bool = { execution.timedOut }
         context.setObject(timeoutBlock, forKeyedSubscript: "__yj_isTimedOut" as NSString)
 
         let logBlock: @convention(block) (String) -> Void = { msg in
@@ -205,6 +279,28 @@ public enum StoryTavernScriptRuntime {
         context.setObject(getChatMessagesBlock, forKeyedSubscript: "getChatMessages" as NSString)
         context.setObject(getWorldbookBlock, forKeyedSubscript: "getWorldbook" as NSString)
 
+        let enqueue: @convention(block) (String, JSValue, JSValue, JSValue) -> Void = { prompt, system, resolve, reject in
+            execution.requests.append(.init(prompt: prompt, systemPrompt: system.isNull || system.isUndefined ? nil : system.toString(),
+                                            resolve: resolve, reject: reject))
+        }
+        if host.generateRaw != nil { context.setObject(enqueue, forKeyedSubscript: "__yj_generate" as NSString) }
+        if let upsert = host.onUpsertWorldbookEntry {
+            let block: @convention(block) (String, String, JSValue) -> Void = { title, content, value in
+                guard value.isArray, let keywords = value.toArray() as? [String] else {
+                    execution.error = "Expected an array of worldbook keywords"
+                    return
+                }
+                mutations.append { upsert(title, content, keywords) }
+            }
+            context.setObject(block, forKeyedSubscript: "__yj_upsert" as NSString)
+        }
+        if let toggle = host.onSetPresetEntryEnabled {
+            let block: @convention(block) (String, Bool) -> Void = { id, enabled in mutations.append { toggle(id, enabled) } }
+            context.setObject(block, forKeyedSubscript: "__yj_toggle" as NSString)
+        }
+        let report: @convention(block) (String) -> Void = { execution.error = $0 }
+        context.setObject(report, forKeyedSubscript: "__yj_error" as NSString)
+
         let helperJS = """
         function injectPrompts(items) {
             if (!Array.isArray(items)) return;
@@ -224,7 +320,29 @@ public enum StoryTavernScriptRuntime {
         function setExtensionPrompt(key, value) {
             __yj_injectPrompt(String(key || 'ext'), String(value || ''));
         }
+        function __yj_observe(result) {
+            if (result && typeof result.then === 'function') Promise.resolve(result).catch(function(e) { __yj_error(String(e)); });
+        }
+        function generateRaw(prompt, systemPrompt) {
+            if (prompt && typeof prompt === 'object') { systemPrompt = prompt.systemPrompt; prompt = prompt.prompt; }
+            if (typeof __yj_generate !== 'function') throw new Error('Host generation unavailable');
+            if (typeof prompt !== 'string') throw new TypeError('Expected a prompt string');
+            return new Promise(function(resolve, reject) { __yj_generate(prompt, systemPrompt, resolve, reject); });
+        }
+        var generateQuietPrompt = generateRaw;
         var TavernHelper = {
+            generateRaw: generateRaw,
+            generateQuietPrompt: generateQuietPrompt,
+            upsertWorldbookEntry: function(title, content, keywords) {
+                if (typeof __yj_upsert !== 'function') throw new Error('Worldbook editing unavailable');
+                if (typeof title !== 'string' || typeof content !== 'string') throw new TypeError('Expected title and content strings');
+                __yj_upsert(title, content, keywords || []);
+            },
+            setPresetEntryEnabled: function(identifier, enabled) {
+                if (typeof __yj_toggle !== 'function') throw new Error('Preset editing unavailable');
+                if (typeof identifier !== 'string' || typeof enabled !== 'boolean') throw new TypeError('Expected identifier and boolean');
+                __yj_toggle(identifier, enabled);
+            },
             getVariables: getVariables,
             getVar: getVar,
             setVar: setVar,
@@ -243,6 +361,8 @@ public enum StoryTavernScriptRuntime {
         var SillyTavern = {
             getContext: function() {
                 return {
+                    eventTypes: tavern_events,
+                    eventSource: { on: eventOn, once: eventOnce },
                     chat: getChatMessages(),
                     variables: getVariables(),
                     setExtensionPrompt: setExtensionPrompt
@@ -255,10 +375,10 @@ public enum StoryTavernScriptRuntime {
 
         context.evaluateScript(bootstrapJS)
         context.evaluateScript(helperJS)
-        if runtimeError == nil && !isTimedOut() {
-            context.evaluateScript(trimmed)
+        if execution.error == nil && !execution.timedOut, let result = context.evaluateScript(trimmed) {
+            context.objectForKeyedSubscript("__yj_observe")?.call(withArguments: [result])
         }
-        if runtimeError == nil && !isTimedOut() && !eventName.isEmpty {
+        if execution.error == nil && !execution.timedOut && !eventName.isEmpty {
             let emitFn = context.objectForKeyedSubscript("__yj_emit")
             if let payload = eventPayload {
                 emitFn?.call(withArguments: [eventName, payload])
@@ -267,28 +387,15 @@ public enum StoryTavernScriptRuntime {
             }
         }
 
-        if isTimedOut() && runtimeError == nil {
-            runtimeError = "脚本执行超时（已安全中止，未写入状态）。"
+        return {
+            if let error = execution.error { return StoryTavernScriptResult(logs: logs, errorMessage: error) }
+            guard !execution.timedOut else {
+                return StoryTavernScriptResult(logs: logs, errorMessage: "脚本执行超时（已安全中止，未写入状态）。")
+            }
+            for mutation in mutations { mutation() }
+            return StoryTavernScriptResult(variableUpdates: currentVars.filter { variables[$0.key] != $0.value },
+                                          removedVariables: removedKeys, injectedPrompts: orderedInjectKeys.compactMap { injectedMap[$0] },
+                                          logs: logs)
         }
-
-        if let runtimeError {
-            return StoryTavernScriptResult(
-                variableUpdates: [:],
-                removedVariables: [],
-                injectedPrompts: [],
-                logs: logs,
-                errorMessage: runtimeError
-            )
-        }
-
-        let updates = currentVars.filter { variables[$0.key] != $0.value }
-        let prompts = orderedInjectKeys.compactMap { injectedMap[$0] }
-        return StoryTavernScriptResult(
-            variableUpdates: updates,
-            removedVariables: removedKeys,
-            injectedPrompts: prompts,
-            logs: logs,
-            errorMessage: nil
-        )
     }
 }

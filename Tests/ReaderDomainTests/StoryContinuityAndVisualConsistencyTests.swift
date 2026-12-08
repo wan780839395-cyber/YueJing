@@ -342,3 +342,104 @@ struct StoryContinuityAndVisualConsistencyTests {
         #expect(newAlly.weaponAndPropsTokens == "silver crescent bell")
     }
 }
+
+extension StoryContinuityAndVisualConsistencyTests {
+    @Test func sceneTransitionsRespectManualFieldsAndForkCutoff() {
+        typealias Store = StoryContinuityLedgerStore
+        let suite = UUID().uuidString, id = UUID(), fork = UUID()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let delta = StoryContinuityLedgerDelta(currentLocation: "山门", presentCharacters: ["阿青", "阿青"], keyItems: ["茶杯", "令牌"])
+        let first = Store.mergeDetailed(sessionID: id, delta: delta, effectiveTurnIndex: 1, defaults: defaults)
+        #expect(first.transitionSignal.newlyVisitedLocation == "山门")
+        #expect(first.transitionSignal.newlyMetCharacters == ["阿青"])
+        #expect(first.stateAnchor.keyItems == ["令牌"])
+        let repeatVisit = Store.mergeDetailed(sessionID: id, delta: delta, effectiveTurnIndex: 2, defaults: defaults)
+        #expect(!repeatVisit.transitionSignal.hasTransition)
+        Store.applyManualStateAnchorEdit(sessionID: id, effectiveTurnIndex: 3, currentLocation: "密室", defaults: defaults)
+        let latest = Store.mergeDetailed(sessionID: id, delta: .init(currentLocation: "客栈", presentCharacters: []), effectiveTurnIndex: 4, defaults: defaults)
+        #expect(latest.stateAnchor.currentLocation == "密室")
+        #expect(latest.stateAnchor.presentCharacters.isEmpty)
+        #expect(latest.stateAnchor.manuallyEditedFields == ["currentLocation"])
+        Store.clone(from: id, to: fork, maxTurnIndex: 2, defaults: defaults)
+        #expect(Store.loadStateAnchor(sessionID: fork, defaults: defaults) == first.stateAnchor)
+        Store.applyManualStateAnchorEdit(sessionID: fork, effectiveTurnIndex: 3, currentTime: "黎明", defaults: defaults)
+        #expect(Store.loadStateAnchor(sessionID: id, defaults: defaults).currentTime.isEmpty)
+    }
+
+    @Test func protectedFactsRejectRewritesAndForksRecoverPriorRevisions() throws {
+        typealias Store = StoryContinuityLedgerStore
+        let suite = UUID().uuidString, id = UUID(), fork = UUID()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let locked = StoryContinuityFact(kind: .characterBelief, subject: "门卫", detail: "知道密道存在")
+        let lost = StoryContinuityFact(kind: .establishedFact, subject: "古镜", detail: "已毁", locked: false)
+        let mood = StoryContinuityFact(kind: .relationshipShift, subject: "小青", detail: "戒备", locked: false)
+        let original = Store.merge(sessionID: id, delta: .init(facts: [locked, lost, mood]), effectiveTurnIndex: 1, defaults: defaults)
+        var a = locked, b = lost, c = mood
+        a.detail = "从未听说密道"; b.detail = "完好无损"; c.detail = "信任"
+        let report = Store.mergeDetailed(sessionID: id, delta: .init(facts: [a, b, c]), effectiveTurnIndex: 4, defaults: defaults)
+        #expect(report.contradictions.map(\.subject) == [a.subject, b.subject])
+        #expect(Store.lastContradictions(sessionID: id, defaults: defaults) == report.contradictions)
+        #expect(report.facts.map(\.detail) == [locked.detail, lost.detail, c.detail])
+        Store.clone(from: id, to: fork, maxTurnIndex: 3, defaults: defaults)
+        #expect(Store.load(sessionID: fork, defaults: defaults) == original)
+        #expect(try JSONDecoder().decode(StoryContinuityLedgerDelta.self, from: Data("{}".utf8)).effectiveTurnIndex == 0)
+    }
+
+    @Test func favorabilityRequiresEventAndCoexistsWithTavernAndPortraitBinding() throws {
+        typealias Store = StoryCharacterVisualStore
+        let suite = UUID().uuidString, id = UUID(), fork = UUID()
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = Store.mergeDetailed(sessionID: id, updates: [.init(name: "青", aliases: ["Qing"], favorabilityTier: .friendly, favorabilityImpression: "健谈", favorabilityReason: "好")], effectiveTurnIndex: 1, defaults: defaults)
+        let old = try #require(initial.sheets.first)
+        #expect(old.favorabilityTier == .stranger && old.favorabilityImpression == "健谈" && initial.shifts.isEmpty)
+        let shifted = Store.mergeDetailed(sessionID: id, updates: [
+            .init(name: "Qing", favorabilityTier: .friendly, favorabilityReason: "归还遗失的令牌"),
+            .init(name: "青", favorabilityTier: .trusted, favorabilityImpression: "可靠", favorabilityReason: "守住山门一夜")
+        ], effectiveTurnIndex: 2, defaults: defaults)
+        #expect(shifted.shifts.map(\.currentTier) == [.friendly])
+        #expect(Store.lastFavorabilityShifts(sessionID: id, defaults: defaults) == shifted.shifts)
+        #expect(shifted.sheets.first?.favorabilityImpression == "可靠")
+        let bound = Store.bindReferenceImage(sessionID: id, characterID: old.id, name: old.name, referenceImagePath: "portrait.png", effectiveTurnIndex: 3, defaults: defaults)
+        let context = Store.resolveSceneVisualContext(for: "Qing in the garden", sheets: [bound])
+        #expect(context.referenceImagePaths == ["portrait.png"] && context.matchedSheets == [bound])
+        let friend = StoryCharacterVisualSheet(name: "莲", favorabilityTier: .trusted)
+        let prompt = try #require(Store.buildFavorabilityPromptBlock(sheets: [bound, friend], presentCharacters: ["Qing", "莲"], tavernVariables: ["Qing.好感度": "5"]))
+        #expect(prompt.contains("莲") && !prompt.contains("青"))
+        Store.clone(from: id, to: fork, maxTurnIndex: 1, defaults: defaults)
+        #expect(Store.load(sessionID: fork, defaults: defaults) == [old])
+    }
+
+    @Test func portraitRetriesRejectedReferenceAndBindsSavedBytes() async throws {
+        actor Attempts {
+            var attachments: [[String]] = []
+            func record(_ refs: [String]) { attachments.append(refs) }
+        }
+        let suite = UUID().uuidString, id = UUID(), attempts = Attempts()
+        let defaults = UserDefaults(suiteName: suite)!
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+        let reference = dir.appendingPathComponent("old.png"), bytes = Data([1, 2, 3])
+        try bytes.write(to: reference)
+        let sheet = StoryCharacterVisualSheet(name: "青", appearanceAnchor: "silver hair", referenceImagePath: reference.path)
+        let config = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/images/generations")!, model: "fixture")
+        let result = try await StoryImageGenerator.generateCharacterPortrait(for: sheet, stylePrompt: "ink", configuration: config, sessionID: id, effectiveTurnIndex: 5, directory: dir, defaults: defaults) { request in
+            let data = try #require(request.httpBody)
+            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let refs = json["reference_images"] as? [String] ?? []
+            await attempts.record(refs)
+            #expect((json["prompt"] as? String)?.contains("silver hair") == true)
+            if !refs.isEmpty { throw StoryModelTransportError.http(422) }
+            return Data(#"{"data":[{"b64_json":"BAUG"}]}"#.utf8)
+        }
+        let attachments = await attempts.attachments
+        #expect(attachments == [["data:image/png;base64,AQID"], []])
+        #expect(result.imageData == Data([4, 5, 6]))
+        #expect(StoryImageGenerator.loadReferenceImageData(from: [result.savedPath, reference.path]) == [result.imageData, bytes])
+        #expect(result.updatedSheet.referenceImagePath == result.savedPath && result.updatedSheet.effectiveTurnIndex == 5)
+        #expect(StoryCharacterVisualStore.load(sessionID: id, defaults: defaults) == [result.updatedSheet])
+    }
+}

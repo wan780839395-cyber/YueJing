@@ -160,8 +160,22 @@ enum StoryModelConnectionError: LocalizedError, Equatable {
     }
 }
 
-public enum StoryModelTransport {
+public struct StoryModelTransport: Sendable {
     public typealias Fetch = @Sendable (StoryModelConfiguration, Data) async throws -> String
+    let configuration: StoryModelConfiguration
+    let fetch: Fetch
+
+    public init(configuration: StoryModelConfiguration, fetch: @escaping Fetch) {
+        self.configuration = configuration
+        self.fetch = fetch
+    }
+
+    static func direct() throws -> Self {
+        guard let configuration = try StoryModelVault.load() else { throw StoryModelVaultError.configurationChanged }
+        return .init(configuration: configuration) { config, body in
+            try await complete(configuration: config, body: body, requireDirectApproval: true) { _ in }
+        }
+    }
 
     static func request(configuration: StoryModelConfiguration, body: Data, record: StoryModelVault.Record?,
                         requireDirectApproval: Bool = false) throws -> URLRequest {

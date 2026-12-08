@@ -96,6 +96,37 @@ public enum StoryWorldVisualStore {
 
 // MARK: - Adaptive Layered Character Visual Sheet (辨识核锁定 + 剧情动态演化)
 
+public enum StoryFavorabilityTier: String, Codable, CaseIterable, Sendable {
+    case hostile, wary, stranger, friendly, trusted, intimate
+
+    public var displayTitle: String {
+        switch self {
+        case .hostile: "敌对"
+        case .wary: "戒备"
+        case .stranger: "陌生"
+        case .friendly: "友善"
+        case .trusted: "信任"
+        case .intimate: "亲密"
+        }
+    }
+    public var promptDescription: String {
+        switch self {
+        case .hostile: "主动抵触对方"
+        case .wary: "保持距离，谨慎回应"
+        case .stranger: "尚未建立交情"
+        case .friendly: "愿意交谈并提供小小的帮助"
+        case .trusted: "愿意托付要事"
+        case .intimate: "彼此亲近，关切对方安危"
+        }
+    }
+}
+
+public struct StoryFavorabilityShiftSignal: Codable, Equatable, Sendable {
+    public let characterName: String
+    public let previousTier: StoryFavorabilityTier, currentTier: StoryFavorabilityTier
+    public let reason: String, impression: String, turnIndex: Int
+}
+
 public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Sendable {
     public enum WeaponCarryMode: String, Codable, CaseIterable, Equatable, Sendable {
         /// Automatically carries default weapon in combat/neutral scenes, yields in unarmed casual scenes or when holding another weapon.
@@ -128,6 +159,15 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     public var weaponCarryMode: WeaponCarryMode
     public var lastChangeNote: String
     public var locked: Bool
+    public var appearanceAnchor: String {
+        get { appearanceTokens }
+        set { appearanceTokens = newValue }
+    }
+    public var referenceImagePath: String?
+    public var roleTag: String, notes: String
+    public var favorabilityTier: StoryFavorabilityTier
+    public var favorabilityImpression: String, favorabilityReason: String
+    public var favorabilityUpdatedAtTurn: Int, effectiveTurnIndex: Int
 
     public init(
         id: UUID = UUID(),
@@ -140,13 +180,23 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         allowSceneOutfitOverride: Bool = true,
         weaponCarryMode: WeaponCarryMode = .contextual,
         lastChangeNote: String = "",
-        locked: Bool = true
+        locked: Bool = true, appearanceAnchor: String? = nil, referenceImagePath: String? = nil,
+        roleTag: String = "", notes: String = "", favorabilityTier: StoryFavorabilityTier = .stranger,
+        favorabilityImpression: String = "", favorabilityReason: String = "", favorabilityUpdatedAtTurn: Int = 0, effectiveTurnIndex: Int = 0
     ) {
         self.id = id
         self.name = name
         self.aliases = aliases
         self.isProtagonist = isProtagonist
-        self.appearanceTokens = appearanceTokens
+        self.appearanceTokens = appearanceAnchor ?? appearanceTokens
+        self.referenceImagePath = referenceImagePath
+        self.roleTag = roleTag
+        self.notes = notes
+        self.favorabilityTier = favorabilityTier
+        self.favorabilityImpression = favorabilityImpression
+        self.favorabilityReason = favorabilityReason
+        self.favorabilityUpdatedAtTurn = favorabilityUpdatedAtTurn
+        self.effectiveTurnIndex = effectiveTurnIndex
         self.outfitTokens = outfitTokens
         self.weaponAndPropsTokens = weaponAndPropsTokens
         self.allowSceneOutfitOverride = allowSceneOutfitOverride
@@ -168,6 +218,14 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         weaponCarryMode = try c.decodeIfPresent(WeaponCarryMode.self, forKey: .weaponCarryMode) ?? .contextual
         lastChangeNote = try c.decodeIfPresent(String.self, forKey: .lastChangeNote) ?? ""
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? true
+        referenceImagePath = try c.decodeIfPresent(String.self, forKey: .referenceImagePath)
+        roleTag = try c.decodeIfPresent(String.self, forKey: .roleTag) ?? ""
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        favorabilityTier = try c.decodeIfPresent(StoryFavorabilityTier.self, forKey: .favorabilityTier) ?? .stranger
+        favorabilityImpression = try c.decodeIfPresent(String.self, forKey: .favorabilityImpression) ?? ""
+        favorabilityReason = try c.decodeIfPresent(String.self, forKey: .favorabilityReason) ?? ""
+        favorabilityUpdatedAtTurn = try c.decodeIfPresent(Int.self, forKey: .favorabilityUpdatedAtTurn) ?? 0
+        effectiveTurnIndex = try c.decodeIfPresent(Int.self, forKey: .effectiveTurnIndex) ?? 0
     }
 
     public var combinedDescriptor: String {
@@ -192,6 +250,8 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
     public let outfit: String?
     public let weapon: String?
     public let changeReason: String?
+    public let roleTag: String?, notes: String?, favorabilityTier: StoryFavorabilityTier?
+    public let favorabilityImpression: String?, favorabilityReason: String?, effectiveTurnIndex: Int?
 
     public init(
         name: String,
@@ -200,7 +260,8 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
         appearance: String? = nil,
         outfit: String? = nil,
         weapon: String? = nil,
-        changeReason: String? = nil
+        changeReason: String? = nil, roleTag: String? = nil, notes: String? = nil, favorabilityTier: StoryFavorabilityTier? = nil,
+        favorabilityImpression: String? = nil, favorabilityReason: String? = nil, effectiveTurnIndex: Int? = nil
     ) {
         self.name = name
         self.aliases = aliases
@@ -209,6 +270,12 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
         self.outfit = outfit
         self.weapon = weapon
         self.changeReason = changeReason
+        self.roleTag = roleTag
+        self.notes = notes
+        self.favorabilityTier = favorabilityTier
+        self.favorabilityImpression = favorabilityImpression
+        self.favorabilityReason = favorabilityReason
+        self.effectiveTurnIndex = effectiveTurnIndex
     }
 }
 
@@ -243,9 +310,7 @@ public enum StoryCharacterVisualStore {
 
     public static func save(_ sheets: [StoryCharacterVisualSheet], sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
-            if let data = try? JSONEncoder().encode(sheets) {
-                defaults.set(data, forKey: storageKey(for: sessionID))
-            }
+            StoryTurnHistory.save(sheets, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
         }
     }
 
@@ -269,9 +334,7 @@ public enum StoryCharacterVisualStore {
                     list.append(clean)
                 }
             }
-            if let data = try? JSONEncoder().encode(list) {
-                defaults.set(data, forKey: storageKey(for: sessionID))
-            }
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
             return list
         }
     }
@@ -285,82 +348,64 @@ public enum StoryCharacterVisualStore {
         sessionID: UUID,
         defaults: UserDefaults = .standard
     ) -> [StoryCharacterVisualSheet] {
-        guard !updates.isEmpty else { return load(sessionID: sessionID, defaults: defaults) }
+        mergeDetailed(sessionID: sessionID, updates: updates, effectiveTurnIndex: turnSequence, defaults: defaults).sheets
+    }
+
+    @discardableResult public static func merge(sessionID: UUID, updates: [StoryCharacterVisualUpdate], effectiveTurnIndex: Int, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
+        mergeDetailed(sessionID: sessionID, updates: updates, effectiveTurnIndex: effectiveTurnIndex, defaults: defaults).sheets
+    }
+
+    public static func mergeDetailed(sessionID: UUID, updates: [StoryCharacterVisualUpdate], effectiveTurnIndex: Int? = nil, defaults: UserDefaults = .standard) -> (sheets: [StoryCharacterVisualSheet], shifts: [StoryFavorabilityShiftSignal]) {
         return lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
-            var mutated = false
+            var shifts: [StoryFavorabilityShiftSignal] = []
             for update in updates {
                 let name = update.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !name.isEmpty else { continue }
                 let cleanAppearance = update.appearance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let cleanOutfit = update.outfit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let cleanWeapon = update.weapon?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !cleanAppearance.isEmpty || !cleanOutfit.isEmpty || !cleanWeapon.isEmpty else { continue }
+                let visualChange = !cleanAppearance.isEmpty || !cleanOutfit.isEmpty || !cleanWeapon.isEmpty
+                guard visualChange || update.roleTag != nil || update.notes != nil || update.favorabilityTier != nil || update.favorabilityImpression != nil else { continue }
+                let turnSequence = effectiveTurnIndex ?? update.effectiveTurnIndex
                 let reason = update.changeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let formattedNote: String = {
                     if reason.isEmpty { return turnSequence.map { "第\($0)幕自动同步" } ?? "" }
                     return turnSequence.map { "第\($0)幕：\(reason)" } ?? reason
                 }()
 
-                if let index = list.firstIndex(where: { existing in
-                    existing.name.caseInsensitiveCompare(name) == .orderedSame
-                        || existing.aliases.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
-                }) {
-                    var current = list[index]
-                    if !cleanAppearance.isEmpty {
-                        if current.appearanceTokens.isEmpty {
-                            current.appearanceTokens = cleanAppearance
-                        } else if current.appearanceTokens.range(of: cleanAppearance, options: .caseInsensitive) == nil {
-                            current.appearanceTokens = "\(current.appearanceTokens), \(cleanAppearance)"
-                        }
+                let index = list.firstIndex { existing in existing.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+                var current = index.map { list[$0] } ?? StoryCharacterVisualSheet(name: name, isProtagonist: update.isProtagonist ?? false)
+                let turn = turnSequence ?? current.effectiveTurnIndex
+                guard turn >= current.effectiveTurnIndex else { continue }
+                if !cleanAppearance.isEmpty {
+                    if current.appearanceTokens.isEmpty {
+                        current.appearanceTokens = cleanAppearance
+                    } else if current.appearanceTokens.range(of: cleanAppearance, options: .caseInsensitive) == nil {
+                        current.appearanceTokens += ", " + cleanAppearance
                     }
-                    if !cleanOutfit.isEmpty {
-                        current.outfitTokens = cleanOutfit
-                    }
-                    if !cleanWeapon.isEmpty {
-                        current.weaponAndPropsTokens = cleanWeapon
-                    }
-                    for alias in update.aliases {
-                        let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !a.isEmpty,
-                           a.caseInsensitiveCompare(current.name) != .orderedSame,
-                           !current.aliases.contains(where: { $0.caseInsensitiveCompare(a) == .orderedSame }) {
-                            current.aliases.append(a)
-                        }
-                    }
-                    if !formattedNote.isEmpty {
-                        current.lastChangeNote = formattedNote
-                    }
-                    list[index] = current
-                    mutated = true
-                } else {
-                    let cleanAliases = update.aliases
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty && $0.caseInsensitiveCompare(name) != .orderedSame }
-                    let created = StoryCharacterVisualSheet(
-                        name: name,
-                        aliases: cleanAliases,
-                        isProtagonist: update.isProtagonist ?? false,
-                        appearanceTokens: cleanAppearance,
-                        outfitTokens: cleanOutfit,
-                        weaponAndPropsTokens: cleanWeapon,
-                        allowSceneOutfitOverride: true,
-                        weaponCarryMode: .contextual,
-                        lastChangeNote: formattedNote,
-                        locked: true
-                    )
-                    if created.isProtagonist {
-                        list.insert(created, at: 0)
-                    } else {
-                        list.append(created)
-                    }
-                    mutated = true
                 }
+                if !cleanOutfit.isEmpty { current.outfitTokens = cleanOutfit }
+                if !cleanWeapon.isEmpty { current.weaponAndPropsTokens = cleanWeapon }
+                for alias in update.aliases {
+                    let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !a.isEmpty && !current.matchTerms.contains(where: { $0.caseInsensitiveCompare(a) == .orderedSame }) {
+                        current.aliases.append(a)
+                    }
+                }
+                if visualChange && !formattedNote.isEmpty { current.lastChangeNote = formattedNote }
+                if let role = update.roleTag { current.roleTag = role }
+                if let notes = update.notes { current.notes = notes }
+                if let signal = applyFavorabilityUpdate(to: &current, proposedTier: update.favorabilityTier, impression: update.favorabilityImpression, reason: update.favorabilityReason, turnIndex: turn) { shifts.append(signal) }
+                if let index, current == list[index] { continue }
+                current.effectiveTurnIndex = turn
+                if let index { list[index] = current }
+                else if current.isProtagonist { list.insert(current, at: 0) }
+                else { list.append(current) }
+                StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
             }
-            if mutated, let data = try? JSONEncoder().encode(list) {
-                defaults.set(data, forKey: storageKey(for: sessionID))
-            }
-            return list
+            StoryTurnHistory.write(shifts, storageKey(for: sessionID) + ".shifts", defaults)
+            return (list, shifts)
         }
     }
 
@@ -368,15 +413,13 @@ public enum StoryCharacterVisualStore {
         lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
             list.removeAll { $0.id == id }
-            if let data = try? JSONEncoder().encode(list) {
-                defaults.set(data, forKey: storageKey(for: sessionID))
-            }
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
         }
     }
 
     public static func clear(sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
-            defaults.removeObject(forKey: storageKey(for: sessionID))
+            for suffix in ["", ".history", ".shifts"] { defaults.removeObject(forKey: storageKey(for: sessionID) + suffix) }
         }
     }
 
@@ -384,7 +427,7 @@ public enum StoryCharacterVisualStore {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return [] }
         return sheets.filter { sheet in
-            guard sheet.locked, !sheet.combinedDescriptor.isEmpty else { return false }
+            guard sheet.locked, !sheet.combinedDescriptor.isEmpty || sheet.referenceImagePath != nil else { return false }
             return sheet.matchTerms.contains { term in
                 trimmedPrompt.range(of: term, options: .caseInsensitive) != nil
             }
@@ -637,5 +680,70 @@ public enum StoryCharacterVisualStore {
         // If prompt explicitly names a weapon category and none of the prompt's weapon categories match
         // the character's registered weapon categories, the character is using a different weapon in this scene.
         return mentionedCategories.allSatisfy { !registeredCategories.contains($0) }
+    }
+}
+
+extension StoryCharacterVisualStore {
+    public static func lastFavorabilityShifts(sessionID: UUID, defaults: UserDefaults = .standard) -> [StoryFavorabilityShiftSignal] {
+        StoryTurnHistory.read(storageKey(for: sessionID) + ".shifts", defaults)
+    }
+
+    @discardableResult public static func applyFavorabilityUpdate(to sheet: inout StoryCharacterVisualSheet, proposedTier: StoryFavorabilityTier?, impression: String?, reason: String?, turnIndex: Int) -> StoryFavorabilityShiftSignal? {
+        if let text = impression?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { sheet.favorabilityImpression = text }
+        guard let tier = proposedTier, tier != sheet.favorabilityTier,
+              let event = reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              event.filter({ $0.isLetter || $0.isNumber }).count >= 4,
+              !["好感上升", "好感下降", "感觉不错", "关系变化", "没有原因", "unknown", "none"].contains(event.lowercased()),
+              sheet.favorabilityReason.isEmpty || (turnIndex > sheet.favorabilityUpdatedAtTurn && event != sheet.favorabilityReason) else { return nil }
+        let previous = sheet.favorabilityTier
+        sheet.favorabilityTier = tier
+        sheet.favorabilityReason = event
+        sheet.favorabilityUpdatedAtTurn = turnIndex
+        return .init(characterName: sheet.name, previousTier: previous, currentTier: tier, reason: event, impression: sheet.favorabilityImpression, turnIndex: turnIndex)
+    }
+
+    @discardableResult public static func bindReferenceImage(sessionID: UUID, characterID: UUID, name: String, referenceImagePath: String?, effectiveTurnIndex: Int, defaults: UserDefaults = .standard) -> StoryCharacterVisualSheet {
+        bindReferenceImage(to: .init(id: characterID, name: name), sessionID: sessionID, path: referenceImagePath, turn: effectiveTurnIndex, defaults: defaults)
+    }
+
+    static func bindReferenceImage(to sheet: StoryCharacterVisualSheet, sessionID: UUID, path: String?, turn: Int, defaults: UserDefaults) -> StoryCharacterVisualSheet {
+        lock.withLock {
+            var list = load(sessionID: sessionID, defaults: defaults)
+            let index = list.firstIndex { $0.id == sheet.id } ?? list.firstIndex { $0.name.caseInsensitiveCompare(sheet.name) == .orderedSame }
+            var updated = index.map { list[$0] } ?? sheet
+            updated.referenceImagePath = path
+            updated.effectiveTurnIndex = max(updated.effectiveTurnIndex, turn)
+            if let index { list[index] = updated } else { list.append(updated) }
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            return updated
+        }
+    }
+
+    public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet]) -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
+        let matched = matchedSheets(for: prompt, in: sheets)
+        var seen = Set<String>()
+        let paths = matched.compactMap(\.referenceImagePath).filter { !$0.isEmpty && seen.insert($0).inserted }
+        return (applyConsistencyDetailed(to: prompt, sheets: matched), paths, matched)
+    }
+
+    public static func buildFavorabilityPromptBlock(sheets: [StoryCharacterVisualSheet], presentCharacters: [String], tavernVariables: [String: String]) -> String? {
+        let present = Set(presentCharacters.map { $0.lowercased() })
+        let trackedKeys = tavernVariables.keys.map { $0.lowercased() }.filter { key in
+            ["好感", "亲密度", "favor", "affection", "affinity", "relationship"].contains { key.contains($0) }
+        }
+        let lines: [String] = sheets.compactMap { sheet in
+            let names = sheet.matchTerms.map { $0.lowercased() }
+            guard !sheet.isProtagonist, names.contains(where: present.contains),
+                  !trackedKeys.contains(where: { key in names.contains { key.contains($0) } }) else { return nil }
+            return "- \(sheet.name)：\(sheet.favorabilityTier.displayTitle)（\(sheet.favorabilityTier.promptDescription)） \(sheet.favorabilityImpression)"
+        }
+        return lines.isEmpty ? nil : (["[在场角色好感与印象]"] + lines).joined(separator: "\n")
+    }
+
+    public static func clone(from source: UUID, to destination: UUID, maxTurnIndex: Int, defaults: UserDefaults = .standard) {
+        lock.withLock {
+            StoryTurnHistory.clone(from: storageKey(for: source), to: storageKey(for: destination), through: maxTurnIndex, turn: \StoryCharacterVisualSheet.effectiveTurnIndex, defaults: defaults)
+            defaults.removeObject(forKey: storageKey(for: destination) + ".shifts")
+        }
     }
 }
