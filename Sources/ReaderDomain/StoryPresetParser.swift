@@ -312,22 +312,35 @@ enum StoryPresetParser {
                          role: rule["role"]?.string ?? "system", order: rule["order"]?.integer ?? 100,
                          depth: rule["depth"]?.integer ?? 4, probability: rule["probability"]?.integer ?? 100)
         }
+        let extractRegex = box["extractRegex"]?.string ?? StoryPresetScheduledTask.defaultExtractRegex
+        let specialIndex = tpl["specialIndex"]?.integer ?? raw["specialIndex"]?.integer
+        let specialRoleType = tpl["specialRoleType"]?.string ?? raw["specialRoleType"]?.string
+        let historyDepth = tpl["historyDepth"]?.integer ?? raw["historyDepth"]?.integer
+        let includeWorldInfo = tpl["includeWorldInfo"]?.bool ?? raw["includeWorldInfo"]?.bool ?? false
+        let userPrefEnabled = pref["enabled"]?.bool ?? false
+        let userPrefRole = pref["role"]?.string ?? "user"
+        let userPrefBefore = pref["before"]?.string ?? ""
+        let userPrefAfter = pref["after"]?.string ?? ""
+        let userPrefInsertAt = pref["insertAt"]?.integer
+        let userPrefText = pref["text"]?.string ?? ""
+        let cleanAnchors = clean["anchors"]?.array?.compactMap(\.string) ?? []
+        let cleanBlockTags = clean["blockTags"]?.array?.compactMap(\.string) ?? []
+        let cleanStripComments = clean["stripComments"]?.bool ?? false
+        let archiveCallEnabled = archive["enabled"]?.bool ?? false
+        let archiveAutoSync = archive["autoSync"]?.bool ?? false
         return .init(id: id, name: name, commands: row["commands"]?.string ?? "", interval: row["interval"]?.integer ?? 0,
                      floorType: row["floorType"]?.string ?? "all", triggerTiming: row["triggerTiming"]?.string ?? "after_ai",
                      disabled: disabled, buttonActivated: row["buttonActivated"]?.bool ?? false,
                      autoEnabled: box["autoEnabled"]?.bool ?? !disabled,
-                     extractRegex: box["extractRegex"]?.string ?? StoryPresetScheduledTask.defaultExtractRegex, scaffold: messages,
-                     specialIndex: tpl["specialIndex"]?.integer ?? raw["specialIndex"]?.integer,
-                     specialRoleType: tpl["specialRoleType"]?.string ?? raw["specialRoleType"]?.string,
-                     historyDepth: tpl["historyDepth"]?.integer ?? raw["historyDepth"]?.integer,
-                     includeWorldInfo: tpl["includeWorldInfo"]?.bool ?? raw["includeWorldInfo"]?.bool ?? false,
-                     userPrefEnabled: pref["enabled"]?.bool ?? false, userPrefRole: pref["role"]?.string ?? "user",
-                     userPrefBefore: pref["before"]?.string ?? "", userPrefAfter: pref["after"]?.string ?? "",
-                     userPrefInsertAt: pref["insertAt"]?.integer, userPrefText: pref["text"]?.string ?? "",
-                     cleanAnchors: clean["anchors"]?.array?.compactMap(\.string) ?? [],
-                     cleanBlockTags: clean["blockTags"]?.array?.compactMap(\.string) ?? [],
-                     cleanStripComments: clean["stripComments"]?.bool ?? false,
-                     archiveCallEnabled: archive["enabled"]?.bool ?? false, archiveAutoSync: archive["autoSync"]?.bool ?? false,
+                     extractRegex: extractRegex, scaffold: messages,
+                     specialIndex: specialIndex, specialRoleType: specialRoleType,
+                     historyDepth: historyDepth, includeWorldInfo: includeWorldInfo,
+                     userPrefEnabled: userPrefEnabled, userPrefRole: userPrefRole,
+                     userPrefBefore: userPrefBefore, userPrefAfter: userPrefAfter,
+                     userPrefInsertAt: userPrefInsertAt, userPrefText: userPrefText,
+                     cleanAnchors: cleanAnchors, cleanBlockTags: cleanBlockTags,
+                     cleanStripComments: cleanStripComments,
+                     archiveCallEnabled: archiveCallEnabled, archiveAutoSync: archiveAutoSync,
                      archiveEntries: rules)
     }
 
