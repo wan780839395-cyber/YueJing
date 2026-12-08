@@ -2218,6 +2218,7 @@ struct StoryInlineImageCard: View {
             }
             cancelGeneration()
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.inlineImage.card")
     }
 

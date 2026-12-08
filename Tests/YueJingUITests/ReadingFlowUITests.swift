@@ -119,14 +119,22 @@ final class ReadingFlowUITests: XCTestCase {
             self.revealSetting(hub, app, in: scroll); hub.tap()
             let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "story.session.item.", "合成画师")).firstMatch
             self.revealSetting(story, app, in: scroll); story.tap()
-            let open = app.buttons["story.illustration.open"], close = app.buttons["story.illustration.close"]
-            self.revealSetting(open, app, in: scroll); open.tap(); self.waitHittable(close); close.tap()
+            let theater = app.descendants(matching: .any)["story.session.screen"]
+            XCTAssertTrue(theater.waitForExistence(timeout: 10))
+            let proseScroll = theater.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            let proseOpen = proseScroll.buttons["story.illustration.open"]
+            let close = app.buttons["story.illustration.close"]
+            // The opening is in a non-lazy VStack. Wait for the cached image's button
+            // to enter the AX tree before swiping; absence isn't a scroll direction.
+            XCTAssertTrue(proseOpen.waitForExistence(timeout: 10), "Missing cached illustration: \(theater.debugDescription)")
+            self.revealSetting(proseOpen, app, in: proseScroll); proseOpen.tap(); self.waitHittable(close); close.tap()
             let settings = app.buttons["story.session.settings"]
             self.waitHittable(settings); settings.tap()
             let entry = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "生图画廊")).firstMatch
             self.revealSetting(entry, app, in: scroll); entry.tap()
             let items = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.imageGallery.item."))
             self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1); items.firstMatch.tap()
+            let open = app.buttons["story.illustration.open"]
             self.waitHittable(open); open.tap(); self.waitHittable(close); close.tap()
             let back = app.navigationBars["插画详情"].buttons["关闭"]
             self.waitHittable(back); back.tap(); self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1)
