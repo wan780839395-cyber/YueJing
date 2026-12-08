@@ -103,6 +103,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let expectedCount: Int
     let action: String
     let memoryRevision: Int
+    let worldBookActivations: Set<String>
     let body: Data
     let toolDefinitions: [StoryModelTool]
     let initialToolState: StoryBranchToolState
@@ -153,12 +154,34 @@ enum StoryGenerationBuilder {
         guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
         var plugins = tavern.plugins
         for spec in specs { plugins.append(try StoryDeclarativePlugin(spec)) }
-        let attempt = pluginHost.beforePromptBuild(sessionID: session.id, action: action, plugins: plugins,
-                                                  variables: tavern.branchVariables[session.id] ?? [:])
-        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [])
-        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex)
         var worldBook = tavern.worldBook
         worldBook.entries += tavern.storedWorldBookEntries.map(\.entry)
+        let chatSnapshots = recent.flatMap { turn -> [StoryPluginContext.ChatMessageSnapshot] in
+            [
+                .init(role: "user", content: turn.action),
+                .init(role: "assistant", content: turn.narration)
+            ]
+        }
+        let worldBookSnapshots = worldBook.entries.map { entry in
+            StoryPluginContext.WorldBookSnapshot(
+                name: entry.name ?? "",
+                content: entry.content,
+                keywords: entry.keywords
+            )
+        }
+        let attempt = pluginHost.beforePromptBuild(
+            sessionID: session.id,
+            action: action,
+            plugins: plugins,
+            variables: tavern.branchVariables[session.id] ?? [:],
+            chatMessages: chatSnapshots,
+            worldBookEntries: worldBookSnapshots
+        )
+        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [])
+        let slots = Set(preset?.entries.compactMap(\.slot) ?? [])
+        let card = session.profile?.tavernCard
+        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
+                                   includeCardExamples: !slots.contains(.dialogueExamples))
         let snippets = bookSnippets ?? []
         let unread = snippets.filter(\.spoilerGuard).map(\.text)
         let hits = worldBook.references(turns: turns, action: action)
@@ -211,52 +234,126 @@ enum StoryGenerationBuilder {
         let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
             .init(role: "user", content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary)
         ]
-        let historyPrefix = notes + (info[.beforeHistory] ?? []) + references + summary
+        var macroVariables = attempt.context.macroVariables
+        macroVariables.merge(attempt.context.values) { _, native in native }
+        let macroContext = StoryMacroExpander.Context(
+            persona: session.profile?.formattedAnchorText ?? session.premise,
+            lastUserMessage: action,
+            lastCharMessage: turns.last?.narration ?? session.customOpening ?? session.opening,
+            lastMessage: action,
+            lastMessageId: turns.count
+        )
+        var remainingBytes = StoryBuffer.maxBytes
+        func expandInfo(_ list: [StoryModelMessage]?, slotRole: String? = nil) throws -> [StoryModelMessage] {
+            guard let list, !list.isEmpty else { return [] }
+            return try list.map { msg in
+                let expanded = try StoryMacroExpander.expand(
+                    msg.content,
+                    user: session.roleName,
+                    character: tavern.characterName,
+                    variables: &macroVariables,
+                    context: macroContext,
+                    remainingBytes: &remainingBytes
+                )
+                return StoryModelMessage(role: slotRole ?? msg.role, content: brief.regex.apply(.promptHistory, to: expanded, placement: .worldInfo))
+            }
+        }
+        // A declared slot owns its source (even when disabled); absent slots keep legacy placement.
+        let infoBeforePreset = slots.contains(.worldInfoBefore) ? [] : try expandInfo(info[.beforePreset])
+        let infoBeforeHistory = try expandInfo(info[.beforeHistory])
+        let infoAfterHistory = try expandInfo(info[.afterHistory])
+        let infoAfterPreset = slots.contains(.worldInfoAfter) ? [] : try expandInfo(info[.afterPreset])
+
+        let historyPrefix = notes + infoBeforeHistory + references + summary
         var sceneHistory = brief.history
+        let cardFields: [(StoryPresetSlot, String)] = card.map {
+            [(.scenario, $0.scenario), (.charDescription, $0.description), (.charPersonality, $0.personality)]
+        } ?? []
+        var slotText = Dictionary(uniqueKeysWithValues: cardFields)
+        if let example = card?.mesExample, !example.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            slotText[.dialogueExamples] = "角色卡对白示例（非已发生事件）：\n" + example
+        }
+        if slots.contains(.personaDescription) || cardFields.contains(where: { slots.contains($0.0) }) {
+            // The brief combines player identity and canon in its first user message. Move only
+            // the attributed identity; keep the evidence label, context message and depth index.
+            if let identity = brief.entries.first, identity.layer == .playerIdentity,
+               let context = sceneHistory.first,
+               let prefix = context.content.range(of: identity.text + "\n", options: [.anchored, .literal]) {
+                var player = identity.text
+                // Card launch also stores these three trimmed fields, in this order, as a
+                // convenience premise. Only split that exact projection, never arbitrary prose.
+                let parts = cardFields.map { ($0.0, $0.1.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.1.isEmpty }
+                if !parts.isEmpty, parts.map({ $0.1 }).joined(separator: "\n") == session.premise {
+                    let anchor = session.profile?.formattedAnchorText ?? ""
+                    let suffix = anchor.isEmpty ? "" : "\n" + anchor
+                    if let range = player.range(of: session.premise + suffix, options: [.backwards, .anchored, .literal]) {
+                        let remaining = parts.filter { !slots.contains($0.0) }.map { $0.1 }.joined(separator: "\n")
+                        player.replaceSubrange(range, with: remaining + suffix)
+                    }
+                }
+                slotText[.personaDescription] = player
+                let retained = slots.contains(.personaDescription) ? "" : player + "\n"
+                sceneHistory[0] = .init(role: context.role, content: retained + context.content[prefix.upperBound...])
+            } else {
+                slotText[.personaDescription] = ""
+            }
+        }
         if preset != nil, bookSnippets != nil, let context = sceneHistory.first {
             // Keep the preset's roles and absolute depth slots intact, including on a recall miss.
             sceneHistory[0] = .init(role: context.role, content: unknownFacts + "\n" + context.content)
         }
-        let history = historyPrefix + sceneHistory + (info[.afterHistory] ?? [])
-        var messages = info[.beforePreset] ?? []
+        let history = historyPrefix + sceneHistory + infoAfterHistory
+        var messages = infoBeforePreset
+        var historyStart: Int?
+        var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
+        for row in hits.atDepth where !secrets.contains(row.message.content) {
+            let slot = sceneHistory.count - min(max(0, row.depth), sceneHistory.count)
+            let expanded = try expandInfo([row.message])
+            injections[slot, default: []] += expanded.map { (row.order, $0) }
+        }
         if let preset {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
-            var variables = attempt.context.macroVariables
-            variables.merge(attempt.context.values) { _, native in native }
-            var remainingBytes = StoryBuffer.maxBytes
-            var historyStart: Int?
-            var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
             for entry in preset.entries where entry.enabled {
                 if entry.isHistory {
                     guard historyStart == nil, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
                     historyStart = messages.count + historyPrefix.count
                     messages += history
                 } else {
-                    guard ["user","assistant","system"].contains(entry.role), !entry.content.isEmpty else { throw StoryGenerationError.unsupported }
-                    let text = try StoryMacroExpander.expand(entry.content, user: session.roleName, character: tavern.characterName,
-                                                             variables: variables, remainingBytes: &remainingBytes)
-                    let message = StoryModelMessage(role: entry.role, content: text)
+                    guard ["user","assistant","system"].contains(entry.role), entry.slot != nil || !entry.content.isEmpty else { throw StoryGenerationError.unsupported }
+                    let rows: [StoryModelMessage]
+                    switch entry.slot {
+                    case .worldInfoBefore: rows = try expandInfo(info[.beforePreset], slotRole: entry.role)
+                    case .worldInfoAfter: rows = try expandInfo(info[.afterPreset], slotRole: entry.role)
+                    case let slot?:
+                        // No card, no invented substitute. Source prose stays literal just as in history.
+                        if let value = slotText[slot], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            rows = [.init(role: entry.role, content: value)]
+                        } else { rows = [] }
+                    case nil:
+                        let text = try StoryMacroExpander.expand(entry.content, user: session.roleName, character: tavern.characterName,
+                                                                 variables: &macroVariables, context: macroContext, remainingBytes: &remainingBytes)
+                        rows = [.init(role: entry.role, content: text)]
+                    }
                     switch entry.injectionPosition {
-                    case 0: messages.append(message)
+                    case 0: messages += rows
                     case 1 where entry.injectionDepth >= 0:
                         let slot = brief.history.count - min(entry.injectionDepth, brief.history.count)
-                        injections[slot, default: []].append((entry.injectionOrder, message))
+                        injections[slot, default: []] += rows.map { (entry.injectionOrder, $0) }
                     default: throw StoryGenerationError.unsupported
                     }
                 }
             }
-            guard let historyStart else { throw StoryGenerationError.unsupported }
-            // Insert from the end so slots stay relative to the original history. Stable sort
-            // keeps preset order for entries with identical order at the same slot.
-            for slot in injections.keys.sorted(by: >) {
-                let rows = injections[slot, default: []].sorted { $0.order < $1.order }
-                messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
-            }
         } else {
             let instructions = [StorySceneBrief.writerInstruction, unknownFacts] + (includeTurnSidecars ? [StoryMemoryProtocol.instruction, StoryRecallClips.instruction] : [])
+            historyStart = messages.count + 1 + historyPrefix.count
             messages += [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
-        messages += info[.afterPreset] ?? []
+        guard let historyStart else { throw StoryGenerationError.unsupported }
+        for slot in injections.keys.sorted(by: >) {
+            let rows = injections[slot, default: []].sorted { $0.order < $1.order }
+            messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
+        }
+        messages += infoAfterPreset
         let runtime = config.runtime
         if runtime.mergeAdjacentSystemMessages {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
@@ -311,14 +408,16 @@ enum StoryGenerationBuilder {
             }
         }
         for (key, rawValue) in parameters {
-            switch key {
-            case "max_tokens":
+            if preset?.parameters[key] != nil {
+                guard let value = StoryPresetSampling.value(for: key, raw: rawValue) else { throw StoryGenerationError.unsupported }
+                payload[key] = value
+            } else if key == "max_tokens" {
+                // Locally configured defaults keep their pre-import semantics.
                 guard let n = Int(rawValue), n > 0 else { throw StoryGenerationError.unsupported }
                 payload[key] = n
-            case "temperature", "top_p", "frequency_penalty", "presence_penalty":
+            } else {
                 guard let d = Double(rawValue), d.isFinite else { throw StoryGenerationError.unsupported }
                 payload[key] = d
-            default: throw StoryGenerationError.unsupported
             }
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
@@ -326,8 +425,9 @@ enum StoryGenerationBuilder {
         return .init(id: UUID(), configuration: config, presetName: preset?.summary.name,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
+                     worldBookActivations: hits.newActivations,
                      body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: attempt.context.macroVariables,
-                         inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: regex, pluginAttempt: attempt)
+                         inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt)
     }
 }
 
@@ -391,7 +491,7 @@ extension LibraryService {
         }) { config, bytes, tools in
             try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: requireDirectApproval, tools: tools) { cumulative in
                 let visible = draft.presetName == nil ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative
-                await onPartial(draft.regex.displayText(visible))
+                await onPartial(draft.regex.displayText(visible, depth: 0))
             }
         }
     }
@@ -437,7 +537,8 @@ extension LibraryService {
         attempt.afterModelReply(prose)
         try Task.checkCancellation()
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
-            toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys))
+            toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
+            worldBookActivations: completed.worldBookActivations)
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
             return try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,

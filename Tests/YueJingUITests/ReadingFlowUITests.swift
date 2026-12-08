@@ -110,6 +110,29 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor func testStoryCachedIllustrationOpensFromProseAndGallery() {
+        withFixture(v1Fixture: "imagePreview") { app in
+            let scroll = app.scrollViews.firstMatch
+            let explore = app.buttons["library.tab.explore"]
+            self.waitHittable(explore); explore.tap()
+            let hub = app.buttons["library.planned.entry.aiStory"]
+            self.revealSetting(hub, app, in: scroll); hub.tap()
+            let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "story.session.item.", "合成画师")).firstMatch
+            self.revealSetting(story, app, in: scroll); story.tap()
+            let open = app.buttons["story.illustration.open"], close = app.buttons["story.illustration.close"]
+            self.revealSetting(open, app, in: scroll); open.tap(); self.waitHittable(close); close.tap()
+            let settings = app.buttons["story.session.settings"]
+            self.waitHittable(settings); settings.tap()
+            let entry = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "生图画廊")).firstMatch
+            self.revealSetting(entry, app, in: scroll); entry.tap()
+            let items = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.imageGallery.item."))
+            self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1); items.firstMatch.tap()
+            self.waitHittable(open); open.tap(); self.waitHittable(close); close.tap()
+            let back = app.navigationBars["插画详情"].buttons["关闭"]
+            self.waitHittable(back); back.tap(); self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1)
+        }
+    }
+
     @MainActor func testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow() {
         withFixture(v1Fixture: "seedStoryPair") { app in
             let enterHub = {

@@ -15,7 +15,7 @@ enum StoryPresetJSON {
 
 // No underlying errors, raw keys, field values or file names in diagnostics.
 enum StoryPresetParseError: Error, LocalizedError {
-    case limit, json, duplicateKey, format, definition, group, order
+    case limit, json, duplicateKey, format, definition, group, fallbackGroup, order
 
     var errorDescription: String? {
         switch self {
@@ -24,8 +24,9 @@ enum StoryPresetParseError: Error, LocalizedError {
         case .duplicateKey: "JSON 对象含有重复字段。"
         case .format: "不是支持的 Chat Completion 预设。"
         case .definition: "提示词标识为空、无效或重复。"
-        case .group: "需要唯一有效的全局排序组 100001。"
-        case .order: "全局排序项无效或重复；enabled 必须为布尔值。"
+        case .group: "排序组格式无效或全局排序组 100001 重复。"
+        case .fallbackGroup: "未找到 100001；只可回退到唯一非空排序组，不能猜测或合并。"
+        case .order: "所选排序项无效或重复；enabled 必须为布尔值。"
         }
     }
 }

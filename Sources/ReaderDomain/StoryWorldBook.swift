@@ -5,12 +5,47 @@ public struct StoryWorldBook: Sendable {
     /// references themselves do not count toward a prompt's injection depth.
     public enum Position: String, Codable, Sendable { case beforePreset, afterPreset, beforeHistory, afterHistory }
 
+    /// Stored as optional JSON on the existing record; nil rows keep pre-migration behavior.
+    public struct Triggers: Codable, Equatable, Sendable {
+        public var secondaryKeywords: [String] = []
+        public var selective = false, selectiveLogic = 0
+        public var probability = 100, preventRecursion = false
+        public var sticky = 0, cooldown = 0, delay = 0
+        /// Inclusion group, not the source book name used by the UI's enable/disable switch.
+        public var scoringGroup: String?
+        public var scoringGroups: [String]? = nil
+        public var effectiveScoringGroups: [String] {
+            if let scoringGroups, !scoringGroups.isEmpty {
+                return scoringGroups
+            }
+            if let scoringGroup = scoringGroup?.trimmingCharacters(in: .whitespacesAndNewlines), !scoringGroup.isEmpty {
+                return [scoringGroup]
+            }
+            return []
+        }
+        /// Non-nil only for at-depth placement. Old payloads and ordinary positions omit both.
+        public var injectionDepth: Int?
+        public var injectionRole: String?
+    }
+
     public struct Entry: Sendable {
         public var sessionID: UUID? = nil
         public var name: String? = nil
         public var enabled: Bool
         public var constant: Bool
         public var keywords: [String]
+        public var triggers = Triggers()
+        var recordID: String?
+        public var secondaryKeywords: [String] {
+            get { triggers.secondaryKeywords } set { triggers.secondaryKeywords = newValue }
+        }
+        public var selective: Bool {
+            get { triggers.selective } set { triggers.selective = newValue }
+        }
+        /// 0 = AND ANY, 1 = NOT ALL, 2 = NOT ANY, 3 = AND ALL.
+        public var selectiveLogic: Int {
+            get { triggers.selectiveLogic } set { triggers.selectiveLogic = newValue }
+        }
         public var pattern: NSRegularExpression?
         public var position: Position
         public var order: Int
@@ -19,25 +54,65 @@ public struct StoryWorldBook: Sendable {
         /// Source book name, retained when entries from multiple books share one pool.
         public var groupName: String?
         public var probability: Int {
-            didSet { probability = min(100, max(0, probability)) }
+            get { triggers.probability } set { triggers.probability = min(100, max(0, newValue)) }
         }
-        public var preventRecursion: Bool
+        public var preventRecursion: Bool {
+            get { triggers.preventRecursion } set { triggers.preventRecursion = newValue }
+        }
         public var spoilerGuard: Bool
 
         public init(_ content: String, enabled: Bool = true, constant: Bool = false, keywords: [String] = [],
                     pattern: NSRegularExpression? = nil, position: Position = .beforeHistory, order: Int = 0,
                     groupName: String? = nil, probability: Int = 100, preventRecursion: Bool = false,
-                    spoilerGuard: Bool = false) {
+                    spoilerGuard: Bool = false, secondaryKeywords: [String] = [], selective: Bool = false,
+                    selectiveLogic: Int = 0) {
             self.spoilerGuard = spoilerGuard
             self.content = content; self.enabled = enabled; self.constant = constant; self.keywords = keywords
-            self.pattern = pattern; self.position = position; self.order = order
-            self.groupName = groupName; self.probability = min(100, max(0, probability))
-            self.preventRecursion = preventRecursion
+            self.pattern = pattern; self.position = position; self.order = order; self.groupName = groupName
+            self.secondaryKeywords = secondaryKeywords; self.selective = selective; self.selectiveLogic = selectiveLogic
+            self.probability = probability; self.preventRecursion = preventRecursion
         }
 
-        fileprivate func matches(_ text: String) -> Bool {
-            if keywords.contains(where: { !$0.isEmpty && text.localizedCaseInsensitiveContains($0) }) { return true }
-            return pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        private static func keywordMatches(_ keyword: String, in text: String) -> Bool {
+            let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            // SillyTavern regex keyword syntax: /pattern/flags
+            if trimmed.first == "/", let lastSlash = trimmed.lastIndex(of: "/"), lastSlash != trimmed.startIndex {
+                let flags = trimmed[trimmed.index(after: lastSlash)...]
+                if flags.allSatisfy({ "gimsuvdy".contains($0) }) {
+                    var options: NSRegularExpression.Options = []
+                    if flags.contains("i") { options.insert(.caseInsensitive) }
+                    if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
+                    if flags.contains("m") { options.insert(.anchorsMatchLines) }
+                    let body = String(trimmed[trimmed.index(after: trimmed.startIndex)..<lastSlash])
+                    if let regex = try? NSRegularExpression(pattern: body, options: options) {
+                        return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+                    }
+                }
+            }
+            return text.localizedCaseInsensitiveContains(trimmed)
+        }
+
+        /// Count matching keys, not occurrences. Negative selective predicates gate activation
+        /// but do not give an entry extra points for matching an excluded key.
+        fileprivate func score(_ text: String) -> Int? {
+            let hitsPattern = { pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+            let primary: Int
+            if triggers.effectiveScoringGroups.isEmpty {
+                primary = keywords.contains { Self.keywordMatches($0, in: text) } || hitsPattern() ? 1 : 0
+            } else {
+                primary = keywords.lazy.filter { Self.keywordMatches($0, in: text) }.count + (hitsPattern() ? 1 : 0)
+            }
+            guard primary > 0 else { return nil }
+            let keys = secondaryKeywords.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard selective, !keys.isEmpty else { return primary }
+            let hits = keys.filter { Self.keywordMatches($0, in: text) }.count
+            switch selectiveLogic {
+            case 1: return hits < keys.count ? primary : nil
+            case 2: return hits == 0 ? primary : nil
+            case 3: return hits == keys.count ? primary + hits : nil
+            default: return hits > 0 ? primary + hits : nil
+            }
         }
     }
 
@@ -46,8 +121,10 @@ public struct StoryWorldBook: Sendable {
     public var characterBudget: Int
     /// Removing a group restores its original per-entry enabled flags.
     public var disabledGroups: Set<String> = []
+    /// Snapshot scoped by the store to one session. Never mutated while preparing a request.
+    var lastActivation: [String: Int] = [:]
 
-    public init(entries: [Entry] = [], scanDepth: Int = 4, characterBudget: Int = 2048) {
+    public init(entries: [Entry] = [], scanDepth: Int = 4, characterBudget: Int = Int.max) {
         self.entries = entries; self.scanDepth = scanDepth; self.characterBudget = characterBudget
     }
 
@@ -56,10 +133,11 @@ public struct StoryWorldBook: Sendable {
     }
     struct References {
         var ordinary: [Position: [StoryModelMessage]] = [:]
+        var atDepth: [(depth: Int, order: Int, message: StoryModelMessage)] = []
         var guarded: [String] = []
+        var newActivations: Set<String> = []
         subscript(position: Position) -> [StoryModelMessage]? { ordinary[position] }
     }
-
 
     /// The action/history pass has first claim on the shared budget. Only accepted bodies seed the
     /// next pass. Each matching entry rolls at most once; emitted messages retain priority order.
@@ -69,23 +147,59 @@ public struct StoryWorldBook: Sendable {
             .sorted { entries[$0].order < entries[$1].order }
         var remaining = max(0, characterBudget)
         var attempted = Set<Int>(), accepted = Set<Int>()
+        var claimedGroups = Set<String>(), result = References()
         var previous: [String] = []
         for round in 0..<3 {
             var next: [String] = []
+            var candidates: [(index: Int, sticky: Bool, score: Int)] = []
+            var winners: [String: (index: Int, sticky: Bool, score: Int)] = [:]
             for index in ordered where !attempted.contains(index) {
-                let entry = entries[index]
-                let size = entry.content.count
-                guard size <= remaining else { continue }
-                if round == 0 {
-                    let recent = turns.suffix(max(0, entry.scanDepth ?? scanDepth))
-                    guard entry.constant || entry.matches(action) || recent.contains(where: {
-                        entry.matches($0.action) || entry.matches($0.narration)
-                    }) else { continue }
-                } else {
-                    guard !entry.preventRecursion, previous.contains(where: entry.matches) else { continue }
+                let entry = entries[index], trigger = entry.triggers
+                guard entry.content.count <= remaining, turns.count >= trigger.delay else { continue }
+                if trigger.effectiveScoringGroups.contains(where: { claimedGroups.contains($0) }) { continue }
+                var sticky = false
+                if let id = entry.recordID, let start = lastActivation[id], turns.count >= start {
+                    // Distances are measured in completed branch turns. A sticky of N covers
+                    // N subsequent requests, then cooldown suppresses the following M requests.
+                    let elapsed = turns.count - start, span = max(0, trigger.sticky)
+                    sticky = elapsed < span
+                    if !sticky, elapsed - span < trigger.cooldown { continue }
                 }
+                let score: Int
+                if round == 0 {
+                    if (sticky || entry.constant) && trigger.effectiveScoringGroups.isEmpty { score = 0 }
+                    else {
+                        let recent = turns.suffix(max(0, entry.scanDepth ?? scanDepth))
+                        let combined = ([action] + recent.flatMap { [$0.action, $0.narration] }).joined(separator: "\n")
+                        if let hits = entry.score(combined) { score = hits }
+                        else if sticky || entry.constant { score = 0 } else { continue }
+                    }
+                } else {
+                    guard !entry.preventRecursion else { continue }
+                    let scores = previous.lazy.compactMap(entry.score)
+                    guard let hits = (trigger.effectiveScoringGroups.isEmpty ? scores.first : scores.max()) else { continue }
+                    score = hits
+                }
+                let candidate = (index: index, sticky: sticky, score: score)
+                candidates.append(candidate)
+                for group in trigger.effectiveScoringGroups {
+                    // Higher score wins this pass; on equal scores preserve existing priority/order.
+                    if let best = winners[group], (best.sticky != sticky ? best.sticky : best.score >= score) { continue }
+                    winners[group] = candidate
+                }
+            }
+            for (index, sticky, _) in candidates {
+                let entry = entries[index], size = entry.content.count
+                if !entry.triggers.effectiveScoringGroups.isEmpty {
+                    guard entry.triggers.effectiveScoringGroups.allSatisfy({ winners[$0]?.index == index }) else { continue }
+                }
+                guard size <= remaining else { continue }
                 attempted.insert(index)
-                guard entry.probability > 0, entry.probability == 100 || rollPercent() < entry.probability else { continue }
+                guard sticky || (entry.probability > 0 && (entry.probability == 100 || rollPercent() < entry.probability)) else { continue }
+                for group in entry.triggers.effectiveScoringGroups { claimedGroups.insert(group) }
+                if !sticky, let id = entry.recordID, entry.triggers.sticky > 0 || entry.triggers.cooldown > 0 {
+                    result.newActivations.insert(id)
+                }
                 accepted.insert(index)
                 remaining -= size
                 next.append(entry.content)
@@ -93,11 +207,13 @@ public struct StoryWorldBook: Sendable {
             if next.isEmpty || remaining == 0 { break }
             previous = next
         }
-        var result = References()
         for index in ordered where accepted.contains(index) {
             let entry = entries[index]
             if entry.spoilerGuard { result.guarded.append(entry.content) }
-            else { result.ordinary[entry.position, default: []].append(.init(role: "system", content: entry.content)) }
+            else if let depth = entry.triggers.injectionDepth {
+                let message = StoryModelMessage(role: entry.triggers.injectionRole ?? "system", content: entry.content)
+                result.atDepth.append((depth, entry.order, message))
+            } else { result.ordinary[entry.position, default: []].append(.init(role: "system", content: entry.content)) }
         }
         return result
     }
@@ -106,9 +222,24 @@ public struct StoryWorldBook: Sendable {
 public typealias StoryWorldBookEntry = StoryWorldBook.Entry
 
 public extension StoryWorldBookEntry {
+    private static func token(_ raw: Any?) -> String? {
+        if let number = raw as? Int { return String(number) }
+        return (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func mapSillyTavernPosition(_ token: String?) -> StoryWorldBook.Position {
+        switch token {
+        case "before_char", "before_preset", "0": return .beforePreset
+        case "after_char", "after_preset", "1": return .afterPreset
+        case "an_bottom", "after_history", "at_depth", "3", "4": return .afterHistory
+        default: return .beforeHistory
+        }
+    }
+
     /// Imports World Info as data only; the caller decides whether to use or save these entries.
     static func importSillyTavernJSON(_ data: Data, sessionID: UUID? = nil, groupName: String? = nil) throws -> [StoryWorldBookEntry] {
-        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let cleaned = data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+        let root = try JSONSerialization.jsonObject(with: cleaned) as? [String: Any]
         let cardData = root?["data"] as? [String: Any]
         let embedded = root?["character_book"] as? [String: Any] ?? cardData?["character_book"] as? [String: Any]
         let book = root?["entries"] == nil ? embedded : root
@@ -127,15 +258,46 @@ public extension StoryWorldBookEntry {
             guard let content = row["content"] as? String,
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let keys = row["key"] as? [String] ?? row["keys"] as? [String] ?? []
+            let secondary = row["keysecondary"] as? [String] ?? row["secondary_keys"] as? [String] ?? []
             let ext = row["extensions"] as? [String: Any]
+            let base = token(row["position"]), extended = token(ext?["position"])
+            // A character_book can have a generic card position alongside the precise ST one.
+            let placement = (base == nil || base == "before_char" || base == "after_char") ? extended ?? base : base
+            let atDepth = placement == "4" || placement == "at_depth"
+            let position = mapSillyTavernPosition(placement)
+            let selective = row["selective"] as? Bool ?? !secondary.isEmpty
+            let selectiveLogic = row["selectiveLogic"] as? Int ?? ext?["selective_logic"] as? Int ?? ext?["selectiveLogic"] as? Int ?? 0
             var entry = Self(content, enabled: row["disable"] as? Bool != true && row["enabled"] as? Bool != false,
                              constant: row["constant"] as? Bool ?? false, keywords: keys,
+                             position: position,
                              order: row["order"] as? Int ?? row["insertion_order"] as? Int ?? 0, groupName: group,
                              probability: row["probability"] as? Int ?? ext?["probability"] as? Int ?? 100,
-                             preventRecursion: row["preventRecursion"] as? Bool ?? ext?["prevent_recursion"] as? Bool ?? false)
+                             preventRecursion: row["preventRecursion"] as? Bool ?? ext?["prevent_recursion"] as? Bool ?? false,
+                             secondaryKeywords: secondary, selective: selective, selectiveLogic: selectiveLogic)
+            entry.triggers.sticky = max(0, row["sticky"] as? Int ?? ext?["sticky"] as? Int ?? 0)
+            entry.triggers.cooldown = max(0, row["cooldown"] as? Int ?? ext?["cooldown"] as? Int ?? 0)
+            entry.triggers.delay = max(0, row["delay"] as? Int ?? ext?["delay"] as? Int ?? 0)
+            if row["useGroupScoring"] as? Bool ?? ext?["use_group_scoring"] as? Bool ?? false,
+               let rawGroup = (row["group"] as? String ?? ext?["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawGroup.isEmpty {
+                let groups = rawGroup.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                entry.triggers.scoringGroup = groups.first
+                entry.triggers.scoringGroups = groups.isEmpty ? nil : groups
+            }
             entry.sessionID = sessionID
             entry.name = row["comment"] as? String ?? row["name"] as? String
-            entry.scanDepth = row["depth"] as? Int ?? row["scan_depth"] as? Int
+            entry.scanDepth = row["scanDepth"] as? Int ?? row["scan_depth"] as? Int ?? ext?["scan_depth"] as? Int
+            if atDepth {
+                entry.triggers.injectionDepth = max(0, row["depth"] as? Int ?? ext?["depth"] as? Int ?? 4)
+                switch token(row["role"] ?? ext?["role"]) {
+                case "1", "user": entry.triggers.injectionRole = "user"
+                case "2", "assistant": entry.triggers.injectionRole = "assistant"
+                default: entry.triggers.injectionRole = "system"
+                }
+            } else if entry.scanDepth == nil {
+                // Legacy books used bare depth as scan depth; never use it for both purposes.
+                entry.scanDepth = row["depth"] as? Int
+            }
             return entry
         }
     }

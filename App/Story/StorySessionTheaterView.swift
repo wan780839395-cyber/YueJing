@@ -125,6 +125,8 @@ struct StorySessionTheaterView: View {
     var onResolvedRecipeChange: ((StoryVisualRecipe) -> Void)? = nil
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
+    @State private var currentAnchorID: String = "bottom"
+    @State private var hasRestoredInitialAnchor = false
     @State private var isLoadingTurns = false
     @State private var loadErrorMessage: String?
     @State private var submitBannerMessage: String?
@@ -617,6 +619,11 @@ struct StorySessionTheaterView: View {
                     Color.clear
                         .frame(height: bottomSpacerHeight)
                         .id("story.theater.bottom")
+                        .onAppear {
+                            if hasRestoredInitialAnchor {
+                                persistLastAnchor("bottom")
+                            }
+                        }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, isFloatingStatusBarVisible ? 74 : 14)
@@ -643,9 +650,57 @@ struct StorySessionTheaterView: View {
             .onChange(of: turns.count) { _ in
                 triggerLoadTavernState()
             }
+            .onChange(of: hasLoadedTurns) { loaded in
+                guard loaded, !turns.isEmpty, !hasRestoredInitialAnchor else { return }
+                hasRestoredInitialAnchor = true
+                let saved = loadSavedAnchor()
+                DispatchQueue.main.async {
+                    if let saved, saved != "bottom",
+                       let targetUUID = UUID(uuidString: saved),
+                       turns.contains(where: { $0.id == targetUUID }) {
+                        currentAnchorID = saved
+                        proxy.scrollTo(targetUUID, anchor: .top)
+                    } else {
+                        currentAnchorID = "bottom"
+                        proxy.scrollTo("story.theater.bottom", anchor: .bottom)
+                    }
+                }
+            }
             .onChange(of: isGeneratingRemote) { generating in
                 if generating {
                     scrollToBottom(proxy: proxy)
+                } else {
+                    persistLastAnchor("bottom")
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if shouldShowJumpToBottomButton {
+                    Button {
+                        scrollToBottom(proxy: proxy)
+                        persistLastAnchor("bottom")
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text("回到底部")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(style.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(style.surface.opacity(0.95), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
+                        }
+                        .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回到底部")
+                    .accessibilityIdentifier("story.theater.jumpToBottom")
+                    .padding(.trailing, LibraryAppearance.horizontalInset)
+                    .padding(.bottom, 12)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity))
                 }
             }
         }
@@ -1150,6 +1205,7 @@ struct StorySessionTheaterView: View {
         }
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetName()
+            triggerLoadTavernState()
         }
         .onDisappear {
             isViewActive = false
@@ -1625,6 +1681,11 @@ struct StorySessionTheaterView: View {
                     ForEach(turns) { turn in
                         turnRow(turn)
                             .id(turn.id)
+                            .onAppear {
+                                if hasRestoredInitialAnchor {
+                                    persistLastAnchor(turn.id.uuidString)
+                                }
+                            }
                             .transition(.opacity)
                     }
                 }
@@ -1652,6 +1713,7 @@ struct StorySessionTheaterView: View {
         let cached = turnRenderCacheHolder.cache.render(
             turnID: turn.id,
             narration: turn.narration,
+            depth: max(0, (turns.last?.sequence ?? turn.sequence) - turn.sequence),
             pipeline: displayRegexPipeline,
             regexFingerprint: displayRegexFingerprint
         )
@@ -2117,6 +2179,7 @@ struct StorySessionTheaterView: View {
             let cached = turnRenderCacheHolder.cache.render(
                 turnID: lastTurn.id,
                 narration: lastTurn.narration,
+                depth: 0,
                 pipeline: displayRegexPipeline,
                 regexFingerprint: displayRegexFingerprint
             )
@@ -2622,6 +2685,26 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private var lastAnchorDefaultsKey: String {
+        "story.theater.lastAnchor.\(session.id.uuidString)"
+    }
+
+    private var shouldShowJumpToBottomButton: Bool {
+        guard turns.count >= 3 else { return false }
+        if currentAnchorID == "bottom" { return false }
+        let lastTwoIDs = turns.suffix(2).map { $0.id.uuidString }
+        return !lastTwoIDs.contains(currentAnchorID)
+    }
+
+    private func persistLastAnchor(_ anchor: String) {
+        currentAnchorID = anchor
+        UserDefaults.standard.set(anchor, forKey: lastAnchorDefaultsKey)
+    }
+
+    private func loadSavedAnchor() -> String? {
+        UserDefaults.standard.string(forKey: lastAnchorDefaultsKey)
+    }
+
     // MARK: - Async Store & BYOK Generation Lifecycle
 
     private func resetForSessionChange() {
@@ -2630,6 +2713,8 @@ struct StorySessionTheaterView: View {
         turnRenderCacheHolder.cache.clear()
         turns = []
         hasLoadedTurns = false
+        hasRestoredInitialAnchor = false
+        currentAnchorID = "bottom"
         loadErrorMessage = nil
         submitBannerMessage = nil
         styleFeedbackMessage = nil
@@ -4069,10 +4154,14 @@ struct StorySessionTheaterView: View {
             do {
                 let snapshot = try await service.exportStoryVariables(sessionID: targetSessionID)
                 let records = try await service.storyRegexRules(sessionID: targetSessionID)
+                let presetRules: [StoryRegexRule]
+                if let id = effectiveGlobalPresetID {
+                    presetRules = try await service.store.storyPreset(id: id).regexRules
+                } else { presetRules = [] }
                 guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
                 branchVariables = snapshot.values
                 let compiledRules: [StoryRegexPipeline.Rule] = records.compactMap { record in
-                    guard record.enabled, record.stage == .display else { return nil }
+                    guard record.stage == .display else { return nil }
                     return try? StoryRegexPipeline.Rule(
                         .display,
                         pattern: record.pattern,
@@ -4082,6 +4171,8 @@ struct StorySessionTheaterView: View {
                     )
                 }
                 let nextPipeline = StoryRegexPipeline(compiledRules)
+                    .addingPresetRules(presetRules)
+                    .addingPresetRules(effectiveSession.profile?.tavernCard?.regexRules ?? [])
                 displayRegexPipeline = nextPipeline
                 displayRegexFingerprint = nextPipeline.cacheFingerprint
             } catch {
@@ -5364,10 +5455,12 @@ private struct StoryTurnEditSheet: View {
 private final class StoryStreamingStore: ObservableObject {
     @Published var actionText: String = ""
     @Published var narration: String = ""
+    @Published var startedAt: Date?
 
     func begin(actionText: String) {
         self.actionText = actionText
         self.narration = ""
+        self.startedAt = Date()
     }
 
     func update(narration: String) {
@@ -5378,6 +5471,7 @@ private final class StoryStreamingStore: ObservableObject {
     func reset() {
         actionText = ""
         narration = ""
+        self.startedAt = nil
     }
 }
 
@@ -5393,6 +5487,7 @@ private final class StoryStreamingStoreHolder: ObservableObject {
 private struct StoryTurnRenderCacheKey: Hashable {
     let turnID: UUID
     let narration: String
+    let depth: Int?
     let regexFingerprint: String
 }
 
@@ -5422,20 +5517,22 @@ private final class StoryTurnRenderCache {
     func render(
         turnID: UUID,
         narration: String,
+        depth: Int,
         pipeline: StoryRegexPipeline,
         regexFingerprint: String
     ) -> StoryCachedTurnRender {
         let key = StoryTurnRenderCacheKey(
             turnID: turnID,
             narration: narration,
+            depth: pipeline.hasDisplayDepthFilter ? depth : nil,
             regexFingerprint: regexFingerprint
         )
         if let cached = storage[key] {
             return cached
         }
         // Extract CoT before display regex rules so presets that strip <thinking> never hide it from user opt-in.
-        let thinkingSplit = StoryThinkingExtractor.extract(from: narration, allowUnclosed: false)
-        let renderedNarration = pipeline.displayText(thinkingSplit.prose)
+        let thinkingSplit = pipeline.displayedThinking(StoryThinkingExtractor.extract(from: narration, allowUnclosed: false), depth: depth)
+        let renderedNarration = pipeline.displayText(thinkingSplit.prose, depth: depth)
         let extracted = StoryActionSuggestions.extractSmallBlock(from: renderedNarration)
         let smallBlock = StorySmallBlock(
             prose: extracted.prose,
@@ -5507,6 +5604,15 @@ private struct StoryStreamingDraftCard: View {
                     Text(thinkingSplit.isStreamingThinking ? "模型思考中（未落盘）" : "模型续写中（未落盘）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(style.accent)
+                    if let startedAt = store.startedAt {
+                        TimelineView(.periodic(from: .now, by: 0.2)) { context in
+                            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+                            Text(String(format: "%.1fs", elapsed))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(style.secondary)
+                                .accessibilityIdentifier("story.streaming.elapsed")
+                        }
+                    }
                     Spacer(minLength: 4)
                     Button("取消") {
                         onCancel()

@@ -494,13 +494,60 @@ struct StoryImmersiveTests {
         }
     }
 
-    @Test func v2CardReadsCharacterAndEmbeddedBook() throws {
+    @Test func v2CardReadsCharacterAndEmbeddedBook() async throws {
         let data = Data(#"{"spec":"chara_card_v2","data":{"name":"阿禾","description":"引路人","personality":"寡言","scenario":"渡口","first_mes":"上船吧。","mes_example":"船往北走。","extensions":{"unknown":true},"character_book":{"entries":[{"keys":["北岸"],"content":"北岸有灯。"}]}}}"#.utf8)
         let card = try StoryTavernCardParser.parse(data: data)
         #expect([card.name, card.description, card.personality, card.scenario, card.firstMessage, card.mesExample] ==
                 ["阿禾", "引路人", "寡言", "渡口", "上船吧。", "船往北走。"])
         #expect(card.worldBookEntries.map(\.content) == ["北岸有灯。"])
         #expect(card.worldBookEntries.first?.keywords == ["北岸"])
+        #expect(card.sessionOpening == "上船吧。")
+        let old = try JSONDecoder().decode(StoryCharacterProfile.self, from: Data(#"{"identity":"旧档"}"#.utf8))
+        #expect(old.identity == "旧档" && old.tavernCard == nil)
+
+        let extended = try StoryTavernCardParser.parse(data: Data(#"""
+        {"data":{"name":"甲","description":"引路","personality":"寡言","scenario":"渡口","mes_example":"示范对白",
+        "first_mes":" ","alternate_greetings":["","  渡口见。\n","另一个开场"],"system_prompt":"卡内系统词",
+        "post_history_instructions":"卡内后置词","extensions":{"regex_scripts":[
+          {"findRegex":"/(旧)/gy","replaceString":"$$<$1>{{match}}","promptOnly":true,"placement":[2]},
+          {"findRegex":"/旧/g","replaceString":"不可存","placement":[2]},
+          {"findRegex":"/旧/gg","replaceString":"无效","promptOnly":true,"placement":[2]}]}}}
+        """#.utf8))
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let created = try await f.service.startStory(book: book, roleKind: .original, roleName: extended.name, premise: "渡口",
+                                                     profile: extended.sessionProfile, customOpening: extended.sessionOpening)
+        let draft = try await f.service.prepareStoryGeneration(session: created, expectedCount: 0, action: "旧", configuration: config)
+        let turn = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in "旧旧门旧" }
+        let reopened = try LibraryStore(root: f.managed)
+        let saved = try #require(try await reopened.storySessions().first { $0.id == created.id })
+        let fields = try #require(saved.profile?.tavernCard)
+        #expect(fields == extended.sessionProfile.tavernCard && fields.regexRules.count == 3)
+        #expect([fields.name, fields.description, fields.personality, fields.scenario] == ["甲", "引路", "寡言", "渡口"])
+        #expect(fields.firstMessage == " " && saved.customOpening == "  渡口见。\n" && saved.opening == created.opening)
+        #expect(fields.alternateGreetings == ["", "  渡口见。\n", "另一个开场"])
+        let rows = try await reopened.storyTurns(sessionID: saved.id)
+        let brief = StorySceneBrief(session: saved, turns: rows[...], memory: .empty, action: "旧")
+        #expect(brief.history.contains { $0.role == "assistant" && $0.content == "$<旧>旧$<旧>旧门旧" })
+        #expect(brief.history.contains { $0.role == "system" && $0.content == "卡内系统词" })
+        #expect(brief.history.contains { $0.content.contains("示范对白") } && brief.history.last?.content == "卡内后置词")
+        #expect(!brief.history.contains { $0.content.contains("另一个开场") })
+        #expect(brief.entries.contains { $0.layer == .recentNarration && $0.text == "旧旧门旧" })
+        #expect(rows == [turn] && turn.action == "旧" && turn.narration == "旧旧门旧")
+        let child = try await f.service.forkStory(sessionID: saved.id, after: 1, expectedCount: 1)
+        #expect(child.profile == saved.profile)
+
+        let sets = StoryRegexRule(name: "Unicode sets", pattern: "/[[a-z]--[aeiou]]/gv", replacement: "_",
+                                  enabled: true, stages: [.display], placement: [2], minDepth: 1, maxDepth: 2)
+        let pipeline = StoryRegexPipeline().addingPresetRules([sets])
+        #expect(pipeline.displayText("bat", depth: 0) == "bat" && pipeline.displayText("bat", depth: 3) == "bat")
+        if #available(iOS 17.0, macOS 14.0, *) {
+            #expect(pipeline.displayText("bat", depth: 1) == "_a_")
+        } else if pipeline.rules.isEmpty {
+            #expect(pipeline.displayText("bat", depth: 1) == "bat")
+        } else {
+            #expect(pipeline.displayText("bat", depth: 1) == "_a_")
+        }
     }
 
     @Test func pngReadsCharaAndPrefersCompressedInternationalV3() throws {
@@ -516,7 +563,7 @@ struct StoryImmersiveTests {
 
     @Test func standaloneWorldBooksAppendWithoutReplacingLibrary() async throws {
         let array = Data(#"{"entries":[{"content":"旧地名","constant":true}]}"#.utf8)
-        let dictionary = Data(#"{"entries":{"7":{"key":["桥"],"content":"石桥","disable":true,"order":27,"depth":9}}}"#.utf8)
+        let dictionary = Data(#"{"name":"atlas","entries":{"7":{"key":["桥"],"secondary_keys":["白","石"],"content":"石桥","disable":true,"order":27,"depth":9,"extensions":{"selective_logic":3,"probability":35,"prevent_recursion":true,"sticky":2,"cooldown":1,"delay":3,"group":"bridge","use_group_scoring":true}}}}"#.utf8)
         #expect(try StoryTavernCardParser.parseStandaloneWorldBook(data: array).first?.constant == true)
         let rows = try StoryTavernCardParser.parseStandaloneWorldBook(data: dictionary)
         #expect(rows.map(\.content) == ["石桥"] && rows.first?.keywords == ["桥"])
@@ -533,6 +580,17 @@ struct StoryImmersiveTests {
         #expect(saved.map(\.content) == initial.map(\.content) + ["旧地名", "石桥"])
         let local = try #require(saved.last)
         #expect(local.sessionID == session.id.uuidString && !local.enabled && local.priority == 27 && local.scanDepth == 9)
+        let restored = local.entry
+        #expect(restored.groupName == "atlas" && restored.triggers.scoringGroup == "bridge")
+        #expect(restored.selective && restored.selectiveLogic == 3 && restored.secondaryKeywords == ["白", "石"])
+        #expect(restored.probability == 35 && restored.preventRecursion)
+        #expect(restored.triggers.sticky == 2 && restored.triggers.cooldown == 1 && restored.triggers.delay == 3)
+        var edited = local
+        edited.triggers = nil // the basic editor doesn't supply advanced controls
+        edited.content = "石桥（修订）"
+        try await fresh.saveStoryWorldBookEntry(edited)
+        let updated = try await fresh.storyWorldBookEntries(sessionID: session.id)
+        #expect(updated.last?.triggers == local.triggers)
     }
 
     @Test func canonTimelineSeparatesPossibleEventsFromBindingChanges() throws {

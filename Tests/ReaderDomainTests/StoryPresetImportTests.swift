@@ -86,5 +86,18 @@ struct StoryPresetImportTests {
         #expect(ready.summary.canSelect && ready.issues.isEmpty && ready.entries == [version.entries[0], history])
         #expect(try await reopened.storyPresets() == [ready.summary])
         #expect(try await f.service.importStoryPreset(from: url) == ready)
+
+        // Reimport the original bytes from an edited v1 snapshot that dropped empty host markers.
+        let data = Data(json.replacingOccurrences(of: #""prompts":["#, with: #""prompts":[{"identifier":"scenario","marker":true},"#)
+            .replacingOccurrences(of: #""order":["#, with: #""order":[{"identifier":"scenario","enabled":true},"#).utf8)
+        var previous = try StoryPresetParser.parse(data, fallbackName: "旧档")
+        previous.snapshotRevision = 1
+        previous.entries.removeAll { $0.identifier == "scenario" }
+        previous.entries[0] = ready.entries[0]
+        _ = try await f.store.saveStoryPreset(previous)
+        try data.write(to: url)
+        let upgraded = try await f.service.importStoryPreset(from: url)
+        #expect(upgraded.entries.map(\.identifier) == ["scenario", "main", "chatHistory"])
+        #expect(upgraded.entries[0].slot == .scenario && upgraded.entries[1] == ready.entries[0])
     }
 }

@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import ReaderDomain
+import UIKit
 
 /// Only an explicit UI-test UUID selects a fresh temporary library. Never opens/removes the user's library.
 enum ReadingUITestFixture {
@@ -46,6 +47,17 @@ enum ReadingUITestFixture {
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
         #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "imagePreview" {
+            guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else { throw FixtureError.missingBook }
+            let scene = try await service.startStory(book: book, roleKind: .original, roleName: "合成画师", premise: "", profile: nil, customOpening: "窗边。\n[img: fixture-window]")
+            await MainActor.run {
+                let image = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 80)).image { ctx in
+                    UIColor.systemBlue.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 80))
+                }
+                let prompt = StoryImageStylePreset.composePrompt(base: "fixture-window", style: StoryImageStyleStore.selectedPreset())
+                StoryGeneratedImageGalleryStore.shared.seedPreviewFixture(sessionID: scene.id, prompt: prompt, image: image)
+            }
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "seedStoryPair" {
             let books = try await service.store.books()
             guard let book = books.first(where: { $0.title == "UITest-Short-B" }) else { throw FixtureError.missingBook }

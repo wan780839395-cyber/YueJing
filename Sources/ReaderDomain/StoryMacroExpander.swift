@@ -1,46 +1,179 @@
 import Foundation
 
-/// Only preset templates are interpreted. Replacement values (including braces, $ and \) are literal.
+/// Only preset/worldbook templates are interpreted. Replacement values (including braces, $ and \) are literal.
 enum StoryMacroExpander {
-    private static let token = try! NSRegularExpression(pattern: #"(?<!\{)\{\{(user|char|(?:var|getvar|getglobalvar|xbgetvar)::[^{}:]+|random::[^{}]+|roll:\d+[dD]\d+)\}\}(?!\})"#)
+    struct Context: Sendable {
+        var persona: String = ""
+        var lastUserMessage: String = ""
+        var lastCharMessage: String = ""
+        var lastMessage: String = ""
+        var lastMessageId: Int = 0
+        var now: Date = Date()
+    }
+
+    private static let token = try! NSRegularExpression(
+        pattern: #"(?<!\{)\{\{(//[^}]*|[A-Za-z_][A-Za-z0-9_]*(?:::[^}]*|:\d+[dD]\d+)?)\}\}(?!\})"#
+    )
 
     static func expand(_ template: String, user: String, character: String, variables: [String: String],
                        remainingBytes: inout Int) throws -> String {
+        var mutableVars = variables
+        return try expand(template, user: user, character: character, variables: &mutableVars,
+                          context: Context(), remainingBytes: &remainingBytes)
+    }
+
+    static func expand(_ template: String, user: String, character: String, variables: inout [String: String],
+                       context: Context = Context(), remainingBytes: inout Int) throws -> String {
         let source = template as NSString
         var end = 0, result = ""
+        var trimNextLeading = false
+
         func append(_ value: String) throws {
-            let size = value.utf8.count
+            var chunk = value
+            if trimNextLeading {
+                chunk = String(chunk.drop(while: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" }))
+                trimNextLeading = false
+            }
+            let size = chunk.utf8.count
             guard size <= remainingBytes else { throw StoryGenerationError.budget }
             remainingBytes -= size
-            result += value
+            result += chunk
         }
+
+        func trimTrailingWhitespace() {
+            while let last = result.last, last == " " || last == "\t" || last == "\r" || last == "\n" {
+                let removed = result.removeLast()
+                remainingBytes += String(removed).utf8.count
+            }
+        }
+
         for match in token.matches(in: template, range: NSRange(location: 0, length: source.length)) {
-            try append(source.substring(with: NSRange(location: end, length: match.range.location - end)))
+            let literalRange = NSRange(location: end, length: match.range.location - end)
+            if literalRange.length > 0 {
+                try append(source.substring(with: literalRange))
+            }
+            let rawToken = source.substring(with: match.range)
             let body = source.substring(with: match.range(at: 1))
+
+            if body.hasPrefix("//") {
+                // SillyTavern comment macro {{// ...}} expands to empty string.
+                end = NSMaxRange(match.range)
+                continue
+            }
+
             let parts = body.components(separatedBy: "::")
-            switch parts[0] {
-            case "user": try append(user)
-            case "char": try append(character)
-            case "var": try append(variables[parts[1]] ?? source.substring(with: match.range))
-            case "random": try append(parts.dropFirst().randomElement() ?? "")
-            case "getvar", "getglobalvar", "xbgetvar": try append(StoryVariablePath.read(parts[1], in: variables) ?? "")
-            default:
-                let dice = body.dropFirst(5).lowercased().split(separator: "d")
-                guard dice.count == 2, let n = Int(dice[0]), let m = Int(dice[1]), m > 0 else { throw StoryGenerationError.unsupported }
-                var total = 0
-                if m == 1 { total = n } else {
-                    for i in 0..<n {
-                        if i.isMultiple(of: 1024) { try Task.checkCancellation() }
-                        let (sum, overflow) = total.addingReportingOverflow(Int.random(in: 1...m))
-                        guard !overflow else { throw StoryGenerationError.unsupported }
-                        total = sum
-                    }
+            let head = parts[0].lowercased()
+
+            switch head {
+            case "user" where parts.count == 1:
+                try append(user)
+            case "char" where parts.count == 1:
+                try append(character)
+            case "persona" where parts.count == 1:
+                try append(context.persona)
+            case "newline" where parts.count == 1:
+                try append("\n")
+            case "trim" where parts.count == 1:
+                trimTrailingWhitespace()
+                trimNextLeading = true
+            case "lastusermessage" where parts.count == 1:
+                try append(context.lastUserMessage)
+            case "lastcharmessage" where parts.count == 1:
+                try append(context.lastCharMessage)
+            case "lastmessage" where parts.count == 1:
+                try append(context.lastMessage)
+            case "lastmessageid" where parts.count == 1:
+                try append(String(context.lastMessageId))
+            case "time" where parts.count == 1:
+                try append(formatDate(context.now, format: "HH:mm"))
+            case "date" where parts.count == 1:
+                try append(formatDate(context.now, format: "yyyy-MM-dd"))
+            case "isotime" where parts.count == 1:
+                try append(formatDate(context.now, format: "HH:mm:ss"))
+            case "isodate" where parts.count == 1:
+                try append(formatDate(context.now, format: "yyyy-MM-dd"))
+            case "weekday" where parts.count == 1:
+                try append(formatDate(context.now, format: "EEEE"))
+            case "var" where parts.count == 2 && !parts[1].isEmpty:
+                try append(variables[parts[1]] ?? rawToken)
+            case "getvar", "getglobalvar", "xbgetvar":
+                if parts.count == 2 && !parts[1].isEmpty {
+                    try append(StoryVariablePath.read(parts[1], in: variables) ?? "")
+                } else {
+                    try append(rawToken)
                 }
-                try append(String(total))
+            case "setvar", "setglobalvar":
+                if parts.count >= 3 && !parts[1].isEmpty {
+                    let value = parts.dropFirst(2).joined(separator: "::")
+                    variables[parts[1]] = value
+                } else {
+                    try append(rawToken)
+                }
+            case "addvar", "addglobalvar":
+                if parts.count >= 3 && !parts[1].isEmpty {
+                    let delta = parts.dropFirst(2).joined(separator: "::")
+                    let current = variables[parts[1]] ?? "0"
+                    if let lhs = Double(current), let rhs = Double(delta), lhs.isFinite, rhs.isFinite {
+                        let sum = lhs + rhs
+                        variables[parts[1]] = (sum.rounded() == sum && abs(sum) < 1e12) ? String(Int(sum)) : String(sum)
+                    } else {
+                        variables[parts[1]] = (variables[parts[1]] ?? "") + delta
+                    }
+                } else {
+                    try append(rawToken)
+                }
+            case "incvar", "incglobalvar", "decvar", "decglobalvar":
+                if parts.count == 2 && !parts[1].isEmpty {
+                    let step: Double = head.hasPrefix("inc") ? 1 : -1
+                    let current = Double(variables[parts[1]] ?? "0") ?? 0
+                    let next = current + step
+                    let formatted = (next.rounded() == next && abs(next) < 1e12) ? String(Int(next)) : String(next)
+                    variables[parts[1]] = formatted
+                    try append(formatted)
+                } else {
+                    try append(rawToken)
+                }
+            case "random", "pick":
+                if parts.count >= 2 {
+                    try append(parts.dropFirst().randomElement() ?? "")
+                } else {
+                    try append(rawToken)
+                }
+            default:
+                if head.hasPrefix("roll:") {
+                    let dice = head.dropFirst(5).split(separator: "d")
+                    guard dice.count == 2, let n = Int(dice[0]), let m = Int(dice[1]), m > 0 else {
+                        throw StoryGenerationError.unsupported
+                    }
+                    var total = 0
+                    if m == 1 {
+                        total = n
+                    } else {
+                        for i in 0..<n {
+                            if i.isMultiple(of: 1024) { try Task.checkCancellation() }
+                            let (sum, overflow) = total.addingReportingOverflow(Int.random(in: 1...m))
+                            guard !overflow else { throw StoryGenerationError.unsupported }
+                            total = sum
+                        }
+                    }
+                    try append(String(total))
+                } else {
+                    // Unknown / future SillyTavern macros remain literal without blocking.
+                    try append(rawToken)
+                }
             }
             end = NSMaxRange(match.range)
         }
-        try append(source.substring(from: end))
+        if end < source.length {
+            try append(source.substring(from: end))
+        }
         return result
+    }
+
+    private static func formatDate(_ date: Date, format: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter.string(from: date)
     }
 }

@@ -41,6 +41,14 @@ func checkStoryPresetParser() throws {
     try check(ready.entries.map(\.content) == ["只写阿禾亲眼看见的事。", "从一场雨写起。", "让人物先行动，再交代原因。", ""], "literal bodies")
     try check(ready.parameters == ["temperature":"0.7", "top_p":"0.9", "max_tokens":"480"], "mapped parameters")
     try check(ready.ignoredFields == ["new_chat_prompt", "squash_system_messages"], "neutral settings")
+    let fallback = edit("100001", "100002") // empty default plus one nonempty order
+    let selected = try parse(fallback)
+    try check(selected.summary.canSelect && selected.entries == ready.entries, "unique nonstandard order")
+    let competing = #""order":[{"identifier":"B","enabled":false}]"#
+    let emptyOrder = #""order":[]"#
+    try check(try parse(edit(emptyOrder, competing)).entries == ready.entries, "canonical order wins")
+    try invalid(Data(fallback.replacingOccurrences(of: emptyOrder, with: competing).utf8), "ambiguous nonstandard orders")
+    try invalid(Data(fallback.replacingOccurrences(of: emptyOrder, with: #""order":false"#).utf8), "malformed fallback group")
 
     let mixed = edit(#""system","content":"从一场雨写起。""#, #""assistant","content":"  A\n""#)
         .replacingOccurrences(of: #""A","enabled":false"#, with: #""A","enabled":true"#)
@@ -69,7 +77,9 @@ func checkStoryPresetParser() throws {
         edit(#""chatHistory","enabled":true"#, #""chatHistory","enabled":false"#),
         edit(#""marker":true"#, #""marker":1"#), edit(#""marker":true"#, #""marker":true,"content":"x""#),
         edit(#""temperature":0.7"#, #""temperature":true"#), edit(#""top_p":0.9"#, #""top_p":2"#),
-        edit("480", "480.0"), edit("480", "2147483648")
+        edit("480", "480.0"), edit("480", "2147483648"), extra(#""top_k":64.0"#), extra(#""top_k":-1"#),
+        extra(#""top_a":true"#), extra(#""min_p":"0.5""#), extra(#""min_p":1.1"#), extra(#""repetition_penalty":1e999"#),
+        extra(#""seed":1.5"#)
     ]
     for (n, source) in blocked.enumerated() {
         let result = try parse(source)
@@ -77,7 +87,7 @@ func checkStoryPresetParser() throws {
     }
 
     let invalidSources = ["{}", "[]", "", ferry + "x", extra(#""entries":{}"#), extra(#""spec":"chara_card_v2""#),
-        edit("100000", "100001"), edit("100001", "100002"), edit("100001", "100001.0"), edit("100001", "true"),
+        edit("100000", "100001"), edit("100001", "100001.0"), edit("100001", "true"),
         edit(#""identifier":"A","role""#, #""identifier":"B","role""#),
         edit(missing, #""B","enabled":true"#), edit(missing, #""C","enabled":1"#), edit(missing, #""C","enabled":"true""#),
         extra(#""temperature":0"#), extra(#""api_key":{"k":1,"\u006b":2}"#), edit("480", "0480"), edit("480", "1e"),

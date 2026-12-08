@@ -4,76 +4,32 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "imageProbeDistinguishesGenerationRouteFromCatalogAndDownload"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "worldSignalsSelectSettingSpecificRoleQuestions"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "remoteInstallerAcceptsDirectTavernHelperScriptJSON"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "questionDraftKeepsSixDimensionsAndGenreFallback"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "legacyProfileDecodesAndAnchorsPlayerIdentity"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "presetNullFieldsRegexMatchTokenDepthAndWorldBookSelectivePositionAlignWithSillyTavern"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "openingUpdateRestoresFullDossierAfterReopen"
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift",
-      "name": "typographyPersistsClampedValuesAndResetsToPreset"
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
     },
     {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "adjacentSystemMessagesMergeWithoutCrossingRoleBoundaries"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "profileUpdatePreservesCustomOpeningAndReloads"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "continuityLedgerInjectsAntiContradictionGuardInPresetAndDefaultModes"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "branchAnalysisParsesFencedJSONAndMergesContinuityFacts"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "actionTemplatesAppendWithoutOverwritingAndPersistFavorites"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "visualSheetsKeepProtagonistAndSideCharacterDesignsWithWeapons"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "worldVisualAnchorAdaptsChineseXianxiaAndPreventsWesternDrift"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "layeredVisualConsistencyKeepsCoreIdentityWhileAdaptingOutfitAndWeaponToPlot"
-    },
-    {
-      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
-      "name": "imageStylesRoundTripAndComposeWithoutDuplicates"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "epubFactMissLeavesRequestMessagesUnchanged"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "immersiveQuestionsParseJSONAndFallBackOffline"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "savedTavernSummaryReachesOnlyItsBranchRequest"
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
@@ -81,11 +37,47 @@
     },
     {
       "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
+      "name": "boundPresetRegexFiltersHistoryAndDisplayWithExplicitOverrides"
     },
     {
-      "file": "ReaderDomainTests/StoryMemoryTests.swift",
-      "name": "committedMemoryRecoversWithoutRewritingAndReachesNextRequest"
+      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "name": "recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "savedTavernSummaryReachesOnlyItsBranchRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "immersiveQuestionsParseJSONAndFallBackOffline"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "presetExtractsRegexScriptsWithoutExecutingThem"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
+      "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "tavernMapperExecutesStaticVariableTool"
+    },
+    {
+      "file": "ReaderDomainTests/StoryModelExecutionTests.swift",
+      "name": "remoteMapsLargeBundledScriptAndEnforcesMemoryBackstop"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -94,6 +86,10 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryCachedIllustrationOpensFromProseAndGallery"
     }
   ],
   "build_timeout_seconds": 900,

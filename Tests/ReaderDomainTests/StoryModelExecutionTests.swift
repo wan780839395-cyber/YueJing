@@ -475,7 +475,7 @@ struct StoryModelExecutionTests {
             let candidates = try StoryTavernRemoteInstaller.resolveURLCandidates(from: input)
             #expect(candidates.map(\.absoluteString) == manifests)
         }
-        let result = try await StoryTavernRemoteInstaller.install(from: repo) { url in
+        let result = try await StoryTavernRemoteInstaller.inspect(from: repo) { url in
             switch url.absoluteString {
             case manifests[0]: throw URLError(.fileDoesNotExist)
             case manifests[1]:
@@ -488,6 +488,7 @@ struct StoryModelExecutionTests {
         #expect(result.spec.name == "天气" && result.version == "1.2.3")
         #expect(!result.spec.enabled && result.matchedBuiltinSuite == nil)
         #expect(result.unmappedFeatures == ["document.querySelector", "requires", "unsupported script syntax"])
+        #expect(throws: StoryPluginInstallError.self) { try result.requireInstallable() }
         let builtin = try await StoryTavernRemoteInstaller.install(from: "https://github.com/example/LittleWhiteBox") { url in
             url.pathExtension == "json" ? Data(#"{"display_name":"小白","js":"index.js"}"#.utf8) : Data("window.alert('host');".utf8)
         }
@@ -496,7 +497,7 @@ struct StoryModelExecutionTests {
 
     @Test func remoteDeclarativeJSONDefaultsToEnabled() async throws {
         let source = "https://example.invalid/weather.json"
-        let result = try await StoryTavernRemoteInstaller.install(from: source) { url in
+        let result = try await StoryTavernRemoteInstaller.inspect(from: source) { url in
             #expect(url.absoluteString == source)
             return Data(#"{"id":"weather","name":"天气","tools":[],"rules":[]}"#.utf8)
         }

@@ -8,9 +8,33 @@ public struct StoryTavernRemoteInstallResult: Sendable {
     public let unmappedFeatures: [String]
     public let isManifestPlugin: Bool
     public let matchedBuiltinSuite: String?
+    public internal(set) var format: StoryTavernPluginFormat = .declarativeSpec
+    public internal(set) var scriptButtons: [String] = []
+    public internal(set) var info: String? = nil
+
+    /// Inspection can describe host-only scripts; only real native behavior may be installed.
+    public func requireInstallable() throws {
+        guard !spec.rules.isEmpty ||
+              spec.tools.contains(where: { StoryPluginHost.xbTool($0.name) != nil }) ||
+              !(spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+            throw StoryPluginInstallError.noNativeBehavior(format, spec.name)
+        }
+        _ = try StoryDeclarativePlugin(spec)
+    }
 }
 
 public typealias StoryRemotePluginInstallResult = StoryTavernRemoteInstallResult
+
+public enum StoryPluginInstallError: LocalizedError {
+    case noNativeBehavior(StoryTavernPluginFormat, String), multipleItems
+    public var errorDescription: String? {
+        switch self {
+        case let .noNativeBehavior(format, name):
+            return "已识别「\(name)」（\(format.displayTitle)），但没有可用的原生规则。宿主扩展不是脚本配置；请在酒馆助手中导出具体脚本 JSON，再使用本地插件导入检查兼容性。依赖浏览器宿主的脚本不能原样运行。没有保存空配置。"
+        case .multipleItems: return "这是多项插件包。请下载 JSON 后使用本地插件导入，以保留所有条目。"
+        }
+    }
+}
 
 /// Downloads plugin descriptions for static import. Never executes remote JavaScript.
 public enum StoryTavernRemoteInstaller {
@@ -24,7 +48,7 @@ public enum StoryTavernRemoteInstaller {
     public static func resolveURLCandidates(from rawURL: String) throws -> [URL] {
         let input = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: input), isWebURL(url) else { throw URLError(.badURL) }
-        let isPluginFile = ["json", "js"].contains(url.pathExtension.lowercased())
+        let isPluginFile = ["json", "js", "mjs"].contains(url.pathExtension.lowercased())
         if url.host?.lowercased() == "github.com", let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             let path = parts.percentEncodedPath.split(separator: "/").map(String.init)
             guard path.count >= 2 else { throw URLError(.badURL) }
@@ -48,6 +72,12 @@ public enum StoryTavernRemoteInstaller {
     }
 
     public static func install(from rawURL: String, fetch: Fetch = defaultFetch) async throws -> StoryRemotePluginInstallResult {
+        let result = try await inspect(from: rawURL, fetch: fetch)
+        try result.requireInstallable()
+        return result
+    }
+
+    public static func inspect(from rawURL: String, fetch: Fetch = defaultFetch) async throws -> StoryRemotePluginInstallResult {
         let candidates = try resolveURLCandidates(from: rawURL)
         for (index, url) in candidates.enumerated() {
             let data: Data
@@ -60,33 +90,42 @@ public enum StoryTavernRemoteInstaller {
                 continue
             }
             guard data.count <= fileLimit else { throw URLError(.dataLengthExceedsMaximum) }
-            if let spec = try decodeSpec(data) {
-                return .init(spec: spec, sourceURL: url.absoluteString, version: nil, unmappedFeatures: [], isManifestPlugin: false, matchedBuiltinSuite: nil)
-            }
             let text = try utf8(data)
-            if url.pathExtension.lowercased() == "js" {
+            if ["js", "mjs"].contains(url.pathExtension.lowercased()) {
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 return .init(spec: mapping.spec, sourceURL: url.absoluteString, version: nil,
-                             unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil)
+                             unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil, format: mapping.format,
+                             scriptButtons: mapping.scriptButtons, info: mapping.info)
             }
-            let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-            let entry = manifest.js.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !entry.isEmpty, let scriptURL = URL(string: entry, relativeTo: url)?.absoluteURL,
-                  isWebURL(scriptURL) else { throw URLError(.badURL) }
-            let script = try await fetch(scriptURL)
-            guard script.count <= fileLimit else { throw URLError(.dataLengthExceedsMaximum) }
-            let mapping = StoryTavernPluginMapper.map(manifestJSON: text, scriptSource: try utf8(script))
-            let identities = url.pathComponents + [manifest.name ?? "", manifest.display_name ?? ""]
-            let matchesSuite = identities.contains { ["littlewhitebox", "xiaobaix"].contains($0.lowercased()) }
-            let spec = mapping.spec
-            let enabledSpec = StoryDeclarativePluginSpec(id: spec.id, name: spec.name, enabled: spec.enabled || matchesSuite,
-                tools: matchesSuite && spec.tools.isEmpty ? StoryPluginHost.xbDeclarations : spec.tools,
-                rules: matchesSuite && spec.rules.isEmpty ? ["plot-log", "state", "YJ_VARS"].map { tag in
-                    .afterModelReply(pattern: "(?s)<\(tag)>(.*?)</\(tag)>", group: 1, key: "xb.capture.\(tag)")
-                } : spec.rules)
-            return .init(spec: enabledSpec, sourceURL: url.absoluteString, version: manifest.version,
-                         unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: true,
-                         matchedBuiltinSuite: matchesSuite ? "小白X 兼容套件" : nil)
+            if let manifest = try? JSONDecoder().decode(Manifest.self, from: data) {
+                let entry = manifest.js.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !entry.isEmpty, let scriptURL = URL(string: entry, relativeTo: url)?.absoluteURL,
+                      isWebURL(scriptURL) else { throw URLError(.badURL) }
+                let script = try await fetch(scriptURL)
+                guard script.count <= fileLimit else { throw URLError(.dataLengthExceedsMaximum) }
+                let mapping = StoryTavernPluginMapper.map(manifestJSON: text, scriptSource: try utf8(script))
+                let identities = url.pathComponents + [manifest.name ?? "", manifest.display_name ?? ""]
+                let matchesSuite = identities.contains { ["littlewhitebox", "xiaobaix"].contains($0.lowercased()) }
+                let spec = mapping.spec
+                let enabledSpec = StoryDeclarativePluginSpec(id: spec.id, name: spec.name, enabled: spec.enabled || matchesSuite,
+                    tools: matchesSuite && spec.tools.isEmpty ? StoryPluginHost.xbDeclarations : spec.tools,
+                    rules: matchesSuite && spec.rules.isEmpty ? ["plot-log", "state", "YJ_VARS"].map { tag in
+                        .afterModelReply(pattern: "(?s)<\(tag)>(.*?)</\(tag)>", group: 1, key: "xb.capture.\(tag)")
+                    } : spec.rules)
+                return .init(spec: enabledSpec, sourceURL: url.absoluteString, version: manifest.version,
+                             unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: true,
+                             matchedBuiltinSuite: matchesSuite ? "小白X 兼容套件" : nil, format: .extensionManifest)
+            }
+            // Fallback: SillyTavern / JS-Slash-Runner script export JSON or tool declaration JSON hosted at a direct .json URL.
+            let fallbackName = url.deletingPathExtension().lastPathComponent
+            let mappings = try StoryTavernPluginMapper.importJSON(data, fallbackName: fallbackName)
+            guard mappings.count == 1 else { throw StoryPluginInstallError.multipleItems }
+            if let first = mappings.first {
+                return .init(spec: first.spec, sourceURL: url.absoluteString, version: nil,
+                             unmappedFeatures: first.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil,
+                             format: first.format, scriptButtons: first.scriptButtons, info: first.info)
+            }
+            throw URLError(.cannotDecodeContentData)
         }
         throw URLError(.badURL)
     }
@@ -103,15 +142,6 @@ public enum StoryTavernRemoteInstaller {
         return text
     }
 
-    private static func decodeSpec(_ data: Data) throws -> StoryDeclarativePluginSpec? {
-        let decoder = JSONDecoder()
-        if let spec = try? decoder.decode(StoryDeclarativePluginSpec.self, from: data) { return spec }
-        // Remote declarative specs may omit enabled; preserve any explicit choice and the local Codable format.
-        guard var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              json["rules"] != nil, json["id"] != nil, json["enabled"] == nil else { return nil }
-        json["enabled"] = true
-        return try decoder.decode(StoryDeclarativePluginSpec.self, from: JSONSerialization.data(withJSONObject: json))
-    }
 
     public static func defaultFetch(_ url: URL) async throws -> Data {
         guard isWebURL(url) else { throw URLError(.badURL) }

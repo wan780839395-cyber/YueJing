@@ -1,0 +1,93 @@
+import SwiftUI
+import UIKit
+
+/// The full-screen route owns only an already-decoded image, never a generation task.
+struct StoryViewableIllustration: View {
+    let image: UIImage
+    let cornerRadius: CGFloat
+    @State private var presenting = false
+
+    var body: some View {
+        Button { presenting = true } label: {
+            Image(uiImage: image).resizable().scaledToFit()
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看大图")
+        .accessibilityIdentifier("story.illustration.open")
+        .fullScreenCover(isPresented: $presenting) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                IllustrationZoomView(image: image)
+                Button { presenting = false } label: {
+                    Image(systemName: "xmark").font(.headline)
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(.white).background(.black.opacity(0.65), in: Circle())
+                }
+                .padding(12).accessibilityLabel("关闭大图")
+                .accessibilityIdentifier("story.illustration.close")
+            }
+            .accessibilityAction(.escape) { presenting = false }
+        }
+    }
+}
+
+private struct IllustrationZoomView: UIViewRepresentable {
+    let image: UIImage
+    func makeUIView(context: Context) -> Canvas { Canvas(frame: .zero) }
+    func updateUIView(_ view: Canvas, context: Context) {
+        guard view.picture.image !== image else { return }
+        view.picture.image = image
+        view.lastSize = .zero
+        view.setNeedsLayout()
+    }
+
+    final class Canvas: UIScrollView, UIScrollViewDelegate {
+        let picture = UIImageView()
+        var lastSize = CGSize.zero
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delegate = self
+            contentInsetAdjustmentBehavior = .never
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            minimumZoomScale = 1
+            maximumZoomScale = 5
+            addSubview(picture)
+            picture.isAccessibilityElement = true
+            picture.accessibilityLabel = "剧情插画"
+            let tap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
+            tap.numberOfTapsRequired = 2
+            addGestureRecognizer(tap)
+        }
+        required init?(coder: NSCoder) { return nil }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let size = bounds.size
+            guard size != lastSize, size.width > 0, size.height > 0,
+                  let source = picture.image?.size, source.width > 0, source.height > 0 else { return }
+            lastSize = size
+            setZoomScale(1, animated: false)
+            let fit = min(size.width / source.width, size.height / source.height)
+            picture.frame = CGRect(origin: .zero, size: CGSize(width: source.width * fit, height: source.height * fit))
+            contentSize = picture.frame.size
+            centerPicture()
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        }
+        private func centerPicture() {
+            let x = max(0, (bounds.width - picture.frame.width) / 2)
+            let y = max(0, (bounds.height - picture.frame.height) / 2)
+            contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+        }
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { picture }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) { centerPicture() }
+        @objc private func toggleZoom(_ tap: UITapGestureRecognizer) {
+            if zoomScale > minimumZoomScale { setZoomScale(minimumZoomScale, animated: true); return }
+            let point = tap.location(in: picture)
+            let width = bounds.width / 2.5, height = bounds.height / 2.5
+            zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height), animated: true)
+        }
+    }
+}

@@ -50,7 +50,7 @@ struct ReadingTimeSummary: View {
         switch scope {
         case .today:
             // Keep the date fresh if the settings stay open across midnight.
-            TimelineView(.periodic(from: .now, by: 60)) { _ in
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
                 Text("今日已读 \(durationText(ledger.snapshot(book: nil).today))")
                     .font(.subheadline)
                     .fixedSize(horizontal: false, vertical: true)
@@ -67,11 +67,19 @@ struct ReadingTimeSummary: View {
     }
 
     private func durationText(_ duration: TimeInterval) -> String {
-        guard duration > 0 else { return "0 分钟" }
-        let minutes = Int(duration / 60)
-        guard minutes > 0 else { return "不足 1 分钟" }
-        guard minutes >= 60 else { return "\(minutes) 分钟" }
-        let remainder = minutes % 60
-        return remainder == 0 ? "\(minutes / 60) 小时" : "\(minutes / 60) 小时 \(remainder) 分钟"
+        guard duration > 0 else { return "0 秒" }
+        let total = Int(duration)
+        if total < 60 {
+            return "\(total) 秒"
+        } else if total < 3600 {
+            let minutes = total / 60
+            let secs = total % 60
+            return "\(minutes) 分 \(secs) 秒"
+        } else {
+            let hours = total / 3600
+            let minutes = (total % 3600) / 60
+            let secs = total % 60
+            return "\(hours) 小时 \(minutes) 分 \(secs) 秒"
+        }
     }
 }

@@ -11,15 +11,25 @@ public struct StoryCharacterQA: Codable, Equatable, Sendable {
     }
 }
 
+/// Branch-owned input for character-card markers. Never inferred from the player Q&A or canon.
+public struct StoryCardFields: Codable, Equatable, Sendable {
+    public let name: String, description: String, personality: String, scenario: String
+    public let firstMessage: String, mesExample: String, systemPrompt: String, postHistoryInstructions: String
+    public let alternateGreetings: [String], regexRules: [StoryRegexRule]
+}
+
 public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var identity: String, personality: String, background: String, entryHook: String
 
     public var worldGenre: String = ""
     public var traits: [String: String] = [:]
     public var qaRecords: [StoryCharacterQA] = []
+    public var tavernCard: StoryCardFields?
 
     public init(identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
-                worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = []) {
+                worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = [],
+                tavernCard: StoryCardFields? = nil) {
+        self.tavernCard = tavernCard
         self.worldGenre = worldGenre; self.traits = traits; self.qaRecords = qaRecords
         self.identity = identity; self.personality = personality
         self.background = background; self.entryHook = entryHook
@@ -34,6 +44,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         worldGenre = try fields.decodeIfPresent(String.self, forKey: .worldGenre) ?? ""
         traits = try fields.decodeIfPresent([String: String].self, forKey: .traits) ?? [:]
         qaRecords = try fields.decodeIfPresent([StoryCharacterQA].self, forKey: .qaRecords) ?? []
+        tavernCard = try fields.decodeIfPresent(StoryCardFields.self, forKey: .tavernCard)
     }
 
     var promptText: String { formattedAnchorText }

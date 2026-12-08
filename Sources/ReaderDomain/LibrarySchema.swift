@@ -320,6 +320,16 @@ enum LibrarySchema {
         migrator.registerMigration("v22-worldbook-spoiler-guard") { db in
             try db.execute(sql: "ALTER TABLE storyWorldBookEntries ADD COLUMN spoilerGuard INTEGER NOT NULL DEFAULT 0")
         }
+        migrator.registerMigration("v23-worldbook-triggers") { db in
+            try db.execute(sql: """
+                ALTER TABLE storyWorldBookEntries ADD COLUMN triggers TEXT;
+                CREATE TABLE storyWorldBookActivations (
+                    turnID TEXT NOT NULL REFERENCES storyTurns(id) ON DELETE CASCADE,
+                    entryID TEXT NOT NULL REFERENCES storyWorldBookEntries(id) ON DELETE CASCADE,
+                    PRIMARY KEY(turnID, entryID)
+                );
+                """)
+        }
         return migrator
     }
 }

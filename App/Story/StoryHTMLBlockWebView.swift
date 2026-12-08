@@ -1722,7 +1722,7 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
     @Published private(set) var items: [Item] = []
 
     private let ioQueue = DispatchQueue(label: "com.yuejing.story.imageGallery.io", qos: .utility)
-    private var loadedSessionIDs: Set<UUID> = []
+    @Published private(set) var loadedSessionIDs: Set<UUID> = []
     private var loadingSessionIDs: Set<UUID> = []
     private var fileNamesByID: [UUID: String] = [:]
 
@@ -1812,6 +1812,13 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
             }
         }
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func seedPreviewFixture(sessionID: UUID, prompt: String, image: UIImage) {
+        loadedSessionIDs.insert(sessionID)
+        items.append(Item(id: UUID(), sessionID: sessionID, prompt: prompt, image: image, updatedAt: Date()))
+    }
+    #endif
 
     @discardableResult
     func record(sessionID: UUID?, prompt: String, image: UIImage) -> Item {
@@ -2081,11 +2088,7 @@ struct StoryInlineImageCard: View {
             }
 
             if let generatedImage {
-                Image(uiImage: generatedImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                StoryViewableIllustration(image: generatedImage, cornerRadius: 12)
             }
 
             if isEditingPrompt {
@@ -2471,7 +2474,10 @@ struct StoryImageGallerySheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                if sessionItems.isEmpty {
+                if sessionItems.isEmpty && !gallery.loadedSessionIDs.contains(sessionID) {
+                    ProgressView("正在读取本局插画…")
+                        .frame(maxWidth: .infinity).padding(.vertical, 56)
+                } else if sessionItems.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "photo.stack")
                             .font(.title2)
@@ -2564,12 +2570,9 @@ private struct StoryGalleryGridCard: View {
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 8) {
-                Image(uiImage: item.image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(height: 140)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
+                Rectangle().fill(appearance.subtleSurface)
+                    .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                    .overlay { Image(uiImage: item.image).resizable().scaledToFill() }
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Text(item.prompt)
@@ -2587,6 +2590,7 @@ private struct StoryGalleryGridCard: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("story.imageGallery.item.\(item.id.uuidString)")
     }
 }
 
@@ -2650,11 +2654,7 @@ private struct StoryGalleryDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Image(uiImage: item.image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    StoryViewableIllustration(image: item.image, cornerRadius: 14)
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 6) {

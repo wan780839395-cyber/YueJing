@@ -119,8 +119,7 @@ public actor LibraryStore {
             try StoryRows.insert(session, for: book, in: db)
             for entry in initialEntries {
                 try Task.checkCancellation()
-                try StoryWorldBookRecord(sessionID: session.id, keywords: entry.keywords, content: entry.content,
-                                         constant: entry.constant, groupName: entry.groupName, spoilerGuard: entry.spoilerGuard).insert(db)
+                try StoryWorldBookRecord(entry: entry, sessionID: session.id).insert(db)
             }
         }
     }
@@ -1244,10 +1243,18 @@ extension LibraryStore {
     }
 
     func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String, variableUpdates: [String: String],
-                               toolState: StoryBranchToolState, removedVariables: Set<String> = []) throws -> StoryTurn {
+                               toolState: StoryBranchToolState, removedVariables: Set<String> = [],
+                               worldBookActivations: Set<String> = []) throws -> StoryTurn {
         try StoryTurnError.protect {
             try queue.write { db in
                 let turn = try StoryGenerationRows.commit(draft, text: text, in: db)
+                for entryID in worldBookActivations {
+                    // A row deleted since preview no longer has a timer. Never activate another branch's row.
+                    try db.execute(sql: """
+                        INSERT INTO storyWorldBookActivations(turnID, entryID)
+                        SELECT ?, id FROM storyWorldBookEntries WHERE id=? AND (sessionID IS NULL OR sessionID=?)
+                        """, arguments: [turn.id.uuidString, entryID, draft.session.id.uuidString])
+                }
                 if !variableUpdates.isEmpty || !removedVariables.isEmpty {
                     // A snapshot import may have occurred since preview: merge into the current row.
                     let current = try Self.variables(draft.session.id, in: db)
@@ -1288,6 +1295,7 @@ public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, 
     public var position: StoryWorldBook.Position, enabled: Bool
     public var groupName: String?
     public var spoilerGuard: Bool
+    public var triggers: StoryWorldBook.Triggers?
 
     public init(id: String = UUID().uuidString, sessionID: UUID? = nil, keywords: [String] = [], content: String,
                 constant: Bool = false, priority: Int = 0, scanDepth: Int = 4,
@@ -1298,9 +1306,20 @@ public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, 
         self.constant = constant; self.priority = priority; self.scanDepth = scanDepth; self.position = position; self.enabled = enabled
     }
 
+    /// Shared by standalone, character-card, and initial-session imports.
+    public init(entry: StoryWorldBook.Entry, sessionID: UUID?) {
+        self.init(sessionID: sessionID, keywords: entry.keywords, content: entry.content,
+                  constant: entry.constant, priority: entry.order, scanDepth: max(0, entry.scanDepth ?? 4),
+                  position: entry.position, enabled: entry.enabled, groupName: entry.groupName,
+                  spoilerGuard: entry.spoilerGuard)
+        self.triggers = entry.triggers
+    }
+
     var entry: StoryWorldBook.Entry {
         var value = StoryWorldBook.Entry(content, enabled: enabled, constant: constant, keywords: keywords, position: position, order: priority, groupName: groupName, spoilerGuard: spoilerGuard)
         value.scanDepth = scanDepth
+        value.sessionID = sessionID.flatMap(UUID.init(uuidString:)); value.recordID = id
+        if let triggers { value.triggers = triggers }
         return value
     }
 }
@@ -1335,7 +1354,12 @@ extension LibraryStore {
     }
 
     public func saveStoryWorldBookEntry(_ entry: StoryWorldBookRecord) throws {
-        try queue.write { try entry.save($0) }
+        try queue.write { db in
+            var row = entry
+            // Older editors reconstruct basic fields. An absent payload is not a request to clear it.
+            if row.triggers == nil { row.triggers = try StoryWorldBookRecord.fetchOne(db, key: row.id)?.triggers }
+            try row.save(db)
+        }
     }
 
     func insertStoryWorldBookEntries(_ records: [StoryWorldBookRecord]) throws {
@@ -1466,7 +1490,19 @@ extension LibraryStore {
             let entries = try Self.applicable(StoryWorldBookRecord.self, to: id, in: db)
             let rules = try Self.applicable(StoryRegexRecord.self, to: id, in: db)
             config.storedWorldBookEntries = entries
-            config.regex = try StoryRegexPipeline(request.regex.rules + rules.map { try $0.rule() })
+            config.worldBook.entries.removeAll { $0.sessionID != nil && $0.sessionID != id }
+            config.worldBook.lastActivation.removeAll()
+            if entries.contains(where: { ($0.triggers?.sticky ?? 0) > 0 || ($0.triggers?.cooldown ?? 0) > 0 }) {
+                let activations = try Row.fetchAll(db, sql: """
+                    SELECT a.entryID, MAX(t.sequence) AS started FROM storyTurns t
+                    JOIN storyWorldBookActivations a ON a.turnID=t.id WHERE t.sessionID=? GROUP BY a.entryID
+                    """, arguments: [id.uuidString])
+                for row in activations {
+                    let entryID: String = row["entryID"], sequence: Int = row["started"]
+                    config.worldBook.lastActivation[entryID] = sequence
+                }
+            }
+            config.regex = try request.regex.addingNativeRules(rules.map { try $0.rule() })
             let stored = try Self.variables(id, in: db)
             config.branchVariables[id, default: [:]].merge(stored.values) { _, committed in committed }
             return config

@@ -12,7 +12,12 @@ public protocol StoryPlugin: StoryNativePlugin {
 public struct StoryDeclarativePluginSpec: Codable, Sendable {
     public let id: String, name: String, enabled: Bool
     public let tools: [Tool], rules: [Rule]
+    public var scriptSource: String?
 
+    public init(id: String, name: String, enabled: Bool, tools: [Tool], rules: [Rule], scriptSource: String? = nil) {
+        self.id = id; self.name = name; self.enabled = enabled
+        self.tools = tools; self.rules = rules; self.scriptSource = scriptSource
+    }
     public struct Tool: Codable, Sendable {
         public let name: String, description: String, arguments: [String: String]
     }
@@ -33,7 +38,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
     typealias Spec = StoryDeclarativePluginSpec
     let tools: [StoryModelTool]
     private let captures: [(pattern: NSRegularExpression, group: Int, key: String)]
-
+    private let scriptSource: String?
     init(_ spec: Spec) throws {
         guard !spec.id.isEmpty, !spec.name.isEmpty else { throw StoryGenerationError.unsupported }
         var captures: [(NSRegularExpression, Int, String)] = []
@@ -51,7 +56,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
             }
         }
         self.captures = captures
-        // A declaration may be mapped without its host implementation. It can be bound
+        self.scriptSource = spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? spec.scriptSource : nil
         // by a trusted request-local handler; otherwise fail only that call, never invent a receipt.
         let names = spec.tools.map(\.name)
         guard Set(names).count == names.count else { throw StoryGenerationError.unsupported }
@@ -84,6 +89,21 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard bindings.isEmpty else { throw StoryGenerationError.unsupported }
     }
 
+    func beforePromptBuild(_ context: inout StoryPluginContext) {
+        guard let scriptSource else { return }
+        let result = StoryTavernScriptRuntime.run(
+            scriptSource: scriptSource,
+            eventName: "generation_started",
+            variables: context.pendingVariables,
+            chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
+        )
+        guard result.errorMessage == nil else { return }
+        for (k, v) in result.variableUpdates { context.pendingVariables[k] = v }
+        for key in result.removedVariables { context.pendingVariables.removeValue(forKey: key) }
+        context.promptNotes.append(contentsOf: result.injectedPrompts)
+    }
+
     func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
         let text = narration as NSString
         for capture in captures {
@@ -91,6 +111,18 @@ struct StoryDeclarativePlugin: StoryPlugin {
             let range = match.range(at: capture.group)
             if range.location != NSNotFound { context.pendingVariables[capture.key] = text.substring(with: range) }
         }
+        guard let scriptSource else { return }
+        let result = StoryTavernScriptRuntime.run(
+            scriptSource: scriptSource,
+            eventName: "message_received",
+            eventPayload: narration,
+            variables: context.pendingVariables,
+            chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
+        )
+        guard result.errorMessage == nil else { return }
+        for (k, v) in result.variableUpdates { context.pendingVariables[k] = v }
+        for key in result.removedVariables { context.pendingVariables.removeValue(forKey: key) }
     }
 }
 

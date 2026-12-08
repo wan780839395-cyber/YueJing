@@ -33,6 +33,7 @@ struct StoryConfigCenterView: View {
     @State private var importErrorMessage: String?
     @State private var importTask: Task<Void, Never>?
     @State private var importedCard: StoryTavernCard?
+    @State private var selectedGreetingIndex: Int = 0
     @State private var isStartingCardStory = false
     @State private var isPresentingCardBookPicker = false
     @State private var cardStartTask: Task<Void, Never>?
@@ -372,6 +373,42 @@ struct StoryConfigCenterView: View {
                     if let card = importedCard {
                         Divider()
                             .overlay(appearance.edge.opacity(0.45))
+                        let nonEmptyGreetings = ([card.firstMessage] + card.alternateGreetings)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !card.alternateGreetings.isEmpty, nonEmptyGreetings.count > 1 {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text("开场白选择")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(appearance.ink)
+                                    Spacer(minLength: 8)
+                                    Picker("开场白选择", selection: $selectedGreetingIndex) {
+                                        ForEach(Array(nonEmptyGreetings.enumerated()), id: \.offset) { index, _ in
+                                            Text(index == 0 ? "主开场白" : "备选开场白 \(index)")
+                                                .tag(index)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
+                                    .tint(appearance.accent)
+                                    .accessibilityIdentifier("story.config.card.greetingPicker")
+                                }
+                                let previewText = nonEmptyGreetings.indices.contains(selectedGreetingIndex)
+                                    ? nonEmptyGreetings[selectedGreetingIndex]
+                                    : (nonEmptyGreetings.first ?? "")
+                                if !previewText.isEmpty {
+                                    Text(previewText)
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondaryInk)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            Divider()
+                                .overlay(appearance.edge.opacity(0.45))
+                        }
                         StoryConfigCardQuickStartBar(
                             appearance: appearance,
                             cardName: card.name,
@@ -401,6 +438,7 @@ struct StoryConfigCenterView: View {
         importFeedbackMessage = nil
         importErrorMessage = nil
         importedCard = nil
+        selectedGreetingIndex = 0
         pickerHandoff.present(
             kind: .characterCard,
             allowedExtensions: ["png", "json"]
@@ -456,6 +494,7 @@ struct StoryConfigCenterView: View {
                         )
                     }
                     importedCard = card
+                    selectedGreetingIndex = 0
                     let displayName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let nameLabel = displayName.isEmpty ? "未命名角色" : displayName
                     if importedCount > 0 {
@@ -502,8 +541,6 @@ struct StoryConfigCenterView: View {
             card.personality.trimmingCharacters(in: .whitespacesAndNewlines)
         ].filter { !$0.isEmpty }
         let premise = premiseParts.isEmpty ? "以角色卡「\(roleName)」展开故事" : premiseParts.joined(separator: "\n")
-        let openingRaw = card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let customOpening: String? = openingRaw.isEmpty ? nil : openingRaw
         let trimmedPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
         let presetID: String? = trimmedPreset.isEmpty ? nil : trimmedPreset
 
@@ -522,8 +559,8 @@ struct StoryConfigCenterView: View {
                     roleName: roleName,
                     premise: premise,
                     presetID: presetID,
-                    profile: nil,
-                    customOpening: customOpening
+                    profile: card.sessionProfile,
+                    customOpening: selectedCardOpening(for: card)
                 )
                 if let onSessionCreated {
                     dismiss()
@@ -537,6 +574,17 @@ struct StoryConfigCenterView: View {
                 importErrorMessage = "角色卡开局失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func selectedCardOpening(for card: StoryTavernCard) -> String? {
+        let all = ([card.firstMessage] + card.alternateGreetings)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !all.isEmpty else { return card.sessionOpening }
+        if all.indices.contains(selectedGreetingIndex) {
+            return all[selectedGreetingIndex]
+        }
+        return all.first
     }
 
     private func handleStandaloneWorldBookPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {

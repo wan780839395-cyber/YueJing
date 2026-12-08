@@ -276,7 +276,8 @@ struct StoryCharacterProfileSheet: View {
             entryHook: entryHook.trimmingCharacters(in: .whitespacesAndNewlines),
             worldGenre: worldGenre.trimmingCharacters(in: .whitespacesAndNewlines),
             traits: traitsDict,
-            qaRecords: session.profile?.qaRecords ?? []
+            qaRecords: session.profile?.qaRecords ?? [],
+            tavernCard: session.profile?.tavernCard
         )
         isSaving = true
         errorMessage = nil

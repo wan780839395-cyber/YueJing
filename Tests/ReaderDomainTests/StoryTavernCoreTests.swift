@@ -65,7 +65,7 @@ struct StoryTavernCoreTests {
     @Test func nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions() throws {
         let source = #"""
         {"name":"Ny-Gemini","top_a":1,"top_k":64,"min_p":0.05,"repetition_penalty":1.2,
-         "new_chat_prompt":"start","continue_nudge_prompt":"continue",
+         "seed":-1,"api_key":"CANARY_key","custom_include_body":"CANARY_body","new_chat_prompt":"start","continue_nudge_prompt":"continue",
          "prompts":[{"identifier":"worldInfoBefore","role":"system","marker":true,"content":"  "},
                     {"identifier":"enhanceDefinitions","role":" ","system_prompt":true,"content":"增强"},
                     {"identifier":"jailbreak","name":"后置指令","content":"保留 {{future::x}}","system_prompt":true,
@@ -76,14 +76,19 @@ struct StoryTavernCoreTests {
              {"identifier":"chatHistory","enabled":true}]}]}
         """#
         let preset = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "NY")
-        #expect(preset.summary.canSelect && preset.issues.isEmpty && preset.parameters.isEmpty)
-        #expect(preset.ignoredFields == ["continue_nudge_prompt", "min_p", "name", "new_chat_prompt", "repetition_penalty", "top_a", "top_k"])
-        #expect(preset.entries.map(\.identifier) == ["jailbreak", "enhanceDefinitions", "chatHistory"])
+        #expect(preset.summary.canSelect && preset.issues.isEmpty)
+        #expect(preset.parameters == ["top_a":"1", "top_k":"64", "min_p":"0.05", "repetition_penalty":"1.2", "seed":"-1"])
+        #expect(preset.ignoredFields == ["api_key", "continue_nudge_prompt", "custom_include_body", "name", "new_chat_prompt"])
+        #expect(preset.entries.map(\.identifier) == ["jailbreak", "worldInfoBefore", "enhanceDefinitions", "chatHistory"])
         #expect(preset.entries.first?.name == "后置指令")
         let draft = try StoryGenerationBuilder.prepare(session: session(presetID: preset.summary.id), turns: [], preset: preset,
                                                        action: "过桥", configuration: config)
         #expect(draft.messages.prefix(2).map(\.role) == ["system", "system"])
         #expect(draft.messages.prefix(2).map(\.content) == ["保留 {{future::x}}", "增强"])
+        let body = try #require(try JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+        #expect(body["top_a"] as? Double == 1 && body["min_p"] as? Double == 0.05 && body["repetition_penalty"] as? Double == 1.2)
+        #expect(body["top_k"] as? Int == 64 && body["seed"] as? Int == -1 && body["model"] as? String == "fixture")
+        #expect(body["custom_include_body"] == nil && body["api_key"] == nil && !String(decoding: draft.body, as: UTF8.self).contains("CANARY_"))
     }
 
     @Test func absolutePresetEntriesUseOriginalHistorySlots() throws {
@@ -113,6 +118,47 @@ struct StoryTavernCoreTests {
         let expected = ["P", "前", "H"] + Array(history.dropLast()) + ["E", "L", "进门", "T", "后", "S"]
         struct Payload: Decodable { let messages: [StoryModelMessage] }
         #expect(try JSONDecoder().decode(Payload.self, from: draft.body).messages.map(\.content) == expected)
+
+        // Move both world buckets away from their usual edges. Keep the two history
+        // buckets, canon, the actual dialogue and absolute-depth entries exactly once.
+        tavern.worldBook.entries += [.init("WB-{{user}}", constant: true, position: .beforePreset),
+                                     .init("WA", constant: true, position: .afterPreset)]
+        let definitions = #"{"identifier":"worldInfoBefore","marker":true},{"identifier":"worldInfoAfter","marker":true},{"identifier":"personaDescription","marker":true,"role":"user"},"#
+        let order = #"{"identifier":"worldInfoAfter","enabled":true},{"identifier":"personaDescription","enabled":true},"#
+        let slotted = json.replacingOccurrences(of: #""prompts":["#, with: #""prompts":["# + definitions)
+            .replacingOccurrences(of: #"{"identifier":"chatHistory","enabled":true}"#, with: order + #"{"identifier":"chatHistory","enabled":true},{"identifier":"worldInfoBefore","enabled":true}"#)
+        func assemble(_ source: String, branch: StorySession? = nil) throws -> [StoryModelMessage] {
+            let imported = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "槽位")
+            let frozen = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(imported))
+            let draft = try StoryGenerationBuilder.prepare(session: branch ?? session(presetID: frozen.summary.id), turns: [turn],
+                preset: frozen, action: "进门", configuration: config, tavern: tavern)
+            let sent = try JSONDecoder().decode(Payload.self, from: draft.body).messages
+            #expect(sent == draft.messages)
+            return sent
+        }
+        let sent = try assemble(slotted)
+        let identity = try #require(draft.sceneBrief.entries.first { $0.layer == .playerIdentity }).text
+        let canon = "原著依据（仅限开局节选，不代表所有人物知情）：\n" + draft.session.opening
+        let positioned = ["P", "WA", identity, "前", "H", canon, "叩门", "门开了。", "E", "L", "进门", "T", "后", "WB-渡客", "S"]
+        #expect(sent.map(\.content) == positioned)
+        #expect(sent[2].role == "user")
+        let disabled = slotted.replacingOccurrences(of: #""worldInfoBefore","enabled":true"#, with: #""worldInfoBefore","enabled":false"#)
+        #expect(try assemble(disabled).map(\.content) == positioned.filter { $0 != "WB-渡客" })
+        let ids = ["charDescription", "scenario", "dialogueExamples", "charPersonality"]
+        let markers = ids.map { "{\"identifier\":\"\($0)\",\"marker\":true}," }.joined()
+        let enabled = ids.map { "{\"identifier\":\"\($0)\",\"enabled\":true}," }.joined()
+        let cardSlots = slotted.replacingOccurrences(of: definitions, with: markers + definitions)
+            .replacingOccurrences(of: order, with: enabled + order)
+        #expect(try assemble(cardSlots) == sent) // No card: no invented snippets.
+        let card = StoryTavernCard(name: "渡客", description: "描述甲", personality: "性格乙", scenario: "场景丙",
+                                  firstMessage: "", mesExample: "示例丁", worldBookEntries: [])
+        let branch = StorySession(id: UUID(), bookID: "book", versionID: "1", bookTitle: "渡口", roleKind: .original,
+                                  roleName: "渡客", premise: "场景丙\n描述甲\n性格乙", opening: draft.session.opening,
+                                  presetID: nil, createdAt: Date(), profile: card.sessionProfile)
+        let examples = "角色卡对白示例（非已发生事件）：\n示例丁"
+        var withCard = positioned
+        withCard.insert(contentsOf: ["描述甲", "场景丙", examples, "性格乙"], at: 1)
+        #expect(try assemble(cardSlots, branch: branch).map(\.content) == withCard)
     }
 
     @Test func independentWorldInfoImportsConstantKeywordAndDisabledEntries() throws {
@@ -146,6 +192,52 @@ struct StoryTavernCoreTests {
         let first = try #require(entries.first)
         #expect(first.sessionID == nil && first.scanDepth == 0 && !first.enabled)
         #expect(first.keywords == ["B", "b"])
+
+        let grouped = #"{"name":"book","entries":[{"content":"weak","key":["red"],"group":"tint","useGroupScoring":true},{"content":"specific","key":["red"],"keysecondary":["blue"],"selective":true,"extensions":{"group":"tint","use_group_scoring":true,"sticky":1,"cooldown":2,"delay":1}},{"content":"independent","constant":true}]}"#
+        let rows = try StoryWorldBookEntry.importSillyTavernJSON(Data(grouped.utf8)).map { StoryWorldBookRecord(entry: $0, sessionID: nil) }
+        var book = StoryWorldBook(entries: rows.map(\.entry))
+        let id = rows[1].id
+        func turns(_ n: Int) -> [StoryTurn] {
+            (0..<n).map { .init(id: UUID(), sequence: $0 + 1, action: "-", narration: "-") }
+        }
+        func contents(_ n: Int, _ action: String) -> [String] {
+            book.references(turns: turns(n), action: action)[.beforeHistory]?.map(\.content) ?? []
+        }
+        #expect(contents(0, "red blue") == ["weak", "independent"]) // delay also gates recursion
+        let preview = book.references(turns: turns(1), action: "red blue")
+        #expect(preview[.beforeHistory]?.map(\.content) == ["specific", "independent"])
+        #expect(preview.newActivations == [id])
+        #expect(contents(1, "red") == ["weak", "independent"]) // discarded preview starts no timer
+        book.lastActivation[id] = 2 // simulate only the snapshot read after a successful commit
+        #expect(contents(2, "-") == ["specific", "independent"])
+        #expect(book.references(turns: turns(2), action: "red blue").newActivations.isEmpty) // no sticky renewal
+        #expect(contents(3, "red blue") == ["weak", "independent"])
+        #expect(contents(4, "red blue") == ["weak", "independent"])
+        #expect(contents(5, "red blue") == ["specific", "independent"])
+
+        let positioned = #"""
+        {"entries":[
+          {"content":"deep","position":4,"depth":20,"role":2,"scanDepth":0,"key":["open"],"order":8},
+          {"content":"edge","position":"before_char","extensions":{"position":"at_depth","depth":0,"role":"user"},"constant":true,"order":3},
+          {"content":"secret","position":"4","constant":true},
+          {"content":"ordinary","position":3,"constant":true}
+        ]}
+        """#
+        var parsed = try StoryWorldBookEntry.importSillyTavernJSON(Data(positioned.utf8))
+        try #require(parsed.count == 4)
+        #expect(parsed[1].scanDepth == nil && parsed[2].triggers.injectionRole == "system")
+        parsed[2].spoilerGuard = true
+        let data = try JSONEncoder().encode(parsed.map { StoryWorldBookRecord(entry: $0, sessionID: nil) })
+        let saved = try JSONDecoder().decode([StoryWorldBookRecord].self, from: data)
+        let restored = StoryWorldBook(entries: saved.map(\.entry))
+        let past = [StoryTurn(id: UUID(), sequence: 1, action: "open", narration: "-")]
+        let miss = restored.references(turns: past, action: "-")
+        #expect(miss.atDepth.map { $0.message.content } == ["edge"]) // depth 20 is not a scan window
+        let hit = restored.references(turns: past, action: "open")
+        #expect(hit.atDepth.map { $0.message.content } == ["edge", "deep"])
+        #expect(hit.atDepth.map { $0.message.role } == ["user", "assistant"])
+        #expect(hit.atDepth.map { $0.depth } == [0, 20] && hit.atDepth.map { $0.order } == [3, 8])
+        #expect(hit.guarded == ["secret"] && hit[.afterHistory]?.map(\.content) == ["ordinary"])
     }
 
     @Test func recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries() {

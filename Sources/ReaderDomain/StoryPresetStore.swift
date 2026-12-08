@@ -95,7 +95,15 @@ enum StoryPresetRows {
             ON CONFLICT(id) DO NOTHING
             """, arguments: [s.id, s.name, s.canSelect, encoded, Date().timeIntervalSinceReferenceDate])
         let stored = try read(s.id, in: db)
-        if stored.snapshotRevision < value.snapshotRevision { return try update(value, in: db) }
+        if stored.snapshotRevision < value.snapshotRevision {
+            var upgraded = value
+            if stored.snapshotRevision >= 1 {
+                // Same raw-file SHA: the previous editor could change entries, not insert or reorder them.
+                let existing = Dictionary(stored.entries.map { (Data($0.identifier.utf8), $0) }, uniquingKeysWith: { first, _ in first })
+                upgraded.entries = value.entries.map { existing[Data($0.identifier.utf8)] ?? $0 }
+            }
+            return try update(upgraded, in: db)
+        }
         try Task.checkCancellation()
         return stored
     }
@@ -115,8 +123,9 @@ enum StoryPresetRows {
                 || !(0...1).contains(entry.injectionPosition) || entry.injectionDepth < 0
         }) { issues.append(invalidEntry) }
         let summary = StoryPresetSummary(id: version.summary.id, name: version.summary.name, canSelect: issues.isEmpty)
-        let updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
+        var updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
                                          parameters: version.parameters, ignoredFields: version.ignoredFields, regexRules: version.regexRules)
+        updated.snapshotRevision = version.snapshotRevision
         try db.execute(sql: "UPDATE storyPresetVersions SET name=?,canSelect=?,snapshot=? WHERE id=?",
                        arguments: [summary.name, summary.canSelect, try JSONEncoder().encode(updated), summary.id])
         guard db.changesCount == 1 else { throw StoryPresetStorageError.unavailable }

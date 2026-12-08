@@ -180,6 +180,14 @@ enum StoryVectorMemorySettings {
 enum StoryDeclarativePluginSettings {
     static let storageKey = "story.tavern.declarativePlugins"
     static let suiteMapKey = "story.tavern.declarativePluginSuites"
+    static let metadataMapKey = "story.tavern.declarativePluginMetadata"
+
+    struct PluginImportMetadata: Codable, Equatable, Sendable {
+        let format: StoryTavernPluginFormat
+        let unmappedFeatures: [String]
+        let scriptButtons: [String]
+        let info: String?
+    }
 
     static func loadAll(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
         guard let data = defaults.data(forKey: storageKey) else { return [] }
@@ -206,6 +214,19 @@ enum StoryDeclarativePluginSettings {
     static func saveSuiteMap(_ map: [String: String], defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(map) else { return }
         defaults.set(data, forKey: suiteMapKey)
+    }
+
+    static func loadMetadataMap(defaults: UserDefaults = .standard) -> [String: PluginImportMetadata] {
+        guard let data = defaults.data(forKey: metadataMapKey),
+              let decoded = try? JSONDecoder().decode([String: PluginImportMetadata].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func saveMetadataMap(_ map: [String: PluginImportMetadata], defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        defaults.set(data, forKey: metadataMapKey)
     }
 
     static func updatingEnabled(_ spec: StoryDeclarativePluginSpec, to enabled: Bool) -> StoryDeclarativePluginSpec {
@@ -1465,16 +1486,7 @@ struct StoryTavernWorkshopView: View {
                 do {
                     for entry in importedEntries {
                         try Task.checkCancellation()
-                        let record = StoryWorldBookRecord(
-                            sessionID: entry.sessionID ?? targetSessionID,
-                            keywords: entry.keywords,
-                            content: entry.content,
-                            constant: entry.constant,
-                            priority: entry.order,
-                            scanDepth: max(0, entry.scanDepth ?? 4),
-                            position: entry.position,
-                            enabled: entry.enabled
-                        )
+                        let record = StoryWorldBookRecord(entry: entry, sessionID: entry.sessionID ?? targetSessionID)
                         try await service.saveStoryWorldBookEntry(record)
                         if let resolvedGroup = StoryWorldBookGroupSettings.normalizedGroupName(entry.groupName) ?? fallbackGroupName {
                             importedGroups[record.id] = resolvedGroup
@@ -1644,6 +1656,7 @@ struct StoryPluginListView: View {
 
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = StoryDeclarativePluginSettings.loadAll()
     @State private var pluginSuiteMap: [String: String] = StoryDeclarativePluginSettings.loadSuiteMap()
+    @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = StoryDeclarativePluginSettings.loadMetadataMap()
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
     @State private var importErrorMessage: String?
@@ -1708,6 +1721,7 @@ struct StoryPluginListView: View {
         .onAppear {
             importedPlugins = StoryDeclarativePluginSettings.loadAll()
             pluginSuiteMap = StoryDeclarativePluginSettings.loadSuiteMap()
+            pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
         }
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
@@ -1831,7 +1845,7 @@ struct StoryPluginListView: View {
             HStack(spacing: 4) {
                 Image(systemName: "square.and.arrow.down")
                     .font(.caption.weight(.semibold))
-                Text("导入插件规则 (.json)")
+                Text("导入插件 (.json)")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
@@ -1883,6 +1897,7 @@ struct StoryPluginListView: View {
 
     private func importedPluginRow(_ plugin: StoryDeclarativePluginSpec) -> some View {
         let matchedSuite = pluginSuiteMap[plugin.id]
+        let metadata = pluginMetadataMap[plugin.id]
         let isXiaoBaiXSuite = matchedSuite == StoryXiaoBaiXRuntimeSettings.suiteDisplayName
         return HStack(alignment: .center, spacing: 12) {
             if isXiaoBaiXSuite {
@@ -1896,6 +1911,7 @@ struct StoryPluginListView: View {
                     importedPluginRowIdentity(
                         plugin: plugin,
                         matchedSuite: matchedSuite,
+                        metadata: metadata,
                         showsSettingsHint: true
                     )
                 }
@@ -1906,6 +1922,7 @@ struct StoryPluginListView: View {
                 importedPluginRowIdentity(
                     plugin: plugin,
                     matchedSuite: matchedSuite,
+                    metadata: metadata,
                     showsSettingsHint: false
                 )
             }
@@ -1944,6 +1961,7 @@ struct StoryPluginListView: View {
     private func importedPluginRowIdentity(
         plugin: StoryDeclarativePluginSpec,
         matchedSuite: String?,
+        metadata: StoryDeclarativePluginSettings.PluginImportMetadata?,
         showsSettingsHint: Bool
     ) -> some View {
         HStack(alignment: .center, spacing: 12) {
@@ -1976,12 +1994,59 @@ struct StoryPluginListView: View {
                     .padding(.vertical, 2)
                     .background(appearance.accentSoft, in: Capsule())
                     .accessibilityIdentifier("story.tavern.plugins.suiteBadge.\(plugin.id)")
+                } else if let metadata, metadata.format != .declarativeSpec {
+                    Text(metadata.format.displayTitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(appearance.subtleSurface, in: Capsule())
                 }
 
                 Text("\(plugin.tools.count) 个工具 · \(plugin.rules.count) 条规则")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(appearance.secondary)
                     .lineLimit(1)
+
+                if let metadata, !metadata.scriptButtons.isEmpty {
+                    if let script = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !script.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(metadata.scriptButtons, id: \.self) { btnName in
+                                    Button {
+                                        Task { @MainActor in
+                                            await runPluginScriptButton(btnName, scriptSource: script)
+                                        }
+                                    } label: {
+                                        Text(btnName)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(appearance.accent)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(appearance.accent.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("story.tavern.plugins.imported.button.\(plugin.id).\(btnName)")
+                                }
+                            }
+                        }
+                    } else {
+                        Text("脚本按钮：\(formattedDiagnosticList(metadata.scriptButtons, limit: 4))")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let metadata, !metadata.unmappedFeatures.isEmpty, matchedSuite == nil {
+                    Text("需酒馆宿主 API：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(2)
+                }
             }
 
             Spacer(minLength: 6)
@@ -1998,6 +2063,46 @@ struct StoryPluginListView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+
+    @MainActor
+    private func runPluginScriptButton(_ buttonName: String, scriptSource: String) async {
+        var currentVariables: [String: String] = [:]
+        if let sessionID, let service = model.service {
+            currentVariables = (try? await service.exportStoryVariables(sessionID: sessionID).values) ?? [:]
+        }
+        let result = StoryTavernScriptRuntime.run(
+            scriptSource: scriptSource,
+            eventName: "button:\(buttonName)",
+            variables: currentVariables
+        )
+        if let error = result.errorMessage, !error.isEmpty {
+            feedbackMessage = nil
+            errorMessage = "脚本按钮「\(buttonName)」执行失败：\(error)"
+            return
+        }
+        if let sessionID,
+           let service = model.service,
+           (!result.variableUpdates.isEmpty || !result.removedVariables.isEmpty) {
+            do {
+                var merged = currentVariables
+                for (key, value) in result.variableUpdates {
+                    merged[key] = value
+                }
+                for key in result.removedVariables {
+                    merged.removeValue(forKey: key)
+                }
+                try await service.importStoryVariables(
+                    StoryVariableSnapshot(sessionID: sessionID, values: merged)
+                )
+            } catch {
+                feedbackMessage = nil
+                errorMessage = "脚本按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
+                return
+            }
+        }
+        errorMessage = nil
+        feedbackMessage = "已触发「\(buttonName)」"
+    }
         .contentShape(Rectangle())
     }
 
@@ -2068,54 +2173,99 @@ struct StoryPluginListView: View {
         case .unsupported:
             importFeedbackMessage = nil
             importFeedbackIsNotice = false
-            importErrorMessage = "请选择 .json 格式的声明式插件规则文件。"
+            importErrorMessage = "请选择 .json 格式的插件文件。"
         case .unavailable:
             importFeedbackMessage = nil
             importFeedbackIsNotice = false
-            importErrorMessage = "未能取得可读取的插件规则文件，请先在“文件”中下载到本地后重试。"
+            importErrorMessage = "未能取得可读取的插件文件，请先在“文件”中下载到本地后重试。"
         case .selected(let url):
             do {
                 let data = try StoryDocumentFilePicker.readData(from: url)
-                let spec = try decodeDeclarativePluginSpec(from: data)
-                let trimmedID = spec.id.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedName = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedID.isEmpty, !trimmedName.isEmpty else {
+                let fallbackName = url.deletingPathExtension().lastPathComponent
+                let mappings = try StoryTavernPluginMapper.importJSON(
+                    data,
+                    fallbackName: fallbackName.isEmpty ? "Tavern Plugin" : fallbackName
+                )
+                guard !mappings.isEmpty else {
                     importFeedbackMessage = nil
                     importFeedbackIsNotice = false
-                    importErrorMessage = "插件规则缺少有效的 id 或名称。"
+                    importErrorMessage = "未在文件中识别到可导入的插件项。"
                     return
                 }
-                upsertImportedPlugin(spec)
+
+                var validMappings: [StoryTavernPluginMapper.Mapping] = []
+                for mapping in mappings {
+                    let trimmedID = mapping.spec.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedName = mapping.spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedID.isEmpty, !trimmedName.isEmpty else { continue }
+                    upsertImportedPlugin(mapping.spec)
+                    pluginMetadataMap[mapping.spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+                        format: mapping.format,
+                        unmappedFeatures: mapping.unmappedFeatures,
+                        scriptButtons: mapping.scriptButtons,
+                        info: mapping.info
+                    )
+                    if pluginSuiteMap.removeValue(forKey: mapping.spec.id) != nil {
+                        StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+                    }
+                    validMappings.append(mapping)
+                }
+
+                guard !validMappings.isEmpty else {
+                    importFeedbackMessage = nil
+                    importFeedbackIsNotice = false
+                    importErrorMessage = "插件缺少有效的 id 或名称。"
+                    return
+                }
+                StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
+
+                let totalTools = validMappings.reduce(0) { $0 + $1.spec.tools.count }
+                let totalRules = validMappings.reduce(0) { $0 + $1.spec.rules.count }
+                var uniqueUnmapped: [String] = []
+                var seenUnmapped: Set<String> = []
+                for mapping in validMappings {
+                    for feature in mapping.unmappedFeatures where seenUnmapped.insert(feature).inserted {
+                        uniqueUnmapped.append(feature)
+                    }
+                }
+
                 importErrorMessage = nil
-                importFeedbackIsNotice = false
-                importFeedbackMessage = "已导入「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
-                StoryHaptics.success()
+                let allDeclarative = validMappings.allSatisfy { $0.format == .declarativeSpec }
+                if uniqueUnmapped.isEmpty && (totalRules > 0 || totalTools > 0 || allDeclarative) {
+                    importFeedbackIsNotice = false
+                    if validMappings.count == 1, let first = validMappings.first {
+                        importFeedbackMessage = "已导入「\(first.spec.name)」（\(first.spec.tools.count) 个工具 · \(first.spec.rules.count) 条规则）"
+                    } else {
+                        importFeedbackMessage = "已导入 \(validMappings.count) 个插件（共 \(totalTools) 个工具 · \(totalRules) 条规则）"
+                    }
+                    StoryHaptics.success()
+                } else {
+                    importFeedbackIsNotice = true
+                    let formatTitles = Array(NSOrderedSet(array: validMappings.map(\.format.displayTitle)))
+                        .compactMap { $0 as? String }
+                        .joined(separator: " / ")
+                    let countSummary: String
+                    if validMappings.count == 1, let first = validMappings.first {
+                        countSummary = "「\(first.spec.name)」"
+                    } else {
+                        countSummary = "\(validMappings.count) 个脚本项"
+                    }
+                    if !uniqueUnmapped.isEmpty {
+                        let hostList = formattedDiagnosticList(uniqueUnmapped, limit: 6)
+                        importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。检测到需酒馆浏览器宿主 API（\(hostList)），暂不可在本地原样执行，已默认停用。"
+                    } else {
+                        importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。暂未提取到可直接运行的声明式规则或工具，你可在列表中自主决定启停。"
+                    }
+                }
             } catch is DecodingError {
                 importFeedbackMessage = nil
                 importFeedbackIsNotice = false
-                importErrorMessage = "JSON 解析失败，请确认文件符合声明式插件规则格式。"
+                importErrorMessage = "无法解析该 JSON 文件，请确认其为有效的声明式插件规则、酒馆助手脚本包、SillyTavern 扩展清单或工具声明。"
             } catch {
                 importFeedbackMessage = nil
                 importFeedbackIsNotice = false
-                importErrorMessage = "读取插件规则文件失败：\(error.localizedDescription)"
+                importErrorMessage = "导入插件文件失败：\(error.localizedDescription)"
             }
-        }
-    }
-
-    private func decodeDeclarativePluginSpec(from data: Data) throws -> StoryDeclarativePluginSpec {
-        let decoder = JSONDecoder()
-        do {
-            return try decoder.decode(StoryDeclarativePluginSpec.self, from: data)
-        } catch let initialError {
-            guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  object["id"] != nil,
-                  object["rules"] != nil,
-                  object["enabled"] == nil else {
-                throw initialError
-            }
-            object["enabled"] = true
-            let patched = try JSONSerialization.data(withJSONObject: object)
-            return try decoder.decode(StoryDeclarativePluginSpec.self, from: patched)
         }
     }
 
@@ -2143,10 +2293,22 @@ struct StoryPluginListView: View {
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 let spec = mapping.spec
                 upsertImportedPlugin(spec)
+                pluginMetadataMap[spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+                    format: mapping.format,
+                    unmappedFeatures: mapping.unmappedFeatures,
+                    scriptButtons: mapping.scriptButtons,
+                    info: mapping.info
+                )
+                StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
                 importErrorMessage = nil
                 if spec.rules.isEmpty && spec.tools.isEmpty {
                     importFeedbackIsNotice = true
-                    importFeedbackMessage = "已保存「\(spec.name)」。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+                    if !mapping.unmappedFeatures.isEmpty {
+                        let hostList = formattedDiagnosticList(mapping.unmappedFeatures, limit: 6)
+                        importFeedbackMessage = "已保存「\(spec.name)」（\(mapping.format.displayTitle)）。检测到需酒馆宿主 API（\(hostList)），暂不可原样执行，你可在列表中自主决定启停。"
+                    } else {
+                        importFeedbackMessage = "已保存「\(spec.name)」。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+                    }
                 } else {
                     importFeedbackIsNotice = false
                     importFeedbackMessage = "已静态映射「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
@@ -2163,6 +2325,13 @@ struct StoryPluginListView: View {
     private func handleRemoteInstallResult(_ result: StoryRemotePluginInstallResult) {
         let spec = result.spec
         upsertImportedPlugin(spec)
+        pluginMetadataMap[spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+            format: result.format,
+            unmappedFeatures: result.unmappedFeatures,
+            scriptButtons: result.scriptButtons,
+            info: result.info
+        )
+        StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
         importErrorMessage = nil
 
         let normalizedVersion: String? = {
@@ -2199,7 +2368,12 @@ struct StoryPluginListView: View {
         if spec.rules.isEmpty && spec.tools.isEmpty {
             let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
             importFeedbackIsNotice = true
-            importFeedbackMessage = "已保存「\(spec.name)」\(versionTag)。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+            if !result.unmappedFeatures.isEmpty {
+                let hostList = formattedDiagnosticList(result.unmappedFeatures, limit: 6)
+                importFeedbackMessage = "已保存「\(spec.name)」\(versionTag)。检测到需酒馆宿主 API（\(hostList)），暂不可原样执行，你可在列表中自主决定启停。"
+            } else {
+                importFeedbackMessage = "已保存「\(spec.name)」\(versionTag)。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+            }
             return
         }
 
@@ -2207,13 +2381,8 @@ struct StoryPluginListView: View {
         var meta: [String] = []
         if let normalizedVersion {
             meta.append("版本 \(normalizedVersion)")
-        } else if result.isManifestPlugin {
-            meta.append("manifest 扩展")
-        } else if result.sourceURL.lowercased().hasSuffix(".json") {
-            meta.append("声明式 JSON")
-        } else {
-            meta.append("静态映射脚本")
         }
+        meta.append(result.format.displayTitle)
         if let sourceHost, !sourceHost.isEmpty {
             meta.append("来源 \(sourceHost)")
         }
@@ -2221,6 +2390,17 @@ struct StoryPluginListView: View {
         importFeedbackIsNotice = false
         importFeedbackMessage = "已安装「\(spec.name)」（\(meta.joined(separator: " · "))）"
         StoryHaptics.success()
+    }
+
+    private func formattedDiagnosticList(_ items: [String], limit: Int) -> String {
+        let trimmed = items
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard trimmed.count > limit else {
+            return trimmed.joined(separator: "、")
+        }
+        let prefix = trimmed.prefix(limit).joined(separator: "、")
+        return "\(prefix) 等 \(trimmed.count) 项"
     }
 
     private func upsertImportedPlugin(_ spec: StoryDeclarativePluginSpec) {
@@ -2243,6 +2423,9 @@ struct StoryPluginListView: View {
         StoryDeclarativePluginSettings.saveAll(importedPlugins)
         if pluginSuiteMap.removeValue(forKey: id) != nil {
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+        }
+        if pluginMetadataMap.removeValue(forKey: id) != nil {
+            StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
         }
         importErrorMessage = nil
         importFeedbackMessage = nil
@@ -3775,7 +3958,7 @@ private struct StoryRemotePluginInstallSheet: View {
             case .badURL, .unsupportedURL:
                 return "链接格式不受支持，请输入有效的 http/https GitHub 仓库地址或 .json / .js 直链。"
             case .dataLengthExceedsMaximum:
-                return "远端文件超过 4 MB 体积上限，已中止安装。"
+                return "远端文件超过内存保护范围，未安装。"
             case .badServerResponse, .fileDoesNotExist:
                 return "远端返回异常或未找到 manifest.json，请检查仓库地址、分支名或文件路径。"
             case .cannotDecodeContentData:

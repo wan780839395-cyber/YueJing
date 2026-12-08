@@ -61,8 +61,11 @@ public struct StorySceneBrief: Sendable {
     public let bookVersion: String
     public let entries: [StoryBriefEntry]
     let history: [StoryModelMessage]
+    let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
-         regex: StoryRegexPipeline = .init()) {
+         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true) {
+        let card = session.profile?.tavernCard
+        regex = baseRegex.addingPresetRules(card?.regexRules ?? [])
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
         var identityText = "我扮演\(session.roleKind == .canon ? "原著角色" : "原创角色")：\(session.roleName)。身份说明：\(session.premise)"
         if let anchor = session.profile?.formattedAnchorText, !anchor.isEmpty { identityText += "\n" + anchor }
@@ -70,19 +73,31 @@ public struct StorySceneBrief: Sendable {
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
         var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
+        // Keep identity and frozen canon at history[0]; card instructions and examples are not events.
+        if let text = card?.systemPrompt, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            messages.append(.init(role: "system", content: text))
+        }
+        if includeCardExamples, let text = card?.mesExample, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            messages.append(.init(role: "user", content: "角色卡对白示例（非已发生事件）：\n" + text))
+        }
         if let opening = session.customOpening, !opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let source = "本局序幕（分支开场白，非原著引文）"
             rows.append(.init(.branchState, opening, source))
             messages.append(.init(role: "user", content: source + "：\n" + opening))
         }
         if !memory.entries.isEmpty { messages.append(.init(role:"user",content:memory.text(for: session.roleName))) }
-        for turn in turns {
+        let turnCount = turns.count
+        for (offset, turn) in turns.enumerated() {
+            let depth = max(0, turnCount - 1 - offset)
             rows.append(.init(.recentAction,turn.action,"最近回合内的玩家意图，不证明成功",sequence:turn.sequence))
             rows.append(.init(.recentNarration,turn.narration,"最近回合已保存的分支正文",sequence:turn.sequence))
-            messages += [.init(role: "user", content: regex.apply(.promptHistory, to: turn.action, placement: .action)),
-                         .init(role: "assistant", content: regex.apply(.promptHistory, to: turn.narration, placement: .narration))]
+            messages += [.init(role: "user", content: regex.apply(.promptHistory, to: turn.action, placement: .action, depth: depth)),
+                         .init(role: "assistant", content: regex.apply(.promptHistory, to: turn.narration, placement: .narration, depth: depth))]
         }
         rows.append(.init(.playerAction,action,"本轮行动，结果尚未发生")); messages.append(.init(role:"user",content:action))
+        if let text = card?.postHistoryInstructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            messages.append(.init(role: "system", content: text))
+        }
         entries = rows; history = messages
     }
     static let writerInstruction = "你负责执笔本局小说，不是与玩家聊天。让行动的后果发生在场景中，不替玩家做重大决定。仅引用已提供的原著依据；分支事件不改写原著。分别核对每个人当时能知道什么，听闻不等于证实，在场不等于认出。承诺、履行和失约是不同事件，证据不足时不替人物下结论。"

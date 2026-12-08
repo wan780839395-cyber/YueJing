@@ -1,0 +1,341 @@
+import Foundation
+import Testing
+@testable import ReaderDomain
+
+struct StoryTavernCompatibilityAlignmentTests {
+    private let config = StoryModelConfiguration(
+        endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+        model: "fixture"
+    )
+
+    @Test func pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies() throws {
+        // 1) Standard SillyTavern / JS-Slash-Runner (TavernHelper) script export JSON with UTF-8 BOM.
+        let scriptExport = """
+        {
+          "type": "script",
+          "enabled": true,
+          "name": "通用酒馆助手脚本",
+          "id": "11111111-2222-3333-4444-555555555555",
+          "content": "(function(){ 'use strict'; eventOn('message_received', () => { TavernHelper.injectPrompts([]); SillyTavern.getContext(); window.localStorage.getItem('k'); generateRaw({prompt:'x'}); }); })();",
+          "info": "社区标准导出格式",
+          "button": {
+            "enabled": true,
+            "buttons": [
+              {"name": "打开面板", "visible": true},
+              {"name": "隐藏项", "visible": false}
+            ]
+          },
+          "data": {},
+          "export_with": {"data": true, "button": true}
+        }
+        """
+        let bomData = Data([0xEF, 0xBB, 0xBF]) + Data(scriptExport.utf8)
+        let imported = try StoryTavernPluginMapper.importJSON(bomData, fallbackName: "fallback")
+        #expect(imported.count == 1)
+        let first = try #require(imported.first)
+        #expect(first.format == .tavernHelperScript)
+        #expect(first.spec.id == "11111111-2222-3333-4444-555555555555")
+        #expect(first.spec.name == "通用酒馆助手脚本")
+        #expect(first.spec.enabled == false)
+        #expect(first.scriptButtons == ["打开面板"])
+        #expect(first.info == "社区标准导出格式")
+        #expect(first.unmappedFeatures.contains("TavernHelper"))
+        #expect(first.unmappedFeatures.contains("SillyTavern"))
+        #expect(first.unmappedFeatures.contains("eventOn"))
+        #expect(first.unmappedFeatures.contains("generateRaw"))
+        #expect(first.unmappedFeatures.contains("window.localStorage"))
+
+        // 2) Static mappable JS-Slash-Runner script export JSON becomes enabled with mapped tool & rule.
+        let staticExport = """
+        {
+          "type": "script",
+          "id": "static-var-script",
+          "name": "静态变量脚本",
+          "content": "registerFunctionTool({name: 'set_weather', description: '设置天气', action: () => { setVar('weather', '晴'); return getVar('weather'); }});"
+        }
+        """
+        let staticMappings = try StoryTavernPluginMapper.importJSON(Data(staticExport.utf8))
+        #expect(staticMappings.count == 1)
+        #expect(staticMappings[0].format == .tavernHelperScript)
+        #expect(staticMappings[0].spec.id == "static-var-script")
+        #expect(staticMappings[0].spec.enabled == true)
+        #expect(staticMappings[0].spec.tools.map(\.name) == ["set_weather"])
+        #expect(staticMappings[0].spec.rules.count == 1)
+        #expect(staticMappings[0].unmappedFeatures.isEmpty)
+        let disabled = staticExport.replacingOccurrences(of: "\"type\": \"script\"", with: "\"type\": \"script\", \"enabled\": false")
+        #expect(try StoryTavernPluginMapper.importJSON(Data(disabled.utf8))[0].spec.enabled == false)
+
+        // 3) Batch array & local manifest.json import without false JSON parse failure.
+        let batchJSON = "[\(scriptExport), \(staticExport)]"
+        let batch = try StoryTavernPluginMapper.importJSON(Data(batchJSON.utf8))
+        #expect(batch.count == 2)
+
+        let manifestJSON = #"{"display_name":"社区扩展","js":"index.js","requires":["host"]}"#
+        let manifestResult = try StoryTavernPluginMapper.importJSON(Data(manifestJSON.utf8))
+        #expect(manifestResult.count == 1)
+        #expect(manifestResult[0].format == .extensionManifest)
+        #expect(manifestResult[0].spec.name == "社区扩展")
+        #expect(manifestResult[0].unmappedFeatures.contains("external script entry: index.js"))
+        #expect(manifestResult[0].unmappedFeatures.contains("requires"))
+    }
+
+    @Test func remoteInstallerAcceptsDirectTavernHelperScriptJSON() async throws {
+        let source = "https://example.invalid/community-script.json"
+        let payload = """
+        {"type":"script","id":"remote-helper","name":"远端助手脚本","content":"TavernHelper.getPreset('default');"}
+        """
+        let result = try await StoryTavernRemoteInstaller.inspect(from: source) { _ in Data(payload.utf8) }
+        #expect(result.spec.id == "remote-helper")
+        #expect(result.spec.name == "远端助手脚本")
+        #expect(!result.spec.enabled)
+        #expect(result.unmappedFeatures.contains("TavernHelper"))
+        #expect(result.format == .tavernHelperScript)
+        let emptyScriptPayload = #"{"type":"script","id":"empty-helper","name":"空脚本","content":"   "}"#
+        await #expect(throws: StoryPluginInstallError.self) {
+            try await StoryTavernRemoteInstaller.install(from: source) { _ in Data(emptyScriptPayload.utf8) }
+        }
+        let pureScriptSpec = StoryDeclarativePluginSpec(
+            id: "pure-js",
+            name: "纯脚本",
+            scriptSource: "eventOn('generation_started', function() { TavernHelper.setVar('ok', '1'); });"
+        )
+        let pureScriptResult = StoryTavernRemoteInstallResult(
+            spec: pureScriptSpec,
+            sourceURL: source,
+            version: nil,
+            unmappedFeatures: [],
+            isManifestPlugin: false,
+            matchedBuiltinSuite: nil
+        )
+        try pureScriptResult.requireInstallable()
+        let installed = try await StoryTavernRemoteInstaller.install(from: source) { _ in
+            Data(#"{"type":"script","name":"变量","content":"setVar('name', 'value');"}"#.utf8)
+        }
+        #expect(installed.spec.rules.count == 1 && installed.format == .tavernHelperScript)
+    }
+
+    @Test func macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion() throws {
+        var vars = ["hp": "10"]
+        let ctx = StoryMacroExpander.Context(
+            persona: "青云外门弟子",
+            lastUserMessage: "推开石门",
+            lastCharMessage: "石门缓缓开启。",
+            lastMessage: "推开石门",
+            lastMessageId: 4
+        )
+        var budget = StoryBuffer.maxBytes
+        let template = """
+        {{// 注释不应发送给模型}}甲   {{trim}}   乙{{newline}}{{setvar::mood::冷静}}{{getvar::mood}}|{{addvar::hp::5}}{{getvar::hp}}|{{incvar::hp}}|{{decvar::hp}}|{{persona}}|{{lastUserMessage}}|{{lastCharMessage}}|{{lastMessageId}}|{{pick::北::北}}|{{USER}}|{{future::keep}}
+        """
+        let expanded = try StoryMacroExpander.expand(
+            template, user: "林舟", character: "长老", variables: &vars, context: ctx, remainingBytes: &budget
+        )
+        #expect(!expanded.contains("注释不应发送"))
+        #expect(expanded.hasPrefix("甲乙\n冷静|15|16|15|青云外门弟子|推开石门|石门缓缓开启。|4|北|林舟|{{future::keep}}"))
+
+        // WorldBook entries also expand {{user}}/{{char}}/{{getvar::...}} and strip comments during generation.
+        let session = StorySession(
+            id: UUID(), bookID: "b", versionID: "v", bookTitle: "测试书",
+            roleKind: .original, roleName: "林舟", premise: "散修",
+            opening: "山雨欲来。", presetID: nil, createdAt: Date()
+        )
+        var tavern = StoryTavernConfiguration()
+        tavern.characterName = "掌门"
+        tavern.branchVariables[session.id] = ["宗门": "青云宗"]
+        tavern.worldBook = StoryWorldBook(entries: [
+            .init("{{// 内部备注}}{{user}}归属{{getvar::宗门}}，拜见{{char}}。", constant: true, position: .beforeHistory)
+        ])
+        let draft = try StoryGenerationBuilder.prepare(
+            session: session, turns: [], preset: nil, action: "行礼",
+            configuration: config, tavern: tavern
+        )
+        let joined = draft.messages.map(\.content).joined(separator: "\n")
+        #expect(joined.contains("林舟归属青云宗，拜见掌门。"))
+        #expect(!joined.contains("内部备注"))
+    }
+
+    @Test func presetNullFieldsRegexMatchTokenDepthAndWorldBookSelectivePositionAlignWithSillyTavern() throws {
+        // 1) Preset with explicit JSON null on optional fields & ST regex using {{match}}, $&, minDepth/maxDepth.
+        let presetJSON = #"""
+        {
+          "name": "ST完整对齐样本",
+          "temperature": null,
+          "top_p": 0.9,
+          "openai_max_tokens": null,
+          "prompts": [
+            {"identifier": "main", "role": "system", "content": "主系统指令", "injection_position": null, "injection_depth": null, "injection_order": null, "marker": null},
+            {"identifier": "chatHistory", "marker": true}
+          ],
+          "prompt_order": [
+            {"character_id": 100001, "order": [{"identifier": "main", "enabled": true}, {"identifier": "chatHistory", "enabled": true}]}
+          ],
+          "extensions": {
+            "regex_scripts": [
+              {"scriptName": "包装匹配", "findRegex": "/秘密/g", "replaceString": "[{{match}}]", "markdownOnly": true, "placement": [2]},
+              {"scriptName": "JS全匹配", "findRegex": "/剑气/g", "replaceString": "《$&》", "markdownOnly": true, "placement": [2]},
+              {"scriptName": "深度过滤", "findRegex": "/旧思考/g", "replaceString": "", "promptOnly": true, "placement": [2], "minDepth": 1}
+            ]
+          }
+        }
+        """#
+        let preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "fallback")
+        #expect(preset.summary.canSelect && preset.issues.isEmpty)
+        #expect(preset.parameters == ["top_p": "0.9"])
+        #expect(preset.regexRules.count == 3)
+        #expect(preset.regexRules[2].minDepth == 1)
+
+        let pipeline = StoryRegexPipeline().addingPresetRules(preset.regexRules)
+        #expect(pipeline.displayText("发现秘密与剑气") == "发现[秘密]与《剑气》")
+        // minDepth = 1: depth 0 (latest turn) keeps text, depth 1 (older turn) strips it.
+        #expect(pipeline.apply(.promptHistory, to: "旧思考正文", placement: .narration, depth: 0) == "旧思考正文")
+        #expect(pipeline.apply(.promptHistory, to: "旧思考正文", placement: .narration, depth: 1) == "正文")
+
+        // 2) WorldBook position mapping, secondary keys selective logic, regex keyword, and no 2048-char truncation by default.
+        let longBody = String(repeating: "灵脉秘录", count: 800) // 3200 chars > old 2048 default cap
+        let wbJSON = """
+        {
+          "name": "修仙设定集",
+          "entries": [
+            {"comment": "前置", "content": "\(longBody)", "constant": true, "position": 0, "order": 1},
+            {"comment": "正则与副词AND", "content": "青云剑阵启动条件", "key": ["/青云.*阵/i"], "keysecondary": ["灵石"], "selective": true, "selectiveLogic": 0, "position": "after_char", "order": 2},
+            {"comment": "排除逻辑NOT_ANY", "content": "夜访禁地", "key": ["禁地"], "keysecondary": ["长老"], "selective": true, "selectiveLogic": 2, "position": 3, "order": 3}
+          ]
+        }
+        """
+        let entries = try StoryWorldBookEntry.importSillyTavernJSON(Data(wbJSON.utf8))
+        #expect(entries.count == 3)
+        #expect(entries[0].position == .beforePreset)
+        #expect(entries[1].position == .afterPreset)
+        #expect(entries[2].position == .afterHistory)
+
+        let wb = StoryWorldBook(entries: entries)
+        // Missing secondary key "灵石" should NOT trigger entry 1; "长老" absent should trigger entry 2; 3200-char entry 0 must NOT be dropped.
+        let hit1 = wb.references(turns: [], action: "探查青云古阵与禁地")
+        #expect(hit1[.beforePreset]?.first?.content == longBody)
+        #expect(hit1[.afterPreset] == nil)
+        #expect(hit1[.afterHistory]?.first?.content == "夜访禁地")
+
+        // With secondary key "灵石" AND "长老", entry 1 triggers and entry 2 (NOT_ANY) is suppressed.
+        let hit2 = wb.references(turns: [], action: "携灵石启青云大阵，遇长老守禁地")
+        #expect(hit2[.afterPreset]?.first?.content == "青云剑阵启动条件")
+        #expect(hit2[.afterHistory] == nil)
+
+        // Assert the actual wire sequence, not just the in-memory hit categories.
+        let depthBook = try StoryWorldBookEntry.importSillyTavernJSON(Data(#"{"entries":[{"content":"DEPTH-PROBE","position":4,"depth":1,"role":2,"constant":true}]}"#.utf8))
+        let scene = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "测试", roleKind: .original,
+                                 roleName: "甲", premise: "", opening: "灯亮了。", presetID: nil, createdAt: Date())
+        var target = StoryTavernConfiguration()
+        target.worldBook.entries = depthBook
+        for selected in [Optional(preset), nil] {
+            let draft = try StoryGenerationBuilder.prepare(session: scene, turns: [], preset: selected,
+                action: "开门", configuration: config, tavern: target)
+            struct Wire: Decodable { let messages: [StoryModelMessage] }
+            let sent = try JSONDecoder().decode(Wire.self, from: draft.body).messages
+            let index = try #require(sent.firstIndex { $0.content == "开门" })
+            try #require(index > 0)
+            #expect(sent[index - 1] == StoryModelMessage(role: "assistant", content: "DEPTH-PROBE"))
+            #expect(sent.filter { $0.content == "DEPTH-PROBE" }.count == 1)
+        }
+
+        // 3) V2/V3 Character Card parses extended system_prompt, post_history_instructions, alternate_greetings & regex_scripts.
+        let cardJSON = #"""
+        {
+          "spec": "chara_card_v2",
+          "data": {
+            "name": "墨尘",
+            "description": "剑修",
+            "first_mes": "你好。",
+            "system_prompt": "保持古风",
+            "post_history_instructions": "结尾留白",
+            "alternate_greetings": ["初逢于雨夜。", "再会于山门。"],
+            "extensions": {
+              "regex_scripts": [
+                {"scriptName": "卡内显示", "findRegex": "/状态/g", "replaceString": "【{{match}}】", "markdownOnly": true, "placement": [2]}
+              ]
+            }
+          }
+        }
+        """#
+        let card = try StoryTavernCardParser.parse(data: Data(cardJSON.utf8))
+        #expect(card.systemPrompt == "保持古风")
+        #expect(card.postHistoryInstructions == "结尾留白")
+        #expect(card.alternateGreetings == ["初逢于雨夜。", "再会于山门。"])
+        #expect(card.regexRules.count == 1 && card.regexRules[0].name == "卡内显示")
+        var multiGroupBook = StoryWorldBook()
+        var gEntry1 = StoryWorldBook.Entry(
+            name: "高分多组",
+            enabled: true,
+            constant: false,
+            keywords: ["灵剑", "剑气"],
+            content: "高分多组内容"
+        )
+        gEntry1.triggers.scoringGroups = ["alpha", "beta"]
+        var gEntry2 = StoryWorldBook.Entry(
+            name: "低分单组",
+            enabled: true,
+            constant: false,
+            keywords: ["灵剑"],
+            content: "低分单组内容"
+        )
+        gEntry2.triggers.scoringGroups = ["beta"]
+        multiGroupBook.entries = [gEntry2, gEntry1]
+        let multiGroupRefs = multiGroupBook.references(turns: [], action: "灵剑出鞘，剑气纵横")
+        #expect(multiGroupRefs.ordinary.values.flatMap { $0 }.map(\.content) == ["高分多组内容"])
+    }
+    @Test func tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs() {
+        let script = """
+        eventOn('generation_started', function() {
+            TavernHelper.setVar('mood', '冷静');
+            TavernHelper.injectPrompts([{ id: 'p1', content: '保持古风修仙口吻' }]);
+        });
+        eventOn('message_received', function(text) {
+            TavernHelper.setVar('lastReplyLen', String((text || '').length));
+        });
+        """
+        let startRes = StoryTavernScriptRuntime.run(
+            scriptSource: script,
+            eventName: "generation_started",
+            variables: ["mood": "紧张"]
+        )
+        #expect(startRes.errorMessage == nil)
+        #expect(startRes.variableUpdates["mood"] == "冷静")
+        #expect(startRes.injectedPrompts == ["保持古风修仙口吻"])
+
+        let replyRes = StoryTavernScriptRuntime.run(
+            scriptSource: script,
+            eventName: "message_received",
+            eventPayload: "山风拂过青云门。",
+            variables: startRes.variableUpdates
+        )
+        #expect(replyRes.errorMessage == nil)
+        #expect(replyRes.variableUpdates["lastReplyLen"] == "8")
+
+        let blocked = StoryTavernScriptRuntime.run(scriptSource: "fetch('https://example.invalid');")
+        #expect(blocked.errorMessage != nil)
+        #expect(blocked.variableUpdates.isEmpty)
+        let contextPlugin = try StoryDeclarativePlugin(StoryDeclarativePluginSpec(
+            id: "ctx-reader",
+            name: "上下文读取",
+            scriptSource: """
+            eventOn('generation_started', function() {
+                var msgs = getChatMessages();
+                var wb = getWorldbook();
+                TavernHelper.setVar('msgCount', String(msgs.length));
+                TavernHelper.setVar('wbName', wb.length > 0 ? wb[0].name : '');
+            });
+            """
+        ))
+        let host = StoryPluginHost()
+        let attempt = host.beforePromptBuild(
+            sessionID: UUID(),
+            action: "探查",
+            plugins: [contextPlugin],
+            variables: [:],
+            chatMessages: [.init(role: "user", content: "前情")],
+            worldBookEntries: [.init(name: "青云门", content: "宗门", keywords: ["青云"])]
+        )
+        #expect(attempt.context.pendingVariables["msgCount"] == "1")
+        #expect(attempt.context.pendingVariables["wbName"] == "青云门")
+    }
+
+}

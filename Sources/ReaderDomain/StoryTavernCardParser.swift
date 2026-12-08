@@ -7,8 +7,49 @@ public struct StoryTavernCard: Sendable {
     public let name: String, description: String, personality: String, scenario: String
     public let firstMessage: String, mesExample: String
     public let worldBookEntries: [StoryTavernWorldBookEntry]
-}
+    public let systemPrompt: String
+    public let postHistoryInstructions: String
+    public let alternateGreetings: [String]
+    public let regexRules: [StoryRegexRule]
 
+    public var sessionProfile: StoryCharacterProfile {
+        .init(tavernCard: .init(name: name, description: description, personality: personality, scenario: scenario,
+                                firstMessage: firstMessage, mesExample: mesExample, systemPrompt: systemPrompt,
+                                postHistoryInstructions: postHistoryInstructions, alternateGreetings: alternateGreetings,
+                                regexRules: regexRules))
+    }
+
+    /// An alternate is a fallback, not additional history. Preserve the selected text's formatting.
+    public var sessionOpening: String? {
+        ([firstMessage] + alternateGreetings).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    public init(
+        name: String,
+        description: String,
+        personality: String,
+        scenario: String,
+        firstMessage: String,
+        mesExample: String,
+        worldBookEntries: [StoryTavernWorldBookEntry],
+        systemPrompt: String = "",
+        postHistoryInstructions: String = "",
+        alternateGreetings: [String] = [],
+        regexRules: [StoryRegexRule] = []
+    ) {
+        self.name = name
+        self.description = description
+        self.personality = personality
+        self.scenario = scenario
+        self.firstMessage = firstMessage
+        self.mesExample = mesExample
+        self.worldBookEntries = worldBookEntries
+        self.systemPrompt = systemPrompt
+        self.postHistoryInstructions = postHistoryInstructions
+        self.alternateGreetings = alternateGreetings
+        self.regexRules = regexRules
+    }
+}
 public enum StoryTavernCardParser {
     private static let pngSignature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
     private static func invalid(_ message: String) -> DecodingError {
@@ -31,7 +72,8 @@ public enum StoryTavernCardParser {
     }
 
     private static func jsonCard(_ data: Data) throws -> StoryTavernCard {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let cleaned = data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+        guard let root = try JSONSerialization.jsonObject(with: cleaned) as? [String: Any] else {
             throw invalid("Expected a character card object.")
         }
         // V2 and V3 share these fields; unknown extension fields do not affect import.
@@ -41,12 +83,38 @@ public enum StoryTavernCardParser {
         if let book = (card["character_book"] ?? root["character_book"]) as? [String: Any], book["entries"] != nil {
             entries = try parseStandaloneWorldBook(data: JSONSerialization.data(withJSONObject: book))
         }
+        let altGreetings = card["alternate_greetings"] as? [String] ?? []
+        let extObj = (card["extensions"] as? [String: Any]) ?? (root["extensions"] as? [String: Any])
+        let rawRegex = (extObj?["regex_scripts"] as? [[String: Any]]) ?? []
+        let regexRules: [StoryRegexRule] = rawRegex.compactMap { row in
+            guard let pattern = row["findRegex"] as? String, !pattern.isEmpty,
+                  let replacement = row["replaceString"] as? String else { return nil }
+            var stages: [StoryRegexRule.Stage] = []
+            if row["promptOnly"] as? Bool == true { stages.append(.promptHistory) }
+            if row["markdownOnly"] as? Bool == true { stages.append(.display) }
+            if stages.isEmpty { stages.append(.source) }
+            let placement = row["placement"] as? [Int] ?? []
+            let rawName = (row["scriptName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return StoryRegexRule(
+                name: rawName.isEmpty ? "角色卡正则" : rawName,
+                pattern: pattern,
+                replacement: replacement,
+                enabled: row["disabled"] as? Bool != true,
+                stages: stages,
+                placement: placement,
+                minDepth: row["minDepth"] as? Int,
+                maxDepth: row["maxDepth"] as? Int
+            )
+        }
         return .init(name: name, description: card["description"] as? String ?? "",
                      personality: card["personality"] as? String ?? "", scenario: card["scenario"] as? String ?? "",
                      firstMessage: card["first_mes"] as? String ?? "", mesExample: card["mes_example"] as? String ?? "",
-                     worldBookEntries: entries)
+                     worldBookEntries: entries,
+                     systemPrompt: card["system_prompt"] as? String ?? "",
+                     postHistoryInstructions: card["post_history_instructions"] as? String ?? "",
+                     alternateGreetings: altGreetings,
+                     regexRules: regexRules)
     }
-
     // Inspect chunk boundaries without decoding pixels. Prefer a usable ccv3 over its
     // backwards-compatible chara copy when the PNG carries both versions.
     private static func pngCard(_ data: Data) throws -> StoryTavernCard {
@@ -119,11 +187,7 @@ public extension LibraryService {
     @discardableResult
     func importTavernWorldBook(data: Data, sessionID: UUID? = nil) async throws -> Int {
         let entries = try StoryTavernCardParser.importEntries(data: data)
-        let records = entries.map {
-            StoryWorldBookRecord(sessionID: sessionID, keywords: $0.keywords, content: $0.content,
-                                 constant: $0.constant, priority: $0.order, scanDepth: $0.scanDepth ?? 4,
-                                 position: $0.position, enabled: $0.enabled)
-        }
+        let records = entries.map { StoryWorldBookRecord(entry: $0, sessionID: sessionID) }
         try await store.insertStoryWorldBookEntries(records)
         return records.count
     }

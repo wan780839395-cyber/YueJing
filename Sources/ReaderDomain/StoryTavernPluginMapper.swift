@@ -1,32 +1,176 @@
 import Foundation
 
+public enum StoryTavernPluginFormat: String, Codable, Equatable, Sendable {
+    case declarativeSpec
+    case tavernHelperScript
+    case extensionManifest
+    case toolDeclarations
+    case rawScript
+
+    public var displayTitle: String {
+        switch self {
+        case .declarativeSpec: return "声明式插件规则"
+        case .tavernHelperScript: return "酒馆助手脚本包 (JS-Slash-Runner)"
+        case .extensionManifest: return "SillyTavern 扩展清单"
+        case .toolDeclarations: return "酒馆工具声明"
+        case .rawScript: return "插件脚本 (.js)"
+        }
+    }
+}
+
 /// Static import preview, not a JS host. Unmapped features are reported alongside usable mappings.
 public enum StoryTavernPluginMapper {
     static let scriptLimit = StoryBuffer.maxBytes
+
     public struct Mapping: Sendable {
         public let spec: StoryDeclarativePluginSpec
         public let unmappedFeatures: [String]
+        public let format: StoryTavernPluginFormat
+        public let scriptButtons: [String]
+        public let info: String?
+
+        public init(
+            spec: StoryDeclarativePluginSpec,
+            unmappedFeatures: [String],
+            format: StoryTavernPluginFormat = .rawScript,
+            scriptButtons: [String] = [],
+            info: String? = nil
+        ) {
+            self.spec = spec
+            self.unmappedFeatures = unmappedFeatures
+            self.format = format
+            self.scriptButtons = scriptButtons
+            self.info = info
+        }
     }
 
     public static func map(manifestJSON: String?, scriptSource: String) -> Mapping {
         var preview = Preview()
         if let manifestJSON {
-            if let manifest = Preview.jsonObject(manifestJSON) { preview.loadObject(manifest, manifest: true) }
-            else { preview.issues.insert("invalid manifest") }
+            if let manifest = Preview.jsonObject(manifestJSON) {
+                preview.loadObject(manifest, manifest: true)
+            } else {
+                preview.issues.insert("invalid manifest")
+            }
         }
         guard scriptSource.utf8.count <= scriptLimit else {
-            preview.issues.insert("script size limit"); return preview.finish()
+            preview.issues.insert("script size limit")
+            return preview.finish()
         }
-        let source = scriptSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = stripBOM(scriptSource).trimmingCharacters(in: .whitespacesAndNewlines)
         if source.hasPrefix("{"), let object = Preview.jsonObject(source) {
-            preview.loadObject(object, manifest: false)
+            preview.loadJSONContainer(object, manifest: false)
+        } else if source.hasPrefix("["), let array = Preview.jsonArray(source), let first = array.first {
+            preview.loadJSONContainer(first, manifest: false)
+            if array.count > 1 {
+                preview.issues.insert("multiple scripts in json (use importJSON for batch)")
+            }
         } else {
-            var script = Script(source)
-            preview.issues.formUnion(script.hostFeatures())
-            do { try script.read(into: &preview) }
-            catch { preview.issues.insert("unsupported script syntax") }
+            preview.format = manifestJSON != nil ? .extensionManifest : .rawScript
+            preview.analyzeScript(source)
         }
         return preview.finish()
+    }
+
+    /// Universal SillyTavern plugin JSON importer supporting:
+    /// 1) YueJing declarative plugin specs (`id`, `name`, optional `enabled`/`tools`/`rules`)
+    /// 2) SillyTavern / JS-Slash-Runner (酒馆助手) exported script JSON (`type: "script"`, `content`, `button`, `data`),
+    ///    including single object, batch array `[...]`, or `{ "scripts": [...] }` wrapper
+    /// 3) SillyTavern extension `manifest.json` (`js`, `display_name`/`name`, `requires`, `tools`)
+    /// 4) SillyTavern tool declaration JSON (`tools: [...]`)
+    public static func importJSON(_ data: Data, fallbackName: String = "Tavern Plugin") throws -> [Mapping] {
+        guard data.count <= scriptLimit else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "插件文件超过 64 MiB 安全兜底上限。"))
+        }
+        let cleaned = strippingUTF8BOM(data)
+        if let direct = decodeDeclarativeSpec(cleaned) {
+            return [Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)]
+        }
+
+        let rawObject = try JSONSerialization.jsonObject(with: cleaned)
+        if let dict = rawObject as? [String: Any] {
+            if let wrappedScripts = dict["scripts"] as? [[String: Any]], !wrappedScripts.isEmpty {
+                return try wrappedScripts.enumerated().map { idx, item in
+                    try mapJSONObject(item, fallbackName: "\(fallbackName) #\(idx + 1)")
+                }
+            }
+            return [try mapJSONObject(dict, fallbackName: fallbackName)]
+        }
+        if let array = rawObject as? [[String: Any]], !array.isEmpty {
+            return try array.enumerated().map { idx, item in
+                if let itemData = try? JSONSerialization.data(withJSONObject: item),
+                   let direct = decodeDeclarativeSpec(itemData) {
+                    return Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)
+                }
+                return try mapJSONObject(item, fallbackName: "\(fallbackName) #\(idx + 1)")
+            }
+        }
+        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "JSON 顶层不是有效的插件对象或脚本数组。"))
+    }
+
+    private static func mapJSONObject(_ object: [String: Any], fallbackName: String) throws -> Mapping {
+        if let itemData = try? JSONSerialization.data(withJSONObject: object),
+           let direct = decodeDeclarativeSpec(itemData) {
+            return Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)
+        }
+
+        let isScriptExport = (object["type"] as? String)?.lowercased() == "script"
+            || (object["content"] is String && (object["export_with"] != nil || object["button"] != nil || object["data"] != nil || object["id"] != nil))
+        let isManifest = object["js"] is String
+        let hasTools = object["tools"] != nil
+
+        guard isScriptExport || isManifest || hasTools else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: [],
+                debugDescription: "未识别为声明式插件规则、酒馆助手脚本包 (type=script) 或 SillyTavern 扩展清单。"
+            ))
+        }
+
+        var preview = Preview()
+        preview.name = cleanNonEmpty(fallbackName) ?? "Tavern Plugin"
+        preview.loadJSONContainer(object, manifest: isManifest)
+        return preview.finish()
+    }
+
+    private static func decodeDeclarativeSpec(_ data: Data) -> StoryDeclarativePluginSpec? {
+        let decoder = JSONDecoder()
+        if let spec = try? decoder.decode(StoryDeclarativePluginSpec.self, from: data) {
+            return spec
+        }
+        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        // Only treat as declarative spec if it carries explicit declarative keys (`rules` or declarative `tools` without script `content`/`js`).
+        guard object["content"] == nil, object["js"] == nil,
+              (object["rules"] != nil || (object["id"] != nil && object["tools"] != nil)) else {
+            return nil
+        }
+        if object["name"] == nil, let display = object["display_name"] as? String {
+            object["name"] = display
+        }
+        if object["id"] == nil, let name = object["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            object["id"] = "declarative:\(name)"
+        }
+        if object["enabled"] == nil { object["enabled"] = true }
+        if object["tools"] == nil { object["tools"] = [] }
+        if object["rules"] == nil { object["rules"] = [] }
+        guard let patched = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return try? decoder.decode(StoryDeclarativePluginSpec.self, from: patched)
+    }
+
+    private static func stripBOM(_ text: String) -> String {
+        text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+    }
+
+    private static func strippingUTF8BOM(_ data: Data) -> Data {
+        data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+    }
+
+    private static func cleanNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -39,7 +183,13 @@ private struct Commands {
 }
 
 private struct Preview {
+    var explicitID: String?
+    var sourceEnabled = true
     var name = "Tavern Plugin"
+    var format: StoryTavernPluginFormat = .rawScript
+    var capturedScriptSource: String?
+    var info: String?
+    var scriptButtons: [String] = []
     var tools: [Spec.Tool] = []
     var handlers: [String: Commands] = [:]
     var standalone = Commands()
@@ -54,11 +204,62 @@ private struct Preview {
 
     static func jsonObject(_ text: String) -> [String: Any]? {
         guard text.utf8.count <= StoryTavernPluginMapper.scriptLimit else { return nil }
-        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        let cleaned = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        return (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) as? [String: Any]
+    }
+
+    static func jsonArray(_ text: String) -> [[String: Any]]? {
+        guard text.utf8.count <= StoryTavernPluginMapper.scriptLimit else { return nil }
+        let cleaned = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        return (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) as? [[String: Any]]
+    }
+
+    mutating func loadJSONContainer(_ object: [String: Any], manifest: Bool) {
+        let isScriptExport = (object["type"] as? String)?.lowercased() == "script"
+            || (object["content"] is String && (object["export_with"] != nil || object["button"] != nil || object["data"] != nil || object["id"] != nil))
+        if isScriptExport {
+            sourceEnabled = object["enabled"] as? Bool ?? true
+            format = .tavernHelperScript
+            if let rawID = (object["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+                explicitID = rawID
+            }
+            if let rawName = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+                name = rawName
+            if let content = object["content"] as? String {
+                let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedContent.isEmpty { capturedScriptSource = trimmedContent }
+                analyzeScript(content)
+            }
+               let buttons = buttonObj["buttons"] as? [[String: Any]] {
+                scriptButtons = buttons.compactMap { row in
+                    guard row["visible"] as? Bool != false,
+                          let title = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !title.isEmpty else { return nil }
+                    return title
+                }
+            }
+            loadObject(object, manifest: false)
+            if let content = object["content"] as? String {
+                analyzeScript(content)
+            }
+            return
+        }
+
+        if manifest || object["js"] is String {
+            format = .extensionManifest
+            loadObject(object, manifest: true)
+            if let jsEntry = (object["js"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !jsEntry.isEmpty {
+                issues.insert("external script entry: \(jsEntry)")
+            }
+            return
+        }
+
+        format = .toolDeclarations
+        loadObject(object, manifest: false)
     }
 
     mutating func loadObject(_ object: [String: Any], manifest: Bool) {
-        if manifest {
+        if manifest || name == "Tavern Plugin" {
             name = ["display_name", "name"].compactMap { (object[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? name
         }
@@ -78,6 +279,20 @@ private struct Preview {
                           arguments: row["arguments"] as? [String: String] ?? [:]))
         }
     }
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if capturedScriptSource == nil { capturedScriptSource = trimmed }
+        guard !trimmed.isEmpty else { return }
+        var script = Script(trimmed)
+        issues.formUnion(script.hostFeatures())
+        do {
+            var candidate = self
+            try script.read(into: &candidate)
+            self = candidate
+        } catch {
+            issues.insert("unsupported script syntax")
+        }
+    }
 
     mutating func finish() -> StoryTavernPluginMapper.Mapping {
         // A command-only script becomes an explicitly callable tool, never a load-time mutation.
@@ -95,8 +310,17 @@ private struct Preview {
             let result = body.readKey.map { [$0: "{{var.\($0)}}"] } ?? [:]
             rules.append(.onToolCall(toolName: tool.name, actions: body.actions, result: result))
         }
-        let spec = Spec(id: "tavern:\(name)", name: name, enabled: !tools.isEmpty || !rules.isEmpty, tools: tools, rules: rules)
-        return .init(spec: spec, unmappedFeatures: issues.sorted())
+        let resolvedID = explicitID ?? "tavern:\(name)"
+        let hasRuntimeScript = (capturedScriptSource?.isEmpty == false)
+        let enabled = sourceEnabled && (!tools.isEmpty || !rules.isEmpty || hasRuntimeScript)
+        let spec = Spec(id: resolvedID, name: name, enabled: enabled, tools: tools, rules: rules, scriptSource: capturedScriptSource)
+        return .init(
+            spec: spec,
+            unmappedFeatures: issues.sorted(),
+            format: format,
+            scriptButtons: scriptButtons,
+            info: info
+        )
     }
 }
 
@@ -110,6 +334,17 @@ private enum ParseError: Error { case unsupported }
 /// literal subset below; never search arbitrary callback/control-flow bodies for writes.
 private struct Script {
     private static let lexer = try! NSRegularExpression(pattern: #"//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|[\p{L}\p{N}_$-]+|[^\s]"#)
+
+    private static let tavernHostIdentifiers: Set<String> = [
+        "SillyTavern", "TavernHelper", "eventOn", "eventOnce", "tavern_events",
+        "getChatMessages", "setChatMessages", "createChatMessages", "deleteChatMessages",
+        "generateRaw", "injectPrompts", "uninjectPrompts", "setExtensionPrompt",
+        "getPreset", "setPreset", "getWorldbook", "createWorldbookEntries", "updateWorldbookWith",
+        "getVariables", "insertOrAssignVariables", "replaceVariables", "updateVariablesWith",
+        "triggerSlash", "registerMacroLike", "getButtonEvent", "appendInexistentScriptButtons",
+        "localStorage", "indexedDB", "jQuery", "Vue", "React"
+    ]
+
     let tokens: [String]
     var index = 0
     init(_ source: String) {
@@ -143,18 +378,34 @@ private struct Script {
     func hostFeatures() -> Set<String> {
         var found = Set<String>()
         for (i, t) in tokens.enumerated() {
-            let after = tokens.dropFirst(i + 1)
-            if (t == "document" || t == "window"), after.first == "." {
-                found.insert(t + "." + (after.dropFirst().first.flatMap { validName($0) ? $0 : nil } ?? ""))
+            let nextTok = (i + 1 < tokens.count) ? tokens[i + 1] : nil
+            let nextNext = (i + 2 < tokens.count) ? tokens[i + 2] : nil
+            if (t == "document" || t == "window"), nextTok == "." {
+                found.insert(t + "." + (nextNext.flatMap { validName($0) ? $0 : nil } ?? ""))
             }
-            if ["generate_interceptor", "'generate_interceptor'", "\"generate_interceptor\""].contains(t) { found.insert("generate_interceptor") }
-            if (t == "/" && after.first == "xbgen") ||
+            if ["generate_interceptor", "'generate_interceptor'", "\"generate_interceptor\""].contains(t) {
+                found.insert("generate_interceptor")
+            }
+            if (t == "/" && nextTok == "xbgen") ||
                 ((t.first == "'" || t.first == "\"" || t.first == "`") && t.range(of: #"^["'`]\s*/xbgen\b"#, options: .regularExpression) != nil) {
                 found.insert("/xbgen")
             }
-            if ["fetch", "XMLHttpRequest", "WebSocket", "axios", "ajax"].contains(t), ["(", "."].contains(after.first ?? "") { found.insert(t) }
+            if ["fetch", "XMLHttpRequest", "WebSocket", "axios", "ajax"].contains(t), ["(", "."].contains(nextTok ?? "") {
+                found.insert(t)
+            }
             if ["querySelector", "querySelectorAll", "createElement", "appendChild", "addEventListener", "getElementById"].contains(t),
-               after.first == "(", !(i >= 2 && tokens[i - 1] == "." && ["document", "window"].contains(tokens[i - 2])) { found.insert(t) }
+               nextTok == "(", !(i >= 2 && tokens[i - 1] == "." && ["document", "window"].contains(tokens[i - 2])) {
+                found.insert(t)
+            }
+            let prevTok = i > 0 ? tokens[i - 1] : nil
+            let isOptionalChain = (nextTok == "?" && nextNext == ".")
+            if Self.tavernHostIdentifiers.contains(t),
+               ["(", ".", "["].contains(nextTok ?? "") || isOptionalChain || prevTok == "." {
+                found.insert(t)
+            }
+            if t == "$", nextTok == "(" {
+                found.insert("jQuery($)")
+            }
         }
         return found
     }
@@ -208,7 +459,7 @@ private struct Script {
         if take("/") {
             let set = take("setvar")
             if !set { try need("getvar") }
-            if next == "key", tokens.dropFirst(index + 1).first == "=" { index += 2 }
+            if next == "key", index + 1 < tokens.count && tokens[index + 1] == "=" { index += 2 }
             key = try word()
             if set { value = nextIsQuoted ? try literal() : try word() } else { value = nil }
         } else if take("executeSlashCommandsWithOptions") {

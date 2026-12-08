@@ -46,10 +46,34 @@ public struct StoryQuickAction: Codable, Identifiable, Sendable, Equatable {
 /// Trusted native hooks, invoked in registration order. Keep gameplay state in `values`, not in
 /// the plugin instance: the context belongs to one attempt and is discarded on cancel/failure.
 public struct StoryPluginContext: Sendable {
+    public struct ChatMessageSnapshot: Equatable, Sendable {
+        public let role: String
+        public let content: String
+
+        public init(role: String, content: String) {
+            self.role = role
+            self.content = content
+        }
+    }
+
+    public struct WorldBookSnapshot: Equatable, Sendable {
+        public let name: String
+        public let content: String
+        public let keywords: [String]
+
+        public init(name: String, content: String, keywords: [String]) {
+            self.name = name
+            self.content = content
+            self.keywords = keywords
+        }
+    }
+
     public let sessionID: UUID
     public let action: String
     public var values: [String: String]
     public var promptNotes: [String] = []
+    public var chatMessages: [ChatMessageSnapshot] = []
+    public var worldBookEntries: [WorldBookSnapshot] = []
     // Model-controlled variables are separate from trusted native plugin state (`values`).
     fileprivate(set) var macroVariables: [String: String] = [:]
     var pendingVariables: [String: String] = [:]
@@ -254,10 +278,14 @@ struct StoryPluginHost: Sendable {
     }
 
     func beforePromptBuild(sessionID: UUID, action: String, plugins: [any StoryNativePlugin],
-                           variables: [String: String]) -> StoryPluginAttempt {
+                           variables: [String: String],
+                           chatMessages: [StoryPluginContext.ChatMessageSnapshot] = [],
+                           worldBookEntries: [StoryPluginContext.WorldBookSnapshot] = []) -> StoryPluginAttempt {
         let values = plugins.isEmpty ? [:] : (branches[sessionID] ?? [:])
         var context = StoryPluginContext(sessionID: sessionID, action: action, values: values)
         context.macroVariables = variables
+        context.chatMessages = chatMessages
+        context.worldBookEntries = worldBookEntries
         for plugin in plugins { plugin.beforePromptBuild(&context) }
         return StoryPluginAttempt(plugins: plugins, context: context)
     }
