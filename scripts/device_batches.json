@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "active": "story-device-059",
+  "active": "story-device-060",
   "defaults": {
     "branch": "dev/workflow-optimization",
     "runner": "macos-15",
@@ -309,7 +309,6 @@
       "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
     },
     "story-device-058": {
-    "story-device-058": {
       "version": "0.2.56",
       "build": "58",
       "product": "cdd5b85a42f11584b45be5d19e0da6e79121f06a",
@@ -319,6 +318,12 @@
       "version": "0.2.56",
       "build": "58",
       "product": "20a4c19c3e1fcd95775262a33b0275d96b0920e9",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-060": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "a3a5afaa3617f188688aaf9bbbd842b652d56a02",
       "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
     }
   }
