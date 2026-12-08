@@ -10,12 +10,26 @@ public struct StoryPresetSummary: Identifiable, Codable, Equatable, Sendable {
 public struct StoryPresetTaskMessage: Codable, Hashable, Sendable, Identifiable {
     public var role: String, text: String
     public var id: Self { self }
+
+    public init(role: String, text: String) {
+        self.role = role
+        self.text = text
+    }
 }
 
 public struct StoryPresetTaskArchiveRule: Codable, Hashable, Sendable, Identifiable {
     public var enabled: Bool, position: String, role: String
     public var order: Int, depth: Int, probability: Int
     public var id: Self { self }
+
+    public init(enabled: Bool, position: String, role: String, order: Int, depth: Int, probability: Int) {
+        self.enabled = enabled
+        self.position = position
+        self.role = role
+        self.order = order
+        self.depth = depth
+        self.probability = probability
+    }
 }
 
 public struct StoryPresetScheduledTask: Codable, Equatable, Sendable, Identifiable {

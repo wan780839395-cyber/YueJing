@@ -591,7 +591,7 @@ struct StoryCharacterVisualManagerSheet: View {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("StoryCharacterPortraits", isDirectory: true)
         let stylePrompt = worldProfile.enabled
-            ? [effectiveWorldGenre.visualAnchorTokens, worldProfile.customWorldTokens]
+            ? [effectiveWorldGenre.imageWorldAnchorTokens, worldProfile.customWorldTokens]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: ", ")

@@ -1562,7 +1562,7 @@ struct StoryProseParagraphView: View {
                         .fill(style.edge.opacity(0.45))
                         .frame(height: 0.6)
                     Text(trailingCursor ? "\(sceneHeader)▍" : sceneHeader)
-                        .font(.system(size: max(11, style.fontSize - 3.5), weight: .medium))
+                        .font(.system(size: max(11, CGFloat(style.readingTypography.validated.fontSize) - 3.5), weight: .medium))
                         .foregroundStyle(style.accent)
                         .lineLimit(1)
                         .padding(.horizontal, 10)
@@ -1598,7 +1598,7 @@ struct StoryProseParagraphView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         if let speaker = dialogue.speaker {
                             Text(speaker)
-                                .font(.system(size: max(11, style.fontSize - 4), weight: .semibold))
+                                .font(.system(size: max(11, CGFloat(style.readingTypography.validated.fontSize) - 4), weight: .semibold))
                                 .foregroundStyle(style.accent)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
