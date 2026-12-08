@@ -306,11 +306,17 @@ enum StoryPresetParser {
             guard let message = item.object, let text = message["text"]?.string else { return nil }
             return .init(role: message["role"]?.string ?? "system", text: text)
         }
-        let rules = (archive["entries"]?.object ?? [:]).compactMapValues { item -> StoryPresetTaskArchiveRule? in
-            guard let rule = item.object else { return nil }
-            return .init(enabled: rule["enabled"]?.bool ?? true, position: rule["position"]?.string ?? "beforeHistory",
-                         role: rule["role"]?.string ?? "system", order: rule["order"]?.integer ?? 100,
-                         depth: rule["depth"]?.integer ?? 4, probability: rule["probability"]?.integer ?? 100)
+        let rawRules = archive["entries"]?.object ?? [:]
+        var rules: [String: StoryPresetTaskArchiveRule] = [:]
+        for (k, item) in rawRules {
+            guard let rule = item.object else { continue }
+            let rEnabled = rule["enabled"]?.bool ?? true
+            let rPos = rule["position"]?.string ?? "beforeHistory"
+            let rRole = rule["role"]?.string ?? "system"
+            let rOrder = rule["order"]?.integer ?? 100
+            let rDepth = rule["depth"]?.integer ?? 4
+            let rProb = rule["probability"]?.integer ?? 100
+            rules[k] = StoryPresetTaskArchiveRule(enabled: rEnabled, position: rPos, role: rRole, order: rOrder, depth: rDepth, probability: rProb)
         }
         let extractRegex = box["extractRegex"]?.string ?? StoryPresetScheduledTask.defaultExtractRegex
         let specialIndex = tpl["specialIndex"]?.integer ?? raw["specialIndex"]?.integer
