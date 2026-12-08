@@ -224,9 +224,8 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingCharacterVisuals = false
     @State private var isPresentingActionTemplates = false
     @State private var isPresentingPresetTasksSheet = false
+    @State private var isPresentingExtensionsHub = false
     @State private var activePresetVersion: StoryPresetVersion?
-    @State private var activeQuickTaskJS: StoryPresetScheduledTask?
-    @State private var isExtensionQuickBarExpanded = true
     @State private var editingTurn: StoryTurn?
     @State private var swipeCandidates: [String] = []
     @State private var swipeTurnSequence: Int?
@@ -602,10 +601,6 @@ struct StorySessionTheaterView: View {
                     }
                     openingReadingSection
                     turnsSection
-                    if !quickExtensionTasks.isEmpty {
-                        extensionQuickBar(style: style)
-                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                    }
                     if let suggestionState = visibleActionSuggestions {
                         StoryActionSuggestionsStrip(
                             actLabel: suggestionState.scope.turnSequence > 0
@@ -1151,26 +1146,22 @@ struct StorySessionTheaterView: View {
                 appearance: appearance
             )
         }
-        .sheet(item: $activeQuickTaskJS) { scriptTask in
-            if let currentVersion = activePresetVersion {
-                StoryTaskJSWebViewSheet(
-                    sessionID: session.id,
-                    task: scriptTask,
-                    version: currentVersion,
-                    variables: branchVariables,
-                    service: model.service,
-                    appearance: appearance,
-                    onVersionUpdated: { updated in
-                        activePresetVersion = updated
-                        if let refreshed = updated.scheduledTasks.first(where: { $0.id == scriptTask.id }) {
-                            activeQuickTaskJS = refreshed
-                        }
-                    },
-                    onVariablesUpdated: { updatedVars in
-                        branchVariables = updatedVars
-                    }
-                )
-            }
+        .sheet(isPresented: $isPresentingExtensionsHub) {
+            StoryExtensionsAndStateHubSheet(
+                sessionID: session.id,
+                presetID: effectiveSession.presetID ?? (globalPresetID.isEmpty ? nil : globalPresetID),
+                protagonistName: effectiveSession.roleName,
+                defaultWorldGenre: resolvedWorldGenre,
+                latestStageSummary: latestStageSummaryText,
+                hasModelConfig: modelConfig != nil,
+                isRunningStageSummary: isRunningStageSummary,
+                isOtherBusy: isOtherNetworkBusyForMemory,
+                service: model.service,
+                appearance: appearance,
+                onRunStageSummary: {
+                    runManualStageSummary()
+                }
+            )
         }
     }
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
@@ -1270,6 +1261,12 @@ struct StorySessionTheaterView: View {
         .onChange(of: isPresentingPresetTasksSheet) { presented in
             if !presented {
                 triggerLoadTavernState()
+            }
+        }
+        .onChange(of: isPresentingExtensionsHub) { presented in
+            if !presented {
+                triggerLoadTavernState()
+                refreshStateAnchorAndShifts()
             }
         }
         .onDisappear {
@@ -1382,7 +1379,7 @@ struct StorySessionTheaterView: View {
                         styleControlPill
                         modelStatusPill
                         globalPresetPill
-                        presetTasksPill
+                        extensionsHubPill
                         Spacer(minLength: 0)
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -1392,7 +1389,7 @@ struct StorySessionTheaterView: View {
                         }
                         HStack(spacing: 8) {
                             globalPresetPill
-                            presetTasksPill
+                            extensionsHubPill
                         }
                     }
                 }
@@ -1535,119 +1532,6 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private var quickExtensionTasks: [StoryPresetScheduledTask] {
-        guard let tasks = activePresetVersion?.scheduledTasks else { return [] }
-        return tasks.filter { task in
-            !task.disabled && (task.buttonActivated || task.commands.contains("<<taskjs>>"))
-        }
-    }
-
-    private func extensionQuickBar(style: StoryResolvedStyle) -> some View {
-        let tasks = quickExtensionTasks
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    let toggle = { isExtensionQuickBarExpanded.toggle() }
-                    if reduceMotion {
-                        toggle()
-                    } else {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            toggle()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles.tv")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(style.accent)
-                        Text("扩展快捷栏")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(style.foreground)
-                        Text("\(tasks.count)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(style.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(style.accentSoft, in: Capsule())
-                        Image(systemName: isExtensionQuickBarExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(style.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.extensionQuickBar.toggle")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    isActionFocused = false
-                    isPresentingPresetTasksSheet = true
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.caption2.weight(.semibold))
-                        Text("全部")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(style.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(style.subtleSurface, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusyWithTurn || isDirectingStyle)
-                .accessibilityIdentifier("story.extensionQuickBar.manage")
-            }
-
-            if isExtensionQuickBarExpanded {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(tasks) { task in
-                            Button {
-                                isActionFocused = false
-                                StoryHaptics.selection()
-                                if activePresetVersion != nil {
-                                    activeQuickTaskJS = task
-                                } else {
-                                    isPresentingPresetTasksSheet = true
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: task.commands.contains("<<taskjs>>") ? "terminal" : "bolt.fill")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(style.accent)
-                                    Text(task.name)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(style.foreground)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
-                                .background(style.accentSoft.opacity(0.85), in: Capsule())
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isBusyWithTurn || isDirectingStyle)
-                            .accessibilityLabel("运行扩展脚本 \(task.name)")
-                            .accessibilityIdentifier("story.extensionQuickBar.task.\(task.id)")
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(style.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-    }
 
     private var globalPresetPill: some View {
         Button {
@@ -1675,16 +1559,17 @@ struct StorySessionTheaterView: View {
         .accessibilityIdentifier("story.session.globalPreset")
     }
 
-    private var presetTasksPill: some View {
+    private var extensionsHubPill: some View {
         Button {
             isActionFocused = false
-            isPresentingPresetTasksSheet = true
+            StoryHaptics.selection()
+            isPresentingExtensionsHub = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "sparkles.tv")
+                Image(systemName: "square.stack.3d.up")
                     .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
-                Text("预设任务")
+                Text("扩展与状态")
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
@@ -1696,8 +1581,8 @@ struct StorySessionTheaterView: View {
         }
         .buttonStyle(.plain)
         .disabled(isBusyWithTurn || isDirectingStyle)
-        .accessibilityLabel("预设周期任务与脚本面板")
-        .accessibilityIdentifier("story.session.presetTasks")
+        .accessibilityLabel("扩展与状态中心")
+        .accessibilityIdentifier("story.session.extensionsHub")
     }
 
     // MARK: - Book-First Opening Reading Section
@@ -2938,7 +2823,7 @@ struct StorySessionTheaterView: View {
         isPresentingCharacterVisuals = false
         isPresentingActionTemplates = false
         isPresentingPresetTasksSheet = false
-        activeQuickTaskJS = nil
+        isPresentingExtensionsHub = false
         highlightedMemoryTurnID = nil
         memoryStatusMessage = nil
         latestStageSummaryText = nil
@@ -4108,7 +3993,47 @@ struct StorySessionTheaterView: View {
         ].compactMap { $0 }
         let summaryLabel = summaryParts.isEmpty ? "暂无记录 · 可手动修订" : summaryParts.joined(separator: " · ")
 
-        return VStack(alignment: .leading, spacing: 0) {
+        if !isStateAnchorExpanded && !isEditingStateAnchor {
+            return AnyView(
+                Button {
+                    StoryHaptics.selection()
+                    if reduceMotion {
+                        isStateAnchorExpanded = true
+                    } else {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            isStateAnchorExpanded = true
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "compass.drawing")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.accent)
+                            .accessibilityHidden(true)
+                        Text(summaryLabel)
+                            .font(.caption)
+                            .foregroundStyle(style.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(style.secondary.opacity(0.8))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(style.surface, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.theater.stateAnchor.toggle")
+            )
+        }
+
+        return AnyView(
+            VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
                     StoryHaptics.selection()
@@ -4178,7 +4103,6 @@ struct StorySessionTheaterView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-
             if isStateAnchorExpanded || isEditingStateAnchor {
                 VStack(alignment: .leading, spacing: 10) {
                     Rectangle()
@@ -4339,6 +4263,7 @@ struct StorySessionTheaterView: View {
                 .strokeBorder(style.edge.opacity(0.72), lineWidth: 0.75)
         }
         .accessibilityIdentifier("story.theater.stateAnchor.card")
+        )
     }
 
     private func stateAnchorEditField(

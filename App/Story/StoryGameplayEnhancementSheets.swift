@@ -305,6 +305,7 @@ struct StoryCharacterVisualManagerSheet: View {
     let appearance: LibraryAppearance
     var seedPrompt: String? = nil
     var defaultWorldGenre: StoryWorldGenre = .general
+    var embedded: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var worldProfile: StoryWorldVisualProfile = StoryWorldVisualProfile()
@@ -318,10 +319,61 @@ struct StoryCharacterVisualManagerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    worldAnchorCard
+        Group {
+            if embedded {
+                visualManagerContent
+            } else {
+                NavigationStack {
+                    ScrollView {
+                        visualManagerContent
+                            .padding(.horizontal, LibraryAppearance.horizontalInset)
+                            .padding(.top, 12)
+                            .padding(.bottom, 28)
+                    }
+                    .background(appearance.page.ignoresSafeArea())
+                    .foregroundStyle(appearance.foreground)
+                    .tint(appearance.accent)
+                    .navigationTitle("生图世界观与角色形象")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button("完成") { dismiss() }
+                                .font(AppVisualStyle.actionFont)
+                                .foregroundStyle(appearance.accent)
+                                .accessibilityIdentifier("story.visuals.close")
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            reload()
+        }
+        .sheet(isPresented: $isCreatingNew) {
+            StoryCharacterVisualEditorSheet(
+                initial: StoryCharacterVisualSheet(
+                    name: "",
+                    isProtagonist: sheets.isEmpty,
+                    appearanceTokens: seedPrompt ?? ""
+                ),
+                appearance: appearance
+            ) { saved in
+                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
+                reload()
+            }
+        }
+        .sheet(item: $editingSheet) { target in
+            StoryCharacterVisualEditorSheet(initial: target, appearance: appearance) { saved in
+                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
+                reload()
+            }
+        }
+        .accessibilityIdentifier("story.visuals.sheet")
+    }
+
+    private var visualManagerContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            worldAnchorCard
 
                     if let portraitErrorMessage {
                         Text(portraitErrorMessage)
@@ -389,48 +441,7 @@ struct StoryCharacterVisualManagerSheet: View {
                             visualSheetRow(sheet)
                         }
                     }
-                }
-                .padding(.horizontal, LibraryAppearance.horizontalInset)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
-            }
-            .background(appearance.page.ignoresSafeArea())
-            .foregroundStyle(appearance.foreground)
-            .tint(appearance.accent)
-            .navigationTitle("生图世界观与角色形象")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .font(AppVisualStyle.actionFont)
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityIdentifier("story.visuals.close")
-                }
-            }
         }
-        .onAppear {
-            reload()
-        }
-        .sheet(isPresented: $isCreatingNew) {
-            StoryCharacterVisualEditorSheet(
-                initial: StoryCharacterVisualSheet(
-                    name: "",
-                    isProtagonist: sheets.isEmpty,
-                    appearanceTokens: seedPrompt ?? ""
-                ),
-                appearance: appearance
-            ) { saved in
-                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
-                reload()
-            }
-        }
-        .sheet(item: $editingSheet) { target in
-            StoryCharacterVisualEditorSheet(initial: target, appearance: appearance) { saved in
-                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
-                reload()
-            }
-        }
-        .accessibilityIdentifier("story.visuals.sheet")
     }
 
     private func visualSheetRow(_ sheet: StoryCharacterVisualSheet) -> some View {
@@ -1656,6 +1667,7 @@ struct StoryPresetScheduledTasksSheet: View {
     let presetID: String?
     let service: LibraryService?
     let appearance: LibraryAppearance
+    var embedded: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var version: StoryPresetVersion?
@@ -1675,9 +1687,61 @@ struct StoryPresetScheduledTasksSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+        Group {
+            if embedded {
+                tasksScrollContent
+            } else {
+                NavigationStack {
+                    tasksScrollContent
+                        .navigationTitle("预设周期任务与脚本")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { dismiss() }
+                                    .foregroundStyle(appearance.secondary)
+                            }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button {
+                                    Task { await loadPresetAndVariables() }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .foregroundStyle(appearance.accent)
+                                .disabled(isLoading || runningTaskID != nil)
+                            }
+                        }
+                }
+            }
+        }
+        .task {
+            await loadPresetAndVariables()
+        }
+        .sheet(item: $activeScriptTask) { scriptTask in
+            if let currentVersion = version {
+                StoryTaskJSWebViewSheet(
+                    sessionID: sessionID,
+                    task: scriptTask,
+                    version: currentVersion,
+                    variables: variables,
+                    service: service,
+                    appearance: appearance,
+                    onVersionUpdated: { updated in
+                        version = updated
+                        if let refreshed = updated.scheduledTasks.first(where: { $0.id == scriptTask.id }) {
+                            activeScriptTask = refreshed
+                        }
+                    },
+                    onVariablesUpdated: { updatedVars in
+                        variables = updatedVars
+                    }
+                )
+            }
+        }
+    }
+
+    private var tasksScrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
                     headerBanner
                     if let statusMessage, !statusMessage.isEmpty {
                         Text(statusMessage)
@@ -1709,50 +1773,8 @@ struct StoryPresetScheduledTasksSheet: View {
                     }
                 }
                 .padding(16)
-            }
-            .background(appearance.page.ignoresSafeArea())
-            .navigationTitle("预设周期任务与脚本")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                        .foregroundStyle(appearance.secondary)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task { await loadPresetAndVariables() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .foregroundStyle(appearance.accent)
-                    .disabled(isLoading || runningTaskID != nil)
-                }
-            }
-            .task {
-                await loadPresetAndVariables()
-            }
-            .sheet(item: $activeScriptTask) { scriptTask in
-                if let currentVersion = version {
-                    StoryTaskJSWebViewSheet(
-                        sessionID: sessionID,
-                        task: scriptTask,
-                        version: currentVersion,
-                        variables: variables,
-                        service: service,
-                        appearance: appearance,
-                        onVersionUpdated: { updated in
-                            version = updated
-                            if let refreshed = updated.scheduledTasks.first(where: { $0.id == scriptTask.id }) {
-                                activeScriptTask = refreshed
-                            }
-                        },
-                        onVariablesUpdated: { updatedVars in
-                            variables = updatedVars
-                        }
-                    )
-                }
-            }
         }
+        .background(appearance.page.ignoresSafeArea())
     }
 
     private var headerBanner: some View {
@@ -1816,7 +1838,7 @@ struct StoryPresetScheduledTasksSheet: View {
     }
 
     private func taskCard(for task: StoryPresetScheduledTask, in currentVersion: StoryPresetVersion) -> some View {
-        let hasTaskJS = task.commands.contains("<<taskjs>>") || task.buttonActivated
+        let hasTaskJS = task.buttonActivated || (task.commands.contains("<<taskjs>>") && task.scaffold.isEmpty)
         let relatedEntryIndices = currentVersion.entries.indices.filter { idx in
             currentVersion.entries[idx].content.contains("\(task.name).")
         }
@@ -2160,6 +2182,252 @@ struct StoryPresetScheduledTasksSheet: View {
                 : "已运行「\(task.name)」，更新 \(extracted.count) 项变量：\(extracted.keys.sorted().joined(separator: "、"))"
         } catch {
             statusMessage = "运行「\(task.name)」失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Unified Extensions & State Hub Sheet
+
+@MainActor
+struct StoryExtensionsAndStateHubSheet: View {
+    enum Tab: String, CaseIterable, Identifiable {
+        case presetTasks = "预设任务"
+        case charactersAndState = "人物与随身"
+        case importedScripts = "已导入脚本"
+
+        var id: String { rawValue }
+    }
+
+    let sessionID: UUID
+    let presetID: String?
+    let protagonistName: String?
+    let defaultWorldGenre: StoryWorldGenre
+    let latestStageSummary: String?
+    let hasModelConfig: Bool
+    let isRunningStageSummary: Bool
+    let isOtherBusy: Bool
+    let service: LibraryService?
+    let appearance: LibraryAppearance
+    let onRunStageSummary: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: Tab = .presetTasks
+    @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
+    @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("扩展与状态分区", selection: $selectedTab) {
+                    ForEach(Tab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+                .background(appearance.page)
+                .accessibilityIdentifier("story.extensionsHub.segmented")
+
+                Divider()
+                    .overlay(appearance.edge.opacity(0.6))
+
+                Group {
+                    switch selectedTab {
+                    case .presetTasks:
+                        StoryPresetScheduledTasksSheet(
+                            sessionID: sessionID,
+                            presetID: presetID,
+                            service: service,
+                            appearance: appearance,
+                            embedded: true
+                        )
+                    case .charactersAndState:
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 18) {
+                                StoryContinuityAndSummarySection(
+                                    sessionID: sessionID,
+                                    latestStageSummary: latestStageSummary,
+                                    hasModelConfig: hasModelConfig,
+                                    isRunningStageSummary: isRunningStageSummary,
+                                    isOtherBusy: isOtherBusy,
+                                    appearance: appearance,
+                                    onRunStageSummary: onRunStageSummary
+                                )
+
+                                StoryCharacterVisualManagerSheet(
+                                    sessionID: sessionID,
+                                    protagonistName: protagonistName,
+                                    appearance: appearance,
+                                    defaultWorldGenre: defaultWorldGenre,
+                                    embedded: true
+                                )
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                        }
+                        .background(appearance.page.ignoresSafeArea())
+                    case .importedScripts:
+                        importedScriptsTabContent
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(appearance.page.ignoresSafeArea())
+            .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
+            .navigationTitle("扩展与状态")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                        .accessibilityIdentifier("story.extensionsHub.close")
+                }
+            }
+            .onAppear {
+                importedPlugins = StoryDeclarativePluginSettings.loadAll()
+            }
+            .sheet(item: $activeScriptPlugin) { plugin in
+                let hostTask = StoryPresetScheduledTask(
+                    id: plugin.id,
+                    name: plugin.name,
+                    commands: plugin.scriptSource ?? "",
+                    interval: 0,
+                    floorType: "all",
+                    triggerTiming: "after_ai",
+                    disabled: false,
+                    buttonActivated: true,
+                    autoEnabled: false,
+                    extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+                    scaffold: [],
+                    specialIndex: nil,
+                    specialRoleType: nil,
+                    historyDepth: nil,
+                    includeWorldInfo: false,
+                    userPrefEnabled: false,
+                    userPrefRole: "user",
+                    userPrefBefore: "",
+                    userPrefAfter: "",
+                    userPrefInsertAt: nil,
+                    userPrefText: "",
+                    cleanAnchors: [],
+                    cleanBlockTags: [],
+                    cleanStripComments: false,
+                    archiveCallEnabled: false,
+                    archiveAutoSync: false,
+                    archiveEntries: [:]
+                )
+                let emptyVersion = StoryPresetVersion(
+                    summary: StoryPresetSummary(id: "tavern-script", name: plugin.name, canSelect: true),
+                    entries: [],
+                    issues: [],
+                    parameters: [:],
+                    ignoredFields: [],
+                    regexRules: []
+                )
+                StoryTaskJSWebViewSheet(
+                    sessionID: sessionID,
+                    task: hostTask,
+                    version: emptyVersion,
+                    variables: [:],
+                    service: service,
+                    appearance: appearance,
+                    onVersionUpdated: { _ in },
+                    onVariablesUpdated: { _ in }
+                )
+            }
+        }
+        .accessibilityIdentifier("story.extensionsHub.sheet")
+    }
+
+    private var importedScriptsTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if importedPlugins.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("暂无已导入脚本", systemImage: "doc.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("在「酒馆工坊」导入第三方声明式插件或扩展脚本后，可在此统一开关或打开脚本面板。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    ForEach(importedPlugins) { plugin in
+                        importedPluginCard(plugin)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(appearance.page.ignoresSafeArea())
+    }
+
+    private func importedPluginCard(_ plugin: StoryDeclarativePluginSpec) -> some View {
+        let hasScript = !(plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(plugin.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    if !plugin.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(plugin.summary)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 4)
+                Toggle(
+                    "启用脚本",
+                    isOn: Binding(
+                        get: { plugin.enabled },
+                        set: { enabled in
+                            if let idx = importedPlugins.firstIndex(where: { $0.id == plugin.id }) {
+                                importedPlugins[idx] = StoryDeclarativePluginSettings.updatingEnabled(importedPlugins[idx], to: enabled)
+                                StoryDeclarativePluginSettings.saveAll(importedPlugins)
+                            }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .tint(appearance.accent)
+            }
+
+            if hasScript {
+                Button {
+                    activeScriptPlugin = plugin
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal.fill")
+                            .font(.caption.weight(.semibold))
+                        Text("打开脚本面板")
+                            .font(.caption.weight(.semibold))
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(appearance.accentSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
         }
     }
 }
