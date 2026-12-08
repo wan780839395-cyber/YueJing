@@ -2655,7 +2655,8 @@ private struct StoryGalleryDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    StoryViewableIllustration(image: item.image, cornerRadius: 14)
+                    StoryViewableIllustration(image: item.image, cornerRadius: 14,
+                                              openAccessibilityID: "story.imageGallery.detail.open")
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 6) {

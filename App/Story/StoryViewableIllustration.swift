@@ -5,6 +5,7 @@ import UIKit
 struct StoryViewableIllustration: View {
     let image: UIImage
     let cornerRadius: CGFloat
+    var openAccessibilityID: String = "story.illustration.open"
     @State private var presenting = false
 
     var body: some View {
@@ -16,7 +17,7 @@ struct StoryViewableIllustration: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看大图")
-        .accessibilityIdentifier("story.illustration.open")
+        .accessibilityIdentifier(openAccessibilityID)
         .fullScreenCover(isPresented: $presenting) {
             ZStack(alignment: .topTrailing) {
                 Color.black.ignoresSafeArea()

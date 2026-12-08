@@ -134,8 +134,8 @@ final class ReadingFlowUITests: XCTestCase {
             self.revealSetting(entry, app, in: scroll); entry.tap()
             let items = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.imageGallery.item."))
             self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1); items.firstMatch.tap()
-            let open = app.buttons["story.illustration.open"]
-            self.waitHittable(open); open.tap(); self.waitHittable(close); close.tap()
+            let detailOpen = app.buttons["story.imageGallery.detail.open"]
+            self.waitHittable(detailOpen); detailOpen.tap(); self.waitHittable(close); close.tap()
             let back = app.navigationBars["插画详情"].buttons["关闭"]
             self.waitHittable(back); back.tap(); self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1)
         }
