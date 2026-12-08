@@ -666,7 +666,7 @@ struct StorySessionTheaterView: View {
                         proxy.scrollTo(targetUUID, anchor: .top)
                     } else {
                         currentAnchorID = "bottom"
-                        proxy.scrollTo("story.theater.bottom", anchor: .bottom)
+                        proxy.scrollTo("story.theater.bottom", anchor: UnitPoint.bottom)
                     }
                     hasRestoredInitialAnchor = true
                 }
