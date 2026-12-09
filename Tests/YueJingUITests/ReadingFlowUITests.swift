@@ -154,7 +154,7 @@ final class ReadingFlowUITests: XCTestCase {
             let style = app.buttons["story.session.styleControl"]
             let assertStyle: (String) -> Void = { expected in
                 self.waitHittable(style)
-                XCTAssertEqual(style.label, "视觉风格对照与 AI 判型，当前 \(expected)")
+                XCTAssertEqual(style.label, "排版字体与视觉风格，当前 \(expected)")
             }
             var rowIDs: [String: String] = [:]
             let enterRole: (String) -> Void = { role in
