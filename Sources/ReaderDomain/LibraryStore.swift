@@ -1598,28 +1598,38 @@ extension LibraryStore {
     }
 
     func runDuePresetTasks(session: StorySession, presetID: String?, turn: StoryTurn,
-                           defaults: UserDefaults = .standard,
+                           defaultsSuiteName: String? = nil,
                            transportForTask: (@Sendable (StoryPresetScheduledTask) -> StoryModelTransport)? = nil) async {
-        guard StoryCustomScheduledTaskStore.isMasterEnabled(defaults: defaults) else { return }
+        guard Self.areScheduledTasksEnabled(defaultsSuiteName: defaultsSuiteName) else { return }
         func run(_ tasks: [StoryPresetScheduledTask], source: TaskSource) async {
             for task in tasks where !task.disabled && task.autoEnabled && !task.buttonActivated && !task.scaffold.isEmpty
                     && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
                 guard !Task.isCancelled else { return }
                 // A follow-up failure cannot undo a committed turn or prevent another independent task.
                 _ = try? await execute(task, source: source, session: session, expectedTurn: turn.id,
-                                       transport: transportForTask?(task), defaults: defaults)
+                                       transport: transportForTask?(task), defaultsSuiteName: defaultsSuiteName)
             }
         }
         if let presetID, let preset = try? storyPreset(id: presetID) {
             await run(preset.scheduledTasks, source: .preset(preset))
         }
         for scope in [StoryCustomTaskScope.global, .character(session.id)] {
-            await run(StoryCustomScheduledTaskStore.load(scope: scope, defaults: defaults), source: .custom(scope))
+            await run(Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName), source: .custom(scope))
         }
     }
 
+    private static func areScheduledTasksEnabled(defaultsSuiteName: String?) -> Bool {
+        let defaults = defaultsSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        return StoryCustomScheduledTaskStore.isMasterEnabled(defaults: defaults)
+    }
+
+    private static func customScheduledTasks(scope: StoryCustomTaskScope, defaultsSuiteName: String?) -> [StoryPresetScheduledTask] {
+        let defaults = defaultsSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        return StoryCustomScheduledTaskStore.load(scope: scope, defaults: defaults)
+    }
+
     private func execute(_ task: StoryPresetScheduledTask, source: TaskSource, session: StorySession,
-                         expectedTurn: UUID?, transport: StoryModelTransport?, defaults: UserDefaults = .standard) async throws -> [String: String] {
+                         expectedTurn: UUID?, transport: StoryModelTransport?, defaultsSuiteName: String? = nil) async throws -> [String: String] {
         try Task.checkCancellation()
         guard !task.scaffold.isEmpty else { throw StoryGenerationError.unsupported }
         if case .preset(let preset) = source, !preset.summary.canSelect { throw StoryGenerationError.unsupported }
@@ -1644,7 +1654,7 @@ extension LibraryStore {
         guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
         let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)
         if expectedTurn != nil, case .custom(let scope) = source,
-           !StoryCustomScheduledTaskStore.load(scope: scope, defaults: defaults).contains(task) {
+           !Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) {
             throw StoryTurnError.staleCount
         }
         try publishTaskUpdates(updates, task: task, sessionID: session.id, source: source, latest: turns.last?.id)

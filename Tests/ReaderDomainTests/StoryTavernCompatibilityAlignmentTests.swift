@@ -111,7 +111,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         Custom.setMasterEnabled(false, defaults: defaults)
         #expect(!Custom.isMasterEnabled(defaults: defaults))
         await f.store.runDuePresetTasks(session: session, presetID: stored.summary.id, turn: turn,
-                                        defaults: UserDefaults(suiteName: suite)!) { _ in
+                                        defaultsSuiteName: suite) { _ in
             Issue.record("A disabled automatic task requested a transport")
             return manual
         }
@@ -119,7 +119,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         Custom.setMasterEnabled(true, defaults: defaults)
         #expect(Custom.isMasterEnabled(defaults: defaults))
         await f.store.runDuePresetTasks(session: session, presetID: stored.summary.id, turn: turn,
-                                        defaults: UserDefaults(suiteName: suite)!) { _ in manual }
+                                        defaultsSuiteName: suite) { _ in manual }
         let resumed = try await f.service.exportStoryVariables(sessionID: session.id).values
         #expect(resumed["EngineMain.summary"] == "Updated" && resumed["CharacterRecap.summary"] == "Updated")
 
@@ -129,7 +129,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(disabled.disabled && disabled.autoEnabled)
         let nextTransport = StoryModelTransport(configuration: config) { _, _ in "[summary]Next[/summary]" }
         await f.store.runDuePresetTasks(session: session, presetID: disabledPreset.summary.id, turn: turn,
-                                        defaults: UserDefaults(suiteName: suite)!) { candidate in
+                                        defaultsSuiteName: suite) { candidate in
             #expect(candidate.name != disabled.name)
             return nextTransport
         }
