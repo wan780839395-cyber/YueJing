@@ -1750,6 +1750,9 @@ struct StoryPresetScheduledTasksSheet: View {
         .task {
             await loadPresetAndVariables()
         }
+        .onChange(of: resolvedPresetID) { _ in
+            Task { await loadPresetAndVariables() }
+        }
         .sheet(item: $activeScriptTask) { scriptTask in
             let hostVersion = version ?? StoryPresetVersion(
                 summary: StoryPresetSummary(id: "custom-task", name: scriptTask.name, canSelect: true),
@@ -6116,11 +6119,30 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                 : null;
               const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
               const list = [];
+              let chatHistoryInserted = false;
+              function appendChatHistory() {
+                if (chatHistoryInserted || !Array.isArray(initialChat)) return;
+                chatHistoryInserted = true;
+                for (let c = 0; c < initialChat.length; c++) {
+                  const m = initialChat[c];
+                  if (!m) continue;
+                  list.push({
+                    role: m.is_user ? 'user' : 'assistant',
+                    content: m.mes || '',
+                    __isChatHistory: true
+                  });
+                }
+              }
               if (orderList.length > 0) {
                 for (let i = 0; i < orderList.length; i++) {
                   const item = orderList[i];
                   if (!item || !item.identifier) continue;
                   const p = promptById[item.identifier];
+                  if (item.identifier === 'chatHistory') {
+                    const chatEnabled = (typeof item.enabled === 'boolean') ? item.enabled : (p ? !!p.enabled : true);
+                    if (chatEnabled) appendChatHistory();
+                    continue;
+                  }
                   if (!p || p.marker) continue;
                   const isEnabled = (typeof item.enabled === 'boolean') ? item.enabled : !!p.enabled;
                   if (!isEnabled) continue;
@@ -6135,7 +6157,12 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
               } else {
                 for (let i = 0; i < prompts.length; i++) {
                   const p = prompts[i];
-                  if (!p || !p.enabled || p.marker) continue;
+                  if (!p) continue;
+                  if (p.identifier === 'chatHistory') {
+                    if (p.enabled !== false) appendChatHistory();
+                    continue;
+                  }
+                  if (!p.enabled || p.marker) continue;
                   list.push({
                     role: p.role || 'system',
                     content: p.content || '',
@@ -6144,6 +6171,9 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                     enabled: true
                   });
                 }
+              }
+              if (!chatHistoryInserted) {
+                appendChatHistory();
               }
               return list;
             }
@@ -6165,20 +6195,52 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                   if (o && o.identifier) orderById[o.identifier] = o;
                 }
               }
+              let firstChatHistoryIndex = -1;
+              for (let i = 0; i < promptReadyList.length; i++) {
+                if (promptReadyList[i] && promptReadyList[i].__isChatHistory) {
+                  firstChatHistoryIndex = i;
+                  break;
+                }
+              }
+              const injectedItems = [];
               for (let i = 0; i < promptReadyList.length; i++) {
                 const item = promptReadyList[i];
-                if (!item || !item.identifier) continue;
-                const target = promptById[item.identifier];
-                if (!target) continue;
-                if (typeof item.content === 'string') {
-                  target.content = item.content;
-                }
-                if (typeof item.enabled === 'boolean') {
-                  target.enabled = item.enabled;
-                  if (orderById[item.identifier]) {
-                    orderById[item.identifier].enabled = item.enabled;
+                if (!item || item.__isChatHistory) continue;
+                const target = item.identifier ? promptById[item.identifier] : null;
+                if (target) {
+                  if (typeof item.content === 'string') {
+                    target.content = item.content;
+                  }
+                  if (typeof item.enabled === 'boolean') {
+                    target.enabled = item.enabled;
+                    if (orderById[item.identifier]) {
+                      orderById[item.identifier].enabled = item.enabled;
+                    }
+                  }
+                  if (item.role === 'system' || item.role === 'user' || item.role === 'assistant') {
+                    target.role = item.role;
+                  }
+                } else {
+                  const content = (typeof item.content === 'string') ? item.content : '';
+                  if (content.length > 0) {
+                    const role = (item.role === 'system' || item.role === 'user' || item.role === 'assistant')
+                      ? item.role
+                      : 'system';
+                    const position = (firstChatHistoryIndex >= 0 && i < firstChatHistoryIndex)
+                      ? 'before_prompt'
+                      : 'after_prompt';
+                    injectedItems.push({
+                      id: 'hook_prompt_ready_' + i,
+                      role: role,
+                      content: content,
+                      position: position,
+                      order: i
+                    });
                   }
                 }
+              }
+              if (injectedItems.length > 0) {
+                postBridge({ type: 'injectPrompts', items: injectedItems });
               }
             }
             window.__runHeadlessHooks = async function() {

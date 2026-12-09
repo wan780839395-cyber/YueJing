@@ -22,10 +22,28 @@ struct StoryTavernCompatibilityAlignmentTests {
                "archiveCall":{"enabled":true,"autoSync":true,"entries":{"summary":{"enabled":true,"order":42},"style_guide":{"enabled":false}}}
              }}}]}}],
          "extensions":{"LittleWhiteBox":{"scheduledTasks":[{"id":"t1","name":"duplicate"}]},
-                       "xiaobai_ext":{"scheduledTasks":[{"name":"manual"}]}}}
+                       "xiaobai_ext":{"scheduledTasks":[{"name":"manual"}]},
+                       "tavern_helper":{"scripts":[
+                         {"id":"t1","content":"duplicate();"},
+                         {"name":"Menu","button":{"enabled":true},"content":"void 0;"},
+                         {"id":"paused","enabled":false,"content":"<<taskjs>>\nvoid 1;\n<</taskjs>>"},
+                         {"id":"empty","content":""}]}}}
         """#
         let parsed = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Fixture")
-        #expect(parsed.scheduledTasks.map(\.id) == ["t1", "manual"])
+        #expect(parsed.scheduledTasks.map(\.id) == ["t1", "manual", "tavern-helper-Menu", "paused"])
+        let menu = try #require(parsed.scheduledTasks.first { $0.name == "Menu" })
+        #expect(menu.commands == "<<taskjs>>\nvoid 0;\n<</taskjs>>")
+        #expect(menu.autoEnabled && !menu.disabled && menu.buttonActivated)
+        #expect(menu.triggerTiming == "chat_changed" && menu.interval == 1 && menu.floorType == "all" && menu.scaffold.isEmpty)
+        let paused = try #require(parsed.scheduledTasks.first { $0.name == "paused" })
+        #expect(paused.commands == "<<taskjs>>\nvoid 1;\n<</taskjs>>")
+        #expect(paused.disabled && !paused.autoEnabled && !paused.buttonActivated)
+
+        for markup in ["<options>1. 推门\n2. 敲门</options>", "<choices class='actions'>1. 推门<br>2. 敲门</choices>"] {
+            let block = StoryActionSuggestions.extractSmallBlock(from: "门前。" + markup + "夜深了。")
+            #expect(block.choices == ["推门", "敲门"])
+            #expect(block.prose == "门前。夜深了。")
+        }
         let task = try #require(parsed.scheduledTasks.first)
         #expect(task.autoEnabled && task.floorType == "all" && task.triggerTiming == "after_ai")
         #expect(task.commands == "/echo test" && task.interval == 3)

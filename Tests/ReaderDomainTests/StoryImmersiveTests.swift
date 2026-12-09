@@ -132,6 +132,11 @@ struct StoryImmersiveTests {
             let draft = try await f.service.prepareStoryGeneration(session: s, expectedCount: 1, action: "orion", configuration: config, preset: selection)
             let payload = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
             let wire = try #require(payload["messages"] as? [[String: String]])
+            if selection != nil {
+                #expect(!wire.contains { $0["content"]?.contains("【防穿帮保密红线") == true })
+                #expect(!wire.contains { $0["content"]?.contains("未知事实留白协议") == true })
+                continue
+            }
             let refs = wire.filter { $0["role"] == "system" && $0["content"]?.hasPrefix("【防穿帮保密红线") == true }
             #expect(refs.count == 1)
             let reference = try #require(refs.first?["content"])

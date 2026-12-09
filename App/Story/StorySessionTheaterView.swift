@@ -1128,7 +1128,7 @@ struct StorySessionTheaterView: View {
         .sheet(isPresented: $isPresentingExtensionsHub) {
             StoryExtensionsAndStateHubSheet(
                 sessionID: session.id,
-                presetID: effectiveSession.presetID ?? (globalPresetID.isEmpty ? nil : globalPresetID),
+                presetID: effectiveGlobalPresetID ?? effectiveSession.presetID,
                 protagonistName: effectiveSession.roleName,
                 defaultWorldGenre: resolvedWorldGenre,
                 latestStageSummary: latestStageSummaryText,
@@ -3535,7 +3535,7 @@ struct StorySessionTheaterView: View {
                 tavern.vectorMemory = StoryVectorMemorySettings.makeConfig()
                 tavern.declarativePlugins = StoryDeclarativePluginSettings.enabledPlugins()
                 var resolvedPreset: StoryPresetVersion?
-                if let activeID = currentSession.presetID ?? effectiveGlobalPresetID {
+                if let activeID = effectiveGlobalPresetID ?? currentSession.presetID {
                     resolvedPreset = try? await service.store.storyPreset(id: activeID)
                 } else {
                     resolvedPreset = nil
@@ -3732,7 +3732,7 @@ struct StorySessionTheaterView: View {
                 let postReplySession = session
                 let postReplyTurns = turns
                 let postReplyText = newTurn.narration
-                let postReplyPresetID = postReplySession.presetID ?? effectiveGlobalPresetID
+                let postReplyPresetID = effectiveGlobalPresetID ?? postReplySession.presetID
                 Task { @MainActor in
                     var postReplyPreset: StoryPresetVersion?
                     if let postReplyPresetID {
@@ -3834,7 +3834,7 @@ struct StorySessionTheaterView: View {
         guard isViewActive, isRouteActive, let service = model.service else { return }
         let currentSession = effectiveSession
         let currentTurns = turns
-        let activePresetID = currentSession.presetID ?? effectiveGlobalPresetID
+        let activePresetID = effectiveGlobalPresetID ?? currentSession.presetID
         let activeModelName = modelConfig?.model ?? (try? StoryModelVault.load())?.model
         let masterTasksEnabled = StoryXiaoBaiXRuntimeSettings.scheduledTasksEnabled()
         let hasEnabledPluginScripts = StoryDeclarativePluginSettings.enabledPlugins().contains(where: {
@@ -4870,7 +4870,7 @@ struct StorySessionTheaterView: View {
                 let snapshot = try await service.exportStoryVariables(sessionID: targetSessionID)
                 let records = try await service.storyRegexRules(sessionID: targetSessionID)
                 let presetVersion: StoryPresetVersion?
-                if let id = effectiveSession.presetID ?? effectiveGlobalPresetID {
+                if let id = effectiveGlobalPresetID ?? effectiveSession.presetID {
                     presetVersion = try? await service.store.storyPreset(id: id)
                 } else {
                     presetVersion = nil

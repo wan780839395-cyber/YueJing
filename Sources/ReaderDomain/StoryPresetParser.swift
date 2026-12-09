@@ -462,6 +462,19 @@ enum StoryPresetParser {
                 result.append(task)
             }
         }
+        let scripts = root["extensions"]?.object?["tavern_helper"]?.object?["scripts"]?.array ?? []
+        for (index, script) in scripts.enumerated() {
+            guard let obj = script.object, let content = obj["content"]?.string, !content.isEmpty else { continue }
+            let rawID = obj["id"]?.string ?? "", name = obj["name"]?.string ?? ""
+            let id = rawID.isEmpty ? "tavern-helper-\(name.isEmpty ? String(index + 1) : name)" : rawID
+            guard seen.insert(id).inserted else { continue }
+            let enabled = obj["enabled"]?.bool ?? true
+            let commands = content.contains("<<taskjs>>") ? content : "<<taskjs>>\n" + content + "\n<</taskjs>>"
+            result.append(.init(id: id, name: name.isEmpty ? id : name, commands: commands, interval: 1,
+                                floorType: "all", triggerTiming: "chat_changed", disabled: !enabled,
+                                buttonActivated: obj["button"]?.object?["enabled"]?.bool ?? false, autoEnabled: enabled,
+                                extractRegex: StoryPresetScheduledTask.defaultExtractRegex, scaffold: []))
+        }
         return result
     }
 

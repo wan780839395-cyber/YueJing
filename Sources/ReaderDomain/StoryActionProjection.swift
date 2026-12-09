@@ -18,22 +18,27 @@ public enum StoryActionSuggestions {
 
     private static let numberPrefix = try? NSRegularExpression(pattern: #"\A(?:[0-9]+[.．、)）](?![0-9])|[（(][0-9]+[)）])\s*"#)
 
+    private enum OptionFormat { case numbered, tagged, heading, small }
+
     /// Explicit blocks contain one draft per line. Without a marker, only a trailing
     /// numbered list counts, so a list followed by more narration is not a current choice.
-    private static func replyOptions(_ narration: String) -> [String] {
-        enum Format { case numbered, tagged, heading }
-        var format = Format.numbered
-        var block = narration[...]
-        if let open = narration.range(of: "<options>", options: [.caseInsensitive, .backwards]) {
-            let rest = narration[open.upperBound...]
-            guard let close = rest.range(of: "</options>", options: .caseInsensitive) else { return [] }
-            block = rest[..<close.lowerBound]; format = .tagged
-        }
+    private static func replyOptions(_ block: String, format initialFormat: OptionFormat) -> (choices: [String], tips: [String]) {
+        var format = initialFormat
+        var tips: [String] = []
         var choices: [String] = []
         var seen = Set<String>()
         for raw in block.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             var line = raw.trimmingCharacters(in: .whitespaces)
-            if format != .tagged && line == "【选项】" { choices.removeAll(); seen.removeAll(); format = .heading; continue }
+            if format == .small || format == .tagged {
+                if let prefix = line.range(of: "^[1-9]\u{FE0F}?\u{20E3}\\s*", options: .regularExpression) {
+                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { choices.append(text) }
+                    continue
+                } else if let prefix = line.range(of: #"(?i)^tips\s*[:：]\s*"#, options: .regularExpression) {
+                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { tips.append(text) }
+                    continue
+                }
+                if format == .small { continue }
+            } else if line == "【选项】" { choices.removeAll(); seen.removeAll(); format = .heading; continue }
             if format == .heading && line == "【/选项】" { break }
             if line.isEmpty {
                 if format == .heading && !choices.isEmpty { break }
@@ -50,30 +55,26 @@ public enum StoryActionSuggestions {
             guard !line.isEmpty, !line.contains("<"), !line.contains(">"), seen.insert(line).inserted else { continue }
             choices.append(line)
         }
-        return choices
+        return (choices, tips)
     }
 
-    private static let smallBlock = try! NSRegularExpression(pattern: #"(?is)<small(?:\s+[^>]*)?>(.*?)</small\s*>"#)
+    private static let choiceBlock = try! NSRegularExpression(pattern: #"(?is)<(small|options|choices)(?:\s+[^>]*)?>(.*?)</\1\s*>"#)
 
     public static func extractSmallBlock(from narration: String) -> (prose: String, choices: [String], tips: String?) {
         let range = NSRange(narration.startIndex..., in: narration)
         let source = narration as NSString
         var choices: [String] = [], tips: [String] = []
-        let matches = smallBlock.matches(in: narration, range: range)
+        let matches = choiceBlock.matches(in: narration, range: range)
         guard !matches.isEmpty else { return (narration, [], nil) }
         var prose = "", start = 0
         for match in matches {
             prose += source.substring(with: NSRange(location: start, length: match.range.location - start))
             start = NSMaxRange(match.range)
-            let block = source.substring(with: match.range(at: 1)).replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
-            for raw in block.split(whereSeparator: \.isNewline) {
-                let line = raw.trimmingCharacters(in: .whitespaces)
-                if let prefix = line.range(of: "^[1-9]\u{FE0F}?\u{20E3}\\s*", options: .regularExpression) {
-                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { choices.append(text) }
-                } else if let prefix = line.range(of: #"(?i)^tips\s*[:：]\s*"#, options: .regularExpression) {
-                    let text = String(line[prefix.upperBound...]); if !text.isEmpty { tips.append(text) }
-                }
-            }
+            let tag = source.substring(with: match.range(at: 1)).lowercased()
+            let block = source.substring(with: match.range(at: 2)).replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+            let parsed = replyOptions(block, format: tag == "small" ? .small : .tagged)
+            choices.append(contentsOf: parsed.choices)
+            tips.append(contentsOf: parsed.tips)
         }
         prose += source.substring(from: start)
         return (prose.trimmingCharacters(in: .whitespacesAndNewlines), choices, tips.isEmpty ? nil : tips.joined(separator: "\n"))
@@ -83,7 +84,9 @@ public enum StoryActionSuggestions {
         guard !player.isEmpty else { return [] }
         let block = extractSmallBlock(from: narration)
         if !block.choices.isEmpty { return block.choices }
-        let options = replyOptions(block.prose)
+        // An unfinished explicit block is not a trailing list of choices.
+        guard block.prose.range(of: #"(?i)<(?:options|choices)(?:\s+[^>]*)?>"#, options: .regularExpression) == nil else { return [] }
+        let options = replyOptions(block.prose, format: .numbered).choices
         if !options.isEmpty { return options }
         let text = block.prose.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasSuffix("。"),
