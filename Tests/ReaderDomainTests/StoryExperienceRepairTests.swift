@@ -111,6 +111,16 @@ struct StoryExperienceRepairTests {
                 if try parser.feed(byte) { previews.append(parser.text) }
             }
         }
+        #expect(!parser.hasTerminalStop)
+        #expect(throws: StoryModelTransportError.truncated) { try parser.finishReply() }
+        for trailer in ["", "\n", "data: [DO", "data: [DONE]\n"] {
+            var stopped = parser
+            let stop = #"data: {"choices":[{"finish_reason":"stop"}]}"# + "\n\n"
+            for byte in (stop + trailer).utf8 { _ = try stopped.feed(byte) }
+            #expect(stopped.hasTerminalStop && !stopped.done)
+            let reply = try stopped.finishReply()
+            #expect(reply.text == expected && reply.calls.isEmpty)
+        }
         for byte in "data: [DONE]\n\n".utf8 { _ = try parser.feed(byte) }
         let actual = try parser.finish()
         #expect(actual == expected && previews == ["<thinking>\n甲", "<thinking>\n甲乙", expected])

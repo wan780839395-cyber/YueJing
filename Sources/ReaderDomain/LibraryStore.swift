@@ -119,6 +119,7 @@ public actor LibraryStore {
             try Task.checkCancellation()
             try db.execute(sql: "DELETE FROM storySessions WHERE id = ?", arguments: [id.uuidString])
         }
+        StoryHostPromptInjectionStore.save([], sessionID: id)
     }
 
     func forkStory(sessionID: UUID, after sequence: Int, expectedCount: Int) throws -> StorySession {
@@ -128,6 +129,8 @@ public actor LibraryStore {
             }
         }
         StoryContinuityLedgerStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
+        StoryHostPromptInjectionStore.clone(from: sessionID, to: fork.id)
+        StoryCustomScheduledTaskStore.cloneCharacterTasks(from: sessionID, to: fork.id)
         StoryCharacterVisualStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
         return fork
     }
@@ -1298,8 +1301,8 @@ extension LibraryStore {
     /// Appends only if this live branch still has the caller's expected number of turns.
     public func playStoryTurn(sessionID: UUID, expectedCount: Int, action: String) async throws -> StoryTurn {
         let turn = try appendOfflineTurn(sessionID: sessionID, expectedCount: expectedCount, action: action)
-        if let session = try? taskSession(sessionID), let id = session.presetID {
-            await runDuePresetTasks(session: session, presetID: id, turn: turn, transport: nil)
+        if let session = try? taskSession(sessionID) {
+            await runDuePresetTasks(session: session, presetID: session.presetID, turn: turn)
         }
         return turn
     }
@@ -1506,10 +1509,23 @@ extension LibraryStore {
         }
     }
 
-    private static func auxiliaryModelTransport() throws -> StoryModelTransport {
-        guard let configuration = try? StoryModelVault.loadSummaryConfiguration() else {
-            return try StoryModelTransport.direct()
+    private static func auxiliaryConfiguration(profileID: UUID?) -> StoryModelConfiguration? {
+        if let profileID, let configuration = try? StoryModelVault.loadConfiguration(forProfileID: profileID) {
+            return configuration
         }
+        return try? StoryModelVault.loadSummaryConfiguration()
+    }
+
+    private static func resolveTaskConfiguration(for task: StoryPresetScheduledTask?, fallback: StoryModelConfiguration? = nil) -> StoryModelConfiguration? {
+        auxiliaryConfiguration(profileID: task?.assignedProfileID) ?? fallback
+    }
+
+    public static func resolvedTaskConfiguration(for task: StoryPresetScheduledTask?, fallback: StoryModelConfiguration) -> StoryModelConfiguration {
+        resolveTaskConfiguration(for: task) ?? fallback
+    }
+
+    private static func auxiliaryModelTransport(configuration: StoryModelConfiguration?) throws -> StoryModelTransport {
+        guard let configuration else { return try StoryModelTransport.direct() }
         return StoryModelTransport(configuration: configuration) { config, body in
             try await StoryModelTransport.complete(configuration: config, body: body, requireDirectApproval: true) { _ in }
         }
@@ -1518,10 +1534,16 @@ extension LibraryStore {
     /// A standalone completion: no branch history is sent and no turn or variables are committed.
     public func runStoryHostRawGeneration(sessionID: UUID, prompt: String, systemPrompt: String? = nil,
                                           transport: StoryModelTransport? = nil) async throws -> String {
+        try await runStoryHostRawGeneration(sessionID: sessionID, prompt: prompt, systemPrompt: systemPrompt,
+                                            profileID: nil, transport: transport)
+    }
+
+    public func runStoryHostRawGeneration(sessionID: UUID, prompt: String, systemPrompt: String? = nil,
+                                          profileID: UUID?, transport: StoryModelTransport? = nil) async throws -> String {
         try Task.checkCancellation()
         _ = try taskSession(sessionID)
         _ = try StoryGenerationBuilder.validatedAction(prompt)
-        let transport = try transport ?? Self.auxiliaryModelTransport()
+        let transport = try transport ?? Self.auxiliaryModelTransport(configuration: Self.auxiliaryConfiguration(profileID: profileID))
         let config = transport.configuration
         var messages = [[String: String]]()
         if let systemPrompt { messages.append(["role": "system", "content": systemPrompt]) }
@@ -1547,53 +1569,95 @@ extension LibraryStore {
         let preset = try storyPreset(id: id)
         guard let task = preset.scheduledTasks.first(where: { $0.id == taskID }) ?? preset.scheduledTasks.first(where: { $0.name == taskID })
         else { throw StoryPresetStorageError.unavailable }
-        return try await execute(task, preset: preset, session: session, expectedTurn: nil, transport: transport)
+        return try await execute(task, source: .preset(preset), session: session, expectedTurn: nil, transport: transport)
     }
 
-    func runDuePresetTasks(session: StorySession, presetID: String, turn: StoryTurn, transport: StoryModelTransport?) async {
-        guard let preset = try? storyPreset(id: presetID) else { return }
-        for task in preset.scheduledTasks where task.autoEnabled && !task.buttonActivated && !task.scaffold.isEmpty
-                && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
-            guard !Task.isCancelled else { return }
-            // A follow-up failure cannot undo a committed turn or prevent another independent task.
-            _ = try? await execute(task, preset: preset, session: session, expectedTurn: turn.id, transport: transport)
+    public func runStoryCustomScheduledTask(sessionID: UUID, task: StoryPresetScheduledTask,
+                                            transport: StoryModelTransport? = nil) async throws -> [String: String] {
+        let session = try taskSession(sessionID)
+        let character = StoryCustomTaskScope.character(sessionID)
+        let scope: StoryCustomTaskScope = !StoryCustomScheduledTaskStore.load(scope: character).contains(task)
+            && StoryCustomScheduledTaskStore.load(scope: .global).contains(task) ? .global : character
+        let resolved = transport.map {
+            StoryModelTransport(configuration: Self.resolvedTaskConfiguration(for: task, fallback: $0.configuration), fetch: $0.fetch)
+        }
+        return try await execute(task, source: .custom(scope), session: session, expectedTurn: nil, transport: resolved)
+    }
+
+    private enum TaskSource {
+        case preset(StoryPresetVersion)
+        case custom(StoryCustomTaskScope)
+
+        var archiveNamespace: String {
+            switch self {
+            case .preset(let preset): preset.summary.id
+            case .custom(.global): "global"
+            case .custom(.character): "character"
+            }
         }
     }
 
-    private func execute(_ task: StoryPresetScheduledTask, preset: StoryPresetVersion, session: StorySession,
+    func runDuePresetTasks(session: StorySession, presetID: String?, turn: StoryTurn,
+                           transportForTask: (@Sendable (StoryPresetScheduledTask) -> StoryModelTransport)? = nil) async {
+        func run(_ tasks: [StoryPresetScheduledTask], source: TaskSource) async {
+            for task in tasks where task.autoEnabled && !task.buttonActivated && !task.scaffold.isEmpty
+                    && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
+                guard !Task.isCancelled else { return }
+                // A follow-up failure cannot undo a committed turn or prevent another independent task.
+                _ = try? await execute(task, source: source, session: session, expectedTurn: turn.id, transport: transportForTask?(task))
+            }
+        }
+        if let presetID, let preset = try? storyPreset(id: presetID) {
+            await run(preset.scheduledTasks, source: .preset(preset))
+        }
+        for scope in [StoryCustomTaskScope.global, .character(session.id)] {
+            await run(StoryCustomScheduledTaskStore.load(scope: scope).filter { !$0.disabled }, source: .custom(scope))
+        }
+    }
+
+    private func execute(_ task: StoryPresetScheduledTask, source: TaskSource, session: StorySession,
                          expectedTurn: UUID?, transport: StoryModelTransport?) async throws -> [String: String] {
         try Task.checkCancellation()
-        guard preset.summary.canSelect, !task.scaffold.isEmpty else { throw StoryGenerationError.unsupported }
+        guard !task.scaffold.isEmpty else { throw StoryGenerationError.unsupported }
+        if case .preset(let preset) = source, !preset.summary.canSelect { throw StoryGenerationError.unsupported }
         let turns = try storyTurns(sessionID: session.id)
         if let expectedTurn, turns.last?.id != expectedTurn { throw StoryTurnError.staleCount }
         let messages = StoryPresetTaskRunner.buildMessages(for: task, session: session, profile: session.profile ?? .init(), turns: turns,
             worldBookEntries: try storyWorldBookEntries(sessionID: session.id), variables: try exportStoryVariables(sessionID: session.id).values)
         guard !messages.isEmpty else { throw StoryGenerationError.budget }
-        let transport = try transport ?? Self.auxiliaryModelTransport()
+        let transport = try transport ?? Self.auxiliaryModelTransport(configuration: Self.resolveTaskConfiguration(for: task))
         let config = transport.configuration
         var payload: [String: Any] = ["model": config.model, "stream": config.runtime.streamEnabled,
                                       "messages": messages.map { ["role": $0.role, "content": $0.content] }]
-        for (key, raw) in preset.parameters {
-            guard let value = StoryPresetSampling.value(for: key, raw: raw) else { throw StoryGenerationError.unsupported }
-            payload[key] = value
+        if case .preset(let preset) = source {
+            for (key, raw) in preset.parameters {
+                guard let value = StoryPresetSampling.value(for: key, raw: raw) else { throw StoryGenerationError.unsupported }
+                payload[key] = value
+            }
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         let reply = try await transport.fetch(config, body)
         guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
         let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)
-        try publishTaskUpdates(updates, task: task, sessionID: session.id, presetID: preset.summary.id, latest: turns.last?.id)
+        if expectedTurn != nil, case .custom(let scope) = source, !StoryCustomScheduledTaskStore.load(scope: scope).contains(task) {
+            throw StoryTurnError.staleCount
+        }
+        try publishTaskUpdates(updates, task: task, sessionID: session.id, source: source, latest: turns.last?.id)
         return updates
     }
 
     private func publishTaskUpdates(_ updates: [String: String], task: StoryPresetScheduledTask, sessionID: UUID,
-                                    presetID: String, latest: UUID?) throws {
+                                    source: TaskSource, latest: UUID?) throws {
         try queue.write { db in
             try Task.checkCancellation()
             // The transport suspended: don't publish stale history or overwrite a changed task configuration.
             let newest = try String.fetchOne(db, sql: "SELECT id FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC LIMIT 1",
                                              arguments: [sessionID.uuidString])
-            guard newest == latest?.uuidString, try StoryPresetRows.read(presetID, in: db).scheduledTasks.contains(task),
+            if case .preset(let preset) = source, try !StoryPresetRows.read(preset.summary.id, in: db).scheduledTasks.contains(task) {
+                throw StoryTurnError.staleCount
+            }
+            guard newest == latest?.uuidString,
                   try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM storySessions WHERE id=?)", arguments: [sessionID.uuidString]) == true
             else { throw StoryTurnError.staleCount }
             guard !updates.isEmpty else { return }
@@ -1602,7 +1666,7 @@ extension LibraryStore {
             guard task.archiveCallEnabled, task.archiveAutoSync else { return }
             for (tag, rule) in task.archiveEntries.sorted(by: { $0.key < $1.key }) where rule.enabled {
                 guard let text = updates["\(task.name).\(tag)"] else { continue }
-                let id = "xb:\(sessionID.uuidString):\(presetID):\(task.id.utf8.count):\(task.id):\(tag)"
+                let id = "xb:\(sessionID.uuidString):\(source.archiveNamespace):\(task.id.utf8.count):\(task.id):\(tag)"
                 let position: StoryWorldBook.Position
                 switch rule.position {
                 case "before_char", "before_preset", "0": position = .beforePreset

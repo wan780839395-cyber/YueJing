@@ -237,7 +237,8 @@ public struct StoryModelTransport: Sendable {
     }
 
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,
-                                 allowsTools: Bool, onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
+                                 allowsTools: Bool, terminalGraceSeconds: Double = 4.0,
+                                 onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
         let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
         let firstOutput = StoryFirstOutput()
@@ -245,6 +246,16 @@ public struct StoryModelTransport: Sendable {
             return try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {
                 try await withThrowingTaskGroup(of: StoryModelReply?.self) { group in
                     defer { group.cancelAll() }
+                    let (terminal, signal) = AsyncStream<StoryModelReply>.makeStream()
+                    defer { signal.finish() }
+                    group.addTask {
+                        for await reply in terminal {
+                            try await Task.sleep(for: .seconds(terminalGraceSeconds))
+                            // Winning the race cancels the outstanding AsyncBytes read via its task handler.
+                            return reply
+                        }
+                        return nil
+                    }
                     group.addTask {
                         try await Task.sleep(for: .seconds(request.timeoutInterval))
                         if firstOutput.pending { throw URLError(.timedOut) }
@@ -256,7 +267,8 @@ public struct StoryModelTransport: Sendable {
                         defer { task.cancel() }
                         return try await withTaskCancellationHandler {
                             try await receiveReply(bytes, response: response, allowsTools: allowsTools,
-                                                   onFirstOutput: { firstOutput.mark() }, onPartial: onPartial)
+                                                   onFirstOutput: { firstOutput.mark() },
+                                                   onTerminalSignal: { signal.yield($0) }, onPartial: onPartial)
                         } onCancel: { task.cancel() }
                     }
                     for try await reply in group { if let reply { return reply } }
@@ -272,6 +284,7 @@ public struct StoryModelTransport: Sendable {
 
     static func receiveReply<Bytes: AsyncSequence>(_ bytes: Bytes, response: URLResponse, allowsTools: Bool,
                                                    onFirstOutput: @Sendable () -> Void = {},
+                                                   onTerminalSignal: @Sendable (StoryModelReply) -> Void = { _ in },
                                                    onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
         if allowsTools, let http = response as? HTTPURLResponse, [400, 404, 415, 422, 500, 501].contains(http.statusCode) {
             var diagnostic = Data()
@@ -284,7 +297,7 @@ public struct StoryModelTransport: Sendable {
             throw StoryModelTransportError.http(http.statusCode)
         }
         return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools,
-                               onFirstOutput: onFirstOutput, onPartial: onPartial)
+                               onFirstOutput: onFirstOutput, onTerminalSignal: onTerminalSignal, onPartial: onPartial)
     }
 
     static func responseFormat(_ response: URLResponse) throws -> StoryModelSSEParser.Format {
@@ -309,6 +322,7 @@ public struct StoryModelTransport: Sendable {
 
     private static func parse<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format, allowsTools: Bool,
                                                    onFirstOutput: @Sendable () -> Void = {},
+                                                   onTerminalSignal: @Sendable (StoryModelReply) -> Void = { _ in },
                                                    onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
         var parser = StoryModelSSEParser(format: format, allowsTools: allowsTools)
         var nextPreview = ContinuousClock.now
@@ -316,6 +330,7 @@ public struct StoryModelTransport: Sendable {
         var awaitingOutput = true
         for try await byte in bytes {
             try Task.checkCancellation()
+            let wasTerminal = parser.hasTerminalStop
             let appended = try parser.feed(byte)
             // JSON has no delta framing; count its first body byte. SSE heartbeats do not
             // satisfy the first-token deadline, but reasoning and tool deltas do.
@@ -323,10 +338,13 @@ public struct StoryModelTransport: Sendable {
                 awaitingOutput = false
                 onFirstOutput()
             }
-            if appended {
-                pending = true
+            if !wasTerminal && parser.hasTerminalStop {
+                onTerminalSignal(try parser.finishReply())
+            }
+            if appended { pending = true }
+            if appended || (pending && !wasTerminal && parser.hasTerminalStop) {
                 let now = ContinuousClock.now
-                if now >= nextPreview {
+                if now >= nextPreview || parser.hasTerminalStop {
                     await onPartial(parser.text)
                     pending = false
                     nextPreview = now.advanced(by: .milliseconds(66))

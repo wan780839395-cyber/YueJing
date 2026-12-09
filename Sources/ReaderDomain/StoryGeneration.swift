@@ -308,9 +308,23 @@ enum StoryGenerationBuilder {
             sceneHistory[0] = .init(role: context.role, content: unknownFacts + "\n" + context.content)
         }
         let history = historyPrefix + sceneHistory + infoAfterHistory
-        var messages = infoBeforePreset
+        var messages: [StoryModelMessage] = [], afterPrompt: [StoryModelMessage] = []
         var historyStart: Int?
         var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
+        let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
+        for item in hostItems {
+            let role = ["assistant", "user"].contains(item.role) ? item.role : "system"
+            let message = StoryModelMessage(role: role, content: item.content)
+            switch item.position {
+            case "in_chat", "at_depth":
+                let slot = sceneHistory.count - min(max(0, item.depth), sceneHistory.count)
+                injections[slot, default: []].append((item.order, message))
+            case "after_prompt": afterPrompt.append(message)
+            case "before_prompt": messages.append(message)
+            default: break
+            }
+        }
+        messages += infoBeforePreset
         for row in hits.atDepth where !secrets.contains(row.message.content) {
             let slot = sceneHistory.count - min(max(0, row.depth), sceneHistory.count)
             let expanded = try expandInfo([row.message])
@@ -358,7 +372,7 @@ enum StoryGenerationBuilder {
             let rows = injections[slot, default: []].sorted { $0.order < $1.order }
             messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
         }
-        messages += infoAfterPreset
+        messages += infoAfterPreset + afterPrompt
         let runtime = config.runtime
         if runtime.mergeAdjacentSystemMessages {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
@@ -545,9 +559,9 @@ extension LibraryService {
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
             worldBookActivations: completed.worldBookActivations)
-        if let presetID = draft.presetID {
-            await store.runDuePresetTasks(session: draft.session, presetID: presetID, turn: turn,
-                                          transport: .init(configuration: config, fetch: analysisCompletion))
+        await store.runDuePresetTasks(session: draft.session, presetID: draft.presetID, turn: turn) { task in
+            let configuration = LibraryStore.resolvedTaskConfiguration(for: task, fallback: config)
+            return StoryModelTransport(configuration: configuration, fetch: analysisCompletion)
         }
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config

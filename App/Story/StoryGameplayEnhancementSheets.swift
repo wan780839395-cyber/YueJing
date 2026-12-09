@@ -1663,13 +1663,26 @@ extension LibraryService {
 
 @MainActor
 struct StoryPresetScheduledTasksSheet: View {
+    enum TaskScopeTab: String, CaseIterable, Identifiable {
+        case global = "全局任务"
+        case character = "角色任务"
+        case preset = "预设任务"
+
+        var id: String { rawValue }
+    }
+
     let sessionID: UUID
     let presetID: String?
     let service: LibraryService?
     let appearance: LibraryAppearance
     var embedded: Bool = false
+    var hasActiveSession: Bool = true
 
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedScope: TaskScopeTab = .preset
+    @State private var hasInitializedScope = false
+    @State private var globalTasks: [StoryPresetScheduledTask] = []
+    @State private var characterTasks: [StoryPresetScheduledTask] = []
     @State private var version: StoryPresetVersion?
     @State private var variables: [String: String] = [:]
     @State private var isLoading = false
@@ -1677,6 +1690,14 @@ struct StoryPresetScheduledTasksSheet: View {
     @State private var savingTaskID: String?
     @State private var statusMessage: String?
     @State private var activeScriptTask: StoryPresetScheduledTask?
+    @State private var availableTextProfiles: [StoryModelProfile] = []
+    @State private var defaultSummaryModelName: String?
+    @State private var isPresentingNewTaskSheet = false
+    @State private var newTaskName = ""
+    @State private var newTaskInterval = 3
+    @State private var newTaskHistoryDepth = 5
+    @State private var newTaskPrompt = ""
+    @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
 
     private var resolvedPresetID: String? {
         if let trimmed = presetID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
@@ -1684,6 +1705,18 @@ struct StoryPresetScheduledTasksSheet: View {
         }
         let global = UserDefaults.standard.string(forKey: "story.globalPresetID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return global.isEmpty ? nil : global
+    }
+
+    private var allEnabledButtonTasks: [StoryPresetScheduledTask] {
+        var seen = Set<String>()
+        var result: [StoryPresetScheduledTask] = []
+        let combined = globalTasks + (hasActiveSession ? characterTasks : []) + (version?.scheduledTasks ?? [])
+        for task in combined where task.buttonActivated && !task.disabled {
+            if seen.insert(task.id).inserted {
+                result.append(task)
+            }
+        }
+        return result
     }
 
     var body: some View {
@@ -1717,24 +1750,44 @@ struct StoryPresetScheduledTasksSheet: View {
             await loadPresetAndVariables()
         }
         .sheet(item: $activeScriptTask) { scriptTask in
-            if let currentVersion = version {
-                StoryTaskJSWebViewSheet(
-                    sessionID: sessionID,
-                    task: scriptTask,
-                    version: currentVersion,
-                    variables: variables,
-                    service: service,
-                    appearance: appearance,
-                    onVersionUpdated: { updated in
+            let hostVersion = version ?? StoryPresetVersion(
+                summary: StoryPresetSummary(id: "custom-task", name: scriptTask.name, canSelect: true),
+                entries: [],
+                issues: [],
+                parameters: [:],
+                ignoredFields: [],
+                regexRules: []
+            )
+            StoryTaskJSWebViewSheet(
+                sessionID: sessionID,
+                task: scriptTask,
+                version: hostVersion,
+                variables: variables,
+                service: service,
+                appearance: appearance,
+                onVersionUpdated: { updated in
+                    if version != nil {
                         version = updated
                         if let refreshed = updated.scheduledTasks.first(where: { $0.id == scriptTask.id }) {
                             activeScriptTask = refreshed
                         }
-                    },
-                    onVariablesUpdated: { updatedVars in
-                        variables = updatedVars
                     }
-                )
+                },
+                onVariablesUpdated: { updatedVars in
+                    variables = updatedVars
+                }
+            )
+        }
+        .sheet(isPresented: $isPresentingNewTaskSheet) {
+            newCustomTaskSheet
+        }
+        .sheet(item: $pickerHandoff.pickerAttempt) { attempt in
+            StoryDocumentFilePicker(
+                attempt: attempt,
+                coordinator: pickerHandoff.coordinator(for: attempt)
+            )
+            .onDisappear {
+                pickerHandoff.handleSheetDismissed()
             }
         }
     }
@@ -1742,16 +1795,51 @@ struct StoryPresetScheduledTasksSheet: View {
     private var tasksScrollContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                    headerBanner
-                    if let statusMessage, !statusMessage.isEmpty {
-                        Text(statusMessage)
-                            .font(.caption)
-                            .foregroundStyle(appearance.accent)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                headerBanner
+                if !allEnabledButtonTasks.isEmpty {
+                    quickLaunchButtonsBar(allEnabledButtonTasks)
+                }
+                Picker("任务作用域", selection: $selectedScope) {
+                    ForEach(TaskScopeTab.allCases) { scope in
+                        Text(scope.rawValue).tag(scope)
                     }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("story.scheduledTasks.scopeSegmented")
 
+                if let statusMessage, !statusMessage.isEmpty {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(appearance.accent)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                switch selectedScope {
+                case .global:
+                    customTasksActionBar(scope: .global)
+                    if globalTasks.isEmpty {
+                        emptyCustomTasksCard(scopeTitle: "全局任务")
+                    } else {
+                        ForEach(globalTasks) { task in
+                            taskCard(for: task, in: version, customScope: .global)
+                        }
+                    }
+                case .character:
+                    if !hasActiveSession {
+                        inactiveCharacterScopeCard
+                    } else {
+                        customTasksActionBar(scope: .character(sessionID))
+                        if characterTasks.isEmpty {
+                            emptyCustomTasksCard(scopeTitle: "角色任务")
+                        } else {
+                            ForEach(characterTasks) { task in
+                                taskCard(for: task, in: version, customScope: .character(sessionID))
+                            }
+                        }
+                    }
+                case .preset:
                     if isLoading && version == nil {
                         HStack(spacing: 8) {
                             ProgressView().tint(appearance.accent)
@@ -1765,14 +1853,15 @@ struct StoryPresetScheduledTasksSheet: View {
                             emptyTasksCard(presetName: currentVersion.summary.name)
                         } else {
                             ForEach(currentVersion.scheduledTasks) { task in
-                                taskCard(for: task, in: currentVersion)
+                                taskCard(for: task, in: currentVersion, customScope: nil)
                             }
                         }
                     } else {
                         noPresetCard
                     }
                 }
-                .padding(16)
+            }
+            .padding(16)
         }
         .background(appearance.page.ignoresSafeArea())
     }
@@ -1809,6 +1898,52 @@ struct StoryPresetScheduledTasksSheet: View {
         }
     }
 
+    private func quickLaunchButtonsBar(_ buttonTasks: [StoryPresetScheduledTask]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "capsule.lefthalf.filled")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                Text("按钮栏")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                Text("\(buttonTasks.count) 个快捷脚本")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(buttonTasks) { task in
+                        Button {
+                            activeScriptTask = task
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "terminal.fill")
+                                    .font(.caption2.weight(.semibold))
+                                Text(task.name)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(appearance.accentSoft.opacity(0.85), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
     private var noPresetCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("未绑定预设", systemImage: "slider.horizontal.3")
@@ -1836,14 +1971,178 @@ struct StoryPresetScheduledTasksSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
+    private func customTasksActionBar(scope: StoryCustomTaskScope) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                newTaskName = ""
+                newTaskInterval = 3
+                newTaskHistoryDepth = 5
+                newTaskPrompt = ""
+                isPresentingNewTaskSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.caption.weight(.semibold))
+                    Text("+ 新建任务")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
-    private func taskCard(for task: StoryPresetScheduledTask, in currentVersion: StoryPresetVersion) -> some View {
-        let hasTaskJS = task.buttonActivated || (task.commands.contains("<<taskjs>>") && task.scaffold.isEmpty)
-        let relatedEntryIndices = currentVersion.entries.indices.filter { idx in
-            currentVersion.entries[idx].content.contains("\(task.name).")
+            Button {
+                pickerHandoff.present(kind: .pluginRuleJSON, allowedExtensions: ["json"]) { _, outcome in
+                    handleImportedTaskOutcome(outcome, scope: scope)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.caption.weight(.semibold))
+                    Text("导入任务 (.json)")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(appearance.accentSoft.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
         }
+    }
+
+    private func emptyCustomTasksCard(scopeTitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("暂无\(scopeTitle)", systemImage: "tray")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+            Text("点击上方「+ 新建任务」或「导入任务 (.json)」添加自定义周期任务。")
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var inactiveCharacterScopeCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("未进入故事剧场", systemImage: "person.crop.circle.badge.exclamationmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+            Text("请在具体故事剧场中运行/绑定当前角色任务")
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var newCustomTaskSheet: some View {
+        let targetScope: StoryCustomTaskScope = (selectedScope == .character && hasActiveSession)
+            ? .character(sessionID)
+            : .global
+        return NavigationStack {
+            Form {
+                Section("任务基础信息") {
+                    TextField("任务名称（例如：剧情状态总结）", text: $newTaskName)
+                    Stepper(value: $newTaskInterval, in: 0...100) {
+                        HStack {
+                            Text("自动间隔")
+                            Spacer()
+                            Text(newTaskInterval <= 0 ? "0（仅手动）" : "每 \(newTaskInterval) 幕")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Stepper(value: $newTaskHistoryDepth, in: 1...100) {
+                        HStack {
+                            Text("历史幕数 (historyDepth)")
+                            Spacer()
+                            Text("\(newTaskHistoryDepth) 幕")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("任务提示词") {
+                    TextField("输入任务执行提示词（可用 [标签]...[/标签] 提取变量）", text: $newTaskPrompt, axis: .vertical)
+                        .lineLimit(4...10)
+                }
+            }
+            .navigationTitle(selectedScope == .character ? "新建角色任务" : "新建全局任务")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { isPresentingNewTaskSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("创建") {
+                        let trimmedName = newTaskName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedPrompt = newTaskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedName.isEmpty else { return }
+                        let scaffold: [StoryPresetTaskMessage] = trimmedPrompt.isEmpty
+                            ? []
+                            : [StoryPresetTaskMessage(role: "user", text: trimmedPrompt)]
+                        let newTask = StoryPresetScheduledTask(
+                            id: "custom-\(UUID().uuidString.lowercased())",
+                            name: trimmedName,
+                            commands: trimmedPrompt,
+                            interval: max(0, newTaskInterval),
+                            floorType: "all",
+                            triggerTiming: "after_ai",
+                            disabled: false,
+                            buttonActivated: false,
+                            autoEnabled: newTaskInterval > 0,
+                            extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+                            scaffold: scaffold,
+                            historyDepth: max(1, newTaskHistoryDepth)
+                        )
+                        let updated = StoryCustomScheduledTaskStore.upsert(newTask, scope: targetScope)
+                        switch targetScope {
+                        case .global:
+                            globalTasks = updated
+                        case .character:
+                            characterTasks = updated
+                        }
+                        statusMessage = "已创建「\(newTask.name)」。"
+                        isPresentingNewTaskSheet = false
+                    }
+                    .disabled(newTaskName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func taskCard(
+        for task: StoryPresetScheduledTask,
+        in currentVersion: StoryPresetVersion?,
+        customScope: StoryCustomTaskScope?
+    ) -> some View {
+        let hasTaskJS = task.buttonActivated || (task.commands.contains("<<taskjs>>") && task.scaffold.isEmpty)
+        let relatedEntryIndices: [Int] = {
+            guard customScope == nil, let currentVersion else { return [] }
+            return currentVersion.entries.indices.filter { idx in
+                currentVersion.entries[idx].content.contains("\(task.name).")
+            }
+        }()
         let taskVarKeys = variables.keys.filter { $0.hasPrefix("\(task.name).") }.sorted()
         let isRunning = runningTaskID == task.id
+        let assignedProfile = task.assignedProfileID.flatMap { pid in
+            availableTextProfiles.first(where: { $0.id == pid })
+        }
+        let activeModelBadgeText: String = {
+            if let assignedProfile {
+                return "\(assignedProfile.name) · \(assignedProfile.model)"
+            }
+            if let defaultSummaryModelName, !defaultSummaryModelName.isEmpty {
+                return "默认摘要 · \(defaultSummaryModelName)"
+            }
+            return "跟随默认摘要模型"
+        }()
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
@@ -1869,6 +2168,20 @@ struct StoryPresetScheduledTasksSheet: View {
                     Text("时机：\(task.triggerTiming) · 楼层：\(task.floorType)")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(activeModelBadgeText)
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(assignedProfile != nil ? appearance.accent : appearance.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (assignedProfile != nil ? appearance.accentSoft.opacity(0.75) : appearance.subtleSurface),
+                        in: Capsule()
+                    )
                 }
                 Spacer(minLength: 4)
                 Toggle(
@@ -1879,7 +2192,7 @@ struct StoryPresetScheduledTasksSheet: View {
                             var updated = task
                             updated.autoEnabled = enabled
                             updated.disabled = !enabled
-                            Task { await saveTask(updated) }
+                            Task { await saveTask(updated, customScope: customScope) }
                         }
                     )
                 )
@@ -1909,13 +2222,62 @@ struct StoryPresetScheduledTasksSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("执行模型")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Menu {
+                        Button {
+                            var updated = task
+                            updated.assignedProfileID = nil
+                            Task { await saveTask(updated, customScope: customScope) }
+                        } label: {
+                            HStack {
+                                Text("跟随默认摘要模型")
+                                if task.assignedProfileID == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        if !availableTextProfiles.isEmpty {
+                            Divider()
+                            ForEach(availableTextProfiles) { profile in
+                                Button {
+                                    var updated = task
+                                    updated.assignedProfileID = profile.id
+                                    Task { await saveTask(updated, customScope: customScope) }
+                                } label: {
+                                    HStack {
+                                        Text("\(profile.name) · \(profile.model)")
+                                        if task.assignedProfileID == profile.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(assignedProfile.map { "\($0.name) · \($0.model)" } ?? "跟随默认摘要模型")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
                 Stepper(
                     value: Binding(
                         get: { max(0, task.interval) },
                         set: { newVal in
                             var updated = task
                             updated.interval = max(0, newVal)
-                            Task { await saveTask(updated) }
+                            Task { await saveTask(updated, customScope: customScope) }
                         }
                     ),
                     in: 0...100
@@ -1937,7 +2299,7 @@ struct StoryPresetScheduledTasksSheet: View {
                         set: { newVal in
                             var updated = task
                             updated.historyDepth = max(1, newVal)
-                            Task { await saveTask(updated) }
+                            Task { await saveTask(updated, customScope: customScope) }
                         }
                     ),
                     in: 1...100
@@ -1966,7 +2328,7 @@ struct StoryPresetScheduledTasksSheet: View {
                                 set: { enabled in
                                     var updated = task
                                     updated.userPrefEnabled = enabled
-                                    Task { await saveTask(updated) }
+                                    Task { await saveTask(updated, customScope: customScope) }
                                 }
                             )
                         )
@@ -1979,7 +2341,7 @@ struct StoryPresetScheduledTasksSheet: View {
                         text: Binding(
                             get: { task.userPrefText },
                             set: { newText in
-                                updateLocalTask(task.id) {
+                                updateLocalTask(task.id, customScope: customScope) {
                                     $0.userPrefText = newText
                                     if !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         $0.userPrefEnabled = true
@@ -1994,15 +2356,15 @@ struct StoryPresetScheduledTasksSheet: View {
                     .padding(8)
                     .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .onSubmit {
-                        if let latest = version?.scheduledTasks.first(where: { $0.id == task.id }) {
-                            Task { await saveTask(latest) }
+                        if let latest = latestTask(id: task.id, customScope: customScope) {
+                            Task { await saveTask(latest, customScope: customScope) }
                         }
                     }
                     HStack {
                         Spacer()
                         Button("保存偏好文本") {
-                            if let latest = version?.scheduledTasks.first(where: { $0.id == task.id }) {
-                                Task { await saveTask(latest) }
+                            if let latest = latestTask(id: task.id, customScope: customScope) {
+                                Task { await saveTask(latest, customScope: customScope) }
                             }
                         }
                         .font(.caption2.weight(.semibold))
@@ -2014,9 +2376,9 @@ struct StoryPresetScheduledTasksSheet: View {
             .padding(10)
             .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            if !task.scaffold.isEmpty {
+            if !task.scaffold.isEmpty || (customScope != nil && !task.commands.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 Button {
-                    Task { await runTaskNow(task, presetID: currentVersion.summary.id) }
+                    Task { await runTaskNow(task, presetID: currentVersion?.summary.id, customScope: customScope) }
                 } label: {
                     HStack(spacing: 6) {
                         if isRunning {
@@ -2025,20 +2387,49 @@ struct StoryPresetScheduledTasksSheet: View {
                             Image(systemName: "play.fill")
                                 .font(.caption.weight(.semibold))
                         }
-                        Text(isRunning ? "正在运行任务…" : "立即运行任务")
+                        Text(isRunning ? "正在运行任务…" : (hasActiveSession ? "立即运行任务" : "请在故事剧场中运行"))
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity)
-                    .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(hasActiveSession ? appearance.accent : appearance.secondary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(runningTaskID != nil)
+                .disabled(runningTaskID != nil || !hasActiveSession)
             }
 
-            if !relatedEntryIndices.isEmpty {
+            HStack(spacing: 8) {
+                Button {
+                    exportTaskJSON(task)
+                } label: {
+                    Label("导出 JSON", systemImage: "square.and.arrow.up")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if let customScope {
+                    Button(role: .destructive) {
+                        deleteCustomTask(task, scope: customScope)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.red)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if !relatedEntryIndices.isEmpty, let currentVersion {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("关联预设条目快捷开关（\(relatedEntryIndices.count)）")
                         .font(.caption.weight(.semibold))
@@ -2105,30 +2496,78 @@ struct StoryPresetScheduledTasksSheet: View {
         }
     }
 
-    private func updateLocalTask(_ id: String, mutate: (inout StoryPresetScheduledTask) -> Void) {
-        guard var current = version,
-              let idx = current.scheduledTasks.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&current.scheduledTasks[idx])
-        version = current
-    }
-
-    private func loadPresetAndVariables() async {
-        guard let service else { return }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            if let pid = resolvedPresetID {
-                version = try await service.storyPresetVersion(id: pid)
-            } else {
-                version = nil
-            }
-            variables = try await service.storyTavernVariables(sessionID: sessionID)
-        } catch {
-            statusMessage = "读取预设任务失败：\(error.localizedDescription)"
+    private func latestTask(id: String, customScope: StoryCustomTaskScope?) -> StoryPresetScheduledTask? {
+        switch customScope {
+        case .global:
+            return globalTasks.first(where: { $0.id == id })
+        case .character:
+            return characterTasks.first(where: { $0.id == id })
+        case nil:
+            return version?.scheduledTasks.first(where: { $0.id == id })
         }
     }
 
-    private func saveTask(_ updatedTask: StoryPresetScheduledTask) async {
+    private func updateLocalTask(
+        _ id: String,
+        customScope: StoryCustomTaskScope?,
+        mutate: (inout StoryPresetScheduledTask) -> Void
+    ) {
+        switch customScope {
+        case .global:
+            guard let idx = globalTasks.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&globalTasks[idx])
+        case .character:
+            guard let idx = characterTasks.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&characterTasks[idx])
+        case nil:
+            guard var current = version,
+                  let idx = current.scheduledTasks.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&current.scheduledTasks[idx])
+            version = current
+        }
+    }
+
+    private func loadPresetAndVariables() async {
+        availableTextProfiles = ((try? StoryModelVault.listProfiles()) ?? []).filter {
+            $0.role == .chat || $0.role == .summary
+        }
+        defaultSummaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model
+        globalTasks = StoryCustomScheduledTaskStore.load(scope: .global)
+        characterTasks = hasActiveSession ? StoryCustomScheduledTaskStore.load(scope: .character(sessionID)) : []
+        if let service {
+            isLoading = true
+            defer { isLoading = false }
+            do {
+                if let pid = resolvedPresetID {
+                    version = try await service.storyPresetVersion(id: pid)
+                } else {
+                    version = nil
+                }
+                if hasActiveSession {
+                    variables = try await service.storyTavernVariables(sessionID: sessionID)
+                }
+            } catch {
+                statusMessage = "读取预设任务失败：\(error.localizedDescription)"
+            }
+        }
+        if !hasInitializedScope {
+            hasInitializedScope = true
+            selectedScope = (version?.scheduledTasks.isEmpty == false) ? .preset : .global
+        }
+    }
+
+    private func saveTask(_ updatedTask: StoryPresetScheduledTask, customScope: StoryCustomTaskScope?) async {
+        if let customScope {
+            let updatedList = StoryCustomScheduledTaskStore.upsert(updatedTask, scope: customScope)
+            switch customScope {
+            case .global:
+                globalTasks = updatedList
+            case .character:
+                characterTasks = updatedList
+            }
+            statusMessage = "已保存「\(updatedTask.name)」任务设置。"
+            return
+        }
         guard let service, var current = version else { return }
         guard let idx = current.scheduledTasks.firstIndex(where: { $0.id == updatedTask.id }) else { return }
         current.scheduledTasks[idx] = updatedTask
@@ -2140,6 +2579,62 @@ struct StoryPresetScheduledTasksSheet: View {
             statusMessage = "已保存「\(updatedTask.name)」任务设置。"
         } catch {
             statusMessage = "保存任务失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func deleteCustomTask(_ task: StoryPresetScheduledTask, scope: StoryCustomTaskScope) {
+        let remaining = StoryCustomScheduledTaskStore.delete(id: task.id, scope: scope)
+        switch scope {
+        case .global:
+            globalTasks = remaining
+        case .character:
+            characterTasks = remaining
+        }
+        statusMessage = "已删除「\(task.name)」。"
+    }
+
+    private func exportTaskJSON(_ task: StoryPresetScheduledTask) {
+        do {
+            let data = try StoryCustomScheduledTaskStore.exportTaskJSON(task)
+            if let jsonString = String(data: data, encoding: .utf8) {
+                UIPasteboard.general.string = jsonString
+                statusMessage = "已复制「\(task.name)」的 JSON 到剪贴板。"
+            }
+        } catch {
+            statusMessage = "导出 JSON 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func handleImportedTaskOutcome(_ outcome: StoryDocumentFilePicker.Outcome, scope: StoryCustomTaskScope) {
+        switch outcome {
+        case .selected(let url):
+            do {
+                let data = try Data(contentsOf: url)
+                let imported = try StoryCustomScheduledTaskStore.importTaskJSON(data)
+                guard !imported.isEmpty else {
+                    statusMessage = "导入文件中未找到有效任务。"
+                    return
+                }
+                var updated: [StoryPresetScheduledTask] = []
+                for task in imported {
+                    updated = StoryCustomScheduledTaskStore.upsert(task, scope: scope)
+                }
+                switch scope {
+                case .global:
+                    globalTasks = updated
+                case .character:
+                    characterTasks = updated
+                }
+                statusMessage = "已导入 \(imported.count) 项任务。"
+            } catch {
+                statusMessage = "导入任务 JSON 失败：\(error.localizedDescription)"
+            }
+        case .unsupported:
+            statusMessage = "请选择 .json 格式的任务文件。"
+        case .unavailable:
+            statusMessage = "无法读取所选任务文件。"
+        case .cancelled:
+            break
         }
     }
 
@@ -2166,16 +2661,32 @@ struct StoryPresetScheduledTasksSheet: View {
         }
     }
 
-    private func runTaskNow(_ task: StoryPresetScheduledTask, presetID: String) async {
+    private func runTaskNow(
+        _ task: StoryPresetScheduledTask,
+        presetID: String?,
+        customScope: StoryCustomTaskScope?
+    ) async {
         guard let service else { return }
+        guard hasActiveSession else {
+            statusMessage = "请在具体故事剧场中运行/绑定当前角色任务"
+            return
+        }
         runningTaskID = task.id
         defer { runningTaskID = nil }
         do {
-            let extracted = try await service.runStoryPresetScheduledTask(
-                sessionID: sessionID,
-                taskID: task.id,
-                presetID: presetID
-            )
+            let extracted: [String: String]
+            if customScope != nil {
+                extracted = try await service.runStoryCustomScheduledTask(
+                    sessionID: sessionID,
+                    task: task
+                )
+            } else {
+                extracted = try await service.runStoryPresetScheduledTask(
+                    sessionID: sessionID,
+                    taskID: task.id,
+                    fallbackPresetID: presetID
+                )
+            }
             variables = try await service.storyTavernVariables(sessionID: sessionID)
             statusMessage = extracted.isEmpty
                 ? "已运行「\(task.name)」，本次未提取到新增标签变量。"
@@ -2328,6 +2839,7 @@ struct StoryExtensionsAndStateHubSheet: View {
                     ignoredFields: [],
                     regexRules: []
                 )
+                let initialButtons = StoryDeclarativePluginSettings.loadMetadataMap()[plugin.id]?.scriptButtons ?? []
                 StoryTaskJSWebViewSheet(
                     sessionID: sessionID,
                     task: hostTask,
@@ -2335,6 +2847,7 @@ struct StoryExtensionsAndStateHubSheet: View {
                     variables: [:],
                     service: service,
                     appearance: appearance,
+                    initialScriptButtons: initialButtons,
                     onVersionUpdated: { _ in },
                     onVariablesUpdated: { _ in }
                 )
@@ -2377,12 +2890,10 @@ struct StoryExtensionsAndStateHubSheet: View {
                     Text(plugin.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    if !plugin.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(plugin.summary)
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(2)
-                    }
+                    Text(hasScript ? "包含可执行脚本 · ST-Host 宿主支持" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Toggle(
@@ -2442,9 +2953,10 @@ struct StoryTaskJSWebViewSheet: View {
     let variables: [String: String]
     let service: LibraryService?
     let appearance: LibraryAppearance
+    var initialScriptButtons: [String] = []
+    var extraScriptSources: [String] = []
     let onVersionUpdated: (StoryPresetVersion) -> Void
     let onVariablesUpdated: ([String: String]) -> Void
-
     @Environment(\.dismiss) private var dismiss
     @State private var bridgeNotice: String?
     @State private var isRunningTask = false
@@ -2478,6 +2990,8 @@ struct StoryTaskJSWebViewSheet: View {
                     version: version,
                     variables: variables,
                     service: service,
+                    initialScriptButtons: initialScriptButtons,
+                    extraScriptSources: extraScriptSources,
                     onNotice: { msg in
                         bridgeNotice = msg
                     },
@@ -2512,12 +3026,13 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
     let version: StoryPresetVersion
     let variables: [String: String]
     let service: LibraryService?
+    var initialScriptButtons: [String] = []
+    var extraScriptSources: [String] = []
     let onNotice: (String) -> Void
     let onRunningChanged: (Bool) -> Void
     let onVersionUpdated: (StoryPresetVersion) -> Void
     let onVariablesUpdated: ([String: String]) -> Void
     var onClose: () -> Void = {}
-
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -2558,19 +3073,52 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         func loadScriptHTML(into webView: WKWebView) {
-            let html = makeHTML()
-            webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView else { return }
+                var turns: [StoryTurn] = []
+                var userName = "User"
+                var charName = "Character"
+                if let service = self.parent.service {
+                    turns = (try? await service.store.storyTurns(sessionID: self.parent.sessionID)) ?? []
+                    if let sessions = try? await service.store.storySessions(),
+                       let session = sessions.first(where: { $0.id == self.parent.sessionID }) {
+                        let trimmedRole = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedRole.isEmpty { userName = trimmedRole }
+                        let trimmedBook = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedBook.isEmpty { charName = trimmedBook }
+                    }
+                }
+                let html = self.makeHTML(turns: turns, name1: userName, name2: charName)
+                webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
+            }
         }
 
-        func makeHTML() -> String {
+        func makeHTML(turns: [StoryTurn] = [], name1: String = "User", name2: String = "Character") -> String {
             let rawScript = Self.stripTaskJSTag(from: parent.task.commands)
             let rewrittenScript = Self.rewriteRelativeImports(in: rawScript)
             let tasksPayload = Self.serializeTasksForJS(currentVersion.scheduledTasks)
             let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion.entries)
             let variablesPayload = Self.serializeVariablesForJS(currentVariables)
+            let chatPayload = Self.serializeChatForJS(turns: turns, name1: name1, name2: name2)
+            let savedProfilesPayload = Self.serializeSavedProfilesForJS()
             let presetNameJSON = Self.jsonLiteral(currentVersion.summary.name)
+            let name1JSON = Self.jsonLiteral(name1)
+            let name2JSON = Self.jsonLiteral(name2)
+            let initialButtonsData = (try? JSONSerialization.data(withJSONObject: parent.initialScriptButtons, options: [])) ?? Data("[]".utf8)
+            let initialButtonsBase64 = initialButtonsData.base64EncodedString()
             let scriptBase64 = Data(rewrittenScript.utf8).base64EncodedString()
-
+            let encodedExtraScripts: [String] = parent.extraScriptSources.compactMap { src in
+                let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let stripped = Self.stripTaskJSTag(from: trimmed)
+                let rewritten = Self.rewriteRelativeImports(in: stripped)
+                return Data(rewritten.utf8).base64EncodedString()
+            }
+            let extraScriptsJSON: String = {
+                guard let data = try? JSONSerialization.data(withJSONObject: encodedExtraScripts),
+                      let str = String(data: data, encoding: .utf8) else { return "[]" }
+                return str
+            }()
             return """
             <!doctype html>
             <html>
@@ -2585,16 +3133,408 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   background: #14161d;
                   color: #eef1f8;
                 }
+                #xb-script-buttons-bar {
+                  display: flex;
+                  flex-wrap: wrap;
+                  gap: 8px;
+                  margin-bottom: 12px;
+                }
+                #xb-script-buttons-bar:empty {
+                  display: none;
+                }
+                .xb-script-btn {
+                  appearance: none;
+                  border: 1px solid rgba(130, 155, 255, 0.35);
+                  background: rgba(98, 125, 255, 0.18);
+                  color: #eef1f8;
+                  border-radius: 999px;
+                  padding: 6px 12px;
+                  font-size: 13px;
+                  font-weight: 600;
+                  cursor: pointer;
+                }
+                .xb-script-btn:active {
+                  opacity: 0.75;
+                }
               </style>
               <script>
               (function() {
+                (function setupSafeStorage() {
+                  const memStore = {};
+                  const safeStorage = {
+                    getItem: function(k) { return Object.prototype.hasOwnProperty.call(memStore, String(k)) ? memStore[String(k)] : null; },
+                    setItem: function(k, v) { memStore[String(k)] = String(v); },
+                    removeItem: function(k) { delete memStore[String(k)]; },
+                    clear: function() { Object.keys(memStore).forEach(function(k) { delete memStore[k]; }); },
+                    key: function(i) { const ks = Object.keys(memStore); return ks[i] !== undefined ? ks[i] : null; },
+                    get length() { return Object.keys(memStore).length; }
+                  };
+                  window.__stSafeStorage = safeStorage;
+                  try {
+                    const testKey = '__st_storage_probe__';
+                    window.localStorage.setItem(testKey, '1');
+                    window.localStorage.removeItem(testKey);
+                  } catch (_) {
+                    try {
+                      Object.defineProperty(window, 'localStorage', {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() { return safeStorage; }
+                      });
+                    } catch (__) {}
+                  }
+                })();
+
+                (function setupJQueryShim() {
+                  if (window.jQuery && window.$) return;
+                  function isHtmlString(str) {
+                    return typeof str === 'string' && str.trim().charAt(0) === '<';
+                  }
+                  function parseHtml(html) {
+                    const tpl = document.createElement('template');
+                    tpl.innerHTML = String(html || '').trim();
+                    return Array.prototype.slice.call(tpl.content.childNodes);
+                  }
+                  function toNodes(input) {
+                    if (!input) return [];
+                    if (input instanceof JQ) return input.els.slice();
+                    if (typeof input === 'string') {
+                      return isHtmlString(input) ? parseHtml(input) : [document.createTextNode(input)];
+                    }
+                    if (input.nodeType) return [input];
+                    if (Array.isArray(input) || (typeof input.length === 'number' && typeof input !== 'function')) {
+                      const out = [];
+                      for (let i = 0; i < input.length; i++) {
+                        const sub = toNodes(input[i]);
+                        for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+                      }
+                      return out;
+                    }
+                    return [];
+                  }
+                  function JQ(selector, context) {
+                    this.els = [];
+                    if (!selector) {
+                      this.length = 0;
+                      return;
+                    }
+                    if (typeof selector === 'function') {
+                      if (document.readyState === 'loading') {
+                        document.addEventListener('DOMContentLoaded', selector);
+                      } else {
+                        setTimeout(selector, 0);
+                      }
+                      this.length = 0;
+                      return;
+                    }
+                    if (selector instanceof JQ) {
+                      this.els = selector.els.slice();
+                    } else if (typeof selector === 'string') {
+                      const trimmed = selector.trim();
+                      if (isHtmlString(trimmed)) {
+                        this.els = parseHtml(trimmed);
+                      } else {
+                        const root = (context instanceof JQ ? context.els[0] : context) || document;
+                        try {
+                          this.els = Array.prototype.slice.call(root.querySelectorAll(trimmed));
+                        } catch (_) {
+                          this.els = [];
+                        }
+                      }
+                    } else if (selector === window || selector === document || selector.nodeType) {
+                      this.els = [selector];
+                    } else if (Array.isArray(selector) || typeof selector.length === 'number') {
+                      this.els = Array.prototype.slice.call(selector).filter(Boolean);
+                    }
+                    this.length = this.els.length;
+                    for (let i = 0; i < this.els.length; i++) this[i] = this.els[i];
+                  }
+                  JQ.prototype.each = function(fn) {
+                    for (let i = 0; i < this.els.length; i++) {
+                      if (fn.call(this.els[i], i, this.els[i]) === false) break;
+                    }
+                    return this;
+                  };
+                  JQ.prototype.map = function(fn) {
+                    const out = [];
+                    for (let i = 0; i < this.els.length; i++) {
+                      const v = fn.call(this.els[i], i, this.els[i]);
+                      if (v !== null && v !== undefined) out.push(v);
+                    }
+                    return new JQ(out);
+                  };
+                  JQ.prototype.append = function() {
+                    const args = arguments;
+                    return this.each(function(idx, el) {
+                      if (!el || !el.appendChild) return;
+                      for (let a = 0; a < args.length; a++) {
+                        const nodes = toNodes(args[a]);
+                        for (let n = 0; n < nodes.length; n++) {
+                          el.appendChild(idx === 0 ? nodes[n] : nodes[n].cloneNode(true));
+                        }
+                      }
+                    });
+                  };
+                  JQ.prototype.prepend = function() {
+                    const args = arguments;
+                    return this.each(function(idx, el) {
+                      if (!el || !el.insertBefore) return;
+                      for (let a = args.length - 1; a >= 0; a--) {
+                        const nodes = toNodes(args[a]);
+                        for (let n = nodes.length - 1; n >= 0; n--) {
+                          el.insertBefore(idx === 0 ? nodes[n] : nodes[n].cloneNode(true), el.firstChild);
+                        }
+                      }
+                    });
+                  };
+                  JQ.prototype.html = function(val) {
+                    if (arguments.length === 0) return this.els[0] ? (this.els[0].innerHTML || '') : '';
+                    return this.each(function(_, el) { if (el) el.innerHTML = String(val == null ? '' : val); });
+                  };
+                  JQ.prototype.text = function(val) {
+                    if (arguments.length === 0) return this.els.map(function(e) { return e.textContent || ''; }).join('');
+                    return this.each(function(_, el) { if (el) el.textContent = String(val == null ? '' : val); });
+                  };
+                  JQ.prototype.val = function(val) {
+                    if (arguments.length === 0) return this.els[0] ? this.els[0].value : undefined;
+                    return this.each(function(_, el) { if (el) el.value = val == null ? '' : val; });
+                  };
+                  JQ.prototype.attr = function(name, val) {
+                    if (typeof name === 'object' && name) {
+                      const keys = Object.keys(name);
+                      return this.each(function(_, el) {
+                        if (!el || !el.setAttribute) return;
+                        keys.forEach(function(k) { el.setAttribute(k, String(name[k])); });
+                      });
+                    }
+                    if (arguments.length === 1) return this.els[0] && this.els[0].getAttribute ? this.els[0].getAttribute(name) : undefined;
+                    return this.each(function(_, el) {
+                      if (!el || !el.setAttribute) return;
+                      if (val === null) el.removeAttribute(name);
+                      else el.setAttribute(name, String(val));
+                    });
+                  };
+                  JQ.prototype.prop = function(name, val) {
+                    if (arguments.length === 1) return this.els[0] ? this.els[0][name] : undefined;
+                    return this.each(function(_, el) { if (el) el[name] = val; });
+                  };
+                  JQ.prototype.data = function(key, val) {
+                    if (arguments.length === 0) return this.els[0] && this.els[0].dataset ? Object.assign({}, this.els[0].dataset) : {};
+                    if (arguments.length === 1) return this.els[0] && this.els[0].dataset ? this.els[0].dataset[key] : undefined;
+                    return this.each(function(_, el) { if (el && el.dataset) el.dataset[key] = String(val); });
+                  };
+                  JQ.prototype.on = function(events, selectorOrFn, maybeFn) {
+                    const evList = String(events || '').split(/\\s+/).filter(Boolean);
+                    const delegated = typeof selectorOrFn === 'string' && typeof maybeFn === 'function';
+                    const handler = delegated ? maybeFn : selectorOrFn;
+                    if (typeof handler !== 'function') return this;
+                    return this.each(function(_, el) {
+                      if (!el || !el.addEventListener) return;
+                      el.__jqHandlers = el.__jqHandlers || [];
+                      evList.forEach(function(ev) {
+                        const baseEv = ev.split('.')[0];
+                        const wrapped = function(e) {
+                          if (delegated) {
+                            const matched = e.target && e.target.closest ? e.target.closest(selectorOrFn) : null;
+                            if (matched && el.contains(matched)) handler.call(matched, e);
+                          } else {
+                            handler.call(el, e);
+                          }
+                        };
+                        el.__jqHandlers.push({ ev: ev, baseEv: baseEv, orig: handler, wrapped: wrapped });
+                        el.addEventListener(baseEv, wrapped);
+                      });
+                    });
+                  };
+                  JQ.prototype.off = function(events, handler) {
+                    const evList = events ? String(events).split(/\\s+/).filter(Boolean) : null;
+                    return this.each(function(_, el) {
+                      if (!el || !el.__jqHandlers) return;
+                      el.__jqHandlers = el.__jqHandlers.filter(function(item) {
+                        const matchEv = !evList || evList.indexOf(item.ev) !== -1 || evList.indexOf(item.baseEv) !== -1;
+                        const matchFn = !handler || item.orig === handler;
+                        if (matchEv && matchFn) {
+                          el.removeEventListener(item.baseEv, item.wrapped);
+                          return false;
+                        }
+                        return true;
+                      });
+                    });
+                  };
+                  JQ.prototype.click = function(fn) { return fn ? this.on('click', fn) : this.trigger('click'); };
+                  JQ.prototype.change = function(fn) { return fn ? this.on('change', fn) : this.trigger('change'); };
+                  JQ.prototype.trigger = function(ev) {
+                    const name = String(ev || '').split('.')[0];
+                    return this.each(function(_, el) {
+                      if (!el || !el.dispatchEvent) return;
+                      el.dispatchEvent(new Event(name, { bubbles: true, cancelable: true }));
+                    });
+                  };
+                  JQ.prototype.find = function(sel) {
+                    const out = [];
+                    this.each(function(_, el) {
+                      if (!el || !el.querySelectorAll) return;
+                      try {
+                        const found = el.querySelectorAll(sel);
+                        for (let i = 0; i < found.length; i++) if (out.indexOf(found[i]) === -1) out.push(found[i]);
+                      } catch (_) {}
+                    });
+                    return new JQ(out);
+                  };
+                  JQ.prototype.children = function(sel) {
+                    const out = [];
+                    this.each(function(_, el) {
+                      if (!el || !el.children) return;
+                      for (let i = 0; i < el.children.length; i++) {
+                        const ch = el.children[i];
+                        if (!sel || (ch.matches && ch.matches(sel))) out.push(ch);
+                      }
+                    });
+                    return new JQ(out);
+                  };
+                  JQ.prototype.parent = function() {
+                    const out = [];
+                    this.each(function(_, el) {
+                      if (el && el.parentElement && out.indexOf(el.parentElement) === -1) out.push(el.parentElement);
+                    });
+                    return new JQ(out);
+                  };
+                  JQ.prototype.closest = function(sel) {
+                    const out = [];
+                    this.each(function(_, el) {
+                      if (el && el.closest) {
+                        const m = el.closest(sel);
+                        if (m && out.indexOf(m) === -1) out.push(m);
+                      }
+                    });
+                    return new JQ(out);
+                  };
+                  JQ.prototype.addClass = function(cls) {
+                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
+                    return this.each(function(_, el) { if (el && el.classList) parts.forEach(function(c) { el.classList.add(c); }); });
+                  };
+                  JQ.prototype.removeClass = function(cls) {
+                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
+                    return this.each(function(_, el) { if (el && el.classList) parts.forEach(function(c) { el.classList.remove(c); }); });
+                  };
+                  JQ.prototype.toggleClass = function(cls, force) {
+                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
+                    return this.each(function(_, el) {
+                      if (el && el.classList) parts.forEach(function(c) {
+                        if (force === undefined) el.classList.toggle(c);
+                        else el.classList.toggle(c, !!force);
+                      });
+                    });
+                  };
+                  JQ.prototype.hasClass = function(cls) {
+                    return this.els.some(function(el) { return !!(el && el.classList && el.classList.contains(cls)); });
+                  };
+                  JQ.prototype.css = function(prop, val) {
+                    if (typeof prop === 'object' && prop) {
+                      const keys = Object.keys(prop);
+                      return this.each(function(_, el) {
+                        if (!el || !el.style) return;
+                        keys.forEach(function(k) { el.style[k] = prop[k]; });
+                      });
+                    }
+                    if (arguments.length === 1) return this.els[0] ? getComputedStyle(this.els[0])[prop] : '';
+                    return this.each(function(_, el) { if (el && el.style) el.style[prop] = val; });
+                  };
+                  JQ.prototype.show = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = ''; }); };
+                  JQ.prototype.hide = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = 'none'; }); };
+                  JQ.prototype.is = function(sel) {
+                    if (sel === ':checked') return !!(this.els[0] && this.els[0].checked);
+                    if (sel === ':visible') return !!(this.els[0] && this.els[0].style && this.els[0].style.display !== 'none');
+                    return this.els.some(function(el) { return !!(el && el.matches && el.matches(sel)); });
+                  };
+                  JQ.prototype.remove = function() {
+                    return this.each(function(_, el) { if (el && el.parentNode) el.parentNode.removeChild(el); });
+                  };
+                  JQ.prototype.empty = function() {
+                    return this.each(function(_, el) { if (el) el.innerHTML = ''; });
+                  };
+                  JQ.prototype.ready = function(fn) {
+                    if (typeof fn === 'function') {
+                      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn);
+                      else setTimeout(fn, 0);
+                    }
+                    return this;
+                  };
+                  function $(selector, context) { return new JQ(selector, context); }
+                  $.fn = JQ.prototype;
+                  $.ajax = function(opts) {
+                    const url = typeof opts === 'string' ? opts : (opts && opts.url ? String(opts.url) : '');
+                    const isRelative = url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) && !url.startsWith('//');
+                    if (!isRelative) {
+                      return Promise.reject(new Error('External $.ajax blocked by YueJing sandbox: ' + url));
+                    }
+                    return fetch(url, {
+                      method: (opts && opts.type) || (opts && opts.method) || 'GET',
+                      headers: (opts && opts.headers) || undefined,
+                      body: (opts && opts.data && typeof opts.data !== 'string') ? JSON.stringify(opts.data) : (opts && opts.data)
+                    }).then(function(r) { return r.text(); });
+                  };
+                  window.$ = $;
+                  window.jQuery = $;
+                })();
+
                 const presetName = \(presetNameJSON);
                 const initialTasks = \(tasksPayload);
+                const initialChat = \(chatPayload);
+                const userName1 = \(name1JSON);
+                const charName2 = \(name2JSON);
+                const savedModelProfiles = \(savedProfilesPayload);
                 const initialOAISettings = \(oaiSettingsPayload);
+                const initialScriptButtons = (function(b64) {
+                  try {
+                    const bin = atob(b64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+                  } catch (_) { return []; }
+                })("\(initialButtonsBase64)");
                 let currentVariables = \(variablesPayload);
                 const presetTaskMap = {};
                 presetTaskMap[presetName] = initialTasks;
 
+                function normalizeScriptButtons(list) {
+                  if (!Array.isArray(list)) return [];
+                  const out = [];
+                  for (let i = 0; i < list.length; i++) {
+                    const item = list[i];
+                    if (typeof item === 'string') {
+                      const trimmed = item.trim();
+                      if (trimmed) out.push({ name: trimmed, visible: true });
+                    } else if (item && typeof item === 'object' && typeof item.name === 'string') {
+                      const trimmed = item.name.trim();
+                      if (trimmed) out.push({ name: trimmed, visible: item.visible !== false });
+                    }
+                  }
+                  return out;
+                }
+
+                let scriptButtons = normalizeScriptButtons(initialScriptButtons);
+
+                function renderScriptButtonsBar() {
+                  const bar = document.getElementById('xb-script-buttons-bar');
+                  if (!bar) return;
+                  bar.innerHTML = '';
+                  for (let i = 0; i < scriptButtons.length; i++) {
+                    const btn = scriptButtons[i];
+                    if (!btn || btn.visible === false || !btn.name) continue;
+                    const el = document.createElement('button');
+                    el.type = 'button';
+                    el.className = 'xb-script-btn';
+                    el.textContent = btn.name;
+                    el.addEventListener('click', function() {
+                      if (window.TavernHelper) {
+                        window.TavernHelper.eventEmit(window.TavernHelper.getButtonEvent(btn.name));
+                      }
+                    });
+                    bar.appendChild(el);
+                  }
+                }
+                window.__xbRenderScriptButtonsBar = renderScriptButtonsBar;
                 const extSettings = {
                   LittleWhiteBox: {
                     tasksEnabled: true,
@@ -2794,18 +3734,234 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     return window.TavernHelper.generateRaw('');
                   },
                   triggerSlash: async function(cmd) {
-                    postBridge({ type: 'stscript', command: String(cmd || '') });
-                    return '';
+                    return await window.STscript(cmd);
+                  },
+                  getButtonEvent: function(name) {
+                    return 'xb_script_btn_' + String(name || '');
+                  },
+                  getScriptButtons: function() {
+                    return scriptButtons.map(function(b) { return { name: b.name, visible: b.visible !== false }; });
+                  },
+                  appendInexistentScriptButtons: function(btns) {
+                    const incoming = normalizeScriptButtons(btns);
+                    for (let i = 0; i < incoming.length; i++) {
+                      const item = incoming[i];
+                      const exists = scriptButtons.some(function(b) { return b.name === item.name; });
+                      if (!exists) {
+                        scriptButtons.push(item);
+                      }
+                    }
+                    renderScriptButtonsBar();
+                    return window.TavernHelper.getScriptButtons();
+                  },
+                  replaceScriptButtons: function(btns) {
+                    scriptButtons = normalizeScriptButtons(btns);
+                    renderScriptButtonsBar();
+                    return window.TavernHelper.getScriptButtons();
+                  },
+                  insertOrAssignVariables: function(vars) {
+                    if (vars && typeof vars === 'object') {
+                      Object.keys(vars).forEach(function(k) {
+                        const v = vars[k];
+                        currentVariables[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
+                      });
+                      postBridge({ type: 'replaceVariables', variables: currentVariables });
+                    }
+                    return Object.assign({}, currentVariables);
+                  },
+                  updateVariablesWith: function(fn) {
+                    if (typeof fn === 'function') {
+                      const draft = Object.assign({}, currentVariables);
+                      const res = fn(draft);
+                      return window.TavernHelper.replaceVariables(res && typeof res === 'object' ? res : draft);
+                    }
+                    return Object.assign({}, currentVariables);
+                  },
+                  deleteVariable: function(key) {
+                    const k = String(key || '');
+                    if (k && Object.prototype.hasOwnProperty.call(currentVariables, k)) {
+                      delete currentVariables[k];
+                      postBridge({ type: 'replaceVariables', variables: currentVariables });
+                    }
+                    return Object.assign({}, currentVariables);
+                  },
+                  getChatMessages: function(range, opts) {
+                    const list = Array.isArray(initialChat) ? initialChat.map(function(m, idx) {
+                      return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
+                    }) : [];
+                    if (range === undefined || range === null) return list;
+                    if (typeof range === 'number') {
+                      const i = range < 0 ? list.length + range : range;
+                      return (i >= 0 && i < list.length) ? [list[i]] : [];
+                    }
+                    if (typeof range === 'string') {
+                      const parts = range.split('-').map(function(s) { return parseInt(s.trim(), 10); });
+                      if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+                        const start = parts[0] < 0 ? Math.max(0, list.length + parts[0]) : parts[0];
+                        const end = parts[1] < 0 ? list.length + parts[1] : parts[1];
+                        return list.slice(start, end + 1);
+                      }
+                      const single = parseInt(range.trim(), 10);
+                      if (!isNaN(single)) {
+                        const i = single < 0 ? list.length + single : single;
+                        return (i >= 0 && i < list.length) ? [list[i]] : [];
+                      }
+                    }
+                    return list;
+                  },
+                  setChatMessages: function(messages) {
+                    if (Array.isArray(messages)) {
+                      messages.forEach(function(item) {
+                        if (!item || typeof item !== 'object') return;
+                        const id = typeof item.message_id === 'number' ? item.message_id : -1;
+                        if (id >= 0 && id < initialChat.length) {
+                          if (typeof item.message === 'string') initialChat[id].mes = item.message;
+                          else if (typeof item.mes === 'string') initialChat[id].mes = item.mes;
+                        }
+                      });
+                    }
+                    return initialChat;
+                  },
+                  injectPrompts: function(list) {
+                    const items = Array.isArray(list) ? list : (list && typeof list === 'object' ? [list] : []);
+                    postBridge({ type: 'injectPrompts', items: items });
+                    return true;
+                  },
+                  uninjectPrompts: function(ids) {
+                    const idList = Array.isArray(ids) ? ids.map(String) : (ids ? [String(ids)] : []);
+                    postBridge({ type: 'uninjectPrompts', ids: idList });
+                    return true;
+                  },
+                  setExtensionPrompt: function(key, value, position, depth) {
+                    const id = String(key || '').trim();
+                    if (!id) return false;
+                    const text = value == null ? '' : String(value);
+                    if (!text.trim()) {
+                      postBridge({ type: 'uninjectPrompts', ids: [id] });
+                    } else {
+                      const pos = (position === 1 || position === 'in_chat') ? 'in_chat' : 'before_prompt';
+                      postBridge({
+                        type: 'injectPrompts',
+                        items: [{ id: id, role: 'system', content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
+                      });
+                    }
+                    return true;
+                  },
+                  getWorldbookNames: function() {
+                    return ['default'];
+                  },
+                  getCharWorldbookNames: function() {
+                    return { primary: 'default', additional: [] };
+                  },
+                  getWorldbook: function(name) {
+                    const callId = 'call_' + (nextHostCallId++);
+                    return new Promise(function(resolve, reject) {
+                      pendingHostCalls[callId] = { resolve: resolve, reject: reject };
+                      postBridge({ type: 'getWorldbook', callId: callId, name: String(name || 'default') });
+                    });
+                  },
+                  createWorldbookEntries: function(name, entries) {
+                    const callId = 'call_' + (nextHostCallId++);
+                    const list = Array.isArray(entries) ? entries : (entries ? [entries] : []);
+                    return new Promise(function(resolve, reject) {
+                      pendingHostCalls[callId] = { resolve: resolve, reject: reject };
+                      postBridge({ type: 'upsertWorldbookEntries', callId: callId, name: String(name || 'default'), entries: list });
+                    });
+                  },
+                  updateWorldbookWith: async function(name, updater) {
+                    const current = await window.TavernHelper.getWorldbook(name);
+                    if (typeof updater === 'function') {
+                      const updated = await updater(Array.isArray(current) ? current : []);
+                      if (Array.isArray(updated)) {
+                        await window.TavernHelper.createWorldbookEntries(name, updated);
+                        return updated;
+                      }
+                    }
+                    return current;
+                  },
+                  getPreset: function(name) {
+                    return initialOAISettings;
+                  },
+                  setPreset: function(name, data) {
+                    if (data && typeof data === 'object') {
+                      deepMergeObject(initialOAISettings, data);
+                      syncPresetEntriesToHost();
+                    }
+                    return initialOAISettings;
                   }
                 };
 
                 window.getVariables = window.TavernHelper.getVariables;
                 window.replaceVariables = window.TavernHelper.replaceVariables;
+                window.insertOrAssignVariables = window.TavernHelper.insertOrAssignVariables;
+                window.updateVariablesWith = window.TavernHelper.updateVariablesWith;
+                window.deleteVariable = window.TavernHelper.deleteVariable;
+                window.getChatMessages = window.TavernHelper.getChatMessages;
+                window.setChatMessages = window.TavernHelper.setChatMessages;
+                window.injectPrompts = window.TavernHelper.injectPrompts;
+                window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
+                window.getWorldbookNames = window.TavernHelper.getWorldbookNames;
+                window.getCharWorldbookNames = window.TavernHelper.getCharWorldbookNames;
+                window.getWorldbook = window.TavernHelper.getWorldbook;
+                window.createWorldbookEntries = window.TavernHelper.createWorldbookEntries;
+                window.updateWorldbookWith = window.TavernHelper.updateWorldbookWith;
+                window.getPreset = window.TavernHelper.getPreset;
+                window.setPreset = window.TavernHelper.setPreset;
                 window.eventOn = window.TavernHelper.eventOn;
                 window.eventEmit = window.TavernHelper.eventEmit;
                 window.generateRaw = window.TavernHelper.generateRaw;
                 window.generateQuietPrompt = window.TavernHelper.generateQuietPrompt;
                 window.triggerSlash = window.TavernHelper.triggerSlash;
+                window.getButtonEvent = window.TavernHelper.getButtonEvent;
+                window.getScriptButtons = window.TavernHelper.getScriptButtons;
+                window.appendInexistentScriptButtons = window.TavernHelper.appendInexistentScriptButtons;
+                window.replaceScriptButtons = window.TavernHelper.replaceScriptButtons;
+                const stEventTypes = {
+                  MESSAGE_SENT: 'message_sent',
+                  MESSAGE_RECEIVED: 'message_received',
+                  GENERATION_STARTED: 'generation_started',
+                  GENERATION_AFTER_COMMANDS: 'generation_after_commands',
+                  GENERATION_ENDED: 'generation_ended',
+                  CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+                  CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
+                  CHAT_CHANGED: 'chat_changed',
+                  OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
+                  SETTINGS_UPDATED: 'settings_updated',
+                  WORLDINFO_UPDATED: 'worldinfo_updated',
+                  CHARACTER_EDITED: 'character_edited'
+                };
+
+                const stEventSource = {
+                  events: eventListeners,
+                  on: function(ev, fn) { return window.TavernHelper.eventOn(ev, fn); },
+                  once: function(ev, fn) {
+                    if (typeof fn !== 'function') return function() {};
+                    let unsub = null;
+                    unsub = window.TavernHelper.eventOn(ev, function() {
+                      if (unsub) unsub();
+                      return fn.apply(null, arguments);
+                    });
+                    return unsub;
+                  },
+                  emit: function(ev) {
+                    const args = Array.prototype.slice.call(arguments, 1);
+                    return window.TavernHelper.eventEmit.apply(window.TavernHelper, [ev].concat(args));
+                  }
+                };
+
+                window.__stScriptModule.eventSource = stEventSource;
+                window.__stScriptModule.event_types = stEventTypes;
+
+                function substituteParams(text) {
+                  if (typeof text !== 'string') return '';
+                  return text
+                    .replace(/\\{\\{user\\}\\}/gi, userName1)
+                    .replace(/\\{\\{char\\}\\}/gi, charName2)
+                    .replace(/\\{\\{getvar::([^}]+)\\}\\}/gi, function(_, key) {
+                      const k = String(key || '').trim();
+                      return currentVariables[k] !== undefined ? String(currentVariables[k]) : '';
+                    });
+                }
 
                 window.SillyTavern = {
                   getContext: function() {
@@ -2813,9 +3969,15 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       extensionSettings: extSettings,
                       chatCompletionSettings: initialOAISettings,
                       oai_settings: initialOAISettings,
-                      chat: [],
-                      name1: 'User',
-                      name2: 'Character',
+                      chat: initialChat,
+                      name1: userName1,
+                      name2: charName2,
+                      characterId: 0,
+                      characters: [{ name: charName2, avatar: 'character.png' }],
+                      eventSource: stEventSource,
+                      event_types: stEventTypes,
+                      substituteParams: substituteParams,
+                      savedModelProfiles: savedModelProfiles,
                       getPresetManager: function() {
                         return {
                           getSelectedPresetName: function() { return presetName; },
@@ -2825,28 +3987,178 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       saveSettings: saveAllToHost,
                       saveSettingsDebounced: saveAllToHost,
                       generateRaw: window.TavernHelper.generateRaw,
-                      generateQuietPrompt: window.TavernHelper.generateQuietPrompt
+                      generateQuietPrompt: window.TavernHelper.generateQuietPrompt,
+                      setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
+                      injectPrompts: window.TavernHelper.injectPrompts,
+                      uninjectPrompts: window.TavernHelper.uninjectPrompts,
+                      getChatMessages: window.TavernHelper.getChatMessages,
+                      setChatMessages: window.TavernHelper.setChatMessages
                     };
                   }
                 };
 
+                function splitSlashPipeline(raw) {
+                  const out = [];
+                  let cur = '';
+                  let quote = null;
+                  let escaped = false;
+                  for (let i = 0; i < raw.length; i++) {
+                    const ch = raw[i];
+                    if (escaped) {
+                      cur += ch;
+                      escaped = false;
+                      continue;
+                    }
+                    if (ch === '\\\\') {
+                      cur += ch;
+                      escaped = true;
+                      continue;
+                    }
+                    if (quote) {
+                      cur += ch;
+                      if (ch === quote) quote = null;
+                      continue;
+                    }
+                    if (ch === '"' || ch === "'" || ch === '`') {
+                      quote = ch;
+                      cur += ch;
+                      continue;
+                    }
+                    if (ch === '|') {
+                      const trimmed = cur.trim();
+                      if (trimmed) out.push(trimmed);
+                      cur = '';
+                      continue;
+                    }
+                    cur += ch;
+                  }
+                  const tail = cur.trim();
+                  if (tail) out.push(tail);
+                  return out;
+                }
+
+                function decodeUrlSafeBase64UTF8(b64) {
+                  const norm = String(b64 || '').replace(/-/g, '+').replace(/_/g, '/');
+                  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+                  const bin = atob(norm + pad);
+                  const bytes = new Uint8Array(bin.length);
+                  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                  return new TextDecoder('utf-8').decode(bytes);
+                }
+
+                function parseTop64Prompts(decoded) {
+                  const ordered = [];
+                  const regex = /(sys|user|assistant)\\s*=\\s*\\{([\\s\\S]*?)\\}(?=\\s*;\\s*(?:sys|user|assistant)\\s*=|\\s*;?\\s*$)/gi;
+                  let match;
+                  while ((match = regex.exec(decoded)) !== null) {
+                    const rawRole = String(match[1] || '').toLowerCase();
+                    const role = rawRole === 'sys' ? 'system' : rawRole;
+                    ordered.push({ role: role, content: match[2] });
+                  }
+                  if (ordered.length === 0 && decoded.trim()) {
+                    ordered.push({ role: 'user', content: decoded });
+                  }
+                  return ordered;
+                }
+
+                function unquoteSlashValue(val) {
+                  const s = String(val || '').trim();
+                  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`'))) {
+                    return s.slice(1, -1);
+                  }
+                  return s;
+                }
+
                 window.STscript = async function(cmd) {
-                  postBridge({ type: 'stscript', command: String(cmd || '') });
-                  return '';
+                  const raw = String(cmd || '').trim();
+                  if (!raw) return '';
+                  const segments = splitSlashPipeline(raw);
+                  let lastResult = '';
+                  for (let i = 0; i < segments.length; i++) {
+                    const seg = segments[i].trim();
+                    if (!seg) continue;
+                    if (/^\\/echo\\b/i.test(seg)) {
+                      let rest = seg.replace(/^\\/echo\\s*/i, '');
+                      let severity = 'info';
+                      rest = rest.replace(/(?:^|\\s)severity=([a-zA-Z]+)/i, function(_, sev) {
+                        severity = String(sev || 'info').toLowerCase();
+                        return ' ';
+                      }).trim();
+                      const msg = unquoteSlashValue(rest);
+                      if (window.toastr && typeof window.toastr[severity] === 'function') {
+                        window.toastr[severity](msg);
+                      } else {
+                        postBridge({ type: 'toast', level: severity, message: msg });
+                      }
+                      lastResult = msg;
+                    } else if (/^\\/getvar\\b/i.test(seg)) {
+                      const keyMatch = seg.match(/(?:^|\\s)key=([^\\s]+)/i);
+                      const idxMatch = seg.match(/(?:^|\\s)index=([^\\s]+)/i);
+                      const key = keyMatch ? unquoteSlashValue(keyMatch[1]) : unquoteSlashValue(seg.replace(/^\\/getvar\\s*/i, ''));
+                      const idx = idxMatch ? unquoteSlashValue(idxMatch[1]) : null;
+                      const fullKey = idx ? (key + '.' + idx) : key;
+                      lastResult = currentVariables[fullKey] !== undefined ? String(currentVariables[fullKey]) : '';
+                    } else if (/^\\/setvar\\b/i.test(seg)) {
+                      let rest = seg.replace(/^\\/setvar\\s*/i, '');
+                      let key = '';
+                      let idx = null;
+                      rest = rest.replace(/(?:^|\\s)key=([^\\s]+)/i, function(_, k) {
+                        key = unquoteSlashValue(k);
+                        return ' ';
+                      });
+                      rest = rest.replace(/(?:^|\\s)index=([^\\s]+)/i, function(_, ix) {
+                        idx = unquoteSlashValue(ix);
+                        return ' ';
+                      }).trim();
+                      if (key) {
+                        const fullKey = idx ? (key + '.' + idx) : key;
+                        const val = unquoteSlashValue(rest);
+                        currentVariables[fullKey] = val;
+                        postBridge({ type: 'replaceVariables', variables: currentVariables });
+                        lastResult = val;
+                      }
+                    } else if (/^\\/xbqte\\b/i.test(seg)) {
+                      const taskName = unquoteSlashValue(seg.replace(/^\\/xbqte\\s*/i, '').replace(/^task:/i, ''));
+                      const callId = 'call_' + (nextHostCallId++);
+                      lastResult = await new Promise(function(resolve, reject) {
+                        pendingHostCalls[callId] = { resolve: resolve, reject: reject };
+                        postBridge({ type: 'runTask', callId: callId, name: taskName });
+                      });
+                    } else if (/^\\/(?:genraw|gen)\\b/i.test(seg)) {
+                      let rest = seg.replace(/^\\/(?:genraw|gen)\\s*/i, '');
+                      const top64Match = rest.match(/(?:^|\\s)top64=([^\\s]+)/i);
+                      if (top64Match) {
+                        const decoded = decodeUrlSafeBase64UTF8(top64Match[1]);
+                        const orderedPrompts = parseTop64Prompts(decoded);
+                        lastResult = await window.TavernHelper.generateRaw({ ordered_prompts: orderedPrompts });
+                      } else {
+                        const promptText = unquoteSlashValue(rest.replace(/(?:^|\\s)[a-zA-Z0-9_]+=[^\\s]+/g, ' ').trim() || rest);
+                        lastResult = await window.TavernHelper.generateRaw({ prompt: promptText });
+                      }
+                    } else {
+                      postBridge({ type: 'stscript', command: seg });
+                    }
+                  }
+                  return lastResult;
                 };
 
                 window.XBTasks = {
-                  list: function() { return initialTasks; },
+                  list: function() {
+                    return initialTasks.map(function(t) {
+                      return { task: t, scope: 'preset' };
+                    });
+                  },
                   find: function(name, scope) {
                     for (let i = 0; i < initialTasks.length; i++) {
                       if (initialTasks[i].name === name || initialTasks[i].id === name) {
-                        return initialTasks[i];
+                        return { task: initialTasks[i], scope: 'preset' };
                       }
                     }
                     return null;
                   },
                   setProps: async function(name, props, scope) {
-                    const target = window.XBTasks.find(name, scope);
+                    const ref = window.XBTasks.find(name, scope);
+                    const target = (ref && ref.task) ? ref.task : ref;
                     if (target && props && typeof props === 'object') {
                       deepMergeObject(target, props);
                       if (props.x && props.x.LittleWhiteBox) {
@@ -2879,6 +4191,13 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               </script>
             </head>
             <body>
+              <div id="top-settings-holder"></div>
+              <div id="xb-script-buttons-bar"></div>
+              <div id="extensions_settings"></div>
+              <div id="extensions_settings2"></div>
+              <div id="rm_extensions_block"></div>
+              <div id="chat" style="display:none"></div>
+              <form id="send_form" style="display:none"><textarea id="send_textarea"></textarea></form>
               <button id="update_oai_preset" style="display:none"></button>
               <div id="xb-taskjs-host"></div>
               <script>
@@ -2920,24 +4239,61 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
               })();
               (async function() {
-                try {
-                  const b64 = "\(scriptBase64)";
+                function decodeB64UTF8(b64) {
+                  if (!b64) return '';
                   const binary = atob(b64);
                   const bytes = new Uint8Array(binary.length);
-                  for (let i = 0; i < binary.length; i++) {
-                    bytes[i] = binary.charCodeAt(i);
+                  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                  return new TextDecoder('utf-8').decode(bytes);
+                }
+                const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+                if (window.__xbRenderScriptButtonsBar) window.__xbRenderScriptButtonsBar();
+                const primaryB64 = "\(scriptBase64)";
+                if (primaryB64) {
+                  try {
+                    const source = decodeB64UTF8(primaryB64);
+                    if (source.trim()) {
+                      const fn = new AsyncFunction(source);
+                      await fn();
+                    }
+                  } catch (err) {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
+                      window.webkit.messageHandlers.xbTaskBridge.postMessage({
+                        type: 'toast',
+                        level: 'error',
+                        message: '脚本执行异常: ' + (err && err.message ? err.message : String(err))
+                      });
+                    }
                   }
-                  const source = new TextDecoder('utf-8').decode(bytes);
-                  const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-                  const fn = new AsyncFunction(source);
-                  await fn();
-                } catch (err) {
-                  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
-                    window.webkit.messageHandlers.xbTaskBridge.postMessage({
-                      type: 'toast',
-                      level: 'error',
-                      message: '脚本执行异常: ' + (err && err.message ? err.message : String(err))
-                    });
+                }
+                const extraB64List = \(extraScriptsJSON);
+                if (Array.isArray(extraB64List)) {
+                  for (let i = 0; i < extraB64List.length; i++) {
+                    try {
+                      const extraSrc = decodeB64UTF8(extraB64List[i]);
+                      if (extraSrc.trim()) {
+                        const extraFn = new AsyncFunction(extraSrc);
+                        await extraFn();
+                      }
+                    } catch (err) {
+                      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
+                        window.webkit.messageHandlers.xbTaskBridge.postMessage({
+                          type: 'toast',
+                          level: 'error',
+                          message: '扩展脚本 #' + (i + 1) + ' 异常: ' + (err && err.message ? err.message : String(err))
+                        });
+                      }
+                    }
+                  }
+                }
+                if (window.__xbRenderScriptButtonsBar) window.__xbRenderScriptButtonsBar();
+                if (Array.isArray(window.TavernHelper && window.TavernHelper.getScriptButtons ? window.TavernHelper.getScriptButtons() : null)) {
+                  const currentBtns = window.TavernHelper.getScriptButtons();
+                  if (currentBtns.length === 1 && currentBtns[0] && currentBtns[0].name) {
+                    const autoBtnName = currentBtns[0].name;
+                    setTimeout(function() {
+                      window.TavernHelper.eventEmit(window.TavernHelper.getButtonEvent(autoBtnName));
+                    }, 150);
                   }
                 }
               })();
@@ -2977,18 +4333,143 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let systemPrompt = dict["systemPrompt"] as? String
                 Task { await handleGenerateRaw(callId: callId, prompt: prompt, systemPrompt: systemPrompt) }
             case "runTask", "manualRun":
+                let callId = dict["callId"] as? String
                 let targetName = (dict["name"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "^task:", with: "", options: .regularExpression) ?? ""
-                Task { await triggerManualRun(targetName: targetName) }
+                Task { await triggerManualRun(targetName: targetName, callId: callId) }
             case "closePanel":
                 parent.onClose()
+            case "injectPrompts":
+                if let items = dict["items"] as? [[String: Any]] {
+                    applyInjectPrompts(items)
+                }
+            case "uninjectPrompts":
+                if let ids = dict["ids"] as? [String] {
+                    StoryHostPromptInjectionStore.remove(ids: ids, sessionID: parent.sessionID)
+                }
+            case "getWorldbook":
+                let callId = (dict["callId"] as? String) ?? ""
+                let name = (dict["name"] as? String) ?? "default"
+                Task { await handleGetWorldbook(callId: callId, name: name) }
+            case "upsertWorldbookEntries":
+                let callId = (dict["callId"] as? String) ?? ""
+                let name = (dict["name"] as? String) ?? "default"
+                let entries = (dict["entries"] as? [[String: Any]]) ?? []
+                Task { await handleUpsertWorldbookEntries(callId: callId, name: name, entries: entries) }
             case "stscript":
                 if let cmd = dict["command"] as? String, !cmd.isEmpty {
                     parent.onNotice("已执行脚本命令：\(cmd)")
                 }
             default:
                 break
+            }
+        }
+
+        private func applyInjectPrompts(_ items: [[String: Any]]) {
+            let parsed: [StoryHostPromptInjection] = items.compactMap { raw in
+                guard let id = (raw["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty,
+                      let content = raw["content"] as? String else { return nil }
+                let role = (raw["role"] as? String) ?? "system"
+                let position = (raw["position"] as? String) ?? "before_prompt"
+                let depth = (raw["depth"] as? Int) ?? (raw["depth"] as? NSNumber)?.intValue ?? 0
+                let order = (raw["order"] as? Int) ?? (raw["order"] as? NSNumber)?.intValue ?? 0
+                return StoryHostPromptInjection(
+                    id: id,
+                    role: role,
+                    content: content,
+                    position: position,
+                    depth: depth,
+                    order: order
+                )
+            }
+            if !parsed.isEmpty {
+                StoryHostPromptInjectionStore.upsert(parsed, sessionID: parent.sessionID)
+            }
+        }
+
+        private func resolveHostCallRaw(callId: String, rawJSON: String, error: String?) async {
+            guard let webView else { return }
+            let callIdJSON = Self.jsonLiteral(callId)
+            let errorJSON = error.map { Self.jsonLiteral($0) } ?? "null"
+            let js = "window.__stResolveHostCall && window.__stResolveHostCall(\(callIdJSON), \(rawJSON), \(errorJSON));"
+            _ = try? await webView.evaluateJavaScript(js)
+        }
+
+        private func handleGetWorldbook(callId: String, name: String) async {
+            guard !callId.isEmpty else { return }
+            guard let service = parent.service else {
+                await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: nil)
+                return
+            }
+            do {
+                let records = try await service.storyWorldBookEntries(sessionID: parent.sessionID)
+                let mapped: [[String: Any]] = records.map { rec in
+                    [
+                        "uid": rec.id,
+                        "id": rec.id,
+                        "name": rec.groupName ?? name,
+                        "key": rec.keywords,
+                        "keys": rec.keywords,
+                        "content": rec.content,
+                        "constant": rec.constant,
+                        "enabled": rec.enabled,
+                        "order": rec.priority,
+                        "priority": rec.priority,
+                        "depth": rec.scanDepth
+                    ]
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: mapped, options: [])) ?? Data("[]".utf8)
+                let json = String(data: data, encoding: .utf8) ?? "[]"
+                await resolveHostCallRaw(callId: callId, rawJSON: json, error: nil)
+            } catch {
+                await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: error.localizedDescription)
+            }
+        }
+
+        private func handleUpsertWorldbookEntries(callId: String, name: String, entries: [[String: Any]]) async {
+            guard let service = parent.service else {
+                if !callId.isEmpty {
+                    await resolveHostCallRaw(callId: callId, rawJSON: "false", error: "服务不可用")
+                }
+                return
+            }
+            do {
+                for item in entries {
+                    let content = (item["content"] as? String) ?? ""
+                    guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    let id = (item["uid"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
+                    let keywords: [String] = (item["key"] as? [String])
+                        ?? (item["keys"] as? [String])
+                        ?? (item["keywords"] as? [String])
+                        ?? []
+                    let constant = (item["constant"] as? Bool) ?? false
+                    let enabled = (item["enabled"] as? Bool) ?? true
+                    let priority = (item["order"] as? Int) ?? (item["priority"] as? Int) ?? 0
+                    let scanDepth = (item["depth"] as? Int) ?? 4
+                    let groupName = (item["name"] as? String) ?? name
+                    let record = StoryWorldBookRecord(
+                        id: id,
+                        sessionID: parent.sessionID,
+                        keywords: keywords,
+                        content: content,
+                        constant: constant,
+                        priority: priority,
+                        scanDepth: max(0, scanDepth),
+                        position: .beforeHistory,
+                        enabled: enabled,
+                        groupName: groupName
+                    )
+                    try await service.saveStoryWorldBookEntry(record)
+                }
+                if !callId.isEmpty {
+                    await resolveHostCallRaw(callId: callId, rawJSON: "true", error: nil)
+                }
+            } catch {
+                if !callId.isEmpty {
+                    await resolveHostCallRaw(callId: callId, rawJSON: "false", error: error.localizedDescription)
+                }
             }
         }
 
@@ -3035,9 +4516,14 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]]) async {
             guard let service = parent.service else { return }
             var enabledByIdentifier: [String: Bool] = [:]
+            var contentByIdentifier: [String: String] = [:]
             for item in prompts {
-                if let id = item["identifier"] as? String, let enabled = item["enabled"] as? Bool {
+                guard let id = item["identifier"] as? String else { continue }
+                if let enabled = item["enabled"] as? Bool {
                     enabledByIdentifier[id] = enabled
+                }
+                if let content = item["content"] as? String {
+                    contentByIdentifier[id] = content
                 }
             }
             for item in order {
@@ -3045,18 +4531,20 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     enabledByIdentifier[id] = enabled
                 }
             }
-            guard !enabledByIdentifier.isEmpty else { return }
+            guard !enabledByIdentifier.isEmpty || !contentByIdentifier.isEmpty else { return }
             var updated = currentVersion
             var changed = false
             for idx in updated.entries.indices {
                 let old = updated.entries[idx]
-                if let nextEnabled = enabledByIdentifier[old.identifier], nextEnabled != old.enabled {
+                let nextEnabled = enabledByIdentifier[old.identifier] ?? old.enabled
+                let nextContent = contentByIdentifier[old.identifier] ?? old.content
+                if nextEnabled != old.enabled || nextContent != old.content {
                     updated.entries[idx] = StoryPresetEntry(
                         identifier: old.identifier,
                         name: old.name,
                         role: old.role,
                         enabled: nextEnabled,
-                        content: old.content,
+                        content: nextContent,
                         isHistory: old.isHistory,
                         injectionPosition: old.injectionPosition,
                         injectionDepth: old.injectionDepth,
@@ -3070,7 +4558,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let saved = try await service.updateStoryPresetVersion(updated)
                 currentVersion = saved
                 parent.onVersionUpdated(saved)
-                parent.onNotice("已同步预设条目开关。")
+                parent.onNotice("已同步预设条目开关与内容。")
             } catch {
                 parent.onNotice("同步预设条目失败：\(error.localizedDescription)")
             }
@@ -3113,7 +4601,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let output = try await service.runStoryHostRawGeneration(
                     sessionID: parent.sessionID,
                     prompt: prompt,
-                    systemPrompt: systemPrompt
+                    systemPrompt: systemPrompt,
+                    profileID: parent.task.assignedProfileID
                 )
                 await resolveHostCall(callId: callId, result: output, error: nil)
             } catch {
@@ -3130,8 +4619,13 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             _ = try? await webView.evaluateJavaScript(js)
         }
 
-        private func triggerManualRun(targetName: String) async {
-            guard let service = parent.service else { return }
+        private func triggerManualRun(targetName: String, callId: String? = nil) async {
+            guard let service = parent.service else {
+                if let callId, !callId.isEmpty {
+                    await resolveHostCall(callId: callId, result: nil, error: "服务不可用")
+                }
+                return
+            }
             let resolvedTask = currentVersion.scheduledTasks.first(where: {
                 $0.name == targetName || $0.id == targetName
             }) ?? currentVersion.scheduledTasks.first(where: { !$0.scaffold.isEmpty }) ?? parent.task
@@ -3147,13 +4641,18 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let latestVars = try await service.storyTavernVariables(sessionID: parent.sessionID)
                 currentVariables = latestVars
                 parent.onVariablesUpdated(latestVars)
-                parent.onNotice(
-                    extracted.isEmpty
-                        ? "「\(resolvedTask.name)」运行完成。"
-                        : "「\(resolvedTask.name)」已更新 \(extracted.count) 项变量。"
-                )
+                let summary = extracted.isEmpty
+                    ? "「\(resolvedTask.name)」运行完成。"
+                    : "「\(resolvedTask.name)」已更新 \(extracted.count) 项变量。"
+                parent.onNotice(summary)
+                if let callId, !callId.isEmpty {
+                    await resolveHostCall(callId: callId, result: summary, error: nil)
+                }
             } catch {
                 parent.onNotice("运行「\(resolvedTask.name)」失败：\(error.localizedDescription)")
+                if let callId, !callId.isEmpty {
+                    await resolveHostCall(callId: callId, result: nil, error: error.localizedDescription)
+                }
             }
         }
 
@@ -3435,6 +4934,51 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             return str
         }
 
+        static func serializeChatForJS(turns: [StoryTurn], name1: String, name2: String) -> String {
+            var messages: [[String: Any]] = []
+            for turn in turns {
+                let action = turn.action.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !action.isEmpty {
+                    messages.append([
+                        "is_user": true,
+                        "name": name1,
+                        "mes": action
+                    ])
+                }
+                let narration = turn.narration.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !narration.isEmpty {
+                    messages.append([
+                        "is_user": false,
+                        "name": name2,
+                        "mes": narration
+                    ])
+                }
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: messages),
+                  let str = String(data: data, encoding: .utf8) else {
+                return "[]"
+            }
+            return str
+        }
+
+        static func serializeSavedProfilesForJS() -> String {
+            let profiles = (try? StoryModelVault.listProfiles()) ?? []
+            let payload: [[String: Any]] = profiles.map { profile in
+                [
+                    "id": profile.id.uuidString,
+                    "name": profile.name,
+                    "role": profile.role.rawValue,
+                    "endpoint": profile.endpoint,
+                    "model": profile.model
+                ]
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let str = String(data: data, encoding: .utf8) else {
+                return "[]"
+            }
+            return str
+        }
+
         static func jsonLiteral(_ value: String) -> String {
             guard let data = try? JSONEncoder().encode(value),
                   let str = String(data: data, encoding: .utf8) else {
@@ -3442,5 +4986,674 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
             return str
         }
+    }
+}
+
+// MARK: - Universal SillyTavern Extensions Host Sheet (#extensions_settings)
+
+struct StoryUniversalExtensionsHostSheet: View {
+    let sessionID: UUID
+    let service: LibraryService?
+    let appearance: LibraryAppearance
+    var initialScriptButtons: [String] = []
+
+    private var enabledScriptPlugins: [StoryDeclarativePluginSpec] {
+        StoryDeclarativePluginSettings.enabledPlugins().filter {
+            !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+    }
+
+    var body: some View {
+        let plugins = enabledScriptPlugins
+        let scripts = plugins.compactMap { $0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let hostTask = StoryPresetScheduledTask(
+            id: "universal-extensions-host",
+            name: "通用扩展宿主 (#extensions_settings)",
+            commands: "",
+            interval: 0,
+            floorType: "all",
+            triggerTiming: "after_ai",
+            disabled: false,
+            buttonActivated: true,
+            autoEnabled: false,
+            extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+            scaffold: [],
+            specialIndex: nil,
+            specialRoleType: nil,
+            historyDepth: nil,
+            includeWorldInfo: false,
+            userPrefEnabled: false,
+            userPrefRole: "user",
+            userPrefBefore: "",
+            userPrefAfter: "",
+            userPrefInsertAt: nil,
+            userPrefText: "",
+            cleanAnchors: [],
+            cleanBlockTags: [],
+            cleanStripComments: false,
+            archiveCallEnabled: false,
+            archiveAutoSync: false,
+            archiveEntries: [:]
+        )
+        let emptyVersion = StoryPresetVersion(
+            summary: StoryPresetSummary(id: "universal-extensions-host", name: "Universal Host", canSelect: true),
+            entries: [],
+            issues: [],
+            parameters: [:],
+            ignoredFields: [],
+            regexRules: []
+        )
+        StoryTaskJSWebViewSheet(
+            sessionID: sessionID,
+            task: hostTask,
+            version: emptyVersion,
+            variables: [:],
+            service: service,
+            appearance: appearance,
+            initialScriptButtons: initialScriptButtons,
+            extraScriptSources: scripts,
+            onVersionUpdated: { _ in },
+            onVariablesUpdated: { _ in }
+        )
+    }
+}
+
+// MARK: - Headless Pre-Generation & Post-Reply <<taskjs>> / Plugin Hook Runner
+
+@MainActor
+final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
+    private enum HookPhase {
+        case preGeneration
+        case postReply(replyText: String)
+    }
+
+    private var currentVersion: StoryPresetVersion
+    private let hasRealPreset: Bool
+    private var currentVariables: [String: String]
+    private let session: StorySession
+    private let service: LibraryService
+    private var didMutatePreset = false
+    private var didMutateVariables = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var webView: WKWebView?
+
+    private init(
+        session: StorySession,
+        preset: StoryPresetVersion,
+        hasRealPreset: Bool,
+        variables: [String: String],
+        service: LibraryService
+    ) {
+        self.session = session
+        self.currentVersion = preset
+        self.hasRealPreset = hasRealPreset
+        self.currentVariables = variables
+        self.service = service
+    }
+
+    private static func emptyPresetPlaceholder() -> StoryPresetVersion {
+        StoryPresetVersion(
+            summary: StoryPresetSummary(id: "headless-plugin-host", name: "Default", canSelect: false),
+            entries: [],
+            issues: [],
+            parameters: [:],
+            ignoredFields: [],
+            regexRules: []
+        )
+    }
+
+    private static func enabledPluginScripts() -> [String] {
+        StoryDeclarativePluginSettings.enabledPlugins().compactMap { plugin in
+            let trimmed = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    static func applyPreGenerationHooks(
+        session: StorySession,
+        preset: StoryPresetVersion?,
+        turns: [StoryTurn],
+        service: LibraryService
+    ) async -> StoryPresetVersion? {
+        let hookTasks = (preset?.scheduledTasks ?? []).filter { task in
+            task.autoEnabled
+                && !task.disabled
+                && !task.buttonActivated
+                && task.scaffold.isEmpty
+                && task.commands.localizedCaseInsensitiveContains("<<taskjs>>")
+        }
+        let pluginScripts = enabledPluginScripts()
+        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return preset }
+
+        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        let runner = StoryPresetScriptHookRunner(
+            session: session,
+            preset: preset ?? emptyPresetPlaceholder(),
+            hasRealPreset: preset != nil,
+            variables: variables,
+            service: service
+        )
+        let updated = await runner.run(
+            hookTasks: hookTasks,
+            extraScripts: pluginScripts,
+            turns: turns,
+            phase: .preGeneration
+        )
+        return preset != nil ? updated : nil
+    }
+
+    static func applyPostReplyHooks(
+        session: StorySession,
+        turns: [StoryTurn],
+        replyText: String,
+        service: LibraryService
+    ) async {
+        let pluginScripts = enabledPluginScripts()
+        guard !pluginScripts.isEmpty else { return }
+        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        let runner = StoryPresetScriptHookRunner(
+            session: session,
+            preset: emptyPresetPlaceholder(),
+            hasRealPreset: false,
+            variables: variables,
+            service: service
+        )
+        _ = await runner.run(
+            hookTasks: [],
+            extraScripts: pluginScripts,
+            turns: turns,
+            phase: .postReply(replyText: replyText)
+        )
+    }
+
+    private func run(
+        hookTasks: [StoryPresetScheduledTask],
+        extraScripts: [String],
+        turns: [StoryTurn],
+        phase: HookPhase
+    ) async -> StoryPresetVersion {
+        let config = WKWebViewConfiguration()
+        let controller = WKUserContentController()
+        controller.add(self, name: "xbTaskBridge")
+        config.userContentController = controller
+
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        self.webView = wv
+
+        let html = makeHeadlessHTML(hookTasks: hookTasks, extraScripts: extraScripts, turns: turns, phase: phase)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            self.continuation = cont
+            wv.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                self?.finishIfNeeded()
+            }
+        }
+
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
+        self.webView = nil
+
+        if didMutateVariables {
+            try? await service.importStoryVariables(
+                StoryVariableSnapshot(sessionID: session.id, values: currentVariables)
+            )
+        }
+        if didMutatePreset, hasRealPreset {
+            if let saved = try? await service.updateStoryPresetVersion(currentVersion) {
+                currentVersion = saved
+            }
+        }
+        return currentVersion
+    }
+
+    private func finishIfNeeded() {
+        guard let cont = continuation else { return }
+        continuation = nil
+        cont.resume()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any],
+              let type = dict["type"] as? String else { return }
+        switch type {
+        case "syncPresetEntries":
+            let orderArray = (dict["order"] as? [[String: Any]]) ?? []
+            let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
+            applySyncPresetEntriesInMemory(order: orderArray, prompts: promptsArray)
+        case "replaceVariables":
+            if let rawVars = dict["variables"] as? [String: Any] {
+                applyReplaceVariablesInMemory(rawVars)
+            }
+        case "injectPrompts":
+            if let items = dict["items"] as? [[String: Any]] {
+                let parsed: [StoryHostPromptInjection] = items.compactMap { raw in
+                    guard let id = (raw["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !id.isEmpty,
+                          let content = raw["content"] as? String else { return nil }
+                    let role = (raw["role"] as? String) ?? "system"
+                    let position = (raw["position"] as? String) ?? "before_prompt"
+                    let depth = (raw["depth"] as? Int) ?? (raw["depth"] as? NSNumber)?.intValue ?? 0
+                    let order = (raw["order"] as? Int) ?? (raw["order"] as? NSNumber)?.intValue ?? 0
+                    return StoryHostPromptInjection(
+                        id: id,
+                        role: role,
+                        content: content,
+                        position: position,
+                        depth: depth,
+                        order: order
+                    )
+                }
+                if !parsed.isEmpty {
+                    StoryHostPromptInjectionStore.upsert(parsed, sessionID: session.id)
+                }
+            }
+        case "uninjectPrompts":
+            if let ids = dict["ids"] as? [String] {
+                StoryHostPromptInjectionStore.remove(ids: ids, sessionID: session.id)
+            }
+        case "hookDone":
+            finishIfNeeded()
+        default:
+            break
+        }
+    }
+
+    private func applySyncPresetEntriesInMemory(order: [[String: Any]], prompts: [[String: Any]]) {
+        var enabledByIdentifier: [String: Bool] = [:]
+        var contentByIdentifier: [String: String] = [:]
+        for item in prompts {
+            guard let id = item["identifier"] as? String else { continue }
+            if let enabled = item["enabled"] as? Bool {
+                enabledByIdentifier[id] = enabled
+            }
+            if let content = item["content"] as? String {
+                contentByIdentifier[id] = content
+            }
+        }
+        for item in order {
+            if let id = item["identifier"] as? String, let enabled = item["enabled"] as? Bool {
+                enabledByIdentifier[id] = enabled
+            }
+        }
+        guard !enabledByIdentifier.isEmpty || !contentByIdentifier.isEmpty else { return }
+        for idx in currentVersion.entries.indices {
+            let old = currentVersion.entries[idx]
+            let nextEnabled = enabledByIdentifier[old.identifier] ?? old.enabled
+            let nextContent = contentByIdentifier[old.identifier] ?? old.content
+            if nextEnabled != old.enabled || nextContent != old.content {
+                currentVersion.entries[idx] = StoryPresetEntry(
+                    identifier: old.identifier,
+                    name: old.name,
+                    role: old.role,
+                    enabled: nextEnabled,
+                    content: nextContent,
+                    isHistory: old.isHistory,
+                    injectionPosition: old.injectionPosition,
+                    injectionDepth: old.injectionDepth,
+                    injectionOrder: old.injectionOrder
+                )
+                didMutatePreset = true
+            }
+        }
+    }
+
+    private func applyReplaceVariablesInMemory(_ rawVars: [String: Any]) {
+        var normalized: [String: String] = [:]
+        for (key, value) in rawVars {
+            if let str = value as? String {
+                normalized[key] = str
+            } else if let num = value as? NSNumber {
+                normalized[key] = num.stringValue
+            } else if JSONSerialization.isValidJSONObject(value),
+                      let data = try? JSONSerialization.data(withJSONObject: value),
+                      let str = String(data: data, encoding: .utf8) {
+                normalized[key] = str
+            }
+        }
+        currentVariables = normalized
+        didMutateVariables = true
+    }
+
+    private func makeHeadlessHTML(
+        hookTasks: [StoryPresetScheduledTask],
+        extraScripts: [String],
+        turns: [StoryTurn],
+        phase: HookPhase
+    ) -> String {
+        typealias Host = StoryTaskJSWebViewRepresentable.Coordinator
+        let name1 = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "User" : session.roleName
+        let name2 = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Character" : session.bookTitle
+        let tasksPayload = Host.serializeTasksForJS(currentVersion.scheduledTasks)
+        let oaiSettingsPayload = Host.serializeOAISettingsForJS(currentVersion.entries)
+        let variablesPayload = Host.serializeVariablesForJS(currentVariables)
+        let chatPayload = Host.serializeChatForJS(turns: turns, name1: name1, name2: name2)
+        let presetNameJSON = Host.jsonLiteral(currentVersion.summary.name)
+        let name1JSON = Host.jsonLiteral(name1)
+        let name2JSON = Host.jsonLiteral(name2)
+
+        let taskScripts: [String] = hookTasks.map { task in
+            let stripped = Host.stripTaskJSTag(from: task.commands)
+            let rewritten = Host.rewriteRelativeImports(in: stripped)
+            return Data(rewritten.utf8).base64EncodedString()
+        }
+        let pluginEncodedScripts: [String] = extraScripts.map { src in
+            let stripped = Host.stripTaskJSTag(from: src)
+            let rewritten = Host.rewriteRelativeImports(in: stripped)
+            return Data(rewritten.utf8).base64EncodedString()
+        }
+        let encodedScripts = taskScripts + pluginEncodedScripts
+        let scriptsArrayJSON: String = {
+            guard let data = try? JSONSerialization.data(withJSONObject: encodedScripts),
+                  let str = String(data: data, encoding: .utf8) else { return "[]" }
+            return str
+        }()
+
+        let isPostReply: Bool
+        let replyTextJSON: String
+        switch phase {
+        case .preGeneration:
+            isPostReply = false
+            replyTextJSON = "\"\""
+        case .postReply(let replyText):
+            isPostReply = true
+            replyTextJSON = Host.jsonLiteral(replyText)
+        }
+
+        return """
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <script>
+          (function() {
+            if (!window.$) {
+              function noopJQ() {
+                const api = {
+                  length: 0,
+                  append: function() { return api; }, prepend: function() { return api; },
+                  html: function() { return arguments.length ? api : ''; },
+                  text: function() { return arguments.length ? api : ''; },
+                  val: function() { return arguments.length ? api : ''; },
+                  attr: function() { return arguments.length > 1 ? api : undefined; },
+                  prop: function() { return arguments.length > 1 ? api : undefined; },
+                  data: function() { return arguments.length > 1 ? api : undefined; },
+                  on: function() { return api; }, off: function() { return api; },
+                  click: function() { return api; }, change: function() { return api; },
+                  trigger: function() { return api; }, find: function() { return api; },
+                  children: function() { return api; }, parent: function() { return api; },
+                  closest: function() { return api; }, each: function() { return api; },
+                  map: function() { return api; }, addClass: function() { return api; },
+                  removeClass: function() { return api; }, toggleClass: function() { return api; },
+                  hasClass: function() { return false; }, css: function() { return api; },
+                  show: function() { return api; }, hide: function() { return api; },
+                  is: function() { return false; }, remove: function() { return api; },
+                  empty: function() { return api; }, ready: function(fn) { if (typeof fn === 'function') setTimeout(fn, 0); return api; }
+                };
+                return api;
+              }
+              const $ = function(sel) {
+                if (typeof sel === 'function') setTimeout(sel, 0);
+                return noopJQ();
+              };
+              $.fn = {};
+              $.ajax = function() { return Promise.reject(new Error('Blocked in headless hook')); };
+              window.$ = $;
+              window.jQuery = $;
+            }
+            const presetName = \(presetNameJSON);
+            const initialTasks = \(tasksPayload);
+            const initialOAISettings = \(oaiSettingsPayload);
+            const initialChat = \(chatPayload);
+            const userName1 = \(name1JSON);
+            const charName2 = \(name2JSON);
+            const isPostReplyPhase = \(isPostReply ? "true" : "false");
+            const latestReplyText = \(replyTextJSON);
+            let currentVariables = \(variablesPayload);
+            const presetTaskMap = {};
+            presetTaskMap[presetName] = initialTasks;
+            const extSettings = {
+              LittleWhiteBox: { tasksEnabled: true, presetTasks: presetTaskMap },
+              xiaobai_ext: { tasksEnabled: true, presetTasks: presetTaskMap, scheduledTasks: initialTasks }
+            };
+            const eventListeners = {};
+            const stEventTypes = {
+              MESSAGE_SENT: 'message_sent',
+              MESSAGE_RECEIVED: 'message_received',
+              GENERATION_STARTED: 'generation_started',
+              GENERATION_AFTER_COMMANDS: 'generation_after_commands',
+              GENERATION_ENDED: 'generation_ended',
+              CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+              CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
+              CHAT_CHANGED: 'chat_changed',
+              OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
+              SETTINGS_UPDATED: 'settings_updated',
+              WORLDINFO_UPDATED: 'worldinfo_updated',
+              CHARACTER_EDITED: 'character_edited'
+            };
+            function postBridge(payload) {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
+                window.webkit.messageHandlers.xbTaskBridge.postMessage(payload);
+              }
+            }
+            function syncPresetEntriesToHost() {
+              const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
+              if (!oai) return;
+              const orderGroup = Array.isArray(oai.prompt_order) && oai.prompt_order.length > 0 ? oai.prompt_order[0] : null;
+              const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
+              postBridge({
+                type: 'syncPresetEntries',
+                order: orderList,
+                prompts: Array.isArray(oai.prompts) ? oai.prompts : []
+              });
+            }
+            const stEventSource = {
+              events: eventListeners,
+              on: function(ev, fn) {
+                const key = String(ev || '');
+                if (!key || typeof fn !== 'function') return function() {};
+                if (!eventListeners[key]) eventListeners[key] = [];
+                eventListeners[key].push(fn);
+                return function() {
+                  if (!eventListeners[key]) return;
+                  eventListeners[key] = eventListeners[key].filter(function(f) { return f !== fn; });
+                };
+              },
+              once: function(ev, fn) {
+                let unsub = null;
+                unsub = stEventSource.on(ev, function() {
+                  if (unsub) unsub();
+                  return fn.apply(null, arguments);
+                });
+                return unsub;
+              },
+              emit: async function(ev) {
+                const key = String(ev || '');
+                const args = Array.prototype.slice.call(arguments, 1);
+                const list = eventListeners[key] ? eventListeners[key].slice() : [];
+                for (let i = 0; i < list.length; i++) {
+                  try { await list[i].apply(null, args); } catch (_) {}
+                }
+              }
+            };
+            window.__stScriptModule = {
+              saveSettings: syncPresetEntriesToHost,
+              saveSettingsDebounced: syncPresetEntriesToHost,
+              eventSource: stEventSource,
+              event_types: stEventTypes
+            };
+            window.__stOpenAIModule = {
+              oai_settings: initialOAISettings,
+              sendOpenAIRequest: async function() { return ''; }
+            };
+            window.__stWorldInfoModule = {
+              world_info: {},
+              selected_world_info: [],
+              loadWorldInfo: async function() { return { entries: {} }; },
+              saveWorldInfo: async function() { return true; }
+            };
+            window.oai_settings = initialOAISettings;
+            window.toastr = { info: function(){}, success: function(){}, warning: function(){}, error: function(){} };
+            window.TavernHelper = {
+              getVariables: function() { return Object.assign({}, currentVariables); },
+              replaceVariables: function(nextVars) {
+                if (nextVars && typeof nextVars === 'object') {
+                  const normalized = {};
+                  Object.keys(nextVars).forEach(function(k) {
+                    const v = nextVars[k];
+                    normalized[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
+                  });
+                  currentVariables = normalized;
+                  postBridge({ type: 'replaceVariables', variables: currentVariables });
+                }
+                return Object.assign({}, currentVariables);
+              },
+              insertOrAssignVariables: function(vars) {
+                if (vars && typeof vars === 'object') {
+                  Object.keys(vars).forEach(function(k) {
+                    const v = vars[k];
+                    currentVariables[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
+                  });
+                  postBridge({ type: 'replaceVariables', variables: currentVariables });
+                }
+                return Object.assign({}, currentVariables);
+              },
+              updateVariablesWith: function(fn) {
+                if (typeof fn === 'function') {
+                  const draft = Object.assign({}, currentVariables);
+                  const res = fn(draft);
+                  return window.TavernHelper.replaceVariables(res && typeof res === 'object' ? res : draft);
+                }
+                return Object.assign({}, currentVariables);
+              },
+              deleteVariable: function(key) {
+                const k = String(key || '');
+                if (k && Object.prototype.hasOwnProperty.call(currentVariables, k)) {
+                  delete currentVariables[k];
+                  postBridge({ type: 'replaceVariables', variables: currentVariables });
+                }
+                return Object.assign({}, currentVariables);
+              },
+              getChatMessages: function() {
+                return Array.isArray(initialChat) ? initialChat.map(function(m, idx) {
+                  return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
+                }) : [];
+              },
+              setChatMessages: function() { return initialChat; },
+              injectPrompts: function(list) {
+                const items = Array.isArray(list) ? list : (list && typeof list === 'object' ? [list] : []);
+                postBridge({ type: 'injectPrompts', items: items });
+                return true;
+              },
+              uninjectPrompts: function(ids) {
+                const idList = Array.isArray(ids) ? ids.map(String) : (ids ? [String(ids)] : []);
+                postBridge({ type: 'uninjectPrompts', ids: idList });
+                return true;
+              },
+              setExtensionPrompt: function(key, value, position, depth) {
+                const id = String(key || '').trim();
+                if (!id) return false;
+                const text = value == null ? '' : String(value);
+                if (!text.trim()) {
+                  postBridge({ type: 'uninjectPrompts', ids: [id] });
+                } else {
+                  const pos = (position === 1 || position === 'in_chat') ? 'in_chat' : 'before_prompt';
+                  postBridge({
+                    type: 'injectPrompts',
+                    items: [{ id: id, role: 'system', content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
+                  });
+                }
+                return true;
+              },
+              eventOn: stEventSource.on,
+              eventEmit: stEventSource.emit
+            };
+            window.getVariables = window.TavernHelper.getVariables;
+            window.replaceVariables = window.TavernHelper.replaceVariables;
+            window.insertOrAssignVariables = window.TavernHelper.insertOrAssignVariables;
+            window.updateVariablesWith = window.TavernHelper.updateVariablesWith;
+            window.deleteVariable = window.TavernHelper.deleteVariable;
+            window.getChatMessages = window.TavernHelper.getChatMessages;
+            window.setChatMessages = window.TavernHelper.setChatMessages;
+            window.injectPrompts = window.TavernHelper.injectPrompts;
+            window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
+            window.eventOn = window.TavernHelper.eventOn;
+            window.eventEmit = window.TavernHelper.eventEmit;
+            window.SillyTavern = {
+              getContext: function() {
+                return {
+                  extensionSettings: extSettings,
+                  chatCompletionSettings: initialOAISettings,
+                  oai_settings: initialOAISettings,
+                  chat: initialChat,
+                  name1: userName1,
+                  name2: charName2,
+                  characterId: 0,
+                  characters: [{ name: charName2, avatar: 'character.png' }],
+                  eventSource: stEventSource,
+                  event_types: stEventTypes,
+                  setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
+                  injectPrompts: window.TavernHelper.injectPrompts,
+                  uninjectPrompts: window.TavernHelper.uninjectPrompts,
+                  getChatMessages: window.TavernHelper.getChatMessages,
+                  saveSettings: syncPresetEntriesToHost,
+                  saveSettingsDebounced: syncPresetEntriesToHost
+                };
+              }
+            };
+            window.XBTasks = {
+              list: function() { return initialTasks.map(function(t) { return { task: t, scope: 'preset' }; }); },
+              find: function(name) {
+                for (let i = 0; i < initialTasks.length; i++) {
+                  if (initialTasks[i].name === name || initialTasks[i].id === name) {
+                    return { task: initialTasks[i], scope: 'preset' };
+                  }
+                }
+                return null;
+              },
+              setProps: async function() { return true; }
+            };
+            window.__runHeadlessHooks = async function() {
+              const encodedList = \(scriptsArrayJSON);
+              const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+              for (let i = 0; i < encodedList.length; i++) {
+                try {
+                  const bin = atob(encodedList[i]);
+                  const bytes = new Uint8Array(bin.length);
+                  for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+                  const src = new TextDecoder('utf-8').decode(bytes);
+                  const fn = new AsyncFunction(src);
+                  await fn();
+                } catch (_) {}
+              }
+              if (isPostReplyPhase) {
+                const msgIndex = Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 1) - 1);
+                try { await stEventSource.emit(stEventTypes.MESSAGE_RECEIVED, msgIndex); } catch (_) {}
+                try { await stEventSource.emit(stEventTypes.GENERATION_ENDED, latestReplyText); } catch (_) {}
+              } else {
+                try { await stEventSource.emit(stEventTypes.GENERATION_STARTED, 'normal', {}, false); } catch (_) {}
+                try { await stEventSource.emit(stEventTypes.CHAT_COMPLETION_SETTINGS_READY, initialOAISettings); } catch (_) {}
+                try {
+                  await stEventSource.emit(stEventTypes.CHAT_COMPLETION_PROMPT_READY, {
+                    chat: initialOAISettings.prompts,
+                    dryRun: false
+                  });
+                } catch (_) {}
+                syncPresetEntriesToHost();
+              }
+              postBridge({ type: 'hookDone' });
+            };
+          })();
+          </script>
+        </head>
+        <body>
+          <div id="extensions_settings"></div>
+          <div id="extensions_settings2"></div>
+          <script>
+            window.__runHeadlessHooks && window.__runHeadlessHooks();
+          </script>
+        </body>
+        </html>
+        """
     }
 }

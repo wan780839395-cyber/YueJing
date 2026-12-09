@@ -35,11 +35,15 @@ struct StoryTavernCompatibilityAlignmentTests {
         try Data(json.utf8).write(to: url)
         var edited = try await f.service.importStoryPreset(from: url)
         #expect(edited.scheduledTasks == parsed.scheduledTasks)
+        #expect(task.assignedProfileID == nil)
+        let profileID = UUID()
+        edited.scheduledTasks[0].assignedProfileID = profileID
         edited.scheduledTasks[0].interval = 1
         _ = try await f.service.updateStoryPresetVersion(edited)
         let reopened = try LibraryStore(root: f.managed)
         let stored = try await reopened.storyPreset(id: edited.summary.id)
         #expect(stored.scheduledTasks == edited.scheduledTasks)
+        #expect(stored.scheduledTasks.first?.assignedProfileID == profileID)
 
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "", presetID: stored.summary.id)
         try await f.service.importStoryVariables(.init(sessionID: session.id, values: ["keep": "yes", "EngineMain.summary": "seed"]))
@@ -65,6 +69,43 @@ struct StoryTavernCompatibilityAlignmentTests {
         let archive = try await f.service.storyWorldBookEntries(sessionID: session.id).filter { $0.groupName == task.name }
         #expect(archive.count == 1 && archive.first?.content == "Updated" && archive.first?.priority == 42)
         #expect(archive.first?.sessionID == session.id.uuidString)
+
+        typealias Custom = StoryCustomScheduledTaskStore
+        var custom = edited.scheduledTasks[0]
+        custom.name = "CharacterRecap"
+        let exported = try Custom.exportTaskJSON(custom)
+        let object = String(decoding: exported, as: UTF8.self)
+        for input in [object, "[\(object)]", "{\"scheduledTasks\":[\(object)]}"] {
+            #expect(try Custom.importTaskJSON(Data(input.utf8)) == [custom])
+        }
+
+        let scope = StoryCustomTaskScope.character(session.id)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        Custom.save([task], scope: .global, defaults: defaults)
+        Custom.save([custom], scope: scope, defaults: defaults)
+        #expect(Custom.upsert(custom, scope: .global, defaults: defaults) == [custom])
+        #expect(Custom.load(scope: .global, defaults: defaults) == [custom])
+        #expect(Custom.delete(id: custom.id, scope: .global, defaults: defaults).isEmpty)
+        #expect(Custom.load(scope: scope, defaults: defaults) == [custom])
+
+        Custom.save([custom], scope: scope)
+        defer { Custom.save([], scope: scope) }
+        let synced = try await f.service.runStoryCustomScheduledTask(sessionID: session.id, task: custom, transport: manual)
+        #expect(synced == ["CharacterRecap.summary": "Updated"])
+        let merged = try await f.service.exportStoryVariables(sessionID: session.id).values
+        #expect(merged["CharacterRecap.summary"] == "Updated" && merged["keep"] == "yes")
+        let fork = try await f.service.forkStory(sessionID: session.id, after: 1, expectedCount: 1)
+        defer { Custom.save([], scope: .character(fork.id)) }
+        #expect(Custom.load(scope: .character(fork.id)) == [custom])
+        #expect(Custom.delete(id: custom.id, scope: .character(fork.id)).isEmpty)
+        #expect(Custom.load(scope: .character(fork.id)).isEmpty && Custom.load(scope: scope) == [custom])
+
+        let due = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "Explore again", configuration: config)
+        _ = try await f.service.runConfirmedStoryGeneration(due, analysisCompletion: { _, _ in "[summary]Automatic[/summary]" }) { _, _ in "Found a key" }
+        let afterTurn = try await f.service.exportStoryVariables(sessionID: session.id).values
+        #expect(afterTurn["EngineMain.summary"] == "Automatic" && afterTurn["CharacterRecap.summary"] == "Automatic")
     }
 
     @Test func pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies() throws {
@@ -392,6 +433,10 @@ struct StoryTavernCompatibilityAlignmentTests {
         let active = try await service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "")
         let other = try await service.startStory(book: book, roleKind: .original, roleName: "Neighbor", premise: "")
         try await service.importStoryVariables(.init(sessionID: other.id, values: ["private": "untouched"]))
+        typealias Prompts = StoryHostPromptInjectionStore
+        let before = StoryHostPromptInjection(id: "before", role: "user", content: "Preface")
+        Prompts.save([before], sessionID: active.id)
+        defer { Prompts.save([], sessionID: active.id) }
 
         struct Wire: Decodable { let model: String; let messages: [StoryModelMessage] }
         let mock = StoryModelTransport(configuration: config) { config, body in
@@ -405,13 +450,15 @@ struct StoryTavernCompatibilityAlignmentTests {
         eventOn(tavern_events.MESSAGE_SENT, async function(text) {
             setVar('sent', await TavernHelper.generateRaw(text, 'instruction'));
             setVar('quiet', await TavernHelper.generateQuietPrompt('follow-up'));
+            TavernHelper.injectPrompts([{id:'depth', role:'assistant', content:'Aside', position:'in_chat', depth:1, order:3}]);
+            SillyTavern.getContext().setExtensionPrompt('tail', 'Closing note', 'after_prompt');
         });
         eventOn('MESSAGE_RECEIVED', function(text) { TavernHelper.upsertWorldbookEntry('Harbor', text, ['port']); });
         eventOn('GENERATION_ENDED', function() { TavernHelper.setPresetEntryEnabled('scene', false); });
         """
         await confirmation("worldbook upsert") { upsert in
             await confirmation("preset toggle") { toggle in
-                let host = StoryTavernScriptRuntime.HostContext(generateRaw: { prompt, system in
+                let host = StoryTavernScriptRuntime.HostContext(sessionID: active.id, generateRaw: { prompt, system in
                     try await service.runStoryHostRawGeneration(sessionID: active.id, prompt: prompt, systemPrompt: system, transport: mock)
                 }, onUpsertWorldbookEntry: { title, content, keys in
                     #expect(title == "Harbor" && content == "arrival" && keys == ["port"])
@@ -434,6 +481,21 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(try await service.exportStoryVariables(sessionID: other.id).values == ["private": "untouched"])
         #expect(try await f.store.storyTurns(sessionID: active.id).isEmpty)
         #expect(try await f.store.storyTurns(sessionID: other.id).isEmpty)
+
+        let items = Prompts.load(sessionID: active.id)
+        #expect(items.count == 3 && items.contains(before))
+        #expect(items.contains(.init(id: "depth", role: "assistant", content: "Aside", position: "in_chat", depth: 1, order: 3)))
+        #expect(Prompts.load(sessionID: other.id).isEmpty)
+        let fork = try await service.forkStory(sessionID: active.id, after: 0, expectedCount: 0)
+        defer { Prompts.save([], sessionID: fork.id) }
+        Prompts.remove(ids: ["tail"], sessionID: active.id)
+        #expect(!Prompts.load(sessionID: active.id).contains { $0.id == "tail" })
+        #expect(Prompts.load(sessionID: fork.id) == items)
+        let draft = try StoryGenerationBuilder.prepare(session: fork, turns: [], preset: nil, action: "Explore", configuration: config)
+        let messages = try JSONDecoder().decode(Wire.self, from: draft.body).messages
+        #expect(messages.first == .init(role: "user", content: "Preface"))
+        #expect(Array(messages.suffix(3)) == [.init(role: "assistant", content: "Aside"),
+                                              .init(role: "user", content: "Explore"), .init(role: "system", content: "Closing note")])
 
         let url = f.root.appendingPathComponent("bridge.json")
         let json = #"{"prompts":[{"identifier":"scene","role":"system","content":"Setting"},{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"scene","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}"#

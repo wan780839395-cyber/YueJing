@@ -434,24 +434,31 @@ extension StoryModelVault {
         try writeProfiles(profiles)
     }
 
+    public static func loadConfiguration(forProfileID id: UUID) throws -> StoryModelConfiguration? {
+        let saved = try readProfiles().entries.first {
+            $0.metadata.id == id && ($0.metadata.role == .chat || $0.metadata.role == .summary)
+        }
+        return try saved?.textRecord.validated()
+    }
+
     public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {
         try readProfiles().activeSummary?.textRecord.validated()
     }
 
-    /// Resolves either the primary chat record or the explicitly activated summary profile record matching `expected`.
+    /// Prefer active credentials before searching other saved text profiles for the same endpoint and model.
     static func readRecord(matching expected: StoryModelConfiguration) throws -> Record? {
-        if let primary = try read(),
-           let validated = try? primary.validated(),
-           expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8),
-           expected.model.utf8.elementsEqual(validated.model.utf8) {
-            return primary
+        func matches(_ record: Record) -> Bool {
+            guard let validated = try? record.validated() else { return false }
+            return expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8)
+                && expected.model.utf8.elementsEqual(validated.model.utf8)
         }
-        if let summary = try readProfiles().activeSummary?.textRecord,
-           let validated = try? summary.validated(),
-           expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8),
-           expected.model.utf8.elementsEqual(validated.model.utf8) {
-            return summary
+        let primary = try read()
+        if let primary, matches(primary) { return primary }
+        let profiles = try readProfiles()
+        if let summary = profiles.activeSummary?.textRecord, matches(summary) { return summary }
+        for saved in profiles.entries where saved.metadata.role == .chat || saved.metadata.role == .summary {
+            if matches(saved.textRecord) { return saved.textRecord }
         }
-        return try read()
+        return primary
     }
 }

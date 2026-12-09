@@ -42,7 +42,8 @@ func checkStoryModelTransport() async throws {
 
     try rejects(.empty, "role only") { _ = try parse(role + done) }
     try rejects(.truncated, "no terminal evidence") { _ = try parse(first) }
-    try rejects(.truncated, "torn final event") { _ = try parse(first + stop + "data: [DO") }
+    try rejects(.truncated, "torn before stop") { _ = try parse(first + "data: [DO") }
+    try check(try parse(first + stop + "data: [DO") == "月🌙", "partial trailer after valid stop finishes cleanly")
     try rejects(.truncated, "JSON missing stop") { _ = try parse(whole.replacingOccurrences(of: "\"stop\"", with: "null"), .json) }
     try rejects(.malformed, "bad packet") { _ = try parse(frame("{")) }
     try rejects(.malformed, "text after stop") { _ = try parse(first + stop + second + done) }

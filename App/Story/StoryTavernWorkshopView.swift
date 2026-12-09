@@ -1659,6 +1659,7 @@ struct StoryPluginListView: View {
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = StoryDeclarativePluginSettings.loadMetadataMap()
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
+    @State private var isPresentingUniversalHost = false
     @State private var activeScriptWebViewPlugin: StoryDeclarativePluginSpec?
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
@@ -1777,6 +1778,7 @@ struct StoryPluginListView: View {
                 variables: [:],
                 service: model.service,
                 appearance: appearance,
+                initialScriptButtons: pluginMetadataMap[plugin.id]?.scriptButtons ?? [],
                 onVersionUpdated: { _ in },
                 onVariablesUpdated: { _ in }
             )
@@ -1786,6 +1788,17 @@ struct StoryPluginListView: View {
                 handleRemoteInstallResult(result)
             }
         }
+        .sheet(isPresented: $isPresentingUniversalHost) {
+            let aggregatedButtons = StoryDeclarativePluginSettings.enabledPlugins().flatMap { plugin in
+                pluginMetadataMap[plugin.id]?.scriptButtons ?? []
+            }
+            StoryUniversalExtensionsHostSheet(
+                sessionID: sessionID ?? UUID(),
+                service: model.service,
+                appearance: appearance,
+                initialScriptButtons: aggregatedButtons
+            )
+        }
     }
 
     private var declarativePluginsSection: some View {
@@ -1794,7 +1807,7 @@ struct StoryPluginListView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 installFromURLButton
-
+                universalExtensionsHostButton
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         importPluginJsonButton
@@ -1881,6 +1894,34 @@ struct StoryPluginListView: View {
         ))
         .disabled(pickerHandoff.isPresenting)
         .accessibilityIdentifier("story.tavern.plugins.installUrl")
+    }
+
+    private var universalExtensionsHostButton: some View {
+        Button {
+            isPresentingUniversalHost = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.footnote.weight(.semibold))
+                Text("打开通用扩展宿主面板 (#extensions_settings)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.75)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+        }
+        .buttonStyle(AppControlButtonStyle(
+            foreground: appearance.foreground,
+            surface: appearance.subtleSurface,
+            border: appearance.edge.opacity(0.6),
+            cornerRadius: 12
+        ))
+        .accessibilityIdentifier("story.tavern.plugins.universalHost")
     }
 
     private var importPluginJsonButton: some View {
@@ -2103,7 +2144,12 @@ struct StoryPluginListView: View {
                 }
 
                 if let metadata, !metadata.unmappedFeatures.isEmpty, matchedSuite == nil {
-                    Text("需酒馆宿主 API：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))")
+                    let hasScriptSource = !(plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    Text(
+                        hasScriptSource
+                            ? "检测到宿主接口：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))（可通过「打开脚本面板」在 ST-Host 中运行）"
+                            : "检测到宿主接口：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))"
+                    )
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .lineLimit(2)
@@ -2568,6 +2614,15 @@ struct StoryPluginListView: View {
 /// Preserves all `@AppStorage` keys consumed by `StorySessionTheaterView`.
 @MainActor
 struct StoryXiaoBaiXSettingsView: View {
+    enum XiaoBaiXTab: String, CaseIterable, Identifiable {
+        case render = "渲染交互"
+        case recurring = "循环任务"
+        case data = "数据互动"
+        case tools = "辅助工具"
+
+        var id: String { rawValue }
+    }
+
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
@@ -2591,55 +2646,107 @@ struct StoryXiaoBaiXSettingsView: View {
     @AppStorage(StoryRecurringAnalysisSettings.customPromptKey) private var customAnalysisPrompt = ""
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
 
+    // Vector Memory
+    @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
+    @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectedTab: XiaoBaiXTab = .render
+    @State private var effectiveGlobalPresetID: String? = UserDefaults.standard.string(forKey: "story.globalPresetID")
+    @State private var activeSummaryModelName: String?
+    @State private var savedTextProfileCount: Int = 0
+    @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
+    @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
+    @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+    @State private var regexRules: [StoryRegexRecord] = []
+    @State private var sessionTitle: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                StoryXiaoBaiXRenderSectionCard(
-                    appearance: appearance,
-                    reduceMotion: reduceMotion,
-                    blockRenderEnabled: $blockRenderEnabled,
-                    renderFloorLimit: $renderFloorLimit,
-                    interactiveBridgeEnabled: $interactiveBridgeEnabled,
-                    immersiveTemplateEnabled: $immersiveTemplateEnabled,
-                    immersiveTemplateHTML: $immersiveTemplateHTML,
-                    immersiveTemplatePattern: $immersiveTemplatePattern
-                )
-
-                StoryXiaoBaiXVariablesSectionCard(
-                    appearance: appearance,
-                    reduceMotion: reduceMotion,
-                    variableSystemEnabled: $variableSystemEnabled,
-                    variableMode: $variableMode,
-                    variablePanelEnabled: $variablePanelEnabled
-                )
-
-                StoryXiaoBaiXRecurringSectionCard(
-                    appearance: appearance,
-                    reduceMotion: reduceMotion,
-                    recurringAnalysisEnabled: $recurringAnalysisEnabled,
-                    recurringAnalysisInterval: $recurringAnalysisInterval,
-                    customAnalysisPrompt: $customAnalysisPrompt,
-                    onDisableRecurring: {
-                        if let sessionID, let service = model.service {
-                            Task {
-                                await service.cancelStoryAnalyses(sessionID: sessionID)
-                            }
-                        }
-                    }
-                )
-
-                StoryXiaoBaiXToolModeSectionCard(
-                    appearance: appearance,
-                    toolModeEnabled: $toolModeEnabled
-                )
+        VStack(spacing: 0) {
+            Picker("小白X 功能分区", selection: $selectedTab) {
+                ForEach(XiaoBaiXTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
             }
+            .pickerStyle(.segmented)
             .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
+            .background(appearance.page)
+            .accessibilityIdentifier("story.tavern.plugins.xiaobaix.tabPicker")
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch selectedTab {
+                    case .render:
+                        StoryXiaoBaiXRenderSectionCard(
+                            appearance: appearance,
+                            reduceMotion: reduceMotion,
+                            blockRenderEnabled: $blockRenderEnabled,
+                            renderFloorLimit: $renderFloorLimit,
+                            interactiveBridgeEnabled: $interactiveBridgeEnabled,
+                            immersiveTemplateEnabled: $immersiveTemplateEnabled,
+                            immersiveTemplateHTML: $immersiveTemplateHTML,
+                            immersiveTemplatePattern: $immersiveTemplatePattern
+                        )
+
+                    case .recurring:
+                        StoryXiaoBaiXRecurringSectionCard(
+                            appearance: appearance,
+                            reduceMotion: reduceMotion,
+                            recurringAnalysisEnabled: $recurringAnalysisEnabled,
+                            recurringAnalysisInterval: $recurringAnalysisInterval,
+                            customAnalysisPrompt: $customAnalysisPrompt,
+                            onDisableRecurring: {
+                                if let sessionID, let service = model.service {
+                                    Task {
+                                        await service.cancelStoryAnalyses(sessionID: sessionID)
+                                    }
+                                }
+                            }
+                        )
+
+                        StoryPresetScheduledTasksSheet(
+                            sessionID: sessionID ?? UUID(),
+                            presetID: effectiveGlobalPresetID,
+                            service: model.service,
+                            appearance: appearance,
+                            embedded: true,
+                            hasActiveSession: sessionID != nil
+                        )
+
+                    case .data:
+                        StoryXiaoBaiXVariablesSectionCard(
+                            appearance: appearance,
+                            reduceMotion: reduceMotion,
+                            variableSystemEnabled: $variableSystemEnabled,
+                            variableMode: $variableMode,
+                            variablePanelEnabled: $variablePanelEnabled
+                        )
+
+                        StoryXiaoBaiXToolModeSectionCard(
+                            appearance: appearance,
+                            toolModeEnabled: $toolModeEnabled
+                        )
+
+                        importedScriptsHostCard
+
+                    case .tools:
+                        summaryModelStatusCard
+                        vectorMemoryCard
+                        StoryRegexAndMacroDebuggerCard(
+                            appearance: appearance,
+                            rules: regexRules,
+                            sessionTitle: sessionTitle
+                        )
+                    }
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(appearance.page.ignoresSafeArea())
         .foregroundStyle(appearance.foreground)
@@ -2650,6 +2757,220 @@ struct StoryXiaoBaiXSettingsView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
         .accessibilityIdentifier("story.tavern.plugins.xiaobaix.settings")
+        .sheet(item: $activeScriptPlugin) { plugin in
+            let hostTask = StoryPresetScheduledTask(
+                id: plugin.id,
+                name: plugin.name,
+                commands: plugin.scriptSource ?? "",
+                interval: 0,
+                floorType: "all",
+                triggerTiming: "after_ai",
+                disabled: false,
+                buttonActivated: true,
+                autoEnabled: false,
+                extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+                scaffold: [],
+                specialIndex: nil,
+                specialRoleType: nil,
+                historyDepth: nil,
+                includeWorldInfo: false,
+                userPrefEnabled: false,
+                userPrefRole: "user",
+                userPrefBefore: "",
+                userPrefAfter: "",
+                userPrefInsertAt: nil,
+                userPrefText: "",
+                cleanAnchors: [],
+                cleanBlockTags: [],
+                cleanStripComments: false,
+                archiveCallEnabled: false,
+                archiveAutoSync: false,
+                archiveEntries: [:]
+            )
+            let emptyVersion = StoryPresetVersion(
+                summary: StoryPresetSummary(id: "tavern-script", name: plugin.name, canSelect: true),
+                entries: [],
+                issues: [],
+                parameters: [:],
+                ignoredFields: [],
+                regexRules: []
+            )
+            StoryTaskJSWebViewSheet(
+                sessionID: sessionID ?? UUID(),
+                task: hostTask,
+                version: emptyVersion,
+                variables: [:],
+                service: model.service,
+                appearance: appearance,
+                initialScriptButtons: pluginMetadataMap[plugin.id]?.scriptButtons ?? [],
+                onVersionUpdated: { _ in },
+                onVariablesUpdated: { _ in }
+            )
+        }
+        .task {
+            importedPlugins = StoryDeclarativePluginSettings.loadAll()
+            pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
+            activeSummaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model
+            savedTextProfileCount = ((try? StoryModelVault.listProfiles()) ?? []).filter {
+                $0.role == .chat || $0.role == .summary
+            }.count
+            if let service = model.service {
+                regexRules = (try? await service.storyRegexRules(sessionID: sessionID)) ?? []
+                if let sessionID,
+                   let sessions = try? await service.store.storySessions(),
+                   let activeSession = sessions.first(where: { $0.id == sessionID }) {
+                    sessionTitle = activeSession.bookTitle
+                    if let pid = activeSession.presetID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !pid.isEmpty {
+                        effectiveGlobalPresetID = pid
+                    } else {
+                        let global = UserDefaults.standard.string(forKey: "story.globalPresetID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        effectiveGlobalPresetID = global.isEmpty ? nil : global
+                    }
+                } else {
+                    let global = UserDefaults.standard.string(forKey: "story.globalPresetID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    effectiveGlobalPresetID = global.isEmpty ? nil : global
+                }
+            } else {
+                let global = UserDefaults.standard.string(forKey: "story.globalPresetID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                effectiveGlobalPresetID = global.isEmpty ? nil : global
+            }
+        }
+    }
+
+    private var importedScriptsHostCard: some View {
+        let scriptPlugins = importedPlugins.filter {
+            !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                Text("已导入脚本（ST-Host WebView）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                Text("\(scriptPlugins.count) 项")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+            }
+
+            if scriptPlugins.isEmpty {
+                Text("暂无已导入的可执行脚本插件，可在「酒馆工坊」导入第三方脚本后在此打开面板。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+            } else {
+                ForEach(scriptPlugins) { plugin in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(plugin.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.foreground)
+                            if let buttons = pluginMetadataMap[plugin.id]?.scriptButtons, !buttons.isEmpty {
+                                Text("按钮：\(buttons.joined(separator: "、"))")
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            activeScriptPlugin = plugin
+                        } label: {
+                            Text("打开脚本面板")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(appearance.accentSoft.opacity(0.8), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(10)
+                    .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+        }
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var summaryModelStatusCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cpu")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("摘要 / 辅助任务模型")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text(
+                    activeSummaryModelName.map { "当前默认摘要模型：\($0)（已保存 \(savedTextProfileCount) 个可选文本模型）" }
+                        ?? "未单独配置默认摘要模型（已保存 \(savedTextProfileCount) 个可选文本模型，可在「循环任务」各卡片独立指定）"
+                )
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var vectorMemoryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "brain.head.profile")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("向量记忆增强")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("检索历史剧情片段并按 Top-K 注入当前上下文")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
+                Spacer(minLength: 4)
+                Toggle("启用向量记忆", isOn: $vectorMemoryEnabled)
+                    .labelsHidden()
+                    .tint(appearance.accent)
+            }
+
+            if vectorMemoryEnabled {
+                HStack(spacing: 8) {
+                    Text("检索条数 (Top-K)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Picker("Top-K", selection: $vectorMemoryTopK) {
+                        ForEach(StoryVectorMemorySettings.topKOptions, id: \.self) { count in
+                            Text("Top \(count)").tag(count)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 190)
+                }
+            }
+        }
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
     }
 }
 

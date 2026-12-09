@@ -9,7 +9,7 @@ public protocol StoryPlugin: StoryNativePlugin {
 /// Tool arguments map required string field names to descriptions. Template values support
 /// {{arg.name}}, {{var.key}} and (after an upsert in this call) {{entry.id}}. Keys are literal.
 /// Substitutions are not recursive. Missing references fail the call rather than inventing data.
-public struct StoryDeclarativePluginSpec: Codable, Sendable {
+public struct StoryDeclarativePluginSpec: Codable, Sendable, Identifiable {
     public let id: String, name: String, enabled: Bool
     public let tools: [Tool], rules: [Rule]
     public var scriptSource: String?
@@ -93,6 +93,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard let scriptSource else { return }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
+            sessionID: context.sessionID,
             eventName: "generation_started",
             variables: context.pendingVariables,
             chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
@@ -101,7 +102,6 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard result.errorMessage == nil else { return }
         for (k, v) in result.variableUpdates { context.pendingVariables[k] = v }
         for key in result.removedVariables { context.pendingVariables.removeValue(forKey: key) }
-        context.promptNotes.append(contentsOf: result.injectedPrompts)
     }
 
     func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
@@ -114,6 +114,7 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard let scriptSource else { return }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
+            sessionID: context.sessionID,
             eventName: "message_received",
             eventPayload: narration,
             variables: context.pendingVariables,

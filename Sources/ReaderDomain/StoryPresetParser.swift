@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -5,6 +6,12 @@ public struct StoryPresetSummary: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let canSelect: Bool
+
+    public init(id: String, name: String, canSelect: Bool) {
+        self.id = id
+        self.name = name
+        self.canSelect = canSelect
+    }
 }
 
 public struct StoryPresetTaskMessage: Codable, Hashable, Sendable, Identifiable {
@@ -43,6 +50,151 @@ public struct StoryPresetScheduledTask: Codable, Equatable, Sendable, Identifiab
     public var userPrefInsertAt: Int?, userPrefText: String
     public var cleanAnchors: [String], cleanBlockTags: [String], cleanStripComments: Bool
     public var archiveCallEnabled: Bool, archiveAutoSync: Bool, archiveEntries: [String: StoryPresetTaskArchiveRule]
+    public var assignedProfileID: UUID? = nil
+
+    public init(
+        id: String, name: String, commands: String, interval: Int, floorType: String, triggerTiming: String,
+        disabled: Bool, buttonActivated: Bool, autoEnabled: Bool, extractRegex: String,
+        scaffold: [StoryPresetTaskMessage], specialIndex: Int? = nil, specialRoleType: String? = nil,
+        historyDepth: Int? = nil, includeWorldInfo: Bool = false, userPrefEnabled: Bool = false,
+        userPrefRole: String = "user", userPrefBefore: String = "", userPrefAfter: String = "",
+        userPrefInsertAt: Int? = nil, userPrefText: String = "", cleanAnchors: [String] = [],
+        cleanBlockTags: [String] = [], cleanStripComments: Bool = false,
+        archiveCallEnabled: Bool = false, archiveAutoSync: Bool = false,
+        archiveEntries: [String: StoryPresetTaskArchiveRule] = [:], assignedProfileID: UUID? = nil
+    ) {
+        self.id = id; self.name = name; self.commands = commands; self.interval = interval
+        self.floorType = floorType; self.triggerTiming = triggerTiming; self.disabled = disabled
+        self.buttonActivated = buttonActivated; self.autoEnabled = autoEnabled; self.extractRegex = extractRegex
+        self.scaffold = scaffold; self.specialIndex = specialIndex; self.specialRoleType = specialRoleType
+        self.historyDepth = historyDepth; self.includeWorldInfo = includeWorldInfo
+        self.userPrefEnabled = userPrefEnabled; self.userPrefRole = userPrefRole
+        self.userPrefBefore = userPrefBefore; self.userPrefAfter = userPrefAfter
+        self.userPrefInsertAt = userPrefInsertAt; self.userPrefText = userPrefText
+        self.cleanAnchors = cleanAnchors; self.cleanBlockTags = cleanBlockTags
+        self.cleanStripComments = cleanStripComments; self.archiveCallEnabled = archiveCallEnabled
+        self.archiveAutoSync = archiveAutoSync; self.archiveEntries = archiveEntries
+        self.assignedProfileID = assignedProfileID
+    }
+}
+
+extension StoryPresetScheduledTask {
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        name = try fields.decode(String.self, forKey: .name)
+        commands = try fields.decode(String.self, forKey: .commands)
+        interval = try fields.decode(Int.self, forKey: .interval)
+        floorType = try fields.decode(String.self, forKey: .floorType)
+        triggerTiming = try fields.decode(String.self, forKey: .triggerTiming)
+        disabled = try fields.decode(Bool.self, forKey: .disabled)
+        buttonActivated = try fields.decode(Bool.self, forKey: .buttonActivated)
+        autoEnabled = try fields.decode(Bool.self, forKey: .autoEnabled)
+        extractRegex = try fields.decode(String.self, forKey: .extractRegex)
+        scaffold = try fields.decode([StoryPresetTaskMessage].self, forKey: .scaffold)
+        specialIndex = try fields.decodeIfPresent(Int.self, forKey: .specialIndex)
+        specialRoleType = try fields.decodeIfPresent(String.self, forKey: .specialRoleType)
+        historyDepth = try fields.decodeIfPresent(Int.self, forKey: .historyDepth)
+        includeWorldInfo = try fields.decode(Bool.self, forKey: .includeWorldInfo)
+        userPrefEnabled = try fields.decode(Bool.self, forKey: .userPrefEnabled)
+        userPrefRole = try fields.decode(String.self, forKey: .userPrefRole)
+        userPrefBefore = try fields.decode(String.self, forKey: .userPrefBefore)
+        userPrefAfter = try fields.decode(String.self, forKey: .userPrefAfter)
+        userPrefInsertAt = try fields.decodeIfPresent(Int.self, forKey: .userPrefInsertAt)
+        userPrefText = try fields.decode(String.self, forKey: .userPrefText)
+        cleanAnchors = try fields.decode([String].self, forKey: .cleanAnchors)
+        cleanBlockTags = try fields.decode([String].self, forKey: .cleanBlockTags)
+        cleanStripComments = try fields.decode(Bool.self, forKey: .cleanStripComments)
+        archiveCallEnabled = try fields.decode(Bool.self, forKey: .archiveCallEnabled)
+        archiveAutoSync = try fields.decode(Bool.self, forKey: .archiveAutoSync)
+        archiveEntries = try fields.decode([String: StoryPresetTaskArchiveRule].self, forKey: .archiveEntries)
+        assignedProfileID = try fields.decodeIfPresent(UUID.self, forKey: .assignedProfileID)
+    }
+}
+
+public enum StoryCustomTaskScope: Hashable, Codable, Sendable {
+    case global
+    case character(UUID)
+
+    fileprivate var defaultsKey: String {
+        switch self {
+        case .global: "StoryCustomScheduledTasks.global"
+        case .character(let id): "StoryCustomScheduledTasks.character.\(id.uuidString)"
+        }
+    }
+}
+
+public enum StoryCustomScheduledTaskStore {
+    private static let lock = NSLock()
+
+    private static func read(_ scope: StoryCustomTaskScope, _ defaults: UserDefaults) -> [StoryPresetScheduledTask] {
+        guard let data = defaults.data(forKey: scope.defaultsKey) else { return [] }
+        return (try? JSONDecoder().decode([StoryPresetScheduledTask].self, from: data)) ?? []
+    }
+
+    private static func write(_ tasks: [StoryPresetScheduledTask], _ scope: StoryCustomTaskScope, _ defaults: UserDefaults) {
+        if tasks.isEmpty { defaults.removeObject(forKey: scope.defaultsKey) }
+        else if let data = try? JSONEncoder().encode(tasks) { defaults.set(data, forKey: scope.defaultsKey) }
+    }
+
+    public static func load(scope: StoryCustomTaskScope, defaults: UserDefaults = .standard) -> [StoryPresetScheduledTask] {
+        lock.withLock { read(scope, defaults) }
+    }
+
+    public static func save(_ tasks: [StoryPresetScheduledTask], scope: StoryCustomTaskScope, defaults: UserDefaults = .standard) {
+        lock.withLock { write(tasks, scope, defaults) }
+    }
+
+    @discardableResult public static func upsert(_ task: StoryPresetScheduledTask, scope: StoryCustomTaskScope,
+                                                 defaults: UserDefaults = .standard) -> [StoryPresetScheduledTask] {
+        lock.withLock {
+            var tasks = read(scope, defaults)
+            if let i = tasks.firstIndex(where: { $0.id == task.id }) { tasks[i] = task }
+            else { tasks.append(task) }
+            write(tasks, scope, defaults)
+            return tasks
+        }
+    }
+
+    @discardableResult public static func delete(id: String, scope: StoryCustomTaskScope,
+                                                 defaults: UserDefaults = .standard) -> [StoryPresetScheduledTask] {
+        lock.withLock {
+            let tasks = read(scope, defaults).filter { $0.id != id }
+            write(tasks, scope, defaults)
+            return tasks
+        }
+    }
+
+    public static func cloneCharacterTasks(from source: UUID, to destination: UUID, defaults: UserDefaults = .standard) {
+        lock.withLock { write(read(.character(source), defaults), .character(destination), defaults) }
+    }
+
+    public static func importTaskJSON(_ data: Data) throws -> [StoryPresetScheduledTask] {
+        try StoryPresetParser.importScheduledTasks(data)
+    }
+
+    public static func exportTaskJSON(_ task: StoryPresetScheduledTask) throws -> Data {
+        var tpl: [String: Any] = ["scaffold": task.scaffold.map { ["role": $0.role, "text": $0.text] },
+                                  "includeWorldInfo": task.includeWorldInfo]
+        tpl["specialIndex"] = task.specialIndex
+        tpl["specialRoleType"] = task.specialRoleType
+        tpl["historyDepth"] = task.historyDepth
+        var pref: [String: Any] = ["enabled": task.userPrefEnabled, "role": task.userPrefRole, "before": task.userPrefBefore,
+                                   "after": task.userPrefAfter, "text": task.userPrefText]
+        pref["insertAt"] = task.userPrefInsertAt
+        let entries = task.archiveEntries.mapValues { rule -> [String: Any] in
+            ["enabled": rule.enabled, "position": rule.position, "role": rule.role,
+             "order": rule.order, "depth": rule.depth, "probability": rule.probability]
+        }
+        let box: [String: Any] = ["tpl": tpl, "userPref": pref, "autoEnabled": task.autoEnabled, "extractRegex": task.extractRegex,
+                                  "clean": ["anchors": task.cleanAnchors, "blockTags": task.cleanBlockTags, "stripComments": task.cleanStripComments] as [String: Any],
+                                  "archiveCall": ["enabled": task.archiveCallEnabled, "autoSync": task.archiveAutoSync, "entries": entries] as [String: Any]]
+        var row: [String: Any] = ["id": task.id, "name": task.name, "commands": task.commands, "interval": task.interval,
+                                  "floorType": task.floorType, "triggerTiming": task.triggerTiming, "disabled": task.disabled,
+                                  "buttonActivated": task.buttonActivated, "x": ["LittleWhiteBox": box]]
+        row["assignedProfileID"] = task.assignedProfileID?.uuidString
+        return try JSONSerialization.data(withJSONObject: row, options: [.prettyPrinted, .sortedKeys])
+    }
 }
 
 public struct StoryPresetVersion: Codable, Equatable, Sendable {
@@ -55,6 +207,16 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public var scheduledTasks: [StoryPresetScheduledTask] = []
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
     var snapshotRevision = 3
+
+    public init(
+        summary: StoryPresetSummary, entries: [StoryPresetEntry], issues: [String],
+        parameters: [String: String], ignoredFields: [String], regexRules: [StoryRegexRule],
+        scheduledTasks: [StoryPresetScheduledTask] = []
+    ) {
+        self.summary = summary; self.entries = entries; self.issues = issues
+        self.parameters = parameters; self.ignoredFields = ignoredFields; self.regexRules = regexRules
+        self.scheduledTasks = scheduledTasks
+    }
 }
 
 extension StoryPresetVersion {
@@ -287,14 +449,42 @@ enum StoryPresetParser {
         var result: [StoryPresetScheduledTask] = [], seen: Set<String> = []
         for source in sources {
             for value in source["scheduledTasks"]?.array ?? [] {
-                guard let row = value.object else { continue }
-                let rawID = row["id"]?.string ?? "", name = row["name"]?.string ?? rawID
-                let id = rawID.isEmpty ? name : rawID
-                guard !id.isEmpty, seen.insert(id).inserted else { continue }
-                result.append(scheduledTask(row, id: id, name: name.isEmpty ? id : name))
+                guard let task = scheduledTask(value), seen.insert(task.id).inserted else { continue }
+                result.append(task)
             }
         }
         return result
+    }
+
+    fileprivate static func importScheduledTasks(_ data: Data) throws -> [StoryPresetScheduledTask] {
+        // Standalone imports don't inherit the full preset reader's byte, text or row limits.
+        func json(_ value: Any) -> StoryPresetJSON {
+            switch value {
+            case let object as [String: Any]: return .object(object.mapValues(json))
+            case let array as [Any]: return .array(array.map(json))
+            case let text as String: return .string(text)
+            case let number as NSNumber:
+                return CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.stringValue)
+            default: return .null
+            }
+        }
+        let root = json(try JSONSerialization.jsonObject(with: data))
+        let rows: [StoryPresetJSON]
+        if let wrapper = root.object?["scheduledTasks"] {
+            guard let array = wrapper.array else { throw StoryPresetParseError.format }
+            rows = array
+        } else { rows = root.array ?? [root] }
+        return try rows.map { row in
+            guard let task = scheduledTask(row) else { throw StoryPresetParseError.format }
+            return task
+        }
+    }
+
+    private static func scheduledTask(_ value: StoryPresetJSON) -> StoryPresetScheduledTask? {
+        guard let row = value.object else { return nil }
+        let rawID = row["id"]?.string ?? "", name = row["name"]?.string ?? rawID
+        let id = rawID.isEmpty ? name : rawID
+        return id.isEmpty ? nil : scheduledTask(row, id: id, name: name.isEmpty ? id : name)
     }
 
     private static func scheduledTask(_ row: Object, id: String, name: String) -> StoryPresetScheduledTask {
@@ -347,7 +537,7 @@ enum StoryPresetParser {
                      cleanAnchors: cleanAnchors, cleanBlockTags: cleanBlockTags,
                      cleanStripComments: cleanStripComments,
                      archiveCallEnabled: archiveCallEnabled, archiveAutoSync: archiveAutoSync,
-                     archiveEntries: rules)
+                     archiveEntries: rules, assignedProfileID: row["assignedProfileID"]?.string.flatMap(UUID.init(uuidString:)))
     }
 
     private static func regexRules(_ root: Object) -> [StoryRegexRule] {

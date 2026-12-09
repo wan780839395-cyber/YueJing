@@ -64,8 +64,8 @@
       "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "presetExtractsRegexScriptsWithoutExecutingThem"
+      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "name": "transportSeparatesHandshakeAndTrust"
     },
     {
       "file": "ReaderDomainTests/StoryPresetImportTests.swift",

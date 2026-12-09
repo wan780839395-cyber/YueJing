@@ -130,6 +130,7 @@ struct StorySessionTheaterView: View {
     @State private var isLoadingTurns = false
     @State private var loadErrorMessage: String?
     @State private var submitBannerMessage: String?
+    @State private var recoveredPartialProse: String? = nil
     @State private var toolCallingUnsupportedAlertMessage: String?
     @State private var actionDraft: String = ""
     @State private var isOpeningExpanded = true
@@ -434,6 +435,7 @@ struct StorySessionTheaterView: View {
             || isPreparingDraft
             || externalErrorMessage != nil
             || submitBannerMessage != nil
+            || recoveredPartialProse != nil
             || loadErrorMessage != nil
     }
 
@@ -2158,7 +2160,7 @@ struct StorySessionTheaterView: View {
 
     private func immersiveFloatingDock(style: StoryResolvedStyle) -> some View {
         VStack(spacing: 10) {
-            if externalErrorMessage != nil || submitBannerMessage != nil {
+            if externalErrorMessage != nil || submitBannerMessage != nil || recoveredPartialProse != nil {
                 statusBanners(style: style)
                     .padding(.horizontal, LibraryAppearance.horizontalInset)
                     .shadow(color: Color.black.opacity(style.isDark ? 0.3 : 0.1), radius: 10, x: 0, y: 3)
@@ -2472,6 +2474,71 @@ struct StorySessionTheaterView: View {
                         .allowsHitTesting(false)
                 }
                 .accessibilityIdentifier("story.action.banner")
+            }
+
+            if let partial = recoveredPartialProse, !partial.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(style.accent)
+                            .accessibilityHidden(true)
+                        Text("已保留中断前流出的部分正文（\(partial.count) 字）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.foreground)
+                        Spacer(minLength: 4)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            UIPasteboard.general.string = partial
+                            submitBannerMessage = "已复制中断前流出的正文。"
+                        } label: {
+                            Text("复制已流出正文")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(style.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(style.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            actionDraft = partial
+                            recoveredPartialProse = nil
+                        } label: {
+                            Text("填入续写草稿")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(style.foreground)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(style.surface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            recoveredPartialProse = nil
+                        } label: {
+                            Text("清除")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(style.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(style.accentSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(style.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(style.accent.opacity(0.32), lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("story.action.recoveredPartialBanner")
             }
         }
     }
@@ -3463,11 +3530,29 @@ struct StorySessionTheaterView: View {
                 tavern.toolModeEnabled = StoryTavernToolModeSettings.isEnabled()
                 tavern.vectorMemory = StoryVectorMemorySettings.makeConfig()
                 tavern.declarativePlugins = StoryDeclarativePluginSettings.enabledPlugins()
-                let resolvedPreset: StoryPresetVersion?
+                var resolvedPreset: StoryPresetVersion?
                 if let activeID = effectiveGlobalPresetID {
                     resolvedPreset = try? await service.store.storyPreset(id: activeID)
                 } else {
                     resolvedPreset = nil
+                }
+                let hasBackgroundPresetHooks = resolvedPreset?.scheduledTasks.contains(where: {
+                    $0.autoEnabled
+                        && !$0.disabled
+                        && !$0.buttonActivated
+                        && $0.scaffold.isEmpty
+                        && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
+                }) ?? false
+                let hasEnabledPluginScripts = StoryDeclarativePluginSettings.enabledPlugins().contains(where: {
+                    !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                })
+                if hasBackgroundPresetHooks || hasEnabledPluginScripts {
+                    resolvedPreset = await StoryPresetScriptHookRunner.applyPreGenerationHooks(
+                        session: currentSession,
+                        preset: resolvedPreset,
+                        turns: turns,
+                        service: service
+                    )
                 }
                 let draft = try await service.prepareStoryGeneration(
                     session: currentSession,
@@ -3633,18 +3718,34 @@ struct StorySessionTheaterView: View {
                     swipeActiveIndex = 0
                 }
                 actionDraft = ""
+                recoveredPartialProse = nil
                 atmospherePulse &+= 1
                 StoryHaptics.success()
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
+                let postReplySession = session
+                let postReplyTurns = turns
+                let postReplyText = newTurn.narration
+                Task { @MainActor in
+                    await StoryPresetScriptHookRunner.applyPostReplyHooks(
+                        session: postReplySession,
+                        turns: postReplyTurns,
+                        replyText: postReplyText,
+                        service: service
+                    )
+                }
             } catch is CancellationError {
                 return
             } catch {
+                let capturedPartial = streamingHolder.store.narration.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !Task.isCancelled,
                       activeGenerateID == reqID,
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
+                if !capturedPartial.isEmpty {
+                    recoveredPartialProse = capturedPartial
+                }
                 if let store = model.service?.store {
                     let refreshed = try? await store.storyTurns(sessionID: targetSessionID)
                     guard !Task.isCancelled,

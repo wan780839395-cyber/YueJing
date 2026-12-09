@@ -91,8 +91,19 @@ public actor LibraryService {
         try await store.runStoryHostRawGeneration(sessionID: sessionID, prompt: prompt, systemPrompt: systemPrompt, transport: transport)
     }
 
+    public func runStoryHostRawGeneration(sessionID: UUID, prompt: String, systemPrompt: String? = nil,
+                                          profileID: UUID?, transport: StoryModelTransport? = nil) async throws -> String {
+        try await store.runStoryHostRawGeneration(sessionID: sessionID, prompt: prompt, systemPrompt: systemPrompt,
+                                                  profileID: profileID, transport: transport)
+    }
+
     public func updateStoryPresetEntryEnabled(presetID: String, identifier: String, enabled: Bool) async throws -> StoryPresetVersion {
         try await store.updateStoryPresetEntryEnabled(presetID: presetID, identifier: identifier, enabled: enabled)
+    }
+
+    public func runStoryCustomScheduledTask(sessionID: UUID, task: StoryPresetScheduledTask,
+                                            transport: StoryModelTransport? = nil) async throws -> [String: String] {
+        try await store.runStoryCustomScheduledTask(sessionID: sessionID, task: task, transport: transport)
     }
 
     public func runStoryPresetScheduledTask(sessionID: UUID, taskID: String,

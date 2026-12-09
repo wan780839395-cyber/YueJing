@@ -1,5 +1,67 @@
 import Foundation
 
+public struct StoryHostPromptInjection: Identifiable, Codable, Equatable, Sendable {
+    public let id: String, role: String, content: String, position: String
+    public let depth: Int, order: Int
+
+    public init(id: String, role: String = "system", content: String, position: String = "before_prompt", depth: Int = 0, order: Int = 0) {
+        self.id = id; self.role = role; self.content = content; self.position = position
+        self.depth = depth; self.order = order
+    }
+}
+
+public enum StoryHostPromptInjectionStore {
+    private static let lock = NSLock()
+    private static func key(_ id: UUID) -> String { "story.hostPromptInjections.\(id.uuidString)" }
+
+    private static func read(_ id: UUID, _ defaults: UserDefaults) -> [StoryHostPromptInjection] {
+        guard let data = defaults.data(forKey: key(id)) else { return [] }
+        return (try? JSONDecoder().decode([StoryHostPromptInjection].self, from: data)) ?? []
+    }
+
+    private static func write(_ items: [StoryHostPromptInjection], _ id: UUID, _ defaults: UserDefaults) {
+        if items.isEmpty { defaults.removeObject(forKey: key(id)) }
+        else if let data = try? JSONEncoder().encode(items) { defaults.set(data, forKey: key(id)) }
+    }
+
+    public static func load(sessionID: UUID, defaults: UserDefaults = .standard) -> [StoryHostPromptInjection] {
+        lock.withLock { read(sessionID, defaults) }
+    }
+
+    public static func save(_ items: [StoryHostPromptInjection], sessionID: UUID, defaults: UserDefaults = .standard) {
+        lock.withLock { write(items, sessionID, defaults) }
+    }
+
+    public static func upsert(_ item: StoryHostPromptInjection, sessionID: UUID, defaults: UserDefaults = .standard) {
+        upsert([item], sessionID: sessionID, defaults: defaults)
+    }
+
+    public static func upsert(_ items: [StoryHostPromptInjection], sessionID: UUID, defaults: UserDefaults = .standard) {
+        apply(items, removing: [], sessionID: sessionID, defaults: defaults)
+    }
+
+    public static func remove(ids: [String], sessionID: UUID, defaults: UserDefaults = .standard) {
+        apply([], removing: Set(ids), sessionID: sessionID, defaults: defaults)
+    }
+
+    // Publish a successful script's changes together, preserving unaffected IDs from other runs.
+    static func apply(_ updates: [StoryHostPromptInjection], removing ids: Set<String>, sessionID: UUID, defaults: UserDefaults = .standard) {
+        guard !updates.isEmpty || !ids.isEmpty else { return }
+        lock.withLock {
+            var rows = read(sessionID, defaults).filter { !ids.contains($0.id) }
+            for item in updates {
+                if let index = rows.firstIndex(where: { $0.id == item.id }) { rows[index] = item }
+                else { rows.append(item) }
+            }
+            write(rows, sessionID, defaults)
+        }
+    }
+
+    public static func clone(from source: UUID, to destination: UUID, defaults: UserDefaults = .standard) {
+        lock.withLock { write(read(source, defaults), destination, defaults) }
+    }
+}
+
 public struct StoryContinuityFact: Identifiable, Codable, Equatable, Sendable {
     public enum Kind: String, CaseIterable, Codable, Equatable, Sendable {
         case establishedFact

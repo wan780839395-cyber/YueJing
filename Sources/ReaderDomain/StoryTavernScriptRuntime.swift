@@ -36,13 +36,15 @@ public struct StoryTavernScriptResult: Equatable, Sendable {
 
 public enum StoryTavernScriptRuntime {
     public struct HostContext: Sendable {
+        public var sessionID: UUID?
         public var generateRaw: (@Sendable (_ prompt: String, _ systemPrompt: String?) async throws -> String)?
         public var onUpsertWorldbookEntry: (@Sendable (_ title: String, _ content: String, _ keywords: [String]) -> Void)?
         public var onSetPresetEntryEnabled: (@Sendable (_ identifier: String, _ enabled: Bool) -> Void)?
 
-        public init(generateRaw: (@Sendable (String, String?) async throws -> String)? = nil,
+        public init(sessionID: UUID? = nil, generateRaw: (@Sendable (String, String?) async throws -> String)? = nil,
                     onUpsertWorldbookEntry: (@Sendable (String, String, [String]) -> Void)? = nil,
                     onSetPresetEntryEnabled: (@Sendable (String, Bool) -> Void)? = nil) {
+            self.sessionID = sessionID
             self.generateRaw = generateRaw
             self.onUpsertWorldbookEntry = onUpsertWorldbookEntry
             self.onSetPresetEntryEnabled = onSetPresetEntryEnabled
@@ -73,6 +75,7 @@ public enum StoryTavernScriptRuntime {
     ///   - timeoutSeconds: Hard wall-clock deadline to prevent infinite loops from hanging the app.
     public static func run(
         scriptSource: String,
+        sessionID: UUID? = nil,
         eventName: String = "generation_started",
         eventPayload: String? = nil,
         variables: [String: String] = [:],
@@ -81,7 +84,7 @@ public enum StoryTavernScriptRuntime {
         timeoutSeconds: TimeInterval = 1.5
     ) -> StoryTavernScriptResult {
         let execution = Execution(timeout: timeoutSeconds)
-        return start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, .init(), execution)()
+        return start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, .init(sessionID: sessionID), execution)()
     }
 
     /// Resolve JS generation promises on this run, without blocking a JS thread or sharing its context with the host.
@@ -128,7 +131,8 @@ public enum StoryTavernScriptRuntime {
         // Mutable branch-local state collected during this single isolated run.
         var currentVars = variables
         var removedKeys = Set<String>()
-        var injectedMap: [String: String] = [:]
+        var injectedMap: [String: StoryHostPromptInjection] = [:]
+        var removedPromptIDs = Set<String>()
         var orderedInjectKeys: [String] = []
         var logs: [String] = []
 
@@ -239,21 +243,24 @@ public enum StoryTavernScriptRuntime {
         }
 
         // 3. Prompt injection bridges
-        let injectPromptBlock: @convention(block) (String, String) -> Void = { id, content in
+        let injectPromptBlock: @convention(block) (String, String, String, String, Int, Int) -> Void = { id, content, role, position, depth, order in
             let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanID.isEmpty else { return }
             if cleanContent.isEmpty {
                 injectedMap.removeValue(forKey: cleanID)
+                removedPromptIDs.insert(cleanID)
                 orderedInjectKeys.removeAll { $0 == cleanID }
             } else {
                 if injectedMap[cleanID] == nil { orderedInjectKeys.append(cleanID) }
-                injectedMap[cleanID] = cleanContent
+                removedPromptIDs.remove(cleanID)
+                injectedMap[cleanID] = .init(id: cleanID, role: role, content: cleanContent, position: position, depth: depth, order: order)
             }
         }
         let uninjectPromptBlock: @convention(block) (String) -> Void = { id in
             let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
             injectedMap.removeValue(forKey: cleanID)
+            removedPromptIDs.insert(cleanID)
             orderedInjectKeys.removeAll { $0 == cleanID }
         }
 
@@ -307,7 +314,8 @@ public enum StoryTavernScriptRuntime {
             for (var i = 0; i < items.length; i++) {
                 var item = items[i];
                 if (item && item.id && item.content !== undefined) {
-                    __yj_injectPrompt(String(item.id), String(item.content));
+                    __yj_injectPrompt(String(item.id), String(item.content), String(item.role || 'system'),
+                        String(item.position || 'before_prompt'), Number(item.depth) || 0, Number(item.order) || 0);
                 }
             }
         }
@@ -317,8 +325,11 @@ public enum StoryTavernScriptRuntime {
                 __yj_uninjectPrompt(String(ids[i]));
             }
         }
-        function setExtensionPrompt(key, value) {
-            __yj_injectPrompt(String(key || 'ext'), String(value || ''));
+        function setExtensionPrompt(key, value, position, depth, scan, role) {
+            var positions = ['after_prompt', 'in_chat', 'before_prompt'];
+            var roles = ['system', 'user', 'assistant'];
+            __yj_injectPrompt(String(key || 'ext'), String(value || ''), roles[role] || String(role || 'system'),
+                positions[position] || String(position || 'before_prompt'), Number(depth) || 0, 0);
         }
         function __yj_observe(result) {
             if (result && typeof result.then === 'function') Promise.resolve(result).catch(function(e) { __yj_error(String(e)); });
@@ -393,8 +404,12 @@ public enum StoryTavernScriptRuntime {
                 return StoryTavernScriptResult(logs: logs, errorMessage: "脚本执行超时（已安全中止，未写入状态）。")
             }
             for mutation in mutations { mutation() }
+            let injections = orderedInjectKeys.compactMap { injectedMap[$0] }
+            if let id = host.sessionID {
+                StoryHostPromptInjectionStore.apply(injections, removing: removedPromptIDs, sessionID: id)
+            }
             return StoryTavernScriptResult(variableUpdates: currentVars.filter { variables[$0.key] != $0.value },
-                                          removedVariables: removedKeys, injectedPrompts: orderedInjectKeys.compactMap { injectedMap[$0] },
+                                          removedVariables: removedKeys, injectedPrompts: injections.map(\.content),
                                           logs: logs)
         }
     }

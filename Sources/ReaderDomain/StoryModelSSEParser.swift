@@ -7,6 +7,12 @@ public enum StoryModelTransportError: LocalizedError, Equatable {
         case .http(let status):
             if status == 401 || status == 403 { return "服务拒绝授权，请检查密钥及模型权限。" }
             if status == 429 { return "服务限流或额度不足，未自动重发。" }
+            switch status {
+            case 524, 504: return "网关超时 (HTTP \(status))，连接中断未自动重发；如已流出部分正文将保留供您恢复。"
+            case 502: return "网关响应无效 (HTTP 502)，未自动重发；如已流出部分正文将保留供您恢复。"
+            case 503: return "服务暂不可用 (HTTP 503)，未自动重发；如已流出部分正文将保留供您恢复。"
+            default: break
+            }
             return "服务返回 HTTP \(status)，未保存本回合。"
         case .refusal: return "模型拒绝了这次生成，未保存本回合。"
         case .empty: return "服务没有返回正文，未保存本回合。"
@@ -64,6 +70,7 @@ struct StoryModelSSEParser {
     private var toolStop = false
     private var errorEvent = false
     private(set) var done = false
+    var hasTerminalStop: Bool { stopped || done }
     private(set) var text = ""
     private var inReasoning = false
     private var hasProse = false
@@ -194,11 +201,9 @@ struct StoryModelSSEParser {
         if format == .json {
             guard !payload.isEmpty else { throw StoryModelTransportError.empty }
             _ = try consume(payload)
-        } else if !line.isEmpty || !payload.isEmpty {
-            // Never publish an event torn in the middle, even after an earlier stop chunk.
-            throw StoryModelTransportError.truncated
         }
-        guard stopped || done else { throw StoryModelTransportError.truncated }
+        // An incomplete SSE trailer cannot invalidate an already dispatched terminal event.
+        guard hasTerminalStop else { throw StoryModelTransportError.truncated }
         closeReasoning()
         if !calls.isEmpty || toolStop {
             let ordered = (0..<calls.count).compactMap { calls[$0] }
