@@ -78,6 +78,7 @@ struct StoryModelConfigSheet: View {
     @State private var showEndpointHelp = false
     @State private var fetchedModels: [String] = []
     @State private var modelFilterText: String = ""
+    @State private var showAllFetchedModels = false
     @State private var isFetchingModels = false
     @State private var catalogFeedback: (isError: Bool, text: String)?
     @State private var activeFetchID: UUID?
@@ -335,8 +336,15 @@ struct StoryModelConfigSheet: View {
             errorMessage: errorMessage
         )
     }
+    private var activeModelQuery: String {
+        let explicitFilter = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitFilter.isEmpty { return explicitFilter }
+        if showAllFetchedModels { return "" }
+        return trimmedModel
+    }
+
     private var filteredModels: [String] {
-        let q = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = activeModelQuery.lowercased()
         guard !q.isEmpty else { return fetchedModels }
         return fetchedModels.filter { $0.lowercased().contains(q) }
     }
@@ -454,6 +462,7 @@ struct StoryModelConfigSheet: View {
                 programmaticModelSnapshot = nil
                 return
             }
+            showAllFetchedModels = false
             programmaticModelSnapshot = nil
             if directStorySendEnabled {
                 directStorySendEnabled = false
@@ -1476,9 +1485,33 @@ struct StoryModelConfigSheet: View {
     }
 
     private var fetchedModelsPickerBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasActiveFilter = !activeModelQuery.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(hasActiveFilter ? "匹配 \(filteredModels.count) / \(fetchedModels.count) 个模型" : "共 \(fetchedModels.count) 个模型")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                if hasActiveFilter || filteredModels.count < fetchedModels.count {
+                    Button {
+                        modelFilterText = ""
+                        showAllFetchedModels = true
+                        StoryHaptics.selection()
+                    } label: {
+                        Text("显示全部 (\(fetchedModels.count))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.model.showAll")
+                }
+            }
+
             if fetchedModels.count > 6 {
-                TextField("", text: $modelFilterText)
+                TextField("筛选模型名（或直接在上方输入）", text: $modelFilterText)
                     .font(.caption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -1490,9 +1523,12 @@ struct StoryModelConfigSheet: View {
             }
 
             if filteredModels.isEmpty {
-                Text("没有匹配的模型名，可清空筛选或在上方直接手动填写。")
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("没有匹配的模型名，可点击「显示全部」或在上方直接手动填写。")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                }
+                .padding(.vertical, 4)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
@@ -1508,6 +1544,7 @@ struct StoryModelConfigSheet: View {
                                         .font(.caption.monospaced())
                                         .foregroundStyle(selected ? appearance.accent : appearance.foreground)
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Spacer(minLength: 4)
                                     if selected {
                                         Image(systemName: "checkmark")
@@ -1518,7 +1555,7 @@ struct StoryModelConfigSheet: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                                 .background(
                                     selected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.55),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1530,7 +1567,7 @@ struct StoryModelConfigSheet: View {
                         }
                     }
                 }
-                .frame(maxHeight: 196)
+                .frame(height: min(360, max(120, CGFloat(filteredModels.count) * 46)))
                 .accessibilityIdentifier("story.model.catalogList")
             }
         }
@@ -2211,6 +2248,7 @@ struct StoryImageModelConfigCard: View {
     }
     @State private var fetchedModels: [String] = []
     @State private var modelFilterText: String = ""
+    @State private var showAllFetchedModels = false
     @State private var isFetchingModels = false
     @State private var catalogFeedback: (isError: Bool, text: String)?
     @State private var activeFetchID: UUID?
@@ -2330,8 +2368,15 @@ struct StoryImageModelConfigCard: View {
         resolvedCatalogURL != nil
     }
 
+    private var activeModelQuery: String {
+        let explicitFilter = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitFilter.isEmpty { return explicitFilter }
+        if showAllFetchedModels { return "" }
+        return trimmedModel
+    }
+
     private var filteredModels: [String] {
-        let query = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = activeModelQuery
         guard !query.isEmpty else { return fetchedModels }
         return fetchedModels.filter { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -2406,6 +2451,7 @@ struct StoryImageModelConfigCard: View {
                 if suppressHealthResetForModel == newValue {
                     suppressHealthResetForModel = nil
                 } else {
+                    showAllFetchedModels = false
                     cancelHealthCheck(clearReport: true)
                 }
             }
@@ -2685,9 +2731,33 @@ struct StoryImageModelConfigCard: View {
     }
 
     private var fetchedModelsPickerBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasActiveFilter = !activeModelQuery.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(hasActiveFilter ? "匹配 \(filteredModels.count) / \(fetchedModels.count) 个模型" : "共 \(fetchedModels.count) 个模型")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                if hasActiveFilter || filteredModels.count < fetchedModels.count {
+                    Button {
+                        modelFilterText = ""
+                        showAllFetchedModels = true
+                        StoryHaptics.selection()
+                    } label: {
+                        Text("显示全部 (\(fetchedModels.count))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.imageModel.showAll")
+                }
+            }
+
             if fetchedModels.count > 6 {
-                TextField("", text: $modelFilterText)
+                TextField("筛选模型名（或直接在上方输入）", text: $modelFilterText)
                     .font(.caption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -2698,9 +2768,10 @@ struct StoryImageModelConfigCard: View {
             }
 
             if filteredModels.isEmpty {
-                Text("没有匹配的模型名，可清空筛选或在上方直接手动填写。")
+                Text("没有匹配的模型名，可点击「显示全部」或在上方直接手动填写。")
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
+                    .padding(.vertical, 4)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
@@ -2716,6 +2787,7 @@ struct StoryImageModelConfigCard: View {
                                         .font(.caption.monospaced())
                                         .foregroundStyle(selected ? appearance.accent : appearance.foreground)
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Spacer(minLength: 4)
                                     if selected {
                                         Image(systemName: "checkmark")
@@ -2726,7 +2798,7 @@ struct StoryImageModelConfigCard: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                                 .background(
                                     selected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.55),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2738,7 +2810,7 @@ struct StoryImageModelConfigCard: View {
                         }
                     }
                 }
-                .frame(maxHeight: 180)
+                .frame(height: min(360, max(120, CGFloat(filteredModels.count) * 46)))
                 .accessibilityIdentifier("story.imageModel.catalogList")
             }
         }
@@ -3831,6 +3903,21 @@ private struct StoryAuxiliaryRoleModelTab: View {
     @State private var programmaticEndpointSnapshot: String?
     @State private var hasSavedOwnKey = false
     @State private var fetchedModels: [String] = []
+    @State private var modelFilterText: String = ""
+    @State private var showAllFetchedModels = false
+
+    private var activeModelQuery: String {
+        let explicitFilter = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitFilter.isEmpty { return explicitFilter }
+        if showAllFetchedModels { return "" }
+        return trimmedModel
+    }
+
+    private var filteredModels: [String] {
+        let query = activeModelQuery
+        guard !query.isEmpty else { return fetchedModels }
+        return fetchedModels.filter { $0.localizedCaseInsensitiveContains(query) }
+    }
 
     private var draft: StoryModelRoleDraftStore.AuxiliaryDraft {
         get {
@@ -3959,6 +4046,9 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 activeStatusCard(existingConfig)
             }
             formCard
+            .onChange(of: modelText) { _ in
+                showAllFetchedModels = false
+            }
             if let feedbackMessage {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -4230,26 +4320,86 @@ private struct StoryAuxiliaryRoleModelTab: View {
             }
 
             if !fetchedModels.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(fetchedModels.prefix(24), id: \.self) { candidate in
+                let hasActiveFilter = !activeModelQuery.isEmpty
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(hasActiveFilter ? "匹配 \(filteredModels.count) / \(fetchedModels.count) 个模型" : "共 \(fetchedModels.count) 个模型")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer(minLength: 4)
+                        if hasActiveFilter || filteredModels.count < fetchedModels.count {
                             Button {
-                                modelText = candidate
+                                modelFilterText = ""
+                                showAllFetchedModels = true
+                                StoryHaptics.selection()
                             } label: {
-                                Text(candidate)
-                                    .font(.caption)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        (trimmedModel == candidate ? appearance.accentSoft : appearance.subtleSurface.opacity(0.75)),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(trimmedModel == candidate ? appearance.accent : appearance.foreground)
+                                Text("显示全部 (\(fetchedModels.count))")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(appearance.accentSoft, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                     }
+
+                    if fetchedModels.count > 6 {
+                        TextField("筛选模型名（或直接在上方输入）", text: $modelFilterText)
+                            .font(.caption)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(appearance.subtleSurface.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    if filteredModels.isEmpty {
+                        Text("没有匹配的模型名，可点击「显示全部」或在上方直接手动填写。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(filteredModels, id: \.self) { candidate in
+                                    let selected = trimmedModel == candidate
+                                    Button {
+                                        modelText = candidate
+                                        StoryHaptics.selection()
+                                        catalogFeedback = (false, "已填入「\(candidate)」，保存后生效。")
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Text(candidate)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(selected ? appearance.accent : appearance.foreground)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer(minLength: 4)
+                                            if selected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(appearance.accent)
+                                                    .accessibilityHidden(true)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                                        .background(
+                                            selected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.55),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .frame(height: min(360, max(120, CGFloat(filteredModels.count) * 46)))
+                    }
                 }
+                .padding(10)
+                .background(appearance.subtleSurface.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
     }

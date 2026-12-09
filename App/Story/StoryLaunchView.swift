@@ -71,6 +71,9 @@ struct StoryLaunchView: View {
     @State private var activeOpeningRequestID: UUID?
     @State private var openingTask: Task<Void, Never>?
     @State private var modelConfig: StoryModelConfiguration?
+    @State private var summaryModelName: String?
+    @State private var onboardingModelName: String?
+    @State private var imageModelName: String?
     @State private var isPresentingConfigCenter = false
     @State private var isPresentingModelConfig = false
     @State private var isStartingStory = false
@@ -308,7 +311,9 @@ struct StoryLaunchView: View {
                 }
             }
         }
-        .sheet(isPresented: $isPresentingConfigCenter) {
+        .sheet(isPresented: $isPresentingConfigCenter, onDismiss: {
+            refreshHubRoleStatus()
+        }) {
             StoryConfigCenterView(
                 model: model,
                 appearance: appearance,
@@ -359,7 +364,7 @@ struct StoryLaunchView: View {
         .accessibilityIdentifier("story.screen")
         .onAppear {
             isViewActive = true
-            modelConfig = try? StoryModelVault.load()
+            refreshHubRoleStatus()
             handleStoryImport(model.lastStoryImport)
             applyPreselectedBookIfNeeded()
         }
@@ -432,13 +437,123 @@ struct StoryLaunchView: View {
         }
     }
 
+    private func refreshHubRoleStatus() {
+        modelConfig = try? StoryModelVault.load()
+        summaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if summaryModelName?.isEmpty == true { summaryModelName = nil }
+        onboardingModelName = (try? StoryModelVault.loadOnboardingConfiguration())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if onboardingModelName?.isEmpty == true { onboardingModelName = nil }
+        imageModelName = (try? StoryImageModelVault.load())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if imageModelName?.isEmpty == true { imageModelName = nil }
+    }
+
     private var hubHeader: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("从书架开启 AI 故事")
-                .font(AppVisualStyle.sectionTitleFont)
-                .foregroundStyle(appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+        let hasPreset = !globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("书境演义")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(appearance.accent)
+                Text("从书架开启 AI 故事")
+                    .font(AppVisualStyle.sectionTitleFont)
+                    .foregroundStyle(appearance.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            Button {
+                isPresentingConfigCenter = true
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dial.medium")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .accessibilityHidden(true)
+                        Text("模型与预设状态")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 4)
+                        Text("配置中心")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.accent)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(appearance.accent.opacity(0.75))
+                            .accessibilityHidden(true)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            hubStatusPill(
+                                title: "主对话",
+                                value: modelConfig?.model ?? "未配置",
+                                isReady: modelConfig != nil
+                            )
+                            hubStatusPill(
+                                title: "摘要",
+                                value: summaryModelName ?? "跟主对话",
+                                isReady: summaryModelName != nil
+                            )
+                            hubStatusPill(
+                                title: "问答",
+                                value: onboardingModelName ?? (summaryModelName != nil ? "跟摘要" : "跟主对话"),
+                                isReady: onboardingModelName != nil
+                            )
+                            hubStatusPill(
+                                title: "生图",
+                                value: imageModelName ?? "未配置",
+                                isReady: imageModelName != nil
+                            )
+                            hubStatusPill(
+                                title: "预设",
+                                value: hasPreset ? "已启用" : "未启用",
+                                isReady: hasPreset
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看模型与预设状态，打开故事配置中心")
+        }
+    }
+
+    private func hubStatusPill(title: String, value: String, isReady: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(isReady ? appearance.accent : appearance.secondary.opacity(0.42))
+                .frame(width: 5.5, height: 5.5)
+                .accessibilityHidden(true)
+            Text("\(title)：\(value)")
+                .font(.caption2.weight(isReady ? .semibold : .regular))
+                .foregroundStyle(isReady ? appearance.foreground : appearance.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            (isReady ? appearance.accentSoft.opacity(0.78) : appearance.subtleSurface.opacity(0.7)),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule()
+                .strokeBorder(
+                    isReady ? appearance.accent.opacity(0.28) : appearance.edge.opacity(0.5),
+                    lineWidth: 0.6
+                )
+                .allowsHitTesting(false)
         }
     }
 
@@ -728,8 +843,8 @@ struct StoryLaunchView: View {
     }
 
     private func heroPortalCard(_ item: StorySession, isDeleting: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 7) {
                 HStack(spacing: 4) {
                     Image(systemName: "sparkles")
                         .font(.caption2.weight(.semibold))
@@ -738,11 +853,14 @@ struct StoryLaunchView: View {
                         .font(.caption2.weight(.semibold))
                 }
                 .foregroundStyle(appearance.accent)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
                 .background(appearance.accentSoft, in: Capsule())
 
                 roleBadge(item.roleKind)
+                if let forkLabel = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) {
+                    forkBadge(forkLabel)
+                }
                 Spacer(minLength: 6)
                 Text(item.createdAt.formatted(date: .numeric, time: .shortened))
                     .font(.caption2.monospacedDigit())
@@ -750,53 +868,45 @@ struct StoryLaunchView: View {
                     .padding(.trailing, 30)
             }
 
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
                 StoryLivingSigilView(
                     roleKind: item.roleKind,
                     roleName: item.roleName,
                     appearance: appearance,
-                    size: dynamicType.isAccessibilitySize ? 44 : 56
+                    size: dynamicType.isAccessibilitySize ? 42 : 50
                 )
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("《\(item.bookTitle)》")
                         .font(.system(.title3, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .multilineTextAlignment(.leading)
+                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text("扮演 · \(item.roleName)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.accent)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if let forkLabel = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) {
-                        forkBadge(forkLabel)
-                    }
-
-                    if !item.premise.isEmpty {
-                        Text(item.premise)
-                            .font(.caption)
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
 
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(appearance.accent.opacity(0.65))
+                    .fill(appearance.accent.opacity(0.55))
                     .frame(width: 2)
                     .accessibilityHidden(true)
                 Text(item.opening)
                     .font(.system(.footnote, design: .serif))
-                    .lineSpacing(4)
+                    .lineSpacing(3.5)
                     .foregroundStyle(appearance.secondary)
-                    .lineLimit(3)
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
+
+            Divider()
+                .overlay(appearance.edge.opacity(0.45))
 
             HStack {
                 Text(isDeleting ? "正在删除…" : "继续这段书境")
@@ -808,32 +918,31 @@ struct StoryLaunchView: View {
                     .foregroundStyle(appearance.accent)
                     .accessibilityHidden(true)
             }
-            .padding(.top, 2)
         }
-        .padding(18)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             LinearGradient(
                 colors: [
                     appearance.surface,
-                    appearance.surface.opacity(0.92),
-                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.35 : 0.45)
+                    appearance.surface.opacity(0.94),
+                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.28 : 0.36)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             ),
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
         .overlay {
-            StoryShimmerBorder(cornerRadius: 22, appearance: appearance)
+            StoryShimmerBorder(cornerRadius: 20, appearance: appearance)
         }
-        .shadow(color: appearance.cardShadow, radius: 12, x: 0, y: 5)
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: appearance.cardShadow, radius: 10, x: 0, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private func archiveStoryCard(_ item: StorySession, isDeleting: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
                 roleBadge(item.roleKind)
                 if let forkLabel = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) {
                     forkBadge(forkLabel)
@@ -854,49 +963,41 @@ struct StoryLaunchView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.bookTitle)
+                    Text("《\(item.bookTitle)》")
                         .font(.system(.headline, design: .serif).weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("扮演：\(item.roleName)")
+                        Text("扮演 · \(item.roleName)")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.foreground.opacity(0.88))
-                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
                         Spacer(minLength: 8)
                         Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(appearance.secondary.opacity(0.65))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.secondary.opacity(0.6))
                             .accessibilityHidden(true)
                     }
                 }
             }
 
-            if !item.premise.isEmpty {
-                Text(item.premise)
-                    .font(.caption)
+            if !item.opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(item.opening)
+                    .font(.system(.caption, design: .serif))
+                    .lineSpacing(3)
                     .foregroundStyle(appearance.secondary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
-
-            Text(item.opening)
-                .font(.system(.footnote, design: .serif))
-                .lineSpacing(3)
-                .foregroundStyle(appearance.secondary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .padding(.top, 2)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .background(appearance.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay {
-            cardBorder(appearance.edge.opacity(0.8))
+            cardBorder(appearance.edge.opacity(0.72))
         }
-        .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
+        .shadow(color: appearance.cardShadow, radius: 5, x: 0, y: 2)
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 

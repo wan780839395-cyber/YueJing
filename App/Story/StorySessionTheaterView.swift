@@ -728,11 +728,11 @@ struct StorySessionTheaterView: View {
     private func theaterBottomComposer(style: StoryResolvedStyle) -> some View {
         VStack(spacing: 0) {
             LinearGradient(
-                colors: [style.pageBackground.opacity(0), style.pageBackground.opacity(0.92)],
+                colors: [style.pageBackground.opacity(0), style.pageBackground.opacity(0.94)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 14)
+            .frame(height: 16)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
 
@@ -1448,10 +1448,15 @@ struct StorySessionTheaterView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(resolvedStyle.accent)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 34)
-            .background(resolvedStyle.accentSoft, in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .frame(minHeight: 32)
+            .background(resolvedStyle.accentSoft.opacity(0.78), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(resolvedStyle.accent.opacity(0.28), lineWidth: 0.65)
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
         .disabled(isDeletingSession)
@@ -1461,30 +1466,40 @@ struct StorySessionTheaterView: View {
 
     private var modelStatusPill: some View {
         let isDirect = modelConfig?.directStorySend == true
+        let isUnconfigured = modelConfig == nil
         return Button {
             isActionFocused = false
             isPresentingModelConfig = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: modelConfig == nil ? "key" : (isDirect ? "bolt.fill" : "sparkles"))
+                Image(systemName: isUnconfigured ? "key" : (isDirect ? "bolt.fill" : "sparkles"))
                     .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
                 Text(modelConfig.map { isDirect ? "\($0.model) · 直发" : $0.model } ?? "未配置模型")
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .foregroundStyle(modelConfig == nil ? resolvedStyle.sealAccent : resolvedStyle.accent)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 34)
+            .foregroundStyle(isUnconfigured ? resolvedStyle.sealAccent : resolvedStyle.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .frame(minHeight: 32)
             .background(
-                (modelConfig == nil ? resolvedStyle.sealSoft : resolvedStyle.accentSoft),
+                (isUnconfigured ? resolvedStyle.sealSoft.opacity(0.85) : resolvedStyle.accentSoft.opacity(0.78)),
                 in: Capsule()
             )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        (isUnconfigured ? resolvedStyle.sealAccent : resolvedStyle.accent).opacity(0.28),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
         .disabled(isBusyWithTurn)
-        .accessibilityLabel(modelConfig == nil ? "配置自带密钥模型接口" : (isDirect ? "管理模型接口，当前已开启直接发送" : "管理已配置的模型接口"))
+        .accessibilityLabel(isUnconfigured ? "配置自带密钥模型接口" : (isDirect ? "管理模型接口，当前已开启直接发送" : "管理已配置的模型接口"))
         .accessibilityIdentifier("story.session.modelConfig")
     }
 
@@ -1509,7 +1524,8 @@ struct StorySessionTheaterView: View {
 
 
     private var globalPresetPill: some View {
-        Button {
+        let hasPreset = activePresetName != nil
+        return Button {
             isActionFocused = false
             isPresentingPresetPicker = true
         } label: {
@@ -1521,11 +1537,22 @@ struct StorySessionTheaterView: View {
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(activePresetName != nil ? resolvedStyle.accent : resolvedStyle.secondary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 34)
-            .background(activePresetName != nil ? resolvedStyle.accentSoft : resolvedStyle.subtleSurface, in: Capsule())
+            .foregroundStyle(hasPreset ? resolvedStyle.accent : resolvedStyle.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .frame(minHeight: 32)
+            .background(
+                hasPreset ? resolvedStyle.accentSoft.opacity(0.78) : resolvedStyle.subtleSurface.opacity(0.78),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        hasPreset ? resolvedStyle.accent.opacity(0.28) : resolvedStyle.edge.opacity(0.55),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
         .disabled(isBusyWithTurn || isDirectingStyle)
@@ -1549,10 +1576,15 @@ struct StorySessionTheaterView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(resolvedStyle.accent)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 34)
-            .background(resolvedStyle.accentSoft, in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .frame(minHeight: 32)
+            .background(resolvedStyle.accentSoft.opacity(0.78), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(resolvedStyle.accent.opacity(0.28), lineWidth: 0.65)
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
         .disabled(isBusyWithTurn || isDirectingStyle)
@@ -2518,7 +2550,7 @@ struct StorySessionTheaterView: View {
 
     private var actionComposerBar: some View {
         let style = resolvedStyle
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             if externalErrorMessage != nil || submitBannerMessage != nil {
                 statusBanners(style: style)
                     .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -2529,13 +2561,13 @@ struct StorySessionTheaterView: View {
             configuredInputRow
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
         }
-        .padding(.top, 10)
-        .padding(.bottom, 12)
-        .background(resolvedStyle.surface.opacity(0.97))
+        .padding(.top, 9)
+        .padding(.bottom, 11)
+        .background(resolvedStyle.surface.opacity(0.98))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(resolvedStyle.edge.opacity(0.75))
-                .frame(height: 0.5)
+                .fill(resolvedStyle.edge.opacity(0.78))
+                .frame(height: 0.6)
         }
     }
 

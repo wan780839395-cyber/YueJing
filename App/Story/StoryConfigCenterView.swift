@@ -76,7 +76,8 @@ struct StoryConfigCenterView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
+                    readinessHeroSection
                     modelGroupSection
                     presetGroupSection
                     tavernAndExtensionGroupSection
@@ -178,6 +179,19 @@ struct StoryConfigCenterView: View {
     }
 
     // MARK: - Sections
+    private var readinessHeroSection: some View {
+        StoryConfigReadinessHeroCard(
+            appearance: appearance,
+            textModelName: textModelName,
+            summaryModelName: summaryModelName,
+            onboardingModelName: onboardingModelName,
+            imageModelName: imageModelName,
+            activePresetName: activePresetName,
+            extensionSummaryText: extensionSummaryText,
+            isExtensionActive: enabledPluginCount > 0 || scheduledTasksEnabled
+        )
+    }
+
 
     private var modelGroupSection: some View {
         let activeStyle = imageStyleStore.selectedPreset
@@ -658,6 +672,142 @@ struct StoryConfigCenterView: View {
 }
 
 // MARK: - Extracted Subviews
+private struct StoryConfigReadinessHeroCard: View {
+    let appearance: LibraryAppearance
+    let textModelName: String?
+    let summaryModelName: String?
+    let onboardingModelName: String?
+    let imageModelName: String?
+    let activePresetName: String?
+    let extensionSummaryText: String
+    let isExtensionActive: Bool
+
+    private var configuredRoleCount: Int {
+        [textModelName, summaryModelName, onboardingModelName, imageModelName]
+            .compactMap { $0 }
+            .count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("配置总览")
+                        .font(.system(.headline, design: .serif).weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text(textModelName != nil ? "主对话已就绪，可随时开局续写" : "请先配置主对话模型接口以启用 AI 续写")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                }
+                Spacer(minLength: 6)
+                Text("\(configuredRoleCount)/4 模型")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(textModelName != nil ? appearance.accent : appearance.sealAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        (textModelName != nil ? appearance.accentSoft : appearance.sealSoft),
+                        in: Capsule()
+                    )
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8)
+                ],
+                spacing: 8
+            ) {
+                readinessCell(
+                    label: "主对话模型",
+                    value: textModelName ?? "未配置",
+                    isReady: textModelName != nil
+                )
+                readinessCell(
+                    label: "摘要模型",
+                    value: summaryModelName ?? "跟随主对话",
+                    isReady: summaryModelName != nil
+                )
+                readinessCell(
+                    label: "入戏问答模型",
+                    value: onboardingModelName ?? (summaryModelName != nil ? "跟随摘要" : "跟随主对话"),
+                    isReady: onboardingModelName != nil
+                )
+                readinessCell(
+                    label: "生图模型",
+                    value: imageModelName ?? "未配置",
+                    isReady: imageModelName != nil
+                )
+                readinessCell(
+                    label: "全局预设",
+                    value: activePresetName ?? "未启用",
+                    isReady: activePresetName != nil
+                )
+                readinessCell(
+                    label: "扩展与循环任务",
+                    value: extensionSummaryText,
+                    isReady: isExtensionActive
+                )
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [
+                    appearance.surface,
+                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.22 : 0.3)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: appearance.cardShadow.opacity(0.65), radius: 6, x: 0, y: 2)
+        .accessibilityIdentifier("story.config.readinessHero")
+    }
+
+    private func readinessCell(label: String, value: String, isReady: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isReady ? appearance.accent : appearance.secondary.opacity(0.4))
+                    .frame(width: 5.5, height: 5.5)
+                    .accessibilityHidden(true)
+                Text(label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.caption.weight(isReady ? .semibold : .regular))
+                .foregroundStyle(isReady ? appearance.foreground : appearance.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            appearance.subtleSurface.opacity(appearance.isDarkSurface ? 0.65 : 0.78),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isReady ? appearance.accent.opacity(0.24) : appearance.edge.opacity(0.45),
+                    lineWidth: 0.6
+                )
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 
 private struct StoryConfigGroupCard<Content: View>: View {
     let title: String
@@ -684,9 +834,10 @@ private struct StoryConfigGroupCard<Content: View>: View {
                 )
                 .overlay {
                     RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                        .strokeBorder(appearance.edge.opacity(0.78), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
+                .shadow(color: appearance.cardShadow.opacity(0.65), radius: 5, x: 0, y: 2)
         }
     }
 }

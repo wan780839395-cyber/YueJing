@@ -441,11 +441,15 @@ public enum StoryImmersiveOpeningGenerator {
         do {
             let raw = try await completion(draft.configuration, draft.body)
             try Task.checkCancellation()
-            var json = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if json.hasPrefix("```"), json.hasSuffix("```"), let newline = json.firstIndex(of: "\n") {
-                json = String(json[json.index(after: newline)...].dropLast(3))
+            var json = raw.replacingOccurrences(of: #"(?is)<(thought|thinking)>.*?</\1>"#, with: "", options: .regularExpression)
+            // Prefer the fenced array: explanatory prose on either side can contain brackets too.
+            if let fence = json.range(of: #"(?is)```(?:json)?\s*\[.*?\]\s*```"#, options: .regularExpression) {
+                json = String(json[fence])
             }
-            let questions = try JSONDecoder().decode([Question].self, from: Data(json.utf8))
+            guard let first = json.firstIndex(of: "["), let last = json.lastIndex(of: "]"), first < last else {
+                return draft.fallbackQuestions
+            }
+            let questions = try JSONDecoder().decode([Question].self, from: Data(json[first...last].utf8))
             let valid = questions.filter { !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.placeholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             return valid.count >= 3 ? Array(valid.prefix(6)) : draft.fallbackQuestions
         } catch is CancellationError { throw CancellationError() }
