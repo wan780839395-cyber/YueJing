@@ -754,10 +754,6 @@ struct StoryStyleConfirmSheet: View {
 
     @State private var expandedIndices: Set<Int> = []
 
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -936,7 +932,7 @@ struct StoryStyleConfirmSheet: View {
                 .frame(maxWidth: .infinity, minHeight: 46)
         }
         .buttonStyle(AppControlButtonStyle(
-            foreground: primaryButtonForeground,
+            foreground: appearance.primaryButtonForeground,
             surface: appearance.accent,
             cornerRadius: 14
         ))
@@ -1081,7 +1077,7 @@ struct StoryStyleCompareSheet: View {
                     } label: {
                         Text(item.name)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                            .foregroundStyle(isSelected ? appearance.primaryButtonForeground : appearance.foreground)
                             .frame(maxWidth: .infinity, minHeight: 36)
                             .padding(.horizontal, 8)
                             .background(
@@ -1094,5 +1090,11 @@ struct StoryStyleCompareSheet: View {
                 }
             }
         }
+    }
+}
+
+private extension LibraryAppearance {
+    var primaryButtonForeground: Color {
+        isDarkSurface ? Color.black.opacity(0.9) : Color.white
     }
 }
