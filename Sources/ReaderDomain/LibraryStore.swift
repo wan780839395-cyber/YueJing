@@ -1177,6 +1177,13 @@ extension LibraryStore {
         }
     }
 
+    func canIllustrate(sessionID: UUID, expected: StoryTurn) throws -> Bool {
+        try StoryTurnError.protect { try queue.read { db in
+            guard try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db) == expected else { throw StoryTurnError.staleCount }
+            return try Int.fetchOne(db, sql: "SELECT 1 FROM storyRecallClips WHERE turnID=? LIMIT 1", arguments: [expected.id.uuidString]) == nil
+        } }
+    }
+
     private static func savedTurn(sessionID: UUID, turnID: UUID, in db: Database) throws -> StoryTurn {
         guard let row = try Row.fetchOne(db, sql: """
             SELECT t.sequence, t.action, t.narration, o.modelName FROM storyTurns t

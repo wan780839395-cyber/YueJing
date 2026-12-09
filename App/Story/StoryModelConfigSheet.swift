@@ -2262,7 +2262,6 @@ struct StoryImageModelConfigCard: View {
     @State private var suppressHealthResetForApprovedNil = false
     @State private var suppressHealthResetForModel: String?
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
-    @AppStorage(StoryInlineImageGuidance.enabledKey) private var inlineImageGuidanceEnabled = true
     @State private var maxConcurrentImages: Int = StoryImageRuntimeSettings.maxConcurrent()
     @State private var isViewActive = false
     private enum ImageEndpointMode: Equatable {
@@ -2970,19 +2969,10 @@ struct StoryImageModelConfigCard: View {
                 .frame(height: 0.5)
                 .accessibilityHidden(true)
 
-            Toggle(isOn: $inlineImageGuidanceEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("文中自动插图引导 · 预设优先")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("向模型注入内置 [img: ...] 插图引导；预设自带生图时自动让位给预设。")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(appearance.accent)
-            .accessibilityIdentifier("story.imageModel.inlineImageGuidance")
+            StoryInlineImageGuidanceSettingsCard(
+                appearance: appearance,
+                accessibilityPrefix: "story.imageModel.inlineImageGuidance"
+            )
 
             Rectangle()
                 .fill(appearance.edge.opacity(0.4))

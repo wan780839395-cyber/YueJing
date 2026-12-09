@@ -71,8 +71,14 @@ public enum StoryActionSuggestions {
             prose += source.substring(with: NSRange(location: start, length: match.range.location - start))
             start = NSMaxRange(match.range)
             let tag = source.substring(with: match.range(at: 1)).lowercased()
-            let block = source.substring(with: match.range(at: 2)).replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+            let block = source.substring(with: match.range(at: 2))
+                .replacingOccurrences(of: #"(?i)</?(?:option|li|p)\b[^>]*>|<br\s*/?>"#, with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)</?(?:b|strong|i|em|span|ul|ol)\b[^>]*>"#, with: "", options: .regularExpression)
             let parsed = replyOptions(block, format: tag == "small" ? .small : .tagged)
+            if tag != "small", parsed.choices.isEmpty {
+                prose += source.substring(with: match.range)
+                continue
+            }
             choices.append(contentsOf: parsed.choices)
             tips.append(contentsOf: parsed.tips)
         }

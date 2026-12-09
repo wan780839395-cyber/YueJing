@@ -96,18 +96,18 @@ FILES = {
     "ReaderDomainTests/EPUBWOFFDecoderTests.swift": """woffUncompressedMatchesGoldenSFNT woffCompressedMatchesGoldenSFNT woffMixedCompressionMatchesGoldenSFNT woffPhysicalTableOrderAndDataSliceAreIndependent woffSupportedFlavorsPreserveVersionAndWholeChecksum woffAuxiliaryPayloadIsSafelyIgnoredNotMetadataValidated woffRejectsWOFF2AndCollections woffRejectsEveryTruncatedPrefix woffRejectsHeaderLengthReservedFlavorAndTableCount woffRejectsDuplicateUnsortedAndNonASCIITags woffRejectsTableRangeAlignmentAndLengthViolations woffRejectsOverlapsGapsNonzeroPaddingAndTrailingBytes woffRejectsInconsistentTotalSFNTSize woffRejectsInputDeclaredAndCumulativeOutputBudgets woffRejectsTableAndHeadChecksumCorruption woffHeadAdjustmentExcludedFromTableChecksumAndRebuilt woffRejectsMissingOrTooShortHead woffRejectsInvalidZlibAndAdlerChecksum woffRejectsTruncatedZlibStreamWithoutEnd woffRejectsTrailingAndConcatenatedZlibStreams woffRejectsRawDeflateWithoutZlibWrapper woffRejectsShortAndOverlongInflatedOutput woffRejectsInconsistentAuxiliaryPresence woffRejectsAuxiliaryOverlapAlignmentOrderAndBounds woffRejectsAdvertisedMetadataExpansionOverBudget woffAcceptsExactEightMiBDecodedBoundary""",
     "YueJingHostTests/EPUBWarningStateTests.swift": """epubWarningBadChapterToNormalRetainsOnlySessionHistory epubWarningReaderChoiceAndAuthorReturnDoNotInheritFallback epubWarningSuccessfulExplicitRetryClearsCurrentFallback epubWarningReopenRejectsPreviousSessionAndResetsRuntimeHistory epubWarningRevocationRejectsQueuedReadyAndOldToken epubWarningCurrentScrollReplacesFallbackAndRearmsNotice epubWarningBookIssuesStayInDetailsWithoutCurrentChapterVerdict epubWarningSummaryDistinguishesForcedLayoutFromUserChoice epubWarningPendingRestorationDoesNotRecordFallback""",
     "YueJingHostTests/EPUBFontLoadingHostTests.swift": """epubWebKitDecodesSyntheticFontServesResourceAndMeasuresGlyphMetrics userBodyFontInOriginalLayoutRestoresAnchorAndCanFollowBookAgain deletingActiveBodyFontRestoresLiveGlyphWidthAndAnchor deletingSharedBodyFontInvalidatesOnlyMatchingBooksAcrossReimport bodyFontPreferenceAndCapabilityCannotSelectAnotherBookOrFile epubWebKitLoadsReconstructedWOFF2ThroughFontCapability epubWebKitGatesReadinessOnFontDecodingAndRebindsCapabilityAcrossEpochs epubWebKitRetriesTimedOutFontOnWarmExplicitOpenWithoutLateReflow epubWebKitRejectsInitialBadImageAndDecodeFailureBeforeRetryReady epubWebKitIsolatesFailedCondensedFaceFromNormalFace""",
-    "ReaderDomainTests/StoryPresetPresentationTests.swift": """bindingRulesFollowLegacyRulesAndTrimOnlySubstitutions detailsAndCommentsAreNativeOutsideHTMLPanels nyaTagsGameWrapperAndFencedLiterals builtInGuidanceYieldsToActiveDefinitionsInDraft""",
+    "ReaderDomainTests/StoryPresetPresentationTests.swift": """bindingRulesFollowLegacyRulesAndTrimOnlySubstitutions detailsAndCommentsAreNativeOutsideHTMLPanels nyaTagsGameWrapperAndFencedLiterals builtInGuidanceYieldsToActiveDefinitionsInDraft bareSummaryAndRichOptionsDoNotLoseUnparsedContent quoteLayersAndListsKeepOriginalPunctuation timelineIncludesOnlySummariesFromTheirOwnTurns illustrationModesPriorityAndSourceAnchors""",
     "ReaderDomainTests/StoryAdvancedTavernTests.swift": """generationTypeSelectsEntriesNudgePrefillAndSystemRuns regexMacroModesAndDraftVerbs worldBookDefaultsControlBoundaryCaseDepthAndRecursion staleScriptEditCannotOverwriteNewerTurn"""
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 422, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 426, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 103,
           "YueJingUITests": 17, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 586  # Declaration identities; the Bool parameter adds one execution (587).
+TOTAL = 590  # Declaration identities; the Bool parameter adds one execution (591).
 PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
     "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 423}
-EXECUTION_TOTAL = 587
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 427}
+EXECUTION_TOTAL = 591
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

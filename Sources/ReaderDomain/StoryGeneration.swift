@@ -72,7 +72,11 @@ public struct StoryTavernConfiguration: Sendable {
     public var regex = StoryRegexPipeline()
     public var plugins: [any StoryNativePlugin] = [StoryVariablePlugin()]
     public var declarativePlugins: [StoryDeclarativePluginSpec]
-    public var inlineImageGuidanceEnabled = UserDefaults.standard.object(forKey: StoryInlineImageGuidance.enabledKey) as? Bool ?? true
+    public var illustrationMode = StoryInlineImageGuidance.mode()
+    public var inlineImageGuidanceEnabled: Bool {
+        get { illustrationMode == .inline }
+        set { illustrationMode = newValue ? .inline : .off }
+    }
     /// Opt in without registering a custom tool. Nonempty `tools` also selects tool mode.
     public var toolModeEnabled = false
     public var tools: [StoryModelTool] = []
@@ -98,6 +102,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let configuration: StoryModelConfiguration
     public var endpoint: URL { configuration.endpoint }
     public var model: String { configuration.model }
+    public let permitsIllustrationDirector: Bool
     public let presetName: String?
     let presetID: String?
     public let messages: [StoryModelMessage]
@@ -207,8 +212,12 @@ enum StoryGenerationBuilder {
         let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
         var definitions = attempt.context.promptNotes + hostItems.map(\.content)
         definitions += specs.compactMap(\.scriptSource)
-        definitions += info.values.flatMap { $0.map(\.content) }
-        definitions += hits.atDepth.filter { !secrets.contains($0.message.content) }.map { $0.message.content }
+        definitions += worldBook.entries.filter { worldBook.isEnabled($0) }.map(\.content)
+        for task in preset?.scheduledTasks ?? [] where !task.disabled {
+            definitions.append(task.commands)
+            definitions += task.scaffold.map(\.text)
+            if task.userPrefEnabled { definitions += [task.userPrefText, task.userPrefBefore, task.userPrefAfter] }
+        }
         if let prefill = preset?.chatFormat?.assistantPrefill { definitions.append(prefill) }
         if tavern.generationType == .continue, let nudge = preset?.chatFormat?.continueNudge { definitions.append(nudge) }
         definitions += triggered.filter(\.enabled).map(\.content)
@@ -220,7 +229,8 @@ enum StoryGenerationBuilder {
             definitions += [function["name"], function["description"]].compactMap { $0 as? String }
         }
         var guidance = ""
-        if StoryInlineImageGuidance.shouldInject(enabled: tavern.inlineImageGuidanceEnabled, definitions: definitions) {
+        let builtInAllowed = StoryInlineImageGuidance.shouldInject(enabled: true, definitions: definitions)
+        if tavern.illustrationMode == .inline, builtInAllowed {
             let resolvedWorldGenre = StoryWorldGenre.resolve(
                 profileGenre: session.profile?.worldGenre,
                 bookTitle: session.bookTitle,
@@ -228,7 +238,7 @@ enum StoryGenerationBuilder {
                 premise: session.premise
             )
             let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
-            guidance = [StoryInlineImageGuidance.instruction, visual].filter { !$0.isEmpty }.joined(separator: "\n") + "\n\n"
+            guidance = [StoryInlineImageGuidance.prompt(), visual].filter { !$0.isEmpty }.joined(separator: "\n") + "\n\n"
         }
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
                                    includeCardExamples: !slots.contains(.dialogueExamples), inlineImageGuidance: guidance, regexMacros: regexMacros)
@@ -467,7 +477,7 @@ enum StoryGenerationBuilder {
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        return .init(id: UUID(), configuration: config, presetName: preset?.summary.name, presetID: preset?.summary.id,
+        return .init(id: UUID(), configuration: config, permitsIllustrationDirector: tavern.illustrationMode == .directorAPI && builtInAllowed, presetName: preset?.summary.name, presetID: preset?.summary.id,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
                      worldBookActivations: hits.newActivations,

@@ -16,22 +16,6 @@
       "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
     },
     {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "nyPresetRetainsBuiltinMessagesAndIgnoresProviderOptions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "absolutePresetEntriesUseOriginalHistorySlots"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "boundPresetRegexFiltersHistoryAndDisplayWithExplicitOverrides"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries"
-    },
-    {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
       "name": "littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState"
     },
@@ -82,6 +66,22 @@
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
       "name": "builtInGuidanceYieldsToActiveDefinitionsInDraft"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "bareSummaryAndRichOptionsDoNotLoseUnparsedContent"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "quoteLayersAndListsKeepOriginalPunctuation"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "timelineIncludesOnlySummariesFromTheirOwnTurns"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "illustrationModesPriorityAndSourceAnchors"
     },
     {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",

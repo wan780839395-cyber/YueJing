@@ -1774,13 +1774,33 @@ enum StoryProseRichText {
     static func inlineText(
         from spans: [StoryProseInlineSpan],
         style: StoryResolvedStyle,
-        trailingCursor: Bool = false
+        trailingCursor: Bool = false,
+        applyDialogueLayering: Bool = true
     ) -> Text {
+        let shouldLayer = applyDialogueLayering && style.dialogueLayeringEnabled
         var combined = Text("")
         for span in spans {
             switch span {
             case .plain(let value):
-                combined = combined + Text(value).foregroundColor(style.foreground)
+                if shouldLayer {
+                    let runs = StoryProseLayers.dialogueRuns(value)
+                    let hasDialogue = runs.contains(where: \.isDialogue)
+                    if hasDialogue {
+                        for run in runs {
+                            if run.isDialogue {
+                                combined = combined + Text(run.text)
+                                    .foregroundColor(style.dialogueHighlightColor)
+                            } else {
+                                combined = combined + Text(run.text)
+                                    .foregroundColor(style.narrationSoftColor)
+                            }
+                        }
+                    } else {
+                        combined = combined + Text(value).foregroundColor(style.narrationSoftColor)
+                    }
+                } else {
+                    combined = combined + Text(value).foregroundColor(style.foreground)
+                }
             case .innerThought(let value):
                 combined = combined + Text(value)
                     .font(style.innerThoughtFont)
@@ -1805,6 +1825,32 @@ enum StoryProseRichText {
             combined = combined + Text(" ▍").foregroundColor(style.accent)
         }
         return combined
+    }
+
+    static func listItemBodyText(
+        _ body: String,
+        style: StoryResolvedStyle,
+        trailingCursor: Bool = false
+    ) -> Text {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("【"),
+           let closeIdx = trimmed.firstIndex(of: "】"),
+           closeIdx > trimmed.startIndex {
+            let afterClose = trimmed.index(after: closeIdx)
+            let badge = String(trimmed[...closeIdx])
+            let remainder = String(trimmed[afterClose...])
+            let remainderSpans = StoryProseInlineParser.parse(remainder)
+            let remainderText = inlineText(
+                from: remainderSpans,
+                style: style,
+                trailingCursor: trailingCursor
+            )
+            return Text(badge)
+                .fontWeight(.semibold)
+                .foregroundColor(style.accent) + remainderText
+        }
+        let spans = StoryProseInlineParser.parse(body)
+        return inlineText(from: spans, style: style, trailingCursor: trailingCursor)
     }
 }
 
@@ -1836,6 +1882,29 @@ struct StoryProseParagraphView: View {
             .padding(.vertical, 6)
             .padding(.horizontal, 24)
             .accessibilityHidden(true)
+        } else if let listItem = StoryProseLayers.listItem(paragraph) {
+            let isBullet = listItem.marker == "-" || listItem.marker == "*" || listItem.marker == "•" || listItem.marker == "·"
+            let bodyText = StoryProseRichText.listItemBodyText(
+                listItem.body,
+                style: style,
+                trailingCursor: trailingCursor
+            )
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                if isBullet {
+                    Circle()
+                        .fill(style.accent.opacity(0.85))
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(y: -2)
+                        .accessibilityHidden(true)
+                } else {
+                    Text(listItem.marker)
+                        .font(.system(size: max(12, CGFloat(style.readingTypography.validated.fontSize) - 2), weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(style.accent)
+                }
+                renderedText(bodyText)
+            }
+            .padding(.leading, 8)
+            .padding(.vertical, 1)
         } else {
             let spans = StoryProseInlineParser.parse(paragraph)
             let richText = StoryProseRichText.inlineText(
@@ -2354,6 +2423,14 @@ struct StoryInlineImageCard: View {
     @State private var activeGenerateID: UUID?
     @State private var generateTask: Task<Void, Never>?
     @State private var hasAutoTriggered = false
+    @State private var momentVariantIndex = 0
+
+    private static let momentFramingVariants: [String] = [
+        "cinematic close-up focusing on character expression and subtle emotion, shallow depth of field",
+        "dramatic wide establishing shot highlighting environment and atmospheric lighting",
+        "dynamic over-the-shoulder perspective capturing tension and movement",
+        "poetic backlit silhouette with rich rim lighting and painterly detail"
+    ]
     private var effectivePrompt: String {
         let candidate = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return candidate.isEmpty ? prompt : candidate
@@ -2693,86 +2770,137 @@ struct StoryInlineImageCard: View {
             }
             return generatedImage == nil || hasPendingStyleChange ? "sparkles" : "arrow.clockwise"
         }()
-        return HStack(spacing: 8) {
-            Button {
-                triggerGenerate()
-            } label: {
-                Label(primaryTitle, systemImage: primaryIcon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(
-                        isGenerating && isQueued
-                            ? style.secondary
-                            : (hasPendingStyleChange ? style.primaryButtonForeground : style.accent)
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        isGenerating && isQueued
-                            ? style.surface.opacity(0.9)
-                            : (hasPendingStyleChange ? style.accent : style.accentSoft),
-                        in: Capsule()
-                    )
-            }
-            .buttonStyle(.plain)
-            .disabled(isGenerating)
-            .accessibilityIdentifier("story.inlineImage.generate")
-
-            if !isEditingPrompt && !isGenerating {
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
                 Button {
-                    draftPrompt = effectivePrompt
-                    isEditingPrompt = true
+                    triggerGenerate()
                 } label: {
-                    Label("微调提示词", systemImage: "slider.horizontal.3")
+                    Label(primaryTitle, systemImage: primaryIcon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            isGenerating && isQueued
+                                ? style.secondary
+                                : (hasPendingStyleChange ? style.primaryButtonForeground : style.accent)
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isGenerating && isQueued
+                                ? style.surface.opacity(0.9)
+                                : (hasPendingStyleChange ? style.accent : style.accentSoft),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isGenerating)
+                .accessibilityIdentifier("story.inlineImage.generate")
+
+                if !isEditingPrompt && !isGenerating {
+                    Button {
+                        StoryHaptics.selection()
+                        triggerNextMomentVariant()
+                    } label: {
+                        Label("换个瞬间", systemImage: "camera.viewfinder")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(style.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(style.accentSoft.opacity(0.75), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.inlineImage.switchMoment")
+
+                    Button {
+                        StoryHaptics.selection()
+                        triggerCycleStyleAndRegenerate()
+                    } label: {
+                        Label("切画风重绘", systemImage: "paintpalette.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(style.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(style.surface.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.inlineImage.cycleStyleRegenerate")
+
+                    Button {
+                        draftPrompt = effectivePrompt
+                        isEditingPrompt = true
+                    } label: {
+                        Label("微调提示词", systemImage: "slider.horizontal.3")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(style.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(style.surface.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.inlineImage.tweakPrompt")
+                }
+
+                if !isGenerating, sessionID != nil {
+                    Button {
+                        StoryHaptics.selection()
+                        isPresentingVisualManager = true
+                    } label: {
+                        Label(
+                            consistencyResult.appliedNames.isEmpty ? "角色形象" : "形象(\(consistencyResult.appliedNames.count))",
+                            systemImage: "person.2.crop.square.stack"
+                        )
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(style.secondary)
+                        .foregroundStyle(consistencyResult.appliedNames.isEmpty ? style.secondary : style.accent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(style.surface.opacity(0.85), in: Capsule())
+                        .background(
+                            consistencyResult.appliedNames.isEmpty ? style.surface.opacity(0.85) : style.accentSoft,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.inlineImage.visualSheets")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.inlineImage.tweakPrompt")
-            }
 
-            if !isGenerating, sessionID != nil {
-                Button {
-                    StoryHaptics.selection()
-                    isPresentingVisualManager = true
-                } label: {
-                    Label(
-                        consistencyResult.appliedNames.isEmpty ? "角色形象" : "形象(\(consistencyResult.appliedNames.count))",
-                        systemImage: "person.2.crop.square.stack"
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(consistencyResult.appliedNames.isEmpty ? style.secondary : style.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        consistencyResult.appliedNames.isEmpty ? style.surface.opacity(0.85) : style.accentSoft,
-                        in: Capsule()
-                    )
+                if isGenerating {
+                    Button {
+                        StoryHaptics.selection()
+                        hasAutoTriggered = true
+                        cancelGeneration()
+                    } label: {
+                        Text("取消")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(style.sealAccent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(style.sealSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isQueued ? "退出绘制队列" : "取消正在进行的画面绘制")
+                    .accessibilityIdentifier("story.inlineImage.cancel")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.inlineImage.visualSheets")
-            }
-
-            if isGenerating {
-                Button {
-                    StoryHaptics.selection()
-                    hasAutoTriggered = true
-                    cancelGeneration()
-                } label: {
-                    Text("取消")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(style.sealAccent)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(style.sealSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isQueued ? "退出绘制队列" : "取消正在进行的画面绘制")
-                .accessibilityIdentifier("story.inlineImage.cancel")
             }
         }
+    }
+
+    private func triggerNextMomentVariant() {
+        let base = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return }
+        let variant = Self.momentFramingVariants[momentVariantIndex % Self.momentFramingVariants.count]
+        momentVariantIndex += 1
+        customPrompt = "\(base), \(variant)"
+        triggerGenerate()
+    }
+
+    private func triggerCycleStyleAndRegenerate() {
+        let presets = styleStore.presets
+        guard presets.count > 1 else {
+            triggerGenerate()
+            return
+        }
+        let currentIndex = presets.firstIndex(where: { $0.id == activeStyle.id }) ?? 0
+        let nextPreset = presets[(currentIndex + 1) % presets.count]
+        applySelectedStyle(nextPreset)
+        triggerGenerate()
     }
 
     private func applySelectedStyle(_ picked: StoryImageStylePreset) {
@@ -3292,5 +3420,199 @@ private struct StoryGalleryDetailSheet: View {
                 errorMessage = "重绘失败：\(error.localizedDescription)"
             }
         }
+    }
+}
+
+// MARK: - Inline Image Guidance & Illustration Director Settings Card
+
+@MainActor
+struct StoryInlineImageGuidanceSettingsCard: View {
+    let appearance: LibraryAppearance
+    var accessibilityPrefix: String = "story.settings.inlineImageGuidance"
+
+    @State private var selectedMode: StoryInlineImageGuidance.Mode = StoryInlineImageGuidance.mode()
+    @State private var maxImagesPerTurn: Int = StoryInlineImageGuidance.count()
+    @State private var customPromptText: String = StoryInlineImageGuidance.prompt()
+    @State private var isPromptEditorExpanded = false
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
+    }
+
+    private var modeChoices: [(mode: StoryInlineImageGuidance.Mode, label: String)] {
+        [
+            (.off, "关闭"),
+            (.inline, "主模型直出"),
+            (.directorAPI, "独立画面提炼 API")
+        ]
+    }
+
+    private var isUsingCustomPrompt: Bool {
+        customPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+            != StoryInlineImageGuidance.instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("文中自动插图引导 · 预设优先")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Text("预设/角色卡/工具自带生图时自动让位给预设，不冲突、不重复出图。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(modeChoices, id: \.mode.rawValue) { item in
+                    let isSelected = selectedMode == item.mode
+                    Button {
+                        StoryHaptics.selection()
+                        selectedMode = item.mode
+                        UserDefaults.standard.set(item.mode.rawValue, forKey: StoryInlineImageGuidance.modeKey)
+                    } label: {
+                        Text(item.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .padding(.horizontal, 6)
+                            .background(
+                                isSelected ? appearance.accent : appearance.subtleSurface,
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? appearance.accent : appearance.edge.opacity(0.65),
+                                        lineWidth: 0.7
+                                    )
+                                    .allowsHitTesting(false)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("\(accessibilityPrefix).mode.\(item.mode.rawValue)")
+                }
+            }
+
+            if selectedMode == .directorAPI {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("每回合提炼画面张数")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 4)
+                        Text("最多 \(maxImagesPerTurn) 张 · 仅使用已配摘要/任务模型")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(1...3, id: \.self) { count in
+                            let isSelected = maxImagesPerTurn == count
+                            Button {
+                                StoryHaptics.selection()
+                                maxImagesPerTurn = count
+                                UserDefaults.standard.set(count, forKey: StoryInlineImageGuidance.countKey)
+                            } label: {
+                                Text("\(count) 张")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                                    .frame(maxWidth: .infinity, minHeight: 30)
+                                    .background(
+                                        isSelected ? appearance.accent : appearance.subtleSurface,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("\(accessibilityPrefix).count.\(count)")
+                        }
+                    }
+                }
+            }
+
+            if selectedMode != .off {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        StoryHaptics.selection()
+                        isPromptEditorExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.alignleft")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .accessibilityHidden(true)
+                            Text(isUsingCustomPrompt ? "插图引导提示词（已自定义）" : "插图引导提示词（默认）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Spacer(minLength: 4)
+                            Image(systemName: isPromptEditorExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.secondary)
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("\(accessibilityPrefix).promptToggle")
+
+                    if isPromptEditorExpanded {
+                        TextEditor(text: $customPromptText)
+                            .font(.caption)
+                            .foregroundStyle(appearance.foreground)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 88, maxHeight: 140)
+                            .padding(8)
+                            .background(appearance.subtleSurface.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.7)
+                                    .allowsHitTesting(false)
+                            }
+                            .onChange(of: customPromptText) { newValue in
+                                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed.isEmpty || trimmed == StoryInlineImageGuidance.instruction.trimmingCharacters(in: .whitespacesAndNewlines) {
+                                    UserDefaults.standard.removeObject(forKey: StoryInlineImageGuidance.promptKey)
+                                } else {
+                                    UserDefaults.standard.set(newValue, forKey: StoryInlineImageGuidance.promptKey)
+                                }
+                            }
+                            .accessibilityIdentifier("\(accessibilityPrefix).promptEditor")
+
+                        HStack {
+                            Text("支持自定义画面偏好与风格要求")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                            Spacer(minLength: 8)
+                            Button("恢复默认") {
+                                StoryHaptics.selection()
+                                UserDefaults.standard.removeObject(forKey: StoryInlineImageGuidance.promptKey)
+                                customPromptText = StoryInlineImageGuidance.instruction
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .disabled(!isUsingCustomPrompt)
+                            .opacity(isUsingCustomPrompt ? 1 : 0.45)
+                            .accessibilityIdentifier("\(accessibilityPrefix).resetPrompt")
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            selectedMode = StoryInlineImageGuidance.mode()
+            maxImagesPerTurn = StoryInlineImageGuidance.count()
+            customPromptText = StoryInlineImageGuidance.prompt()
+        }
+        .accessibilityIdentifier(accessibilityPrefix)
     }
 }

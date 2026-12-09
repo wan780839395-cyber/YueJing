@@ -126,3 +126,43 @@ public enum StoryProseInlineParser: Sendable {
         return result
     }
 }
+
+/// Display-only segmentation; does not modify the stored narration.
+public enum StoryProseLayers {
+    public struct Run: Equatable, Sendable { public let text: String, isDialogue: Bool }
+    private static let dialogue = try! NSRegularExpression(pattern: #"“[^”\r\n]+”|「[^」\r\n]+」"#)
+    private static let list = try! NSRegularExpression(pattern: #"^\h*([-*+•]|\d+[.、)）])\h+(.+)$"#)
+    public static func dialogueRuns(_ text: String) -> [Run] {
+        let source = text as NSString
+        var result: [Run] = [], cursor = 0
+        for match in dialogue.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            if cursor < match.range.location {
+                result.append(.init(text: source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)), isDialogue: false))
+            }
+            result.append(.init(text: source.substring(with: match.range), isDialogue: true))
+            cursor = NSMaxRange(match.range)
+        }
+        if cursor < source.length { result.append(.init(text: source.substring(from: cursor), isDialogue: false)) }
+        return result
+    }
+    public static func listItem(_ text: String) -> (marker: String, body: String)? {
+        guard let match = list.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return ((text as NSString).substring(with: match.range(at: 1)), (text as NSString).substring(with: match.range(at: 2)))
+    }
+}
+
+public enum StoryTurnSummaryRecap {
+    public struct Entry: Identifiable, Equatable, Sendable { public let id: UUID, sequence: Int, text: String }
+    public static func entries(from turns: [StoryTurn]) -> [Entry] {
+        turns.compactMap { turn in
+            let prose = StoryThinkingExtractor.extract(from: turn.narration).prose
+            let parts = StoryFrontendBlockParser.split(prose).compactMap { segment -> String? in
+                guard case let .details(summary, body) = segment,
+                      ["剧情小总结", "剧情总结", "本幕总结"].contains(summary.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+                let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            return parts.isEmpty ? nil : .init(id: turn.id, sequence: turn.sequence, text: parts.joined(separator: "\n\n"))
+        }
+    }
+}

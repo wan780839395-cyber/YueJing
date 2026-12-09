@@ -76,7 +76,7 @@ public struct StoryModelConfiguration: Equatable, Sendable {
     public internal(set) var directStorySend: Bool = false
     public var runtime: StoryModelRuntimeSettings = .default
     // Disambiguates credentials when another role uses the same endpoint and model.
-    internal enum CredentialScope: Sendable { case chat, summary, onboarding }
+    internal enum CredentialScope: Sendable { case chat, summary, onboarding, directorSummary }
     internal var credentialScope: CredentialScope = .chat
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -667,6 +667,9 @@ extension StoryModelVault {
         }
         let profiles: Profiles
         switch expected.credentialScope {
+        case .directorSummary:
+            guard let record = try readProfiles(storage).activeSummary?.textRecord, matches(record) else { return nil }
+            return record
         case .chat:
             if let primary = try readChat(), matches(primary) { return primary }
             profiles = try readProfiles(storage)

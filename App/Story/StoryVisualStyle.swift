@@ -2,6 +2,51 @@ import Foundation
 import ReaderDomain
 import SwiftUI
 
+/// Reading spacing density tier for Story theater prose.
+enum StoryReadingDensity: String, CaseIterable, Equatable, Sendable {
+    case compact = "compact"
+    case comfortable = "comfortable"
+    case relaxed = "relaxed"
+
+    static let storageKey = "story.reading.density"
+
+    var displayName: String {
+        switch self {
+        case .compact: return "紧致"
+        case .comfortable: return "舒适"
+        case .relaxed: return "宽松"
+        }
+    }
+
+    var horizontalInset: CGFloat {
+        switch self {
+        case .compact: return 16
+        case .comfortable: return 22
+        case .relaxed: return 28
+        }
+    }
+
+    var lineSpacingDelta: CGFloat {
+        switch self {
+        case .compact: return -1.5
+        case .comfortable: return 1.5
+        case .relaxed: return 4.0
+        }
+    }
+
+    var paragraphSpacingDelta: CGFloat {
+        switch self {
+        case .compact: return -2.0
+        case .comfortable: return 3.0
+        case .relaxed: return 7.0
+        }
+    }
+
+    static func resolved(from raw: String) -> StoryReadingDensity {
+        StoryReadingDensity(rawValue: raw) ?? .comfortable
+    }
+}
+
 /// Resolves a `StoryVisualRecipe` whitelist into concrete native iOS 16.6 SwiftUI
 /// colors, typography, atmosphere physics, and surface geometry while guaranteeing
 /// high legibility for long-form novel reading.
@@ -89,6 +134,8 @@ struct StoryResolvedStyle: Equatable {
     let edge: Color
     let readingTypography: StoryReadingTypography
     let customFontName: String?
+    var readingDensity: StoryReadingDensity = .comfortable
+    var dialogueLayeringEnabled: Bool = true
 
     var isStandard: Bool {
         recipe == .standard
@@ -124,8 +171,12 @@ struct StoryResolvedStyle: Equatable {
         }
     }
 
+    var proseHorizontalInset: CGFloat {
+        readingDensity.horizontalInset
+    }
+
     var proseParagraphSpacing: CGFloat {
-        CGFloat(readingTypography.validated.paragraphSpacing)
+        max(8, CGFloat(readingTypography.validated.paragraphSpacing) + readingDensity.paragraphSpacingDelta)
     }
 
     var chapterHeadingFont: Font {
@@ -141,14 +192,26 @@ struct StoryResolvedStyle: Equatable {
 
     var proseLineSpacing: CGFloat {
         let custom = readingTypography.validated
+        let base: CGFloat
         if !custom.isDefault {
-            return CGFloat(custom.lineSpacing)
+            base = CGFloat(custom.lineSpacing)
+        } else {
+            switch typography {
+            case .classicSerif: base = 9.5
+            case .editorialSans: base = 7.5
+            case .calligraphicHeader: base = 10.0
+            }
         }
-        switch typography {
-        case .classicSerif: return 9.5
-        case .editorialSans: return 7.5
-        case .calligraphicHeader: return 10.0
-        }
+        return max(4, base + readingDensity.lineSpacingDelta)
+    }
+
+    /// Subtle visual layering: quoted dialogue reads slightly crisper while surrounding narration sits gently softer.
+    var dialogueHighlightColor: Color {
+        foreground
+    }
+
+    var narrationSoftColor: Color {
+        foreground.opacity(isDark ? 0.84 : 0.86)
     }
 
     /// Distinct yet harmonious inner-monologue foreground color calibrated per palette and surface polarity.
@@ -216,7 +279,9 @@ struct StoryResolvedStyle: Equatable {
         recipe: StoryVisualRecipe,
         base: LibraryAppearance,
         readingTypography: StoryReadingTypography = .default,
-        customFontName: String? = nil
+        customFontName: String? = nil,
+        readingDensity: StoryReadingDensity = .comfortable,
+        dialogueLayeringEnabled: Bool = true
     ) -> StoryResolvedStyle {
         let p = PaletteKind(rawValue: recipe.palette) ?? .default
         let a = AtmosphereKind(rawValue: recipe.atmosphere) ?? .calm
@@ -242,7 +307,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: base.sealSoft,
                 edge: base.edge,
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         case .noirBrass:
             return StoryResolvedStyle(
@@ -262,7 +329,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: Color(red: 0.482, green: 0.667, blue: 0.718).opacity(0.18),
                 edge: Color(red: 0.898, green: 0.718, blue: 0.369).opacity(0.32),
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         case .inkPaper:
             return StoryResolvedStyle(
@@ -282,7 +351,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: Color(red: 0.173, green: 0.392, blue: 0.431).opacity(0.14),
                 edge: Color(red: 0.173, green: 0.392, blue: 0.431).opacity(0.28),
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         case .deepOrbit:
             return StoryResolvedStyle(
@@ -302,7 +373,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: Color(red: 1.000, green: 0.616, blue: 0.231).opacity(0.18),
                 edge: Color(red: 0.267, green: 0.847, blue: 1.000).opacity(0.34),
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         case .warmAmber:
             return StoryResolvedStyle(
@@ -322,7 +395,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: Color(red: 0.310, green: 0.580, blue: 0.471).opacity(0.15),
                 edge: Color(red: 0.831, green: 0.337, blue: 0.424).opacity(0.26),
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         case .crimsonMist:
             return StoryResolvedStyle(
@@ -342,7 +417,9 @@ struct StoryResolvedStyle: Equatable {
                 sealSoft: Color(red: 0.910, green: 0.690, blue: 0.420).opacity(0.18),
                 edge: Color(red: 0.918, green: 0.357, blue: 0.396).opacity(0.34),
                 readingTypography: validatedTypography,
-                customFontName: customFontName
+                customFontName: customFontName,
+                readingDensity: readingDensity,
+                dialogueLayeringEnabled: dialogueLayeringEnabled
             )
         }
     }

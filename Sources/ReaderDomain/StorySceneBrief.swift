@@ -57,10 +57,21 @@ struct StorySceneMemory: Sendable {
 
 public enum StoryInlineImageGuidance {
     public static let enabledKey = "story.inlineImageGuidance.enabled"
-    static let instruction = "文中插图：在值得描绘的场景后单独写 [img: 人物、动作、环境与构图的简明画面描述]；无需配图时省略。"
+    public enum Mode: String, CaseIterable, Sendable { case off, inline, directorAPI }
+    public static let modeKey = "story.illustration.mode", promptKey = "story.illustration.prompt", countKey = "story.illustration.count"
+    public static func mode(defaults: UserDefaults = .standard) -> Mode {
+        if let raw = defaults.string(forKey: modeKey) { return Mode(rawValue: raw) ?? .off }
+        return defaults.object(forKey: enabledKey) as? Bool == false ? .off : .inline
+    }
+    public static func prompt(defaults: UserDefaults = .standard) -> String {
+        let custom = defaults.string(forKey: promptKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return custom.isEmpty ? instruction : custom
+    }
+    public static func count(defaults: UserDefaults = .standard) -> Int { min(3, max(1, defaults.integer(forKey: countKey))) }
+    public static let instruction = "文中插图：在值得描绘的场景后单独写 [img: 人物、动作、环境与构图的简明画面描述]；无需配图时省略。"
     static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
         enabled && !definitions.contains { text in
-            text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate_image\b|\bimage_generation\b|\btext_to_image\b"#, options: .regularExpression) != nil
+            text.range(of: #"(?i)\[\s*img\s*:|<\s*(?:img|image_prompt)\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil
         }
     }
 }

@@ -69,3 +69,64 @@ struct StoryPresetPresentationTests {
         #expect(try !content(true, nil, external: tools).contains("[img:"))
     }
 }
+
+extension StoryPresetPresentationTests {
+    @Test func bareSummaryAndRichOptionsDoNotLoseUnparsedContent() {
+        let raw = "A<summary>Memo</summary>B<options><option><b>Go</b></option><option>Wait</option><br>3. Ask</options>"
+        let parsed = StoryActionSuggestions.extractSmallBlock(from: raw)
+        #expect(parsed.choices == ["Go", "Wait", "Ask"])
+        #expect(StoryFrontendBlockParser.split(parsed.prose) == [.prose("A"), .details(summary: "剧情小总结", body: "Memo"), .prose("B")])
+        let malformed = "A<options><b></b><br></options>B"
+        #expect(StoryActionSuggestions.extractSmallBlock(from: malformed).prose == malformed)
+    }
+
+    @Test func quoteLayersAndListsKeepOriginalPunctuation() throws {
+        let item = try #require(StoryProseLayers.listItem("  2. 【提示】“向左”，她说，「继续」。"))
+        #expect(item.marker == "2.")
+        let runs = StoryProseLayers.dialogueRuns(item.body)
+        #expect(runs.map(\.text).joined() == item.body)
+        #expect(runs.filter(\.isDialogue).map(\.text) == ["“向左”", "「继续」"])
+        #expect(StoryProseLayers.listItem("---") == nil)
+    }
+
+    @Test func timelineIncludesOnlySummariesFromTheirOwnTurns() {
+        func turn(_ n: Int, _ text: String) -> StoryTurn { .init(id: UUID(), sequence: n, action: "", narration: text) }
+        let a = turn(1, "<think><summary>private</summary></think>Opening"), b = turn(2, "<summary>First</summary>"), c = turn(3, "<details><summary>本幕总结</summary>Second</details>")
+        let recap = StoryTurnSummaryRecap.entries(from: [a,b,c])
+        #expect(recap.map(\.id) == [b.id, c.id] && recap.map(\.sequence) == [2,3])
+        #expect(recap.map(\.text) == ["First", "Second"])
+    }
+
+    @Test func illustrationModesPriorityAndSourceAnchors() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: StoryInlineImageGuidance.enabledKey)
+        #expect(StoryInlineImageGuidance.mode(defaults: defaults) == .off)
+        defaults.set("directorAPI", forKey: StoryInlineImageGuidance.modeKey)
+        defaults.set(7, forKey: StoryInlineImageGuidance.countKey)
+        defaults.set("Ink wash", forKey: StoryInlineImageGuidance.promptKey)
+        #expect(StoryInlineImageGuidance.mode(defaults: defaults) == .directorAPI && StoryInlineImageGuidance.count(defaults: defaults) == 3)
+        #expect(StoryInlineImageGuidance.prompt(defaults: defaults) == "Ink wash")
+        defaults.removeObject(forKey: StoryInlineImageGuidance.promptKey)
+        #expect(StoryInlineImageGuidance.prompt(defaults: defaults) == StoryInlineImageGuidance.instruction)
+        let source = "<think>private</think>First 🌙\r\n\r\nSecond.\n<summary>Memo</summary>"
+        let plan = try #require(try StoryIllustrationDirector.plan(source, limit: 2))
+        #expect(plan.paragraphs.map(\.text) == ["First 🌙", "Second."])
+        let edited = try plan.applying(#"[{"paragraph":2,"prompt":"Night sky"},{"paragraph":1,"prompt":"Moonlight"}]"#)
+        #expect(edited.contains("First 🌙\n[img: Moonlight]") && edited.contains("Second.\n[img: Night sky]"))
+        #expect(edited.hasPrefix("<think>private</think>") && edited.hasSuffix("<summary>Memo</summary>"))
+        #expect(throws: StoryIllustrationDirector.Failure.self) { try plan.applying(#"[{"paragraph":3,"prompt":"Oops"}]"#) }
+        for existing in ["<img src='example'>", "[IMG: existing]"] {
+            #expect(try StoryIllustrationDirector.plan(existing, limit: 1) == nil)
+        }
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "Book", roleKind: .original, roleName: "Reader", premise: "", opening: "Start", presetID: nil, createdAt: Date())
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://example.invalid/v1/chat/completions")!, model: "fixture")
+        func draft(_ instruction: String) throws -> StoryGenerationDraft {
+            var tavern = StoryTavernConfiguration(); tavern.illustrationMode = .directorAPI
+            return try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset(instruction), action: "Act", configuration: config, tavern: tavern)
+        }
+        let allowed = try draft("Describe the scene.")
+        #expect(allowed.permitsIllustrationDirector && !allowed.messages.contains { $0.content.contains(StoryInlineImageGuidance.instruction) })
+        #expect(try !draft("Use xb_generate_image").permitsIllustrationDirector)
+    }
+}

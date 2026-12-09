@@ -203,6 +203,8 @@ struct StorySessionTheaterView: View {
     @State private var chatChangedHookID = UUID()
     @State private var postReplyHookTask: Task<Void, Never>?
     @State private var postReplyHookID = UUID()
+    @State private var directorTask: Task<Void, Never>?
+    @State private var directorRunID = UUID()
     @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
     @State private var quickActionVarTask: Task<Void, Never>?
     @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var xiaoBaiXBlockRenderEnabled = true
@@ -214,12 +216,15 @@ struct StorySessionTheaterView: View {
     @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var xiaoBaiXVariablePanelEnabled = true
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
+    @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
+    @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
     @ObservedObject private var typographyStore = StoryTypographyObservableStore.shared
     @State private var activeCustomOpening: String?
     @State private var hasSyncedCustomOpening = false
     @State private var syncedSession: StorySession?
     @State private var isPresentingOpeningEditor = false
     @State private var isPresentingBranchGraph = false
+    @State private var isPresentingRecapSheet = false
     @State private var isPresentingImageGallery = false
     @State private var isPresentingSettingsSheet = false
     @State private var isPresentingTavernWorkshop = false
@@ -324,7 +329,9 @@ struct StorySessionTheaterView: View {
             recipe: activeRecipe,
             base: appearance,
             readingTypography: typographyStore.settings,
-            customFontName: typographyStore.resolvedCustomPostScriptName
+            customFontName: typographyStore.resolvedCustomPostScriptName,
+            readingDensity: StoryReadingDensity.resolved(from: readingDensityRaw),
+            dialogueLayeringEnabled: dialogueLayeringEnabled
         )
     }
 
@@ -485,6 +492,22 @@ struct StorySessionTheaterView: View {
                 }
             }
             .overlay(alignment: .top) {
+                LinearGradient(
+                    colors: [
+                        style.pageBackground,
+                        style.pageBackground.opacity(0.94),
+                        style.pageBackground.opacity(0.62),
+                        style.pageBackground.opacity(0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: isFloatingStatusBarVisible ? 116 : 68)
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .overlay(alignment: .top) {
                 if isFloatingStatusBarVisible && !shouldShowOnboardingOverlay {
                     StoryTheaterFloatingStatusBar(
                         roleName: session.roleName,
@@ -642,8 +665,8 @@ struct StorySessionTheaterView: View {
                             }
                         }
                 }
-                .padding(.horizontal, LibraryAppearance.horizontalInset)
-                .padding(.top, isFloatingStatusBarVisible ? 74 : 14)
+                .padding(.horizontal, style.proseHorizontalInset)
+                .padding(.top, isFloatingStatusBarVisible ? 84 : 24)
                 .padding(.bottom, 16)
             }
             .contentShape(Rectangle())
@@ -917,6 +940,7 @@ struct StorySessionTheaterView: View {
                 modelName: modelConfig?.model,
                 imageModelName: (try? StoryImageModelVault.load())?.model,
                 pendingMemoryCount: pendingMemoryTurns.count,
+                recapEntryCount: StoryTurnSummaryRecap.entries(from: turns).count,
                 generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: session.id).count,
                 characterVisualCount: StoryCharacterVisualStore.load(sessionID: session.id).count,
                 profileTraitCount: effectiveSession.profile?.traits.count ?? 0,
@@ -975,6 +999,13 @@ struct StorySessionTheaterView: View {
                         openMemorySheet(highlighting: nil)
                     }
                 },
+                onOpenRecap: {
+                    isPresentingSettingsSheet = false
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingRecapSheet = true
+                    }
+                },
                 onOpenBranchGraph: {
                     isPresentingSettingsSheet = false
                     Task { @MainActor in
@@ -1019,6 +1050,14 @@ struct StorySessionTheaterView: View {
                         }
                     }
                 }
+            )
+        }
+        .sheet(isPresented: $isPresentingRecapSheet) {
+            StoryRecapTimelineSheet(
+                appearance: appearance,
+                style: resolvedStyle,
+                sessionTitle: session.roleName,
+                entries: StoryTurnSummaryRecap.entries(from: turns)
             )
         }
         .sheet(isPresented: $isPresentingWorldBookManager) {
@@ -2975,6 +3014,9 @@ struct StorySessionTheaterView: View {
         postReplyHookID = UUID()
         postReplyHookTask?.cancel()
         postReplyHookTask = nil
+        directorRunID = UUID()
+        directorTask?.cancel()
+        directorTask = nil
         pendingDraft = nil
         pendingStyleDraft = nil
         pendingMemoryDraft = nil
@@ -3782,6 +3824,35 @@ struct StorySessionTheaterView: View {
                           session.id == postReplySession.id else { return }
                     applyHookUpdatedTurns(updatedTurns)
                     triggerLoadTavernState()
+                }
+                if StoryInlineImageGuidance.mode() == .directorAPI,
+                   let directorConfig = try? StoryModelVault.loadSummaryConfiguration() {
+                    let directorDraft = draft
+                    let directorTurn = newTurn
+                    let runID = UUID()
+                    directorRunID = runID
+                    directorTask?.cancel()
+                    directorTask = Task { @MainActor in
+                        defer {
+                            if directorRunID == runID {
+                                directorTask = nil
+                            }
+                        }
+                        guard let updatedTurn = try? await StoryIllustrationDirector.run(
+                            draft: directorDraft,
+                            turn: directorTurn,
+                            configuration: directorConfig,
+                            service: service
+                        ) else {
+                            return
+                        }
+                        guard !Task.isCancelled,
+                              directorRunID == runID,
+                              isViewActive,
+                              isRouteActive,
+                              session.id == targetSessionID else { return }
+                        applyHookUpdatedTurns([updatedTurn])
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -5788,6 +5859,7 @@ private struct StoryTheaterSettingsSheet: View {
     let modelName: String?
     let imageModelName: String?
     let pendingMemoryCount: Int
+    let recapEntryCount: Int
     let generatedImageCount: Int
     let characterVisualCount: Int
     let profileTraitCount: Int
@@ -5804,6 +5876,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onRefreshTurns: () -> Void
     let onToggleImmersive: () -> Void
     let onOpenMemory: () -> Void
+    let onOpenRecap: () -> Void
     let onOpenBranchGraph: () -> Void
     let onOpenImageGallery: () -> Void
     let onOpenOpeningEditor: () -> Void
@@ -5812,7 +5885,8 @@ private struct StoryTheaterSettingsSheet: View {
     let onDeleteSession: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
-    @AppStorage(StoryInlineImageGuidance.enabledKey) private var inlineImageGuidanceEnabled = true
+    @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
+    @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
 
     private var combinedModelDetail: String {
         let chatText = modelName.map { "对话：\($0)" } ?? "对话：未配置"
@@ -5838,6 +5912,13 @@ private struct StoryTheaterSettingsSheet: View {
                             detail: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看与整理",
                             disabled: false,
                             action: onOpenMemory
+                        )
+                        settingsRow(
+                            icon: "clock.arrow.circlepath",
+                            title: "剧情回顾（时间轴）",
+                            detail: recapEntryCount > 0 ? "已收录 \(recapEntryCount) 幕小总结" : "暂无回合小总结",
+                            disabled: false,
+                            action: onOpenRecap
                         )
                         settingsRow(
                             icon: "arrow.triangle.branch",
@@ -5935,28 +6016,89 @@ private struct StoryTheaterSettingsSheet: View {
                                 .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                                 .allowsHitTesting(false)
                         }
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "text.alignleft")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .frame(width: 24)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("阅读留白与行距")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(appearance.foreground)
+                                    Text("调节正文左右边距、行距与段距，默认「舒适」更耐读")
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                ForEach(StoryReadingDensity.allCases, id: \.rawValue) { density in
+                                    let selected = StoryReadingDensity.resolved(from: readingDensityRaw) == density
+                                    Button {
+                                        StoryHaptics.selection()
+                                        readingDensityRaw = density.rawValue
+                                    } label: {
+                                        Text(density == .comfortable ? "\(density.displayName)（默认）" : density.displayName)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(selected ? (appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white) : appearance.foreground)
+                                            .frame(maxWidth: .infinity, minHeight: 32)
+                                            .background(
+                                                selected ? appearance.accent : appearance.subtleSurface,
+                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .accessibilityIdentifier("story.settings.readingDensity.\(density.rawValue)")
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
                         HStack(spacing: 12) {
-                            Image(systemName: "sparkles.rectangle.stack")
+                            Image(systemName: "quote.bubble")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(appearance.accent)
                                 .frame(width: 24)
                                 .accessibilityHidden(true)
-                            Toggle(isOn: $inlineImageGuidanceEnabled) {
+                            Toggle(isOn: $dialogueLayeringEnabled) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("文中自动插图引导 · 预设优先")
+                                    Text("台词与旁白视觉分层")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(appearance.foreground)
-                                    Text("向模型注入内置 [img: ...] 插图引导；预设自带生图时自动让位给预设")
+                                    Text("引号台词保持清亮，旁白微柔降噪，长段落更易扫读")
                                         .font(.caption2)
                                         .foregroundStyle(appearance.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .tint(appearance.accent)
-                            .accessibilityIdentifier("story.settings.inlineImageGuidance")
+                            .accessibilityIdentifier("story.settings.dialogueLayering")
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                        StoryInlineImageGuidanceSettingsCard(
+                            appearance: appearance,
+                            accessibilityPrefix: "story.settings.inlineImageGuidance"
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay {
@@ -6574,5 +6716,103 @@ private struct StoryStreamingDraftCard: View {
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Story Recap Timeline Sheet (剧情回顾时间轴)
+
+@MainActor
+private struct StoryRecapTimelineSheet: View {
+    let appearance: LibraryAppearance
+    let style: StoryResolvedStyle
+    let sessionTitle: String
+    let entries: [StoryTurnSummaryRecap.Entry]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if entries.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(appearance.secondary)
+                            .accessibilityHidden(true)
+                        Text("暂无剧情小总结")
+                            .font(.headline)
+                            .foregroundStyle(appearance.foreground)
+                        Text("当回合正文中包含 <summary> 或剧情小总结时，将自动按幕次汇聚到此处，方便随时回顾。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                HStack(alignment: .top, spacing: 12) {
+                                    VStack(spacing: 0) {
+                                        Circle()
+                                            .fill(appearance.accent)
+                                            .frame(width: 9, height: 9)
+                                            .padding(.top, 6)
+                                        if idx < entries.count - 1 {
+                                            Rectangle()
+                                                .fill(appearance.edge.opacity(0.65))
+                                                .frame(width: 1.5)
+                                                .frame(maxHeight: .infinity)
+                                                .padding(.top, 4)
+                                        }
+                                    }
+                                    .frame(width: 14)
+                                    .accessibilityHidden(true)
+
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("第 \(entry.sequence) 幕")
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(appearance.accent)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(appearance.accentSoft, in: Capsule())
+
+                                        Text(entry.text)
+                                            .font(.subheadline)
+                                            .lineSpacing(5)
+                                            .foregroundStyle(appearance.foreground)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.7)
+                                            .allowsHitTesting(false)
+                                    }
+                                    .padding(.bottom, 14)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, LibraryAppearance.horizontalInset)
+                        .padding(.top, 14)
+                        .padding(.bottom, 28)
+                    }
+                }
+            }
+            .background(appearance.page.ignoresSafeArea())
+            .navigationTitle("剧情回顾 · \(sessionTitle)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .font(AppVisualStyle.actionFont)
+                        .foregroundStyle(appearance.accent)
+                }
+            }
+        }
+        .accessibilityIdentifier("story.recap.sheet")
     }
 }

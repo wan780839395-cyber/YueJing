@@ -8,7 +8,7 @@ public enum StoryProseSegment: Equatable, Sendable {
 public enum StoryFrontendBlockParser {
     private static let fence = try! NSRegularExpression(pattern: #"(?ms)^[ \t]*(`{3,})([^`\r\n]*)\r?\n(.*?)^\h*\1\h*(?=\r?$)"#)
     private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|details\b)"#
-    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment)\b[^>]*>"#)
+    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment|summary)\b[^>]*>"#)
 
     private static let summary = try! NSRegularExpression(pattern: #"(?is)^\s*<summary\b[^>]*>(.*?)</summary\s*>"#)
     private static let strayClose = try! NSRegularExpression(pattern: #"(?i)</(?:comment|details)\s*>"#)
@@ -52,7 +52,8 @@ public enum StoryFrontendBlockParser {
                 plain(NSRange(location: cursor, length: open.range.location-cursor))
                 if native {
                     let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
-                    if tag == "details", body.range(of: hint, options: .regularExpression) != nil {
+                    if tag == "summary" { segments.append(.details(summary: "剧情小总结", body: body)) }
+                    else if tag == "details", body.range(of: hint, options: .regularExpression) != nil {
                         segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location))))
                     } else if tag == "comment" { segments.append(.comment(body)) }
                     else if let title = summary.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) {
