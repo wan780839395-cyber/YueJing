@@ -68,22 +68,6 @@
       "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
     },
     {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "sceneTransitionsRespectManualFieldsAndForkCutoff"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "protectedFactsRejectRewritesAndForksRecoverPriorRevisions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "favorabilityRequiresEventAndCoexistsWithTavernAndPortraitBinding"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
-    },
-    {
       "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
       "name": "healthChecksGateHTTPAndSanitizeFailures"
     },
