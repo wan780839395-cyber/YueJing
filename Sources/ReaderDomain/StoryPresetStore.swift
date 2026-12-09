@@ -100,7 +100,11 @@ enum StoryPresetRows {
             if stored.snapshotRevision >= 1 {
                 // Same raw-file SHA: the previous editor could change entries, not insert or reorder them.
                 let existing = Dictionary(stored.entries.map { (Data($0.identifier.utf8), $0) }, uniquingKeysWith: { first, _ in first })
-                upgraded.entries = value.entries.map { existing[Data($0.identifier.utf8)] ?? $0 }
+                upgraded.entries = value.entries.map { imported in
+                    guard var edited = existing[Data(imported.identifier.utf8)] else { return imported }
+                    edited.injectionTriggers = imported.injectionTriggers
+                    return edited
+                }
             }
             return try update(upgraded, in: db)
         }
@@ -126,6 +130,7 @@ enum StoryPresetRows {
         var updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
                                          parameters: version.parameters, ignoredFields: version.ignoredFields,
                                          regexRules: version.regexRules, scheduledTasks: version.scheduledTasks)
+        updated.chatFormat = version.chatFormat
         updated.snapshotRevision = version.snapshotRevision
         try db.execute(sql: "UPDATE storyPresetVersions SET name=?,canSelect=?,snapshot=? WHERE id=?",
                        arguments: [summary.name, summary.canSelect, try JSONEncoder().encode(updated), summary.id])

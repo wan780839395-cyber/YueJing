@@ -109,6 +109,7 @@ struct StoryTavernCoreTests {
         let preset = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(parsed))
         #expect(preset.entries.first?.injectionDepth == 4 && preset.entries.first?.injectionOrder == 100)
         var tavern = StoryTavernConfiguration()
+        tavern.inlineImageGuidanceEnabled = false // This fixture asserts the exact unadorned slot order.
         tavern.worldBook.entries = [.init("前", constant: true, position: .beforeHistory),
                                     .init("后", constant: true, position: .afterHistory)]
         let turn = StoryTurn(id: UUID(), sequence: 1, action: "叩门", narration: "门开了。")

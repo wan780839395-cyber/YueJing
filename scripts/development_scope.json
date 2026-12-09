@@ -98,6 +98,38 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryCachedIllustrationOpensFromProseAndGallery"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "bindingRulesFollowLegacyRulesAndTrimOnlySubstitutions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "detailsAndCommentsAreNativeOutsideHTMLPanels"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "nyaTagsGameWrapperAndFencedLiterals"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "builtInGuidanceYieldsToActiveDefinitionsInDraft"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "name": "generationTypeSelectsEntriesNudgePrefillAndSystemRuns"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "name": "regexMacroModesAndDraftVerbs"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "name": "worldBookDefaultsControlBoundaryCaseDepthAndRecursion"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "name": "staleScriptEditCannotOverwriteNewerTurn"
     }
   ],
   "build_timeout_seconds": 900,

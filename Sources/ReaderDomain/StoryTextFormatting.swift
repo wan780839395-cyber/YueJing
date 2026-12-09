@@ -7,8 +7,8 @@ public struct StoryThinkingSplit: Equatable, Sendable {
 }
 
 public enum StoryThinkingExtractor: Sendable {
-    private static let tokens = try! NSRegularExpression(pattern: #"`{3,}|</?(?:thinking|think|thought_process)>"#, options: .caseInsensitive)
-    private static let openings = ["<thinking>", "<think>", "<thought_process>"]
+    private static let tokens = try! NSRegularExpression(pattern: #"`{3,}|<!--\s*</think>\s*-->|</?game>|</?(?:thinking|think|thought_process|think_nya~?|report_nya~?)>"#, options: .caseInsensitive)
+    private static let openings = ["<thinking>", "<think>", "<thought_process>", "<think_nya>", "<think_nya~>", "<report_nya>", "<report_nya~>"]
 
     public static func extract(from raw: String, allowUnclosed: Bool = false) -> StoryThinkingSplit {
         var cursor = raw.startIndex
@@ -27,14 +27,29 @@ public enum StoryThinkingExtractor: Sendable {
                 continue
             }
             guard fence == 0 else { continue }
-            if tag.hasPrefix("</") {
-                guard let active = opening, tag.dropFirst(2).dropLast().lowercased() == active.name else { continue }
+            let normalized = tag.lowercased()
+            if normalized == "<game>" || normalized == "</game>" || normalized.hasPrefix("<!--") {
+                if normalized.hasPrefix("<!--"), let active = opening {
+                    prose += raw[cursor..<active.range.lowerBound]
+                    appendThought(raw[active.range.upperBound..<range.lowerBound])
+                    opening = nil
+                    cursor = range.upperBound
+                } else if opening == nil {
+                    prose += raw[cursor..<range.lowerBound]
+                    cursor = range.upperBound
+                }
+                continue
+            }
+            let closing = normalized.hasPrefix("</")
+            let name = normalized.dropFirst(closing ? 2 : 1).dropLast().trimmingCharacters(in: CharacterSet(charactersIn: "~"))
+            if closing {
+                guard let active = opening, name == active.name else { continue }
                 prose += raw[cursor..<active.range.lowerBound]
                 appendThought(raw[active.range.upperBound..<range.lowerBound])
                 opening = nil
                 cursor = range.upperBound
             } else {
-                opening = (tag.dropFirst().dropLast().lowercased(), range)
+                opening = (name, range)
             }
         }
         if allowUnclosed, let active = opening {

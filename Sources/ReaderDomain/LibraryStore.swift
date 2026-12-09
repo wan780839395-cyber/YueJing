@@ -69,7 +69,7 @@ public actor LibraryStore {
                 let entry = preset.entries[index]
                 preset.entries[index] = .init(identifier: entry.identifier, name: entry.name, role: entry.role,
                     enabled: enabled, content: entry.content, isHistory: entry.isHistory, injectionPosition: entry.injectionPosition,
-                    injectionDepth: entry.injectionDepth, injectionOrder: entry.injectionOrder, isBuiltinSlot: entry.isBuiltinSlot)
+                    injectionDepth: entry.injectionDepth, injectionOrder: entry.injectionOrder, isBuiltinSlot: entry.isBuiltinSlot, injectionTriggers: entry.injectionTriggers)
                 return try StoryPresetRows.update(preset, in: db)
             }
         }
@@ -1186,20 +1186,21 @@ extension LibraryStore {
                          narration: row["narration"], modelName: row["modelName"])
     }
 
-    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) async throws -> StoryTurn {
-        try editTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration)
+    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) async throws -> StoryTurn {
+        try editTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration, expected: expected)
     }
 
     public func updateStoryTurnNarration(sessionID: UUID, turnID: UUID, narration: String) throws {
         _ = try editTurn(sessionID: sessionID, turnID: turnID, action: nil, narration: narration)
     }
 
-    private func editTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) throws -> StoryTurn {
+    private func editTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) throws -> StoryTurn {
         for case let text? in [action, narration] where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw StoryTurnError.invalidAction
         }
         return try StoryTurnError.protect {
             try queue.write { db in
+                if let expected, try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db) != expected { throw StoryTurnError.staleCount }
                 try db.execute(sql: """
                     UPDATE storyTurns SET action=COALESCE(?,action), narration=COALESCE(?,narration)
                     WHERE sessionID=? AND id=?

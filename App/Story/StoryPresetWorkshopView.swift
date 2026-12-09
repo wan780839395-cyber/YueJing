@@ -852,7 +852,7 @@ struct StoryPresetDetailView: View {
 
                 presetRegexRulesSection
 
-                if !version.parameters.isEmpty || !version.ignoredFields.isEmpty {
+                if !version.parameters.isEmpty || !version.effectiveIgnoredFields.isEmpty {
                     technicalDetailsCard
                 }
 
@@ -1439,7 +1439,8 @@ struct StoryPresetDetailView: View {
             isHistory: original.isHistory,
             injectionPosition: original.injectionPosition,
             injectionDepth: original.injectionDepth,
-            injectionOrder: original.injectionOrder
+            injectionOrder: original.injectionOrder,
+            injectionTriggers: original.injectionTriggers
         )
         var updatedVersion = version
         updatedVersion.entries[index] = updatedEntry
@@ -1504,12 +1505,13 @@ struct StoryPresetDetailView: View {
                     }
                 }
 
-                if !version.ignoredFields.isEmpty {
+                let displayedIgnoredFields = version.effectiveIgnoredFields
+                if !displayedIgnoredFields.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("已忽略字段（\(version.ignoredFields.count)）")
+                        Text("已忽略字段（\(displayedIgnoredFields.count)）")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.secondary)
-                        Text(version.ignoredFields.joined(separator: " · "))
+                        Text(displayedIgnoredFields.joined(separator: " · "))
                             .font(.caption.monospaced())
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1927,7 +1929,8 @@ struct StoryPresetEntryEditorSheet: View {
             isHistory: entry.isHistory,
             injectionPosition: injectionPosition,
             injectionDepth: max(0, injectionDepth),
-            injectionOrder: entry.injectionOrder
+            injectionOrder: entry.injectionOrder,
+            injectionTriggers: entry.injectionTriggers
         )
         isSaving = true
         errorMessage = nil
@@ -2338,24 +2341,30 @@ private struct StoryPresetDiagnosticsCard: View {
                     )
                 }
 
-                if sample.hasFrontendHTMLBlock {
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: "rectangle.3.group")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.top, 1)
-                            .accessibilityHidden(true)
-                        Text("当前预设正则会将部分样本输出转换为前端 HTML 卡片（此处仅静态标示结构，不执行脚本）。")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.foreground.opacity(0.9))
-                            .fixedSize(horizontal: false, vertical: true)
+                let hasStructuredSegments = segments.contains { segment in
+                    if case .prose = segment { return false }
+                    return true
+                }
+                if sample.hasFrontendHTMLBlock || hasStructuredSegments {
+                    if sample.hasFrontendHTMLBlock {
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "rectangle.3.group")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text("当前预设正则会将部分样本输出转换为前端 HTML 卡片（此处仅静态标示结构，不执行脚本）。")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.foreground.opacity(0.9))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .padding(9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
                             switch segment {
                             case .prose(let text):
                                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2386,6 +2395,22 @@ private struct StoryPresetDiagnosticsCard: View {
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.7)
                                         .allowsHitTesting(false)
+                                }
+                            case .details(let summary, let body):
+                                StoryDetailsDisclosureCard(
+                                    summary: summary,
+                                    bodyText: body,
+                                    style: previewStyle,
+                                    accessibilityID: "story.preset.diagnostics.preview.details.\(idx)"
+                                )
+                            case .comment(let commentText):
+                                let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    StoryCommentCalloutCard(
+                                        text: trimmed,
+                                        style: previewStyle,
+                                        accessibilityID: "story.preset.diagnostics.preview.comment.\(idx)"
+                                    )
                                 }
                             }
                         }

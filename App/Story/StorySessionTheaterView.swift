@@ -199,6 +199,10 @@ struct StorySessionTheaterView: View {
     @State private var displayRegexPipeline = StoryRegexPipeline()
     @State private var displayRegexFingerprint: String = StoryRegexPipeline().cacheFingerprint
     @State private var tavernLoadTask: Task<Void, Never>?
+    @State private var chatChangedHookTask: Task<Void, Never>?
+    @State private var chatChangedHookID = UUID()
+    @State private var postReplyHookTask: Task<Void, Never>?
+    @State private var postReplyHookID = UUID()
     @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
     @State private var quickActionVarTask: Task<Void, Never>?
     @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var xiaoBaiXBlockRenderEnabled = true
@@ -2053,7 +2057,7 @@ struct StorySessionTheaterView: View {
                 _ = try await service.popLastStoryTurn(sessionID: session.id, expectedCount: expectedCount)
                 turns.removeAll { $0.id == turn.id }
                 actionDraft = originalAction
-                triggerPrepareRemoteGeneration()
+                triggerPrepareRemoteGeneration(generationType: .regenerate)
             } catch {
                 submitBannerMessage = "重新生成失败：\(error.localizedDescription)"
             }
@@ -2963,6 +2967,14 @@ struct StorySessionTheaterView: View {
         forkTask = nil
         quickActionVarTask?.cancel()
         quickActionVarTask = nil
+        tavernLoadTask?.cancel()
+        tavernLoadTask = nil
+        chatChangedHookID = UUID()
+        chatChangedHookTask?.cancel()
+        chatChangedHookTask = nil
+        postReplyHookID = UUID()
+        postReplyHookTask?.cancel()
+        postReplyHookTask = nil
         pendingDraft = nil
         pendingStyleDraft = nil
         pendingMemoryDraft = nil
@@ -3495,7 +3507,10 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func triggerPrepareRemoteGeneration(forcePreview: Bool = false) {
+    private func triggerPrepareRemoteGeneration(
+        forcePreview: Bool = false,
+        generationType: StoryGenerationType = .normal
+    ) {
         guard canSubmitRemoteAction, let service = model.service else { return }
         guard let config = try? StoryModelVault.load() else {
             modelConfig = nil
@@ -3527,6 +3542,7 @@ struct StorySessionTheaterView: View {
             }
             do {
                 var tavern = StoryTavernConfiguration()
+                tavern.generationType = generationType
                 if !StoryXiaoBaiXRuntimeSettings.variableSystemEnabled() {
                     tavern.plugins.removeAll { $0 is StoryVariablePlugin }
                 }
@@ -3729,16 +3745,29 @@ struct StorySessionTheaterView: View {
                 StoryHaptics.success()
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
-                let postReplySession = session
+                let postReplySession = effectiveSession
                 let postReplyTurns = turns
                 let postReplyText = newTurn.narration
                 let postReplyPresetID = effectiveGlobalPresetID ?? postReplySession.presetID
-                Task { @MainActor in
+                let hookID = UUID()
+                postReplyHookID = hookID
+                postReplyHookTask?.cancel()
+                postReplyHookTask = Task { @MainActor in
+                    defer {
+                        if postReplyHookID == hookID {
+                            postReplyHookTask = nil
+                        }
+                    }
                     var postReplyPreset: StoryPresetVersion?
                     if let postReplyPresetID {
                         postReplyPreset = try? await service.store.storyPreset(id: postReplyPresetID)
                     }
-                    await StoryPresetScriptHookRunner.applyPostReplyHooks(
+                    guard !Task.isCancelled,
+                          postReplyHookID == hookID,
+                          isViewActive,
+                          isRouteActive,
+                          session.id == postReplySession.id else { return }
+                    let updatedTurns = await StoryPresetScriptHookRunner.applyPostReplyHooks(
                         session: postReplySession,
                         preset: postReplyPreset,
                         turns: postReplyTurns,
@@ -3746,6 +3775,13 @@ struct StorySessionTheaterView: View {
                         modelName: modelConfig?.model,
                         service: service
                     )
+                    guard !Task.isCancelled,
+                          postReplyHookID == hookID,
+                          isViewActive,
+                          isRouteActive,
+                          session.id == postReplySession.id else { return }
+                    applyHookUpdatedTurns(updatedTurns)
+                    triggerLoadTavernState()
                 }
             } catch is CancellationError {
                 return
@@ -3830,6 +3866,21 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func applyHookUpdatedTurns(_ updatedTurns: [StoryTurn]) {
+        guard !updatedTurns.isEmpty else { return }
+        let updatesByID = Dictionary(uniqueKeysWithValues: updatedTurns.map { ($0.id, $0) })
+        var didChange = false
+        for idx in turns.indices {
+            if let replacement = updatesByID[turns[idx].id], replacement != turns[idx] {
+                turns[idx] = replacement
+                didChange = true
+            }
+        }
+        if didChange {
+            refreshActionSuggestions()
+        }
+    }
+
     private func triggerChatChangedHooksIfNeeded() {
         guard isViewActive, isRouteActive, let service = model.service else { return }
         let currentSession = effectiveSession
@@ -3841,11 +3892,24 @@ struct StorySessionTheaterView: View {
             !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         })
         guard masterTasksEnabled || hasEnabledPluginScripts else { return }
-        Task { @MainActor in
+        let hookID = UUID()
+        chatChangedHookID = hookID
+        chatChangedHookTask?.cancel()
+        chatChangedHookTask = Task { @MainActor in
+            defer {
+                if chatChangedHookID == hookID {
+                    chatChangedHookTask = nil
+                }
+            }
             var resolvedPreset: StoryPresetVersion?
             if let activePresetID {
                 resolvedPreset = try? await service.store.storyPreset(id: activePresetID)
             }
+            guard !Task.isCancelled,
+                  chatChangedHookID == hookID,
+                  isViewActive,
+                  isRouteActive,
+                  session.id == currentSession.id else { return }
             let hasBackgroundPresetHooks = masterTasksEnabled
                 && (resolvedPreset?.scheduledTasks.contains(where: {
                     $0.autoEnabled
@@ -3855,14 +3919,19 @@ struct StorySessionTheaterView: View {
                         && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
                 }) ?? false)
             guard hasBackgroundPresetHooks || hasEnabledPluginScripts else { return }
-            _ = await StoryPresetScriptHookRunner.applyChatChangedHooks(
+            let updatedTurns = await StoryPresetScriptHookRunner.applyChatChangedHooks(
                 session: currentSession,
                 preset: resolvedPreset,
                 turns: currentTurns,
                 modelName: activeModelName,
                 service: service
             )
-            guard isViewActive, isRouteActive, session.id == currentSession.id else { return }
+            guard !Task.isCancelled,
+                  chatChangedHookID == hookID,
+                  isViewActive,
+                  isRouteActive,
+                  session.id == currentSession.id else { return }
+            applyHookUpdatedTurns(updatedTurns)
             triggerLoadTavernState()
         }
     }
@@ -4889,9 +4958,14 @@ struct StorySessionTheaterView: View {
                         enabled: record.enabled
                     )
                 }
+                let displayMacros = StoryRegexPipeline.macroValues(
+                    user: effectiveSession.roleName,
+                    character: effectiveSession.bookTitle,
+                    variables: snapshot.values
+                )
                 let nextPipeline = StoryRegexPipeline(compiledRules)
-                    .addingPresetRules(presetRules)
-                    .addingPresetRules(effectiveSession.profile?.tavernCard?.regexRules ?? [])
+                    .addingPresetRules(presetRules, macros: displayMacros)
+                    .addingPresetRules(effectiveSession.profile?.tavernCard?.regexRules ?? [], macros: displayMacros)
                 displayRegexPipeline = nextPipeline
                 displayRegexFingerprint = nextPipeline.cacheFingerprint
             } catch {
@@ -4924,9 +4998,43 @@ struct StorySessionTheaterView: View {
             StoryHaptics.selection()
             clearBlockedSuggestion()
             actionDraft = trimmed
+            if request.userTriggered,
+               modelConfig?.directStorySend == true,
+               canSubmitRemoteAction {
+                triggerPrepareRemoteGeneration(forcePreview: false)
+                return trimmed
+            }
             focusComposerForDraftEdit()
             submitBannerMessage = "已由交互卡片填入行动草稿，请确认后发送（不绕过模型确认）。"
             return trimmed
+
+        case .setInput(let text):
+            guard !isBusyWithTurn && !isDirectingStyle else {
+                submitBannerMessage = "当前正在处理中，暂未替换行动草稿。"
+                return ""
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            StoryHaptics.selection()
+            clearBlockedSuggestion()
+            actionDraft = trimmed
+            focusComposerForDraftEdit()
+            submitBannerMessage = trimmed.isEmpty ? "已由交互卡片清空行动草稿。" : "已由交互卡片替换行动草稿。"
+            return trimmed
+
+        case .appendInput(let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return actionDraft }
+            guard !isBusyWithTurn && !isDirectingStyle else {
+                submitBannerMessage = "当前正在处理中，暂未追加行动草稿。"
+                return ""
+            }
+            StoryHaptics.selection()
+            clearBlockedSuggestion()
+            let existing = actionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            actionDraft = existing.isEmpty ? trimmed : "\(existing)\n\(trimmed)"
+            focusComposerForDraftEdit()
+            submitBannerMessage = "已由交互卡片追加到行动草稿。"
+            return actionDraft
 
         case .sendAs(let name, let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5704,6 +5812,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onDeleteSession: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
+    @AppStorage(StoryInlineImageGuidance.enabledKey) private var inlineImageGuidanceEnabled = true
 
     private var combinedModelDetail: String {
         let chatText = modelName.map { "对话：\($0)" } ?? "对话：未配置"
@@ -5816,6 +5925,35 @@ private struct StoryTheaterSettingsSheet: View {
                                 StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
                             }
                             .accessibilityIdentifier("story.settings.autoGenerateImages")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                        HStack(spacing: 12) {
+                            Image(systemName: "sparkles.rectangle.stack")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            Toggle(isOn: $inlineImageGuidanceEnabled) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("文中自动插图引导 · 预设优先")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(appearance.foreground)
+                                    Text("向模型注入内置 [img: ...] 插图引导；预设自带生图时自动让位给预设")
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(appearance.accent)
+                            .accessibilityIdentifier("story.settings.inlineImageGuidance")
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)

@@ -99,6 +99,7 @@ public enum StoryTavernCardParser {
                 name: rawName.isEmpty ? "角色卡正则" : rawName,
                 pattern: pattern,
                 replacement: replacement,
+                trimStrings: row["trimStrings"] as? [String] ?? [], substituteRegex: row["substituteRegex"] as? Int ?? 0,
                 enabled: row["disabled"] as? Bool != true,
                 stages: stages,
                 placement: placement,

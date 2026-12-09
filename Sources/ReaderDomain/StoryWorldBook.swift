@@ -26,6 +26,7 @@ public struct StoryWorldBook: Sendable {
         /// Non-nil only for at-depth placement. Old payloads and ordinary positions omit both.
         public var injectionDepth: Int?
         public var injectionRole: String?
+        public var caseSensitive: Bool?, matchWholeWords: Bool?, recursive: Bool?
     }
 
     public struct Entry: Sendable {
@@ -73,7 +74,7 @@ public struct StoryWorldBook: Sendable {
             self.probability = probability; self.preventRecursion = preventRecursion
         }
 
-        private static func keywordMatches(_ keyword: String, in text: String) -> Bool {
+        private func keywordMatches(_ keyword: String, in text: String) -> Bool {
             let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return false }
             // SillyTavern regex keyword syntax: /pattern/flags
@@ -90,7 +91,13 @@ public struct StoryWorldBook: Sendable {
                     }
                 }
             }
-            return text.localizedCaseInsensitiveContains(trimmed)
+            var options: String.CompareOptions = triggers.caseSensitive == true ? [] : [.caseInsensitive]
+            if triggers.matchWholeWords == true {
+                options.insert(.regularExpression)
+                let literal = NSRegularExpression.escapedPattern(for: trimmed)
+                return text.range(of: #"(?<!\w)"# + literal + #"(?!\w)"#, options: options) != nil
+            }
+            return text.range(of: trimmed, options: options) != nil
         }
 
         /// Count matching keys, not occurrences. Negative selective predicates gate activation
@@ -99,14 +106,14 @@ public struct StoryWorldBook: Sendable {
             let hitsPattern = { pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
             let primary: Int
             if triggers.effectiveScoringGroups.isEmpty {
-                primary = keywords.contains { Self.keywordMatches($0, in: text) } || hitsPattern() ? 1 : 0
+                primary = keywords.contains { self.keywordMatches($0, in: text) } || hitsPattern() ? 1 : 0
             } else {
-                primary = keywords.lazy.filter { Self.keywordMatches($0, in: text) }.count + (hitsPattern() ? 1 : 0)
+                primary = keywords.lazy.filter { self.keywordMatches($0, in: text) }.count + (hitsPattern() ? 1 : 0)
             }
             guard primary > 0 else { return nil }
             let keys = secondaryKeywords.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             guard selective, !keys.isEmpty else { return primary }
-            let hits = keys.filter { Self.keywordMatches($0, in: text) }.count
+            let hits = keys.filter { self.keywordMatches($0, in: text) }.count
             switch selectiveLogic {
             case 1: return hits < keys.count ? primary : nil
             case 2: return hits == 0 ? primary : nil
@@ -175,7 +182,7 @@ public struct StoryWorldBook: Sendable {
                         else if sticky || entry.constant { score = 0 } else { continue }
                     }
                 } else {
-                    guard !entry.preventRecursion else { continue }
+                    guard trigger.recursive != false, !entry.preventRecursion else { continue }
                     let scores = previous.lazy.compactMap(entry.score)
                     guard let hits = (trigger.effectiveScoringGroups.isEmpty ? scores.first : scores.max()) else { continue }
                     score = hits
@@ -202,7 +209,7 @@ public struct StoryWorldBook: Sendable {
                 }
                 accepted.insert(index)
                 remaining -= size
-                next.append(entry.content)
+                if entry.triggers.recursive != false { next.append(entry.content) }
             }
             if next.isEmpty || remaining == 0 { break }
             previous = next
@@ -274,6 +281,9 @@ public extension StoryWorldBookEntry {
                              probability: row["probability"] as? Int ?? ext?["probability"] as? Int ?? 100,
                              preventRecursion: row["preventRecursion"] as? Bool ?? ext?["prevent_recursion"] as? Bool ?? false,
                              secondaryKeywords: secondary, selective: selective, selectiveLogic: selectiveLogic)
+            entry.triggers.caseSensitive = row["caseSensitive"] as? Bool ?? row["case_sensitive"] as? Bool ?? ext?["case_sensitive"] as? Bool ?? book?["case_sensitive"] as? Bool
+            entry.triggers.matchWholeWords = row["matchWholeWords"] as? Bool ?? row["match_whole_words"] as? Bool ?? ext?["match_whole_words"] as? Bool ?? book?["match_whole_words"] as? Bool
+            entry.triggers.recursive = row["recursive"] as? Bool ?? book?["recursive_scanning"] as? Bool ?? book?["recursive"] as? Bool
             entry.triggers.sticky = max(0, row["sticky"] as? Int ?? ext?["sticky"] as? Int ?? 0)
             entry.triggers.cooldown = max(0, row["cooldown"] as? Int ?? ext?["cooldown"] as? Int ?? 0)
             entry.triggers.delay = max(0, row["delay"] as? Int ?? ext?["delay"] as? Int ?? 0)
@@ -286,7 +296,7 @@ public extension StoryWorldBookEntry {
             }
             entry.sessionID = sessionID
             entry.name = row["comment"] as? String ?? row["name"] as? String
-            entry.scanDepth = row["scanDepth"] as? Int ?? row["scan_depth"] as? Int ?? ext?["scan_depth"] as? Int
+            entry.scanDepth = row["scanDepth"] as? Int ?? row["scan_depth"] as? Int ?? ext?["scan_depth"] as? Int ?? book?["scan_depth"] as? Int
             if atDepth {
                 entry.triggers.injectionDepth = max(0, row["depth"] as? Int ?? ext?["depth"] as? Int ?? 4)
                 switch token(row["role"] ?? ext?["role"]) {

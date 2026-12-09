@@ -55,6 +55,16 @@ struct StorySceneMemory: Sendable {
     }
 }
 
+public enum StoryInlineImageGuidance {
+    public static let enabledKey = "story.inlineImageGuidance.enabled"
+    static let instruction = "文中插图：在值得描绘的场景后单独写 [img: 人物、动作、环境与构图的简明画面描述]；无需配图时省略。"
+    static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
+        enabled && !definitions.contains { text in
+            text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate_image\b|\bimage_generation\b|\btext_to_image\b"#, options: .regularExpression) != nil
+        }
+    }
+}
+
 public struct StorySceneBrief: Sendable {
     public let sessionID: UUID
     public let bookID: String
@@ -63,16 +73,16 @@ public struct StorySceneBrief: Sendable {
     let history: [StoryModelMessage]
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
-         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true) {
+         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, inlineImageGuidance: String = "", regexMacros: [String: String] = [:]) {
         let card = session.profile?.tavernCard
-        regex = baseRegex.addingPresetRules(card?.regexRules ?? [])
+        regex = baseRegex.addingPresetRules(card?.regexRules ?? [], macros: regexMacros)
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
         var identityText = "我扮演\(session.roleKind == .canon ? "原著角色" : "原创角色")：\(session.roleName)。身份说明：\(session.premise)"
         if let anchor = session.profile?.formattedAnchorText, !anchor.isEmpty { identityText += "\n" + anchor }
         let identity = StoryBriefEntry(.playerIdentity, identityText, "本局开局时由玩家指定，不是原著证据")
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
-        var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
+        var messages = [StoryModelMessage(role:"user",content:identity.text + "\n" + inlineImageGuidance + "原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
         // Keep identity and frozen canon at history[0]; card instructions and examples are not events.
         if let text = card?.systemPrompt, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(.init(role: "system", content: text))

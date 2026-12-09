@@ -11,7 +11,7 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
 
     /// Losslessly combines consecutive `system` messages with double-newline separators
     /// while preserving all `user`/`assistant` boundaries and exact message order.
-    public static func mergeAdjacentSystemMessages(_ messages: [StoryModelMessage]) -> [StoryModelMessage] {
+    public static func mergeAdjacentSystemMessages(_ messages: [StoryModelMessage], separator: String = "\n\n") -> [StoryModelMessage] {
         var merged: [StoryModelMessage] = []
         merged.reserveCapacity(messages.count)
         for message in messages {
@@ -19,7 +19,7 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
                 let combined: String
                 if last.content.isEmpty { combined = message.content }
                 else if message.content.isEmpty { combined = last.content }
-                else { combined = last.content + "\n\n" + message.content }
+                else { combined = last.content + separator + message.content }
                 merged[merged.count - 1] = StoryModelMessage(role: "system", content: combined)
             } else {
                 merged.append(message)
@@ -59,7 +59,10 @@ typealias StoryCompletion = @Sendable (StoryModelConfiguration, Data) async thro
 
 /// Request-local settings; sharing a preset does not share branch variables. With no character
 /// card, {{char}} names the narrator and {{user}} names the session's player role.
+public enum StoryGenerationType: String, Sendable { case normal, `continue`, regenerate, swipe, impersonate, quiet }
+
 public struct StoryTavernConfiguration: Sendable {
+    public var generationType: StoryGenerationType = .normal
     public var characterName = "执笔者"
     public var branchVariables: [UUID: [String: String]] = [:]
     public var worldBook = StoryWorldBook()
@@ -69,6 +72,7 @@ public struct StoryTavernConfiguration: Sendable {
     public var regex = StoryRegexPipeline()
     public var plugins: [any StoryNativePlugin] = [StoryVariablePlugin()]
     public var declarativePlugins: [StoryDeclarativePluginSpec]
+    public var inlineImageGuidanceEnabled = UserDefaults.standard.object(forKey: StoryInlineImageGuidance.enabledKey) as? Bool ?? true
     /// Opt in without registering a custom tool. Nonempty `tools` also selects tool mode.
     public var toolModeEnabled = false
     public var tools: [StoryModelTool] = []
@@ -179,11 +183,20 @@ enum StoryGenerationBuilder {
             chatMessages: chatSnapshots,
             worldBookEntries: worldBookSnapshots
         )
-        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [])
-        let slots = Set(preset?.entries.compactMap(\.slot) ?? [])
+        var macroVariables = attempt.context.macroVariables
+        macroVariables.merge(attempt.context.values) { _, native in native }
+        let regexMacros = StoryRegexPipeline.macroValues(user: session.roleName, character: tavern.characterName, variables: macroVariables)
+        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [], macros: regexMacros)
+        let triggered = preset?.entries.filter { $0.injectionTriggers.isEmpty || $0.injectionTriggers.contains(tavern.generationType.rawValue) } ?? []
+        let slots = Set(triggered.compactMap(\.slot))
         let card = session.profile?.tavernCard
-        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
-                                   includeCardExamples: !slots.contains(.dialogueExamples))
+        var tools = tavern.tools + plugins.compactMap { $0 as? any StoryPlugin }.flatMap(\.tools)
+        var external: [[String: Any]] = []
+        if let data = tavern.externalToolsJSON {
+            guard data.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+            guard let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw StoryGenerationError.unsupported }
+            external = definitions
+        }
         let snippets = bookSnippets ?? []
         let unread = snippets.filter(\.spoilerGuard).map(\.text)
         let hits = worldBook.references(turns: turns, action: action)
@@ -191,6 +204,34 @@ enum StoryGenerationBuilder {
         let guarded = (hits.guarded + unread).filter { secrets.insert($0).inserted }
         // An auto-seeded world-book row can repeat a recalled passage. Secrecy wins on either route.
         let info = hits.ordinary.mapValues { $0.filter { !secrets.contains($0.content) } }
+        let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
+        var definitions = attempt.context.promptNotes + hostItems.map(\.content)
+        definitions += specs.compactMap(\.scriptSource)
+        definitions += info.values.flatMap { $0.map(\.content) }
+        definitions += hits.atDepth.filter { !secrets.contains($0.message.content) }.map { $0.message.content }
+        if let prefill = preset?.chatFormat?.assistantPrefill { definitions.append(prefill) }
+        if tavern.generationType == .continue, let nudge = preset?.chatFormat?.continueNudge { definitions.append(nudge) }
+        definitions += triggered.filter(\.enabled).map(\.content)
+        if let card { definitions += [card.systemPrompt, card.postHistoryInstructions, card.description, card.personality, card.scenario, card.mesExample, card.firstMessage] }
+        let imported = (preset?.regexRules ?? []) + (card?.regexRules ?? [])
+        definitions += imported.filter(\.enabled).flatMap { [$0.pattern, $0.replacement] }
+        definitions += tools.flatMap { [$0.name, $0.description] }
+        for function in external.compactMap({ $0["function"] as? [String: Any] }) {
+            definitions += [function["name"], function["description"]].compactMap { $0 as? String }
+        }
+        var guidance = ""
+        if StoryInlineImageGuidance.shouldInject(enabled: tavern.inlineImageGuidanceEnabled, definitions: definitions) {
+            let resolvedWorldGenre = StoryWorldGenre.resolve(
+                profileGenre: session.profile?.worldGenre,
+                bookTitle: session.bookTitle,
+                excerpt: session.opening,
+                premise: session.premise
+            )
+            let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
+            guidance = [StoryInlineImageGuidance.instruction, visual].filter { !$0.isEmpty }.joined(separator: "\n") + "\n\n"
+        }
+        let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
+                                   includeCardExamples: !slots.contains(.dialogueExamples), inlineImageGuidance: guidance, regexMacros: regexMacros)
         let read = snippets.filter { !$0.spoilerGuard && !secrets.contains($0.text) }.map(\.text)
         var notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
         if !read.isEmpty {
@@ -219,28 +260,12 @@ enum StoryGenerationBuilder {
         if let block = StoryCharacterVisualStore.buildFavorabilityPromptBlock(sheets: visualSheets, presentCharacters: stateAnchor?.presentCharacters ?? [], tavernVariables: tavern.branchVariables[session.id] ?? [:]) {
             notes.append(.init(role: "system", content: block))
         }
-        let resolvedWorldGenre = StoryWorldGenre.resolve(
-            profileGenre: session.profile?.worldGenre,
-            bookTitle: session.bookTitle,
-            excerpt: session.opening,
-            premise: session.premise
-        )
-        let visualGuidance = StoryCharacterVisualStore.buildPromptGuidance(
-            for: visualSheets,
-            worldGenre: resolvedWorldGenre,
-            worldProfile: worldVisualProfile
-        )
-        if !visualGuidance.isEmpty {
-            notes.append(.init(role: "system", content: visualGuidance))
-        }
         let references: [StoryModelMessage] = vectorReferences.isEmpty ? [] : [
             .init(role: "user", content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n"))
         ]
         let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
             .init(role: "user", content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary)
         ]
-        var macroVariables = attempt.context.macroVariables
-        macroVariables.merge(attempt.context.values) { _, native in native }
         let macroContext = StoryMacroExpander.Context(
             persona: session.profile?.formattedAnchorText ?? session.premise,
             lastUserMessage: action,
@@ -307,7 +332,6 @@ enum StoryGenerationBuilder {
         var messages: [StoryModelMessage] = [], afterPrompt: [StoryModelMessage] = []
         var historyStart: Int?
         var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
-        let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
         for item in hostItems {
             let role = ["assistant", "user"].contains(item.role) ? item.role : "system"
             let message = StoryModelMessage(role: role, content: item.content)
@@ -328,7 +352,7 @@ enum StoryGenerationBuilder {
         }
         if let preset {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
-            for entry in preset.entries where entry.enabled {
+            for entry in triggered where entry.enabled {
                 if entry.isHistory {
                     guard historyStart == nil, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
                     historyStart = messages.count + historyPrefix.count
@@ -370,7 +394,20 @@ enum StoryGenerationBuilder {
         }
         messages += infoAfterPreset + afterPrompt
         let runtime = config.runtime
-        if runtime.mergeAdjacentSystemMessages {
+        let format = preset?.chatFormat
+        func appendTemplate(_ template: String?, role: String) throws {
+            guard let template, !template.isEmpty else { return }
+            let text = try StoryMacroExpander.expand(template, user: session.roleName, character: tavern.characterName,
+                                                     variables: &macroVariables, context: macroContext, remainingBytes: &remainingBytes)
+            if !text.isEmpty { messages.append(.init(role: role, content: text)) }
+        }
+        if tavern.generationType == .continue { try appendTemplate(format?.continueNudge, role: "system") }
+        try appendTemplate(format?.assistantPrefill, role: "assistant")
+        if let squash = format?.chatSquash {
+            messages = StoryModelMessage.mergeAdjacentSystemMessages(messages, separator: squash.separator).map {
+                $0.role == "system" ? .init(role: "system", content: squash.prefix + $0.content + squash.suffix) : $0
+            }
+        } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
         }
         var parameters: [String: String] = [:]
@@ -382,13 +419,6 @@ enum StoryGenerationBuilder {
         parameters.merge(preset?.parameters ?? [:]) { _, presetValue in presetValue }
         var payload: [String: Any] = ["model": config.model, "stream": runtime.streamEnabled,
                                      "messages": messages.map { ["role": $0.role, "content": $0.content] }]
-        var tools = tavern.tools + plugins.compactMap { $0 as? any StoryPlugin }.flatMap(\.tools)
-        var external: [[String: Any]] = []
-        if let data = tavern.externalToolsJSON {
-            guard data.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-            guard let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw StoryGenerationError.unsupported }
-            external = definitions
-        }
         if tavern.toolModeEnabled || !tools.isEmpty || !external.isEmpty {
             tools += StoryPluginHost.branchTools()
             let declared = try external.map { try StoryPluginHost.declaredTool($0, acknowledge: tavern.acknowledgeExternalToolCalls) }
@@ -480,7 +510,8 @@ extension LibraryService {
             else if let remote = vector.remote { provider = try RemoteStoryEmbedding(remote, chat: configuration) }
             else { provider = LocalStoryEmbedding() }
             references = try await StoryVectorMemory.references(sessionID: session.id, turns: turns, action: query,
-                topK: vector.topK, store: store, provider: provider, regex: effective.regex.addingPresetRules(preset?.regexRules ?? []))
+                topK: vector.topK, store: store, provider: provider, regex: effective.regex.addingPresetRules(preset?.regexRules ?? [], macros: StoryRegexPipeline.macroValues(
+                    user: session.roleName, character: effective.characterName, variables: effective.branchVariables[session.id] ?? [:])))
             try Task.checkCancellation()
         }
         let snippets = try await continuationBookSnippets(for: session, action: query, latestTurn: turns.last)

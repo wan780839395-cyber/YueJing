@@ -2674,7 +2674,8 @@ struct StoryPresetScheduledTasksSheet: View {
             isHistory: old.isHistory,
             injectionPosition: old.injectionPosition,
             injectionDepth: old.injectionDepth,
-            injectionOrder: old.injectionOrder
+            injectionOrder: old.injectionOrder,
+            injectionTriggers: old.injectionTriggers
         )
         do {
             let saved = try await service.updateStoryPresetVersion(current)
@@ -4988,6 +4989,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     enabled = false
                 }
 
+                let injectionTriggers = (raw?["injection_trigger"] as? [String]) ?? old?.injectionTriggers ?? []
+
                 return StoryPresetEntry(
                     identifier: id,
                     name: name,
@@ -4997,7 +5000,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     isHistory: isHistory,
                     injectionPosition: injectionPosition,
                     injectionDepth: injectionDepth,
-                    injectionOrder: injectionOrder
+                    injectionOrder: injectionOrder,
+                    injectionTriggers: injectionTriggers
                 )
             }
 
@@ -5327,6 +5331,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let action = turn.action.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !action.isEmpty {
                     messages.append([
+                        "turn_id": turn.id.uuidString,
                         "is_user": true,
                         "name": name1,
                         "mes": action
@@ -5335,6 +5340,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let narration = turn.narration.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !narration.isEmpty {
                     messages.append([
+                        "turn_id": turn.id.uuidString,
                         "is_user": false,
                         "name": name2,
                         "mes": narration
@@ -5473,6 +5479,9 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
     private let service: LibraryService
     private var didMutatePreset = false
     private var didMutateVariables = false
+    private var snapshotTurnsByID: [UUID: StoryTurn] = [:]
+    private var pendingTurnEdits: [UUID: (action: String?, narration: String?)] = [:]
+    private var persistedUpdatedTurns: [StoryTurn] = []
     private var continuation: CheckedContinuation<Void, Never>?
     private var webView: WKWebView?
 
@@ -5530,11 +5539,11 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         turns: [StoryTurn],
         modelName: String? = nil,
         service: LibraryService
-    ) async -> StoryPresetVersion? {
+    ) async -> [StoryTurn] {
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
         let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
         let pluginScripts = enabledPluginScripts()
-        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return preset }
+        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return [] }
 
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
         let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
@@ -5547,13 +5556,13 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
             masterTasksEnabled: masterEnabled,
             service: service
         )
-        let updated = await runner.run(
+        _ = await runner.run(
             hookTasks: hookTasks,
             extraScripts: pluginScripts,
             turns: turns,
             phase: .chatChanged
         )
-        return preset != nil ? updated : nil
+        return runner.persistedUpdatedTurns
     }
 
     static func applyPreGenerationHooks(
@@ -5588,6 +5597,7 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         return preset != nil ? updated : nil
     }
 
+    @discardableResult
     static func applyPostReplyHooks(
         session: StorySession,
         preset: StoryPresetVersion? = nil,
@@ -5595,11 +5605,11 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         replyText: String,
         modelName: String? = nil,
         service: LibraryService
-    ) async {
+    ) async -> [StoryTurn] {
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
         let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
         let pluginScripts = enabledPluginScripts()
-        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return }
+        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return [] }
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
         let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
         let runner = StoryPresetScriptHookRunner(
@@ -5617,6 +5627,7 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
             turns: turns,
             phase: .postReply(replyText: replyText)
         )
+        return runner.persistedUpdatedTurns
     }
 
     private func run(
@@ -5625,6 +5636,7 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         turns: [StoryTurn],
         phase: HookPhase
     ) async -> StoryPresetVersion {
+        self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
         let config = WKWebViewConfiguration()
         let controller = WKUserContentController()
         controller.add(self, name: "xbTaskBridge")
@@ -5646,6 +5658,8 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         wv.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
         self.webView = nil
 
+        guard !Task.isCancelled else { return currentVersion }
+
         if didMutateVariables {
             try? await service.importStoryVariables(
                 StoryVariableSnapshot(sessionID: session.id, values: currentVariables)
@@ -5654,6 +5668,23 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         if didMutatePreset, hasRealPreset {
             if let saved = try? await service.updateStoryPresetVersion(currentVersion) {
                 currentVersion = saved
+            }
+        }
+        if !pendingTurnEdits.isEmpty {
+            for (turnID, edit) in pendingTurnEdits {
+                guard !Task.isCancelled,
+                      let snapshot = snapshotTurnsByID[turnID] else {
+                    continue
+                }
+                if let saved = try? await service.editStoryTurn(
+                    sessionID: session.id,
+                    turnID: turnID,
+                    action: edit.action,
+                    narration: edit.narration,
+                    expected: snapshot
+                ) {
+                    persistedUpdatedTurns.append(saved)
+                }
             }
         }
         return currentVersion
@@ -5707,6 +5738,10 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         case "uninjectPrompts":
             if let ids = dict["ids"] as? [String] {
                 StoryHostPromptInjectionStore.remove(ids: ids, sessionID: session.id)
+            }
+        case "setChatMessages":
+            if let updates = dict["updates"] as? [[String: Any]] {
+                applySetChatMessagesInMemory(updates)
             }
         case "hookDone":
             finishIfNeeded()
@@ -5771,6 +5806,25 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         }
         currentVariables = normalized
         didMutateVariables = true
+    }
+
+    private func applySetChatMessagesInMemory(_ updates: [[String: Any]]) {
+        for raw in updates {
+            guard let idText = raw["turn_id"] as? String,
+                  let turnID = UUID(uuidString: idText),
+                  snapshotTurnsByID[turnID] != nil,
+                  let message = raw["message"] as? String else {
+                continue
+            }
+            let isUser = (raw["is_user"] as? Bool) ?? false
+            var current = pendingTurnEdits[turnID] ?? (action: nil, narration: nil)
+            if isUser {
+                current.action = message
+            } else {
+                current.narration = message
+            }
+            pendingTurnEdits[turnID] = current
+        }
     }
 
     private func makeHeadlessHTML(
@@ -6009,7 +6063,34 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                   return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
                 }) : [];
               },
-              setChatMessages: function() { return initialChat; },
+              setChatMessages: function(messages) {
+                const updates = [];
+                if (Array.isArray(messages)) {
+                  messages.forEach(function(item) {
+                    if (!item || typeof item !== 'object') return;
+                    const id = typeof item.message_id === 'number' ? item.message_id : -1;
+                    if (id >= 0 && id < initialChat.length) {
+                      const nextText = typeof item.message === 'string'
+                        ? item.message
+                        : (typeof item.mes === 'string' ? item.mes : null);
+                      if (nextText !== null) {
+                        initialChat[id].mes = nextText;
+                        if (initialChat[id].turn_id) {
+                          updates.push({
+                            turn_id: String(initialChat[id].turn_id),
+                            is_user: !!initialChat[id].is_user,
+                            message: nextText
+                          });
+                        }
+                      }
+                    }
+                  });
+                }
+                if (updates.length > 0) {
+                  postBridge({ type: 'setChatMessages', updates: updates });
+                }
+                return initialChat;
+              },
               injectPrompts: function(list) {
                 const items = Array.isArray(list) ? list : (list && typeof list === 'object' ? [list] : []);
                 postBridge({ type: 'injectPrompts', items: items });

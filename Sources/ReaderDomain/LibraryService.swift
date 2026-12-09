@@ -16,8 +16,8 @@ public actor LibraryService {
         try await store.deleteStoryPreset(id: id)
     }
 
-    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?) async throws -> StoryTurn {
-        try await store.editStoryTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration)
+    public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) async throws -> StoryTurn {
+        try await store.editStoryTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration, expected: expected)
     }
 
     public func popLastStoryTurn(sessionID: UUID, expectedCount: Int) async throws -> StoryTurn {

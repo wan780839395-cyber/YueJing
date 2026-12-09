@@ -265,9 +265,10 @@ enum StoryHTMLDocumentBuilder {
             return injectHeightGuard(into: withHead)
         }
 
+        let scheme = tokens.isDark ? "dark" : "light"
         return """
         <!DOCTYPE html>
-        <html lang="zh-Hans">
+        <html lang="zh-Hans" data-yj-theme="\(scheme)" data-theme="\(scheme)" class="\(scheme)">
         <head>
         <meta charset="utf-8">
         \(injectionHead)
@@ -559,6 +560,24 @@ enum StoryHTMLDocumentBuilder {
           mo.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
         } catch (_) {}
       }
+      window.addEventListener('message', function(ev) {
+        try {
+          var data = ev && ev.data;
+          if (!data || typeof data !== 'object') return;
+          if (data.type === 'resizeIframe' || data.type === 'resize' || data.type === 'yjResize') {
+            var requested = Number(data.height);
+            if (isFinite(requested) && requested > 0 && requested <= 20000) {
+              var rounded = Math.ceil(requested);
+              if (Math.abs(rounded - lastSent) >= 1) {
+                lastSent = rounded;
+                try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
+              }
+            } else {
+              schedule();
+            }
+          }
+        } catch (_) {}
+      });
       window.addEventListener('load', function() {
         attachResizeObservers();
         schedule();
@@ -572,68 +591,182 @@ enum StoryHTMLDocumentBuilder {
     })();
     """
 
-    static func stscriptBridgeUserScript(enabled: Bool) -> String {
-        guard enabled else {
-            return """
-            (function() {
-              var noop = function() { return Promise.resolve(''); };
-              window.STscript = noop;
-              window.stscript = noop;
-              window.triggerSlash = noop;
-            })();
+    static func stscriptBridgeUserScript(enabled: Bool, isDark: Bool) -> String {
+        let initialTheme = isDark ? "dark" : "light"
+        let invokeBody: String
+        if enabled {
+            invokeBody = """
+              var nextId = 1;
+              var pending = Object.create(null);
+              var lastUserActionTs = 0;
+              function markUserAction() { lastUserActionTs = Date.now(); }
+              ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown'].forEach(function(evt) {
+                document.addEventListener(evt, markUserAction, true);
+              });
+              window.__yjResolveSTscript = function(id, value, error) {
+                var entry = pending[id];
+                if (!entry) return;
+                delete pending[id];
+                if (error) {
+                  entry.reject(new Error(String(error)));
+                } else {
+                  entry.resolve(value == null ? '' : String(value));
+                }
+              };
+              function invokeSTscript(command) {
+                var text = (command == null) ? '' : String(command).trim();
+                if (!text) return Promise.resolve('');
+                var id = nextId++;
+                var activated = false;
+                try {
+                  if (navigator.userActivation && navigator.userActivation.isActive) {
+                    activated = true;
+                  }
+                } catch (_) {}
+                if (!activated && (Date.now() - lastUserActionTs) < 1500) {
+                  activated = true;
+                }
+                return new Promise(function(resolve, reject) {
+                  pending[id] = { resolve: resolve, reject: reject };
+                  try {
+                    window.webkit.messageHandlers.yjSTscript.postMessage({
+                      id: id,
+                      command: text,
+                      userTriggered: activated
+                    });
+                  } catch (_) {
+                    delete pending[id];
+                    resolve('');
+                  }
+                });
+              }
+            """
+        } else {
+            invokeBody = """
+              function invokeSTscript() { return Promise.resolve(''); }
             """
         }
+
         return """
         (function() {
           if (window.__yjSTscriptInstalled) return;
           window.__yjSTscriptInstalled = true;
-          var nextId = 1;
-          var pending = Object.create(null);
-          var lastUserActionTs = 0;
-          function markUserAction() { lastUserActionTs = Date.now(); }
-          ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'click', 'keydown'].forEach(function(evt) {
-            document.addEventListener(evt, markUserAction, true);
-          });
-          window.__yjResolveSTscript = function(id, value, error) {
-            var entry = pending[id];
-            if (!entry) return;
-            delete pending[id];
-            if (error) {
-              entry.reject(new Error(String(error)));
-            } else {
-              entry.resolve(value == null ? '' : String(value));
-            }
-          };
-          function invokeSTscript(command) {
-            var text = (command == null) ? '' : String(command).trim();
-            if (!text) return Promise.resolve('');
-            var id = nextId++;
-            var activated = false;
-            try {
-              if (navigator.userActivation && navigator.userActivation.isActive) {
-                activated = true;
-              }
-            } catch (_) {}
-            if (!activated && (Date.now() - lastUserActionTs) < 1500) {
-              activated = true;
-            }
-            return new Promise(function(resolve, reject) {
-              pending[id] = { resolve: resolve, reject: reject };
-              try {
-                window.webkit.messageHandlers.yjSTscript.postMessage({
-                  id: id,
-                  command: text,
-                  userTriggered: activated
-                });
-              } catch (_) {
-                delete pending[id];
-                resolve('');
-              }
-            });
-          }
+        \(invokeBody)
           window.STscript = invokeSTscript;
           window.stscript = invokeSTscript;
           window.triggerSlash = invokeSTscript;
+
+          var localVars = Object.create(null);
+          var eventListeners = Object.create(null);
+          function stringifyValue(value) {
+            if (value == null) return '';
+            if (typeof value === 'string') return value;
+            try { return JSON.stringify(value); } catch (_) { return String(value); }
+          }
+          function quoteKey(key) {
+            var clean = String(key == null ? '' : key).trim();
+            if (!clean) return '';
+            return /\\s/.test(clean) ? '"' + clean.replace(/"/g, '\\\\"') + '"' : clean;
+          }
+          function emitEvent(eventName) {
+            var args = Array.prototype.slice.call(arguments, 1);
+            var list = eventListeners[eventName] || [];
+            for (var i = 0; i < list.length; i++) {
+              try { list[i].apply(null, args); } catch (_) {}
+            }
+          }
+          function onEvent(eventName, fn) {
+            if (typeof fn !== 'function') return;
+            if (!eventListeners[eventName]) eventListeners[eventName] = [];
+            eventListeners[eventName].push(fn);
+          }
+
+          var tavernHelper = {
+            triggerSlash: invokeSTscript,
+            getVar: function(key) {
+              var k = quoteKey(key);
+              if (!k) return Promise.resolve('');
+              return invokeSTscript('/getvar ' + k).then(function(val) {
+                localVars[String(key)] = val;
+                return val;
+              });
+            },
+            getVariable: function(key) { return tavernHelper.getVar(key); },
+            setVar: function(key, value) {
+              var k = quoteKey(key);
+              if (!k) return Promise.resolve('');
+              var s = stringifyValue(value);
+              localVars[String(key)] = s;
+              return invokeSTscript('/setvar ' + k + ' ' + s);
+            },
+            setVariable: function(key, value) { return tavernHelper.setVar(key, value); },
+            getVariables: function() { return Object.assign({}, localVars); },
+            replaceVariables: function(vars) {
+              if (!vars || typeof vars !== 'object') return Promise.resolve(Object.assign({}, localVars));
+              var keys = Object.keys(vars);
+              var tasks = keys.map(function(k) { return tavernHelper.setVar(k, vars[k]); });
+              return Promise.all(tasks).then(function() { return Object.assign({}, localVars); });
+            },
+            insertOrAssignVariables: function(vars) { return tavernHelper.replaceVariables(vars); },
+            setInput: function(text) { return invokeSTscript('/setinput ' + stringifyValue(text)); },
+            appendInput: function(text) { return invokeSTscript('/appendinput ' + stringifyValue(text)); },
+            eventOn: onEvent,
+            eventEmit: emitEvent
+          };
+          window.TavernHelper = Object.assign(window.TavernHelper || {}, tavernHelper);
+          if (typeof window.getVar !== 'function') window.getVar = tavernHelper.getVar;
+          if (typeof window.setVar !== 'function') window.setVar = tavernHelper.setVar;
+          if (typeof window.getVariables !== 'function') window.getVariables = tavernHelper.getVariables;
+
+          var stEventTypes = {
+            MESSAGE_RECEIVED: 'message_received',
+            MESSAGE_SENT: 'message_sent',
+            CHAT_CHANGED: 'chat_changed'
+          };
+          window.SillyTavern = window.SillyTavern || {
+            getContext: function() {
+              return {
+                extensionSettings: {},
+                chat: [],
+                eventSource: { on: onEvent, emit: emitEvent },
+                event_types: stEventTypes,
+                executeSlashCommandsWithOptions: function(cmd) { return invokeSTscript(cmd); }
+              };
+            }
+          };
+
+          window.__yjApplyTheme = function(theme) {
+            var resolved = (theme === 'dark') ? 'dark' : 'light';
+            var isDarkTheme = (resolved === 'dark');
+            try {
+              var root = document.documentElement;
+              if (root) {
+                root.setAttribute('data-yj-theme', resolved);
+                root.setAttribute('data-theme', resolved);
+                root.classList.toggle('dark', isDarkTheme);
+                root.classList.toggle('light', !isDarkTheme);
+              }
+              if (document.body) {
+                document.body.setAttribute('data-yj-theme', resolved);
+                document.body.setAttribute('data-theme', resolved);
+                document.body.classList.toggle('dark', isDarkTheme);
+                document.body.classList.toggle('light', !isDarkTheme);
+              }
+              var detail = { theme: resolved, isDark: isDarkTheme };
+              window.dispatchEvent(new CustomEvent('catgod-oracle:theme', { detail: detail }));
+              document.dispatchEvent(new CustomEvent('catgod-oracle:theme', { detail: detail }));
+              window.dispatchEvent(new CustomEvent('yj:theme', { detail: detail }));
+              document.dispatchEvent(new CustomEvent('yj:theme', { detail: detail }));
+              window.postMessage({ type: 'catgod-oracle:theme', theme: resolved, isDark: isDarkTheme }, '*');
+            } catch (_) {}
+          };
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', function() {
+              window.__yjApplyTheme('\(initialTheme)');
+            }, { once: true });
+          } else {
+            window.__yjApplyTheme('\(initialTheme)');
+          }
         })();
         """
     }
@@ -780,7 +913,10 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
             controller.removeAllUserScripts()
             controller.addUserScript(
                 WKUserScript(
-                    source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(enabled: interactiveBridgeEnabled),
+                    source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
+                        enabled: interactiveBridgeEnabled,
+                        isDark: tokens.isDark
+                    ),
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: true
                 )
@@ -915,7 +1051,11 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !isTornDown else { return }
-            webView.evaluateJavaScript("window.__yjMeasureHeight && window.__yjMeasureHeight();", completionHandler: nil)
+            let theme = (lastTokens?.isDark == true) ? "dark" : "light"
+            webView.evaluateJavaScript(
+                "window.__yjApplyTheme && window.__yjApplyTheme('\(theme)'); window.__yjMeasureHeight && window.__yjMeasureHeight();",
+                completionHandler: nil
+            )
         }
 
         // MARK: - WKUIDelegate (Block Popups & Hanging Dialogs)
@@ -1247,10 +1387,8 @@ struct StoryTurnNarrationContentView: View {
 
         if immersiveTemplateEnabled && !trimmedTemplate.isEmpty && canRenderFloor {
             immersiveTemplateBlock(template: trimmedTemplate)
-        } else if blockRenderEnabled && canRenderFloor {
-            segmentedContentBlock
         } else {
-            StoryFormattedProseView(text: renderedNarration, style: style)
+            segmentedContentBlock(renderHTMLPanels: blockRenderEnabled && canRenderFloor)
         }
     }
 
@@ -1272,26 +1410,32 @@ struct StoryTurnNarrationContentView: View {
     }
 
     @ViewBuilder
-    private var segmentedContentBlock: some View {
+    private func segmentedContentBlock(renderHTMLPanels: Bool) -> some View {
         let segments = precomputedSegments ?? StoryFrontendBlockParser.split(renderedNarration)
-        let hasHTMLSegment = segments.contains { segment in
-            if case .html = segment { return true }
-            return false
+        let hasStructuredSegment = segments.contains { segment in
+            switch segment {
+            case .prose:
+                return false
+            case .html:
+                return renderHTMLPanels
+            case .details, .comment:
+                return true
+            }
         }
 
-        if !hasHTMLSegment {
+        if !hasStructuredSegment {
             StoryFormattedProseView(text: renderedNarration, style: style)
         } else {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
-                    segmentView(segment, index: idx)
+                    segmentView(segment, index: idx, renderHTMLPanels: renderHTMLPanels)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: StoryProseSegment, index: Int) -> some View {
+    private func segmentView(_ segment: StoryProseSegment, index: Int, renderHTMLPanels: Bool) -> some View {
         switch segment {
         case .prose(let proseText):
             let trimmed = proseText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1299,16 +1443,170 @@ struct StoryTurnNarrationContentView: View {
                 StoryFormattedProseView(text: trimmed, style: style)
             }
         case .html(let htmlFragment):
-            StoryHTMLBlockWebView(
-                html: htmlFragment,
+            if renderHTMLPanels {
+                StoryHTMLBlockWebView(
+                    html: htmlFragment,
+                    style: style,
+                    interactiveBridgeEnabled: interactiveBridgeEnabled,
+                    badgeTitle: "前端视图",
+                    badgeIcon: "rectangle.3.group",
+                    accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                    onBridgeCommand: onBridgeCommand
+                )
+            } else {
+                let trimmed = htmlFragment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    StoryFormattedProseView(text: trimmed, style: style)
+                }
+            }
+        case .details(let summary, let body):
+            StoryDetailsDisclosureCard(
+                summary: summary,
+                bodyText: body,
                 style: style,
-                interactiveBridgeEnabled: interactiveBridgeEnabled,
-                badgeTitle: "前端视图",
-                badgeIcon: "rectangle.3.group",
-                accessibilityID: "story.turn.html.\(turnSequence).\(index)",
-                onBridgeCommand: onBridgeCommand
+                accessibilityID: "story.turn.details.\(turnSequence).\(index)"
             )
+        case .comment(let commentText):
+            let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                StoryCommentCalloutCard(
+                    text: trimmed,
+                    style: style,
+                    accessibilityID: "story.turn.comment.\(turnSequence).\(index)"
+                )
+            }
         }
+    }
+}
+
+// MARK: - Native <details>/<summary> Disclosure Card & <comment> Callout Card
+
+@MainActor
+struct StoryDetailsDisclosureCard: View {
+    let summary: String
+    let bodyText: String
+    let style: StoryResolvedStyle
+    var accessibilityID: String = "story.details"
+
+    @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var titleText: String {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "展开详情" : trimmed
+    }
+
+    private var trimmedBody: String {
+        bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                StoryHaptics.selection()
+                let next = !isExpanded
+                if reduceMotion {
+                    isExpanded = next
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        isExpanded = next
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(style.accent)
+                        .frame(width: 14)
+                        .accessibilityHidden(true)
+
+                    Text(titleText)
+                        .font(.system(size: max(13, CGFloat(style.readingTypography.validated.fontSize) - 2), weight: .semibold))
+                        .foregroundStyle(style.foreground)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 6)
+
+                    Text(isExpanded ? "收起" : "展开")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(style.accent.opacity(0.9))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "收起\(titleText)" : "展开\(titleText)")
+            .accessibilityIdentifier("\(accessibilityID).toggle")
+
+            if isExpanded && !trimmedBody.isEmpty {
+                Rectangle()
+                    .fill(style.edge.opacity(0.45))
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+
+                StoryFormattedProseView(text: trimmedBody, style: style)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .transition(.opacity)
+            }
+        }
+        .background(
+            style.subtleSurface.opacity(style.isDark ? 0.52 : 0.68),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.6), lineWidth: 0.7)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier(accessibilityID)
+    }
+}
+
+@MainActor
+struct StoryCommentCalloutCard: View {
+    let text: String
+    let style: StoryResolvedStyle
+    var accessibilityID: String = "story.comment"
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(style.sealAccent.opacity(0.82))
+                .frame(width: 2.5)
+                .padding(.vertical, 2)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(style.sealAccent)
+                        .accessibilityHidden(true)
+                    Text("旁注")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(style.sealAccent)
+                }
+
+                StoryFormattedProseView(text: text, style: style)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            style.subtleSurface.opacity(style.isDark ? 0.44 : 0.58),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.5), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier(accessibilityID)
     }
 }
 

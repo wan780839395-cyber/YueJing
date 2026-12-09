@@ -1,14 +1,17 @@
 import Foundation
 
 public enum StoryProseSegment: Equatable, Sendable {
-    case prose(String), html(String)
+    case prose(String), html(String), details(summary: String, body: String), comment(String)
 }
 
 /// Classification only: an HTML segment is untrusted content, not permission to execute it.
 public enum StoryFrontendBlockParser {
     private static let fence = try! NSRegularExpression(pattern: #"(?ms)^[ \t]*(`{3,})([^`\r\n]*)\r?\n(.*?)^\h*\1\h*(?=\r?$)"#)
-    private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b)"#
-    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>"#)
+    private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|details\b)"#
+    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment)\b[^>]*>"#)
+
+    private static let summary = try! NSRegularExpression(pattern: #"(?is)^\s*<summary\b[^>]*>(.*?)</summary\s*>"#)
+    private static let strayClose = try! NSRegularExpression(pattern: #"(?i)</(?:comment|details)\s*>"#)
 
     /// floor and latestFloor use the same numbering. nil/nonpositive depth renders all floors.
     public static func shouldRender(floor: Int, latestFloor: Int, recentFloors: Int?) -> Bool {
@@ -26,26 +29,40 @@ public enum StoryFrontendBlockParser {
         }
         func standalone(_ s: String) {
             let source = s as NSString
+            func plain(_ range: NSRange) {
+                let part = source.substring(with: range)
+                prose(strayClose.stringByReplacingMatches(in: part, range: NSRange(part.startIndex..., in: part), withTemplate: ""))
+            }
             var cursor = 0, search = 0
             while let open = start.firstMatch(in: s, range: NSRange(location: search, length: source.length-search)) {
-                let tag = source.substring(with: open.range(at: 1))
+                let native = open.range(at: 2).location != NSNotFound
+                let tag = source.substring(with: open.range(at: native ? 2 : 1)).lowercased()
                 let ends = try! NSRegularExpression(pattern: "(?i)<(/?)\(tag)\\b[^>]*>")
                 search = NSMaxRange(open.range)
-                var depth = 1, end: Int?
+                var depth = 1, end: Int?, bodyEnd = search
                 var next = search
                 if source.substring(with: open.range).hasSuffix("/>") { end = next }
                 while end == nil, let token = ends.firstMatch(in: s, range: NSRange(location: next, length: source.length-next)) {
                     next = NSMaxRange(token.range)
                     if token.range(at: 1).length > 0 { depth -= 1 }
                     else if !source.substring(with: token.range).hasSuffix("/>") { depth += 1 }
-                    if depth == 0 { end = next }
+                    if depth == 0 { bodyEnd = token.range.location; end = next }
                 }
                 guard let end else { continue }
-                prose(source.substring(with: NSRange(location: cursor, length: open.range.location-cursor)))
-                segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location))))
+                plain(NSRange(location: cursor, length: open.range.location-cursor))
+                if native {
+                    let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
+                    if tag == "details", body.range(of: hint, options: .regularExpression) != nil {
+                        segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location))))
+                    } else if tag == "comment" { segments.append(.comment(body)) }
+                    else if let title = summary.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) {
+                        segments.append(.details(summary: (body as NSString).substring(with: title.range(at: 1)),
+                                                 body: (body as NSString).substring(from: NSMaxRange(title.range))))
+                    } else { segments.append(.details(summary: "", body: body)) }
+                } else { segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location)))) }
                 cursor = end; search = end
             }
-            prose(source.substring(from: cursor))
+            plain(NSRange(location: cursor, length: source.length-cursor))
         }
         let source = text as NSString
         var cursor = 0
@@ -107,7 +124,7 @@ public enum StoryImmersiveTemplateRenderer {
 }
 
 public enum StorySTscriptCommand: Equatable, Sendable {
-    case send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
+    case setInput(String), appendInput(String), send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
 }
 
 /// Parse one bridge message into data; no evaluation, network, submission or DB access.
@@ -117,6 +134,8 @@ public enum StorySTscriptCommandParser {
         guard let verb = words.first else { return nil }
         let args = words.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch verb.lowercased() {
+        case "/setinput": return .setInput(args)
+        case "/appendinput": return .appendInput(args)
         case "/send": return .send(args)
         case "/echo": return .echo(args)
         case "/trigger": return .trigger(args)

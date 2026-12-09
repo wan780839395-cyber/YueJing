@@ -32,17 +32,34 @@ public struct StoryRegexPipeline: Sendable {
         (function(body, flags) {
             let re;
             try { re = new RegExp(body, flags); } catch (_) { return null; }
-            return function(text, template) {
+            return function(text, template, trims) {
                 re.lastIndex = 0;
+                if (template !== null && trims.length) {
+                    return text.replace(re, (...args) => {
+                        const groups = typeof args[args.length - 1] === 'object' ? args.pop() : null;
+                        const input = args.pop(), offset = args.pop();
+                        const clean = value => trims.reduce((s, t) => s.split(t).join(''), value || '');
+                        return template.replace(/\\$(\\$|&|`|'|[0-9]{1,2}|<[^>]*>)/g, (token, key) => {
+                            if (key === '$') return '$';
+                            if (key === '&') return clean(args[0]);
+                            if (key === '`') return input.slice(0, offset);
+                            if (key === "'") return input.slice(offset + args[0].length);
+                            if (key[0] === '<') return groups ? clean(groups[key.slice(1, -1)]) : token;
+                            if (+key > 0 && +key < args.length) return clean(args[+key]);
+                            if (key.length === 2 && +key[0] > 0 && +key[0] < args.length) return clean(args[+key[0]]) + key[1];
+                            return token;
+                        });
+                    });
+                }
                 if (template !== null) return text.replace(re, template);
                 const match = re.exec(text);
                 return match ? [match.index, match[0].length] : null;
             };
         })
         """
-        func replace(_ text: String, _ template: String) -> String {
+        func replace(_ text: String, _ template: String, trims: [String]) -> String {
             lock.lock(); defer { lock.unlock() }
-            guard let value = run.call(withArguments: [text, template]), value.isString else { return text }
+            guard let value = run.call(withArguments: [text, template, trims]), value.isString else { return text }
             return value.toString()
         }
         func firstMatch(_ text: String) -> NSRange? {
@@ -65,16 +82,38 @@ public struct StoryRegexPipeline: Sendable {
                 return NSRange(location: range.location + match.location, length: match.length)
             }
         }
-        func replace(_ text: String, template: String) -> String {
+        func replace(_ text: String, template: String, trims: [String]) -> String {
             switch self {
-            case .native(let re): return re.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
-            case .literal(let re): return re.replace(text, template)
+            case .native(let re):
+                let range = NSRange(text.startIndex..., in: text)
+                guard !trims.isEmpty else { return re.stringByReplacingMatches(in: text, range: range, withTemplate: template) }
+                let result = NSMutableString(string: text)
+                for match in re.matches(in: text, range: range).reversed() {
+                    var replacement = "", i = template.startIndex
+                    while i < template.endIndex {
+                        let char = template[i]; i = template.index(after: i)
+                        if char == "\\", i < template.endIndex {
+                            replacement.append(template[i]); i = template.index(after: i)
+                        } else if char == "$", i < template.endIndex, template[i].isASCII, template[i].isNumber {
+                            let start = i
+                            repeat { i = template.index(after: i) }
+                            while i < template.endIndex && template[i].isASCII && template[i].isNumber && template.distance(from: start, to: i) < String(re.numberOfCaptureGroups).count
+                            let token = "$" + template[start..<i]
+                            let group = re.replacementString(for: match, in: text, offset: 0, template: token)
+                            replacement += trims.reduce(group) { $0.replacingOccurrences(of: $1, with: "", options: .literal) }
+                        } else { replacement.append(char) }
+                    }
+                    result.replaceCharacters(in: match.range, with: replacement)
+                }
+                return result as String
+            case .literal(let re): return re.replace(text, template, trims: trims)
             }
         }
     }
     struct Compiled: Sendable {
         let pattern: Pattern, body: String, syntax: String, replacement: String, stage: Stage
         var order = 0, enabled = true, placement: [Int] = [], minDepth: Int?, maxDepth: Int?
+        var trimStrings: [String] = []
         var explicit = false
     }
     private(set) var rules: [Compiled]
@@ -107,14 +146,45 @@ public struct StoryRegexPipeline: Sendable {
         }
         for rule in rules where rule.enabled {
             field(rule.stage.rawValue); field(String(rule.order)); field(rule.body); field(rule.syntax); field(rule.replacement)
+            field(String(rule.trimStrings.count)); rule.trimStrings.forEach(field)
             field(rule.placement.map(String.init).joined(separator: ","))
             field(rule.minDepth.map(String.init) ?? ""); field(rule.maxDepth.map(String.init) ?? "")
         }
         return Data(hash.finalize()).base64EncodedString()
     }
 
+    /// Only explicit, read-only macro values are substituted. Unknown tokens remain literal.
+    public static func macroValues(user: String, character: String, variables: [String: String]) -> [String: String] {
+        var result = ["user": user, "char": character]
+        for (name, value) in variables {
+            for prefix in ["getvar::", "xbgetvar::", "var::"] { result[prefix + name] = value }
+        }
+        return result
+    }
+    private static let macroToken = try! NSRegularExpression(pattern: #"\{\{([^{}]+)\}\}"#)
+    private static func substituted(_ pattern: String, mode: Int, macros: [String: String]) -> String? {
+        guard mode == 1 || mode == 2, !macros.isEmpty else { return pattern }
+        let source = pattern as NSString
+        var result = "", cursor = 0, remaining = StoryBuffer.maxBytes
+        func append(_ text: String) -> Bool {
+            let count = text.utf8.count
+            guard count <= remaining else { return false }
+            remaining -= count; result += text
+            return true
+        }
+        for match in macroToken.matches(in: pattern, range: NSRange(location: 0, length: source.length)) {
+            let token = source.substring(with: match.range(at: 1))
+            guard let value = macros[token] else { continue }
+            guard value.utf8.count <= remaining,
+                  append(source.substring(with: NSRange(location: cursor, length: match.range.location-cursor))),
+                  append(mode == 2 ? NSRegularExpression.escapedPattern(for: value) : value) else { return nil }
+            cursor = NSMaxRange(match.range)
+        }
+        return append(source.substring(from: cursor)) ? result : nil
+    }
+
     /// Native explicit overrides shadow imported rules. Imported rules compose in source order.
-    public func addingPresetRules(_ imported: [StoryRegexRule]) -> Self {
+    public func addingPresetRules(_ imported: [StoryRegexRule], macros: [String: String] = [:]) -> Self {
         var result = self
         var factory: JSValue?
         for source in imported where source.enabled && source.stages.contains(where: { $0 != .source }) {
@@ -124,11 +194,13 @@ public struct StoryRegexPipeline: Sendable {
                 guard let end = body.lastIndex(of: "/"), end != body.startIndex else { continue }
                 let flags = String(body[body.index(after: end)...])
                 body = String(body[body.index(after: body.startIndex)..<end])
+                guard let expanded = Self.substituted(body, mode: source.substituteRegex, macros: macros) else { continue }; body = expanded
                 if factory == nil { factory = JSContext()?.evaluateScript(Literal.factorySource) }
                 guard let factory, let re = Literal(factory: factory, body: body, flags: flags) else { continue }
                 pattern = .literal(re); syntax = "js:" + flags.sorted().map(String.init).joined()
                 replacement = source.replacement.replacingOccurrences(of: "{{match}}", with: "$&", options: .caseInsensitive)
             } else {
+                guard let expanded = Self.substituted(body, mode: source.substituteRegex, macros: macros) else { continue }; body = expanded
                 // Legacy non-literal rules may contain ICU-only syntax such as (?s).
                 guard let re = try? NSRegularExpression(pattern: body) else { continue }
                 pattern = .native(re); replacement = Self.nativeTemplate(source.replacement)
@@ -137,7 +209,7 @@ public struct StoryRegexPipeline: Sendable {
                 guard let stage = Stage(rawValue: importedStage.rawValue),
                       !rules.contains(where: { $0.explicit && $0.stage == stage && $0.body == body }) else { continue }
                 result.rules.append(.init(pattern: pattern, body: body, syntax: syntax, replacement: replacement,
-                                          stage: stage, placement: source.placement, minDepth: source.minDepth, maxDepth: source.maxDepth))
+                                          stage: stage, placement: source.placement, minDepth: source.minDepth, maxDepth: source.maxDepth, trimStrings: source.trimStrings.filter { !$0.isEmpty }))
             }
         }
         return result
@@ -162,7 +234,7 @@ public struct StoryRegexPipeline: Sendable {
                   (rule.placement.isEmpty ? (placement == .action || placement == .narration) : rule.placement.contains(placement.rawValue)) else { return value }
             if let min = rule.minDepth, min >= 0, depth.map({ $0 >= min }) != true { return value }
             if let max = rule.maxDepth, max >= 0, depth.map({ $0 <= max }) != true { return value }
-            return rule.pattern.replace(value, template: rule.replacement)
+            return rule.pattern.replace(value, template: rule.replacement, trims: rule.trimStrings)
         }
     }
 

@@ -206,6 +206,14 @@ public enum StoryCustomScheduledTaskStore {
     }
 }
 
+public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
+    public var assistantPrefill: String?, continueNudge: String?, squashSystem: Bool?
+    public struct Squash: Codable, Equatable, Sendable {
+        public let separator: String, prefix: String, suffix: String
+    }
+    public var chatSquash: Squash?
+}
+
 public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public let summary: StoryPresetSummary
     public var entries: [StoryPresetEntry]
@@ -214,8 +222,16 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public let ignoredFields: [String]
     public let regexRules: [StoryRegexRule]
     public var scheduledTasks: [StoryPresetScheduledTask] = []
+    public var chatFormat: StoryPresetChatFormat?
+    // Existing snapshots include settings ignored by the old importer. Only hide a name if
+    // this snapshot also carries its typed value; old, not-yet-reimported presets still report it.
+    public var effectiveIgnoredFields: [String] {
+        ignoredFields.filter { key in
+            !(key == "continue_nudge_prompt" && chatFormat?.continueNudge != nil || key == "squash_system_messages" && chatFormat?.squashSystem != nil)
+        }
+    }
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
-    var snapshotRevision = 3
+    var snapshotRevision = 4
 
     public init(
         summary: StoryPresetSummary, entries: [StoryPresetEntry], issues: [String],
@@ -238,6 +254,7 @@ extension StoryPresetVersion {
                   ignoredFields: try fields.decode([String].self, forKey: .ignoredFields),
                   regexRules: try fields.decodeIfPresent([StoryRegexRule].self, forKey: .regexRules) ?? [])
         scheduledTasks = try fields.decodeIfPresent([StoryPresetScheduledTask].self, forKey: .scheduledTasks) ?? []
+        chatFormat = try fields.decodeIfPresent(StoryPresetChatFormat.self, forKey: .chatFormat)
         snapshotRevision = try fields.decodeIfPresent(Int.self, forKey: .snapshotRevision) ?? 0
     }
 }
@@ -247,6 +264,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
     public enum Stage: String, Codable, Sendable { case source, promptHistory, display }
     public let name: String
     public let pattern: String
+    public let substituteRegex: Int
+    public let trimStrings: [String]
     public let replacement: String
     public let enabled: Bool
     public let stages: [Stage]
@@ -258,6 +277,7 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         name: String,
         pattern: String,
         replacement: String,
+        trimStrings: [String] = [], substituteRegex: Int = 0,
         enabled: Bool,
         stages: [Stage],
         placement: [Int],
@@ -267,6 +287,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         self.name = name
         self.pattern = pattern
         self.replacement = replacement
+        self.substituteRegex = substituteRegex
+        self.trimStrings = trimStrings
         self.enabled = enabled
         self.stages = stages
         self.placement = placement
@@ -280,6 +302,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
             name: try c.decode(String.self, forKey: .name),
             pattern: try c.decode(String.self, forKey: .pattern),
             replacement: try c.decode(String.self, forKey: .replacement),
+            trimStrings: try c.decodeIfPresent([String].self, forKey: .trimStrings) ?? [],
+            substituteRegex: try c.decodeIfPresent(Int.self, forKey: .substituteRegex) ?? 0,
             enabled: try c.decode(Bool.self, forKey: .enabled),
             stages: try c.decode([Stage].self, forKey: .stages),
             placement: try c.decode([Int].self, forKey: .placement),
@@ -306,12 +330,14 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let injectionPosition: Int
     public let injectionDepth: Int
     public let injectionOrder: Int
+    public var injectionTriggers: [String] = []
     let isBuiltinSlot: Bool
     var slot: StoryPresetSlot? { isBuiltinSlot ? StoryPresetSlot(rawValue: identifier) : nil }
 
     public init(identifier: String, name: String = "", role: String, enabled: Bool, content: String,
                 isHistory: Bool, injectionPosition: Int = 0, injectionDepth: Int = 4, injectionOrder: Int = 100,
-                isBuiltinSlot: Bool? = nil) {
+                isBuiltinSlot: Bool? = nil, injectionTriggers: [String] = []) {
+        self.injectionTriggers = injectionTriggers
         self.isBuiltinSlot = isBuiltinSlot ?? (StoryPresetSlot(rawValue: identifier)?.template == content)
         self.identifier = identifier
         self.name = name
@@ -336,7 +362,8 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
                   injectionPosition: try fields.decodeIfPresent(Int.self, forKey: .injectionPosition) ?? 0,
                   injectionDepth: try fields.decodeIfPresent(Int.self, forKey: .injectionDepth) ?? 4,
                   injectionOrder: try fields.decodeIfPresent(Int.self, forKey: .injectionOrder) ?? 100,
-                  isBuiltinSlot: try fields.decodeIfPresent(Bool.self, forKey: .isBuiltinSlot) ?? false)
+                  isBuiltinSlot: try fields.decodeIfPresent(Bool.self, forKey: .isBuiltinSlot) ?? false,
+                  injectionTriggers: try fields.decodeIfPresent([String].self, forKey: .injectionTriggers) ?? [])
     }
 }
 
@@ -395,7 +422,8 @@ enum StoryPresetParser {
                                  enabled: enabled, content: slot?.template ?? (history ? "" : text), isHistory: history,
                                  injectionPosition: definition?["injection_position"]?.integer ?? 0,
                                  injectionDepth: definition?["injection_depth"]?.integer ?? 4,
-                                 injectionOrder: definition?["injection_order"]?.integer ?? 100, isBuiltinSlot: slot != nil))
+                                 injectionOrder: definition?["injection_order"]?.integer ?? 100, isBuiltinSlot: slot != nil,
+                                 injectionTriggers: definition?["injection_trigger"]?.array?.compactMap(\.string) ?? []))
             guard enabled else { continue }
             let location = "所选排序第 \(index + 1) 项："
             guard let definition else {
@@ -427,9 +455,19 @@ enum StoryPresetParser {
         }
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let name = displayName(root["name"]?.string) ?? displayName(fallbackName) ?? "未命名预设"
-        return .init(summary: .init(id: id, name: name, canSelect: issues.isEmpty), entries: entries,
+        var result = StoryPresetVersion(summary: .init(id: id, name: name, canSelect: issues.isEmpty), entries: entries,
                      issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root),
                      scheduledTasks: scheduledTasks(root, groups: groups))
+        let squash = root["extensions"]?.object?["SPreset"]?.object?["ChatSquash"]?.object
+        var format = StoryPresetChatFormat(assistantPrefill: root["assistant_prefill"]?.string,
+                                          continueNudge: root["continue_nudge_prompt"]?.string,
+                                          squashSystem: root["squash_system_messages"]?.bool)
+        if let squash, squash["enabled"]?.bool == true {
+            format.chatSquash = .init(separator: squash["separator"]?.string ?? "\n\n",
+                                      prefix: squash["prefix"]?.string ?? "", suffix: squash["suffix"]?.string ?? "")
+        }
+        result.chatFormat = format
+        return result
     }
 
     private static func blank(_ value: StoryPresetJSON?) -> Bool {
@@ -563,7 +601,9 @@ enum StoryPresetParser {
     }
 
     private static func regexRules(_ root: Object) -> [StoryRegexRule] {
-        let scripts = root["extensions"]?.object?["regex_scripts"]?.array ?? []
+        let ext = root["extensions"]?.object
+        let scripts = (ext?["regex_scripts"]?.array ?? []) +
+            (ext?["SPreset"]?.object?["RegexBinding"]?.object?["regexes"]?.array ?? [])
         return scripts.compactMap { item in
             guard let rule = item.object, let pattern = rule["findRegex"]?.string, !pattern.isEmpty,
                   let replacement = rule["replaceString"]?.string else { return nil }
@@ -579,7 +619,8 @@ enum StoryPresetParser {
             let minDepth = rule["minDepth"]?.integer
             let maxDepth = rule["maxDepth"]?.integer
             return .init(name: displayName(rule["scriptName"]?.string) ?? "未命名规则", pattern: pattern,
-                         replacement: replacement, enabled: rule["disabled"]?.bool != true,
+                         replacement: replacement, trimStrings: rule["trimStrings"]?.array?.compactMap(\.string) ?? [],
+                         substituteRegex: rule["substituteRegex"]?.integer ?? 0, enabled: rule["disabled"]?.bool != true,
                          stages: stages, placement: placement, minDepth: minDepth, maxDepth: maxDepth)
         }
     }
@@ -646,6 +687,8 @@ enum StoryPresetParser {
                 if case let .number(raw) = value, StoryPresetSampling.value(for: wireKey, raw: raw) != nil {
                     parameters[wireKey] = raw
                 } else { issues.append("\(key)：参数类型或范围无效。") }
+            } else if key == "assistant_prefill" || (key == "squash_system_messages" && value.bool == true) {
+                continue
             } else if ignoredKeys.contains(key) {
                 ignored.append(key) // Never copy connection, header, or model values.
             } else if key != "extensions" {
