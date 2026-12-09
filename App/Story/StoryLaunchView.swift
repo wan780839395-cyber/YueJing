@@ -50,14 +50,17 @@ struct StoryLaunchView: View {
     @State private var selectedBookID: String?
     @State private var roleKind: StoryRoleKind = .canon
     @State private var roleName: String = ""
+    @State private var profileGender: String = ""
     @State private var profileIdentity: String = ""
     @State private var profilePersonality: String = ""
     @State private var profileBackground: String = ""
     @State private var profileEntryHook: String = ""
+    @State private var savedCardTemplates: [StoryCharacterCardTemplate] = []
+    @State private var isPresentingCardTemplatePicker = false
     @State private var premise: String = ""
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @State private var setupStep: SetupStep = .bookAndRole
-    @State private var aiQuestions: [StoryImmersiveOpeningGenerator.Question] = StoryImmersiveOpeningGenerator.offlineQuestions
+    @State private var aiQuestions: [StoryImmersiveOpeningGenerator.Question] = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(for: .general, roleKind: .canon, roleName: "")
     @State private var aiAnswers: [String] = Array(repeating: "", count: 4)
     @State private var currentQuestionIndex: Int = 0
     @State private var isGeneratingQuestions = false
@@ -107,6 +110,10 @@ struct StoryLaunchView: View {
         roleName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var trimmedGender: String {
+        profileGender.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var trimmedIdentity: String {
         profileIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -133,12 +140,14 @@ struct StoryLaunchView: View {
 
     private var composedProfile: StoryCharacterProfile? {
         let profile = StoryCharacterProfile(
+            gender: trimmedGender,
             identity: trimmedIdentity,
             personality: trimmedPersonality,
             background: trimmedBackground,
             entryHook: trimmedEntryHook
         )
-        let hasAnyField = !profile.identity.isEmpty
+        let hasAnyField = !profile.gender.isEmpty
+            || !profile.identity.isEmpty
             || !profile.personality.isEmpty
             || !profile.background.isEmpty
             || !profile.entryHook.isEmpty
@@ -147,6 +156,7 @@ struct StoryLaunchView: View {
 
     private var composedPremiseSummary: String {
         var parts: [String] = []
+        if !trimmedGender.isEmpty { parts.append("性别与称谓：\(trimmedGender)") }
         if !trimmedIdentity.isEmpty { parts.append("身份：\(trimmedIdentity)") }
         if !trimmedPersonality.isEmpty { parts.append("性格：\(trimmedPersonality)") }
         if !trimmedBackground.isEmpty { parts.append("来历：\(trimmedBackground)") }
@@ -156,7 +166,7 @@ struct StoryLaunchView: View {
     }
 
     private var filledProfileFieldCount: Int {
-        [trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
+        [trimmedGender, trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
             .filter { !$0.isEmpty }
             .count
     }
@@ -336,6 +346,20 @@ struct StoryLaunchView: View {
             StoryModelConfigSheet(appearance: appearance) { updated in
                 modelConfig = updated
             }
+        }
+        .sheet(isPresented: $isPresentingCardTemplatePicker) {
+            StoryCharacterCardTemplatePickerSheet(
+                appearance: appearance,
+                templates: savedCardTemplates,
+                onSelect: { template in
+                    applyCardTemplateInSetup(template)
+                    isPresentingCardTemplatePicker = false
+                },
+                onDelete: { id in
+                    try? StoryCharacterCardStore.delete(id: id)
+                    savedCardTemplates = (try? StoryCharacterCardStore.load()) ?? []
+                }
+            )
         }
         .confirmationDialog(
             "删除这段故事？",
@@ -1369,9 +1393,28 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("角色名（必填）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
+                    HStack(spacing: 8) {
+                        Text("角色名（必填）")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 6)
+                        Button {
+                            focusedField = nil
+                            savedCardTemplates = (try? StoryCharacterCardStore.load()) ?? []
+                            StoryHaptics.selection()
+                            isPresentingCardTemplatePicker = true
+                        } label: {
+                            Label("载入角色卡", systemImage: "rectangle.stack")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(appearance.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isStartingStory || isGeneratingOpening)
+                        .accessibilityIdentifier("story.setup.loadCardTemplate")
+                    }
 
                     TextField("", text: $roleName)
                     .textInputAutocapitalization(.never)
@@ -1390,6 +1433,29 @@ struct StoryLaunchView: View {
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.setup.roleName")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("性别与称谓（选填，如：女 / 姑娘、男 / 少侠）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+
+                    TextField("", text: $profileGender)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(false)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                        .disabled(isStartingStory || isGeneratingOpening)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("story.setup.roleGender")
                 }
 
             }
@@ -1677,13 +1743,14 @@ struct StoryLaunchView: View {
         selectedBookID = preselectedBookID
         roleKind = .canon
         roleName = ""
+        profileGender = ""
         profileIdentity = ""
         profilePersonality = ""
         profileBackground = ""
         profileEntryHook = ""
         premise = ""
         setupStep = .bookAndRole
-        aiQuestions = StoryImmersiveOpeningGenerator.offlineQuestions
+        aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(for: .general, roleKind: .canon, roleName: "")
         aiAnswers = Array(repeating: "", count: 4)
         currentQuestionIndex = 0
         isGeneratingQuestions = false
@@ -1712,12 +1779,43 @@ struct StoryLaunchView: View {
         }
     }
 
+    private func applyCardTemplateInSetup(_ template: StoryCharacterCardTemplate) {
+        if roleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            roleName = template.name
+        }
+        profileGender = template.gender
+        profileIdentity = template.identity
+        profilePersonality = template.personality
+        profileBackground = template.background
+        profileEntryHook = template.entryHook
+        StoryHaptics.success()
+    }
+
     private func syncQuestionnaireAnswersToProfile() {
-        let trimmed = aiAnswers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if trimmed.indices.contains(0), !trimmed[0].isEmpty { profileIdentity = trimmed[0] }
-        if trimmed.indices.contains(1), !trimmed[1].isEmpty { profilePersonality = trimmed[1] }
-        if trimmed.indices.contains(2), !trimmed[2].isEmpty { profileBackground = trimmed[2] }
-        if trimmed.indices.contains(3), !trimmed[3].isEmpty { profileEntryHook = trimmed[3] }
+        for (idx, rawAnswer) in aiAnswers.enumerated() {
+            let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty else { continue }
+            let dim = aiQuestions.indices.contains(idx)
+                ? (aiQuestions[idx].dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                : ""
+            if dim.contains("性别") || dim.contains("称谓") {
+                profileGender = answer
+            } else if dim.contains("身份") || dim.contains("来历") {
+                profileIdentity = answer
+            } else if dim.contains("性格") || dim.contains("腔调") {
+                profilePersonality = answer
+            } else if dim.contains("契机") || dim.contains("入场") {
+                profileEntryHook = answer
+            } else if dim.isEmpty {
+                switch idx {
+                case 0: profileGender = answer
+                case 1: profileIdentity = answer
+                case 2: profilePersonality = answer
+                case 3: profileEntryHook = answer
+                default: break
+                }
+            }
+        }
     }
 
     private func beginGenerateRoleQuestions() {
@@ -1733,7 +1831,11 @@ struct StoryLaunchView: View {
         currentQuestionIndex = 0
 
         guard let config = latestConfig else {
-            aiQuestions = StoryImmersiveOpeningGenerator.offlineQuestions
+            aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(
+                for: .general,
+                roleKind: kind,
+                roleName: name
+            )
             aiAnswers = Array(repeating: "", count: max(4, aiQuestions.count))
             questionStatusMessage = "未配置模型，已启用离线防剧透提问；可直接点选灵感标签或手写回答。"
             return
@@ -1762,7 +1864,8 @@ struct StoryLaunchView: View {
                     chapterTitles: digest.chapterTitles,
                     roleKind: kind,
                     roleName: name,
-                    configuration: config
+                    configuration: config,
+                    foundation: true
                 )
                 let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
@@ -1777,7 +1880,11 @@ struct StoryLaunchView: View {
                 return
             } catch {
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
-                aiQuestions = StoryImmersiveOpeningGenerator.offlineQuestions
+                aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(
+                    for: .general,
+                    roleKind: kind,
+                    roleName: name
+                )
                 if aiAnswers.count < aiQuestions.count {
                     aiAnswers.append(contentsOf: Array(repeating: "", count: aiQuestions.count - aiAnswers.count))
                 }
@@ -2043,6 +2150,11 @@ struct StoryLaunchView: View {
                     customOpening: openingOverride
                 )
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeStartRequestID == requestID else { return }
+                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                    sessionID: created.id,
+                    protagonistName: created.roleName,
+                    profile: created.profile
+                )
                 sessions.removeAll { $0.id == created.id }
                 sessions.insert(created, at: 0)
                 hasLoadedSessions = true

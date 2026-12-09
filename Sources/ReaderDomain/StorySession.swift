@@ -19,6 +19,7 @@ public struct StoryCardFields: Codable, Equatable, Sendable {
 }
 
 public struct StoryCharacterProfile: Codable, Equatable, Sendable {
+    public var gender: String = ""
     public var identity: String, personality: String, background: String, entryHook: String
 
     public var worldGenre: String = ""
@@ -26,9 +27,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var qaRecords: [StoryCharacterQA] = []
     public var tavernCard: StoryCardFields?
 
-    public init(identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
+    public init(gender: String = "", identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
                 worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = [],
                 tavernCard: StoryCardFields? = nil) {
+        self.gender = gender
         self.tavernCard = tavernCard
         self.worldGenre = worldGenre; self.traits = traits; self.qaRecords = qaRecords
         self.identity = identity; self.personality = personality
@@ -37,6 +39,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        gender = try fields.decodeIfPresent(String.self, forKey: .gender) ?? ""
         identity = try fields.decodeIfPresent(String.self, forKey: .identity) ?? ""
         personality = try fields.decodeIfPresent(String.self, forKey: .personality) ?? ""
         background = try fields.decodeIfPresent(String.self, forKey: .background) ?? ""
@@ -58,8 +61,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         for qa in qaRecords where !qa.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("\(qa.dimension)｜问：\(qa.question)\n答：\(qa.answer)")
         }
-        guard !lines.isEmpty else { return "" }
-        return (["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
+        let address = gender.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lines.isEmpty || !address.isEmpty else { return "" }
+        let first = address.isEmpty ? [] : ["性别与称谓：" + address]
+        return (first + ["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
     }
 }
 

@@ -64,7 +64,12 @@ public enum StoryActionSuggestions {
         let range = NSRange(narration.startIndex..., in: narration)
         let source = narration as NSString
         var choices: [String] = [], tips: [String] = []
-        let matches = choiceBlock.matches(in: narration, range: range)
+        var matches: [NSTextCheckingResult] = [], cursor = 0
+        for block in StoryFrontendBlockParser.opaqueBlocks(in: narration) {
+            matches += choiceBlock.matches(in: narration, range: NSRange(location: cursor, length: block.range.location-cursor))
+            cursor = NSMaxRange(block.range)
+        }
+        matches += choiceBlock.matches(in: narration, range: NSRange(location: cursor, length: NSMaxRange(range)-cursor))
         guard !matches.isEmpty else { return (narration, [], nil) }
         var prose = "", start = 0
         for match in matches {

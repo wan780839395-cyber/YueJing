@@ -205,13 +205,15 @@ struct StoryResolvedStyle: Equatable {
         return max(4, base + readingDensity.lineSpacingDelta)
     }
 
-    /// Subtle visual layering: quoted dialogue reads slightly crisper while surrounding narration sits gently softer.
+    /// High-contrast visual layering: quoted dialogue pops clearly while narration recedes gently.
     var dialogueHighlightColor: Color {
-        foreground
+        isDark
+            ? Color(red: 0.99, green: 0.96, blue: 0.90)
+            : Color(red: 0.08, green: 0.11, blue: 0.15)
     }
 
     var narrationSoftColor: Color {
-        foreground.opacity(isDark ? 0.84 : 0.86)
+        foreground.opacity(isDark ? 0.70 : 0.72)
     }
 
     /// Distinct yet harmonious inner-monologue foreground color calibrated per palette and surface polarity.
@@ -942,23 +944,14 @@ struct StoryStyleConfirmSheet: View {
     }
 }
 
-/// Interactive style comparison & AI style direction control sheet for the current story session.
+/// Interactive style comparison & typography control sheet for the current story session.
 @MainActor
 struct StoryStyleCompareSheet: View {
     @Binding var recipe: StoryVisualRecipe
     let appearance: LibraryAppearance
-    let hasModelConfig: Bool
-    let isDirectingStyle: Bool
-    let styleStatusMessage: String?
-    let onRequestAIDirect: () -> Void
-    let onCancelAIDirect: () -> Void
-    let onOpenModelConfig: () -> Void
 
     @ObservedObject private var typographyStore = StoryTypographyObservableStore.shared
     @Environment(\.dismiss) private var dismiss
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
-    }
 
     var body: some View {
         NavigationStack {
@@ -966,7 +959,6 @@ struct StoryStyleCompareSheet: View {
                 VStack(alignment: .leading, spacing: 20) {
                     StoryTypographySettingsSection(appearance: appearance, store: typographyStore)
 
-                    aiDirectorCard
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("一键视觉对照")
@@ -1069,81 +1061,6 @@ struct StoryStyleCompareSheet: View {
             }
         }
         .accessibilityIdentifier("story.style.sheet")
-    }
-
-    private var aiDirectorCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "wand.and.stars")
-                    .font(.subheadline)
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("交由自配 AI 判断本局视觉风格")
-                    .font(.subheadline.weight(.semibold))
-            }
-            Text("点击后先展示冻结发送清单并由你确认，不自动联网；AI 仅返回白名单风格参数，仅作用于本局视图预览。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let styleStatusMessage {
-                Text(styleStatusMessage)
-                    .font(.caption)
-                    .foregroundStyle(appearance.sealAccent)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if isDirectingStyle {
-                HStack(spacing: 10) {
-                    ProgressView().tint(appearance.accent)
-                    Text("正在由模型判定风格…").font(.caption).foregroundStyle(appearance.secondary)
-                    Spacer()
-                    Button("取消") { onCancelAIDirect() }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.sealAccent)
-                        .accessibilityIdentifier("story.style.cancelAI")
-                }
-            } else if hasModelConfig {
-                Button {
-                    dismiss()
-                    onRequestAIDirect()
-                } label: {
-                    Label("预览清单并让 AI 判型", systemImage: "sparkles")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: primaryButtonForeground,
-                    surface: appearance.accent,
-                    cornerRadius: 14
-                ))
-                .accessibilityIdentifier("story.style.requestAI")
-            } else {
-                Button {
-                    dismiss()
-                    onOpenModelConfig()
-                } label: {
-                    Label("先配置 BYOK 模型后再 AI 判型", systemImage: "key")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: appearance.accent,
-                    surface: appearance.accentSoft,
-                    border: appearance.accent.opacity(0.3),
-                    cornerRadius: 14
-                ))
-                .accessibilityIdentifier("story.style.needConfig")
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.85)
-                .allowsHitTesting(false)
-        }
     }
 
     private func dimensionSection(

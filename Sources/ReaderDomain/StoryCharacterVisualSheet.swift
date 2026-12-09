@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - World Visual Anchor (世界观生图视觉锚点)
@@ -163,6 +164,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         get { appearanceTokens }
         set { appearanceTokens = newValue }
     }
+    public var lastPortraitFingerprint: String?
     public var referenceImagePath: String?
     public var roleTag: String, notes: String
     public var favorabilityTier: StoryFavorabilityTier
@@ -218,6 +220,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         weaponCarryMode = try c.decodeIfPresent(WeaponCarryMode.self, forKey: .weaponCarryMode) ?? .contextual
         lastChangeNote = try c.decodeIfPresent(String.self, forKey: .lastChangeNote) ?? ""
         locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? true
+        lastPortraitFingerprint = try c.decodeIfPresent(String.self, forKey: .lastPortraitFingerprint)
         referenceImagePath = try c.decodeIfPresent(String.self, forKey: .referenceImagePath)
         roleTag = try c.decodeIfPresent(String.self, forKey: .roleTag) ?? ""
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
@@ -226,6 +229,28 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         favorabilityReason = try c.decodeIfPresent(String.self, forKey: .favorabilityReason) ?? ""
         favorabilityUpdatedAtTurn = try c.decodeIfPresent(Int.self, forKey: .favorabilityUpdatedAtTurn) ?? 0
         effectiveTurnIndex = try c.decodeIfPresent(Int.self, forKey: .effectiveTurnIndex) ?? 0
+    }
+
+    public func hasPortraitBasics(profile: StoryCharacterProfile? = nil) -> Bool {
+        func filled(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard filled(name) else { return false }
+        if isProtagonist {
+            let fields = profile.map { [$0.gender, $0.identity, $0.personality, $0.background] } ?? []
+            return !combinedDescriptor.isEmpty || fields.filter(filled).count >= 2
+        }
+        return filled(appearanceTokens) || (filled(outfitTokens) && filled(roleTag))
+    }
+
+    public func majorPortraitFingerprint(profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
+        var fields = [name, appearanceTokens, outfitTokens, weaponAndPropsTokens, roleTag]
+        if isProtagonist { fields += [profile?.gender ?? "", profile?.identity ?? "", profile?.personality ?? ""] }
+        fields.append(stylePreset?.id ?? "default")
+        var hash = SHA256()
+        for field in fields {
+            let text = field.trimmingCharacters(in: .whitespacesAndNewlines)
+            hash.update(data: Data("\(text.utf8.count):".utf8)); hash.update(data: Data(text.utf8))
+        }
+        return Data(hash.finalize()).base64EncodedString()
     }
 
     public var combinedDescriptor: String {
@@ -295,6 +320,75 @@ public struct StoryVisualConsistencyResult: Equatable, Sendable {
 public enum StoryCharacterVisualStore {
     private static let keyPrefix = "story.characterVisuals.v1."
     private static let lock = NSLock()
+
+    // All access to these reservations is confined to lock.withLock, including the eligibility check.
+    private final class Reservations: @unchecked Sendable { var active: [PortraitKey: String] = [:] }
+    struct PortraitKey: Hashable { let session: UUID, character: UUID }
+    private static let reservations = Reservations()
+
+    public static func portraitCandidates(sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
+        lock.withLock {
+            var list = load(sessionID: sessionID, defaults: defaults), candidates: [StoryCharacterVisualSheet] = []
+            var adoptedLegacy = false
+            for i in list.indices {
+                let sheet = list[i]
+                let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+                let key = PortraitKey(session: sessionID, character: sheet.id)
+                if reservations.active[key] != nil {
+                    // A newer profile/style request invalidates the old image without admitting a duplicate request.
+                    reservations.active[key] = fingerprint
+                    continue
+                }
+                guard sheet.hasPortraitBasics(profile: profile) else { continue }
+                if let path = sheet.referenceImagePath, !path.isEmpty {
+                    // An existing user/legacy image is not evidence of a change. Establish its baseline once.
+                    if sheet.lastPortraitFingerprint == nil { list[i].lastPortraitFingerprint = fingerprint; adoptedLegacy = true; continue }
+                    if sheet.lastPortraitFingerprint == fingerprint { continue }
+                }
+                candidates.append(sheet)
+            }
+            if adoptedLegacy { StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults) }
+            return candidates
+        }
+    }
+
+    static func beginPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, automatic: Bool, defaults: UserDefaults) throws -> Bool {
+        try lock.withLock {
+            let existing = load(sessionID: sessionID, defaults: defaults).first { $0.id == sheet.id }
+            if automatic {
+                guard let existing, existing.hasPortraitBasics(profile: profile) else { throw CancellationError() }
+                let fingerprint = existing.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+                guard fingerprint == sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset),
+                      existing.referenceImagePath?.isEmpty != false || (existing.lastPortraitFingerprint != nil && existing.lastPortraitFingerprint != fingerprint) else { throw CancellationError() }
+            }
+            let key = PortraitKey(session: sessionID, character: sheet.id)
+            guard reservations.active[key] == nil else { throw CancellationError() }
+            reservations.active[key] = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+            return existing != nil
+        }
+    }
+
+    static func endPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID) {
+        _ = lock.withLock { reservations.active.removeValue(forKey: .init(session: sessionID, character: sheet.id)) }
+    }
+
+    static func finishPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, wasStored: Bool, path: String, turn: Int, defaults: UserDefaults) throws -> StoryCharacterVisualSheet {
+        try lock.withLock {
+            try Task.checkCancellation()
+            var list = load(sessionID: sessionID, defaults: defaults)
+            let index = list.firstIndex { $0.id == sheet.id }
+            guard !wasStored || index != nil else { throw CancellationError() }
+            var latest = index.map { list[$0] } ?? sheet
+            let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+            guard reservations.active[.init(session: sessionID, character: sheet.id)] == fingerprint,
+                  latest.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) == fingerprint, latest.referenceImagePath == sheet.referenceImagePath else { throw CancellationError() }
+            latest.referenceImagePath = path; latest.lastPortraitFingerprint = fingerprint
+            latest.effectiveTurnIndex = max(latest.effectiveTurnIndex, turn)
+            if let index { list[index] = latest } else { list.append(latest) }
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            return latest
+        }
+    }
 
     private static func storageKey(for sessionID: UUID) -> String {
         keyPrefix + sessionID.uuidString
@@ -712,6 +806,7 @@ extension StoryCharacterVisualStore {
             let index = list.firstIndex { $0.id == sheet.id } ?? list.firstIndex { $0.name.caseInsensitiveCompare(sheet.name) == .orderedSame }
             var updated = index.map { list[$0] } ?? sheet
             updated.referenceImagePath = path
+            updated.lastPortraitFingerprint = nil
             updated.effectiveTurnIndex = max(updated.effectiveTurnIndex, turn)
             if let index { list[index] = updated } else { list.append(updated) }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)

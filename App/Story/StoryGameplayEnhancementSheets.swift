@@ -4,16 +4,198 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// MARK: - 1. In-Session Character Dossier Sheet (局内角色档案卡)
+// MARK: - 0. Unified Auto Character Portrait Coordinator (主角与配角统一自动定妆照协调器)
+
+@MainActor
+final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
+    static let shared = StoryCharacterAutoPortraitCoordinator()
+
+    @Published private(set) var activeSessionID: UUID?
+    @Published private(set) var activeCharacterName: String?
+    @Published private(set) var lastUpdatedToken: Int = 0
+
+    private struct SessionContext {
+        let protagonistName: String
+        let profile: StoryCharacterProfile?
+        let worldGenre: StoryWorldGenre
+    }
+
+    private var tasksBySession: [UUID: Task<Void, Never>] = [:]
+    private var generationsBySession: [UUID: UUID] = [:]
+    private var latestContextBySession: [UUID: SessionContext] = [:]
+    private var dirtySessions: Set<UUID> = []
+
+    private init() {}
+
+    static var portraitsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("StoryCharacterPortraits", isDirectory: true)
+    }
+
+    static func resolvedWorldAnchorPrompt(sessionID: UUID, fallbackGenre: StoryWorldGenre) -> String {
+        let worldProfile = StoryWorldVisualStore.load(sessionID: sessionID)
+        guard worldProfile.enabled else { return "" }
+        let effectiveGenre = StoryWorldVisualStore.effectiveGenre(sessionGenre: fallbackGenre, profile: worldProfile)
+        return [effectiveGenre.imageWorldAnchorTokens, worldProfile.customWorldTokens]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+    }
+
+    @discardableResult
+    static func ensureProtagonistSheetIfNeeded(sessionID: UUID, protagonistName: String) -> StoryCharacterVisualSheet? {
+        let cleanName = protagonistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return nil }
+        let existing = StoryCharacterVisualStore.load(sessionID: sessionID)
+        if let found = existing.first(where: { $0.isProtagonist })
+            ?? existing.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == cleanName }) {
+            if !found.isProtagonist {
+                var promoted = found
+                promoted.isProtagonist = true
+                StoryCharacterVisualStore.upsert(promoted, sessionID: sessionID)
+                return promoted
+            }
+            return found
+        }
+        let created = StoryCharacterVisualSheet(
+            name: cleanName,
+            isProtagonist: true,
+            roleTag: "主角"
+        )
+        StoryCharacterVisualStore.upsert(created, sessionID: sessionID)
+        return created
+    }
+
+    func enqueueAutoPortraits(
+        sessionID: UUID,
+        protagonistName: String,
+        profile: StoryCharacterProfile?,
+        worldGenre: StoryWorldGenre = .general
+    ) {
+        guard StoryImageRuntimeSettings.autoGenerateEnabled(),
+              (try? StoryImageModelVault.load()) != nil else {
+            return
+        }
+        latestContextBySession[sessionID] = SessionContext(
+            protagonistName: protagonistName,
+            profile: profile,
+            worldGenre: worldGenre
+        )
+        dirtySessions.insert(sessionID)
+
+        // If a drain task is already running for this session, let it finish and re-scan via dirtySessions.
+        guard tasksBySession[sessionID] == nil else { return }
+
+        let runID = UUID()
+        generationsBySession[sessionID] = runID
+        let directory = Self.portraitsDirectory
+
+        tasksBySession[sessionID] = Task { @MainActor [weak self] in
+            var failedAttempts: Set<String> = []
+            defer {
+                if let self, self.generationsBySession[sessionID] == runID {
+                    self.tasksBySession.removeValue(forKey: sessionID)
+                    if self.activeSessionID == sessionID {
+                        self.activeSessionID = nil
+                        self.activeCharacterName = nil
+                    }
+                }
+            }
+
+            while let self,
+                  !Task.isCancelled,
+                  self.generationsBySession[sessionID] == runID,
+                  self.dirtySessions.remove(sessionID) != nil {
+                guard StoryImageRuntimeSettings.autoGenerateEnabled(),
+                      let config = try? StoryImageModelVault.load(),
+                      let context = self.latestContextBySession[sessionID] else {
+                    break
+                }
+                _ = Self.ensureProtagonistSheetIfNeeded(
+                    sessionID: sessionID,
+                    protagonistName: context.protagonistName
+                )
+                let stylePreset = StoryImageStyleObservableStore.shared.selectedPreset
+                let candidates = StoryCharacterVisualStore.portraitCandidates(
+                    sessionID: sessionID,
+                    profile: context.profile,
+                    stylePreset: stylePreset
+                )
+                guard !candidates.isEmpty else { continue }
+
+                let stylePrompt = Self.resolvedWorldAnchorPrompt(
+                    sessionID: sessionID,
+                    fallbackGenre: context.worldGenre
+                )
+                let baseTurnIndex = StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID).effectiveTurnIndex
+
+                for sheet in candidates {
+                    guard !Task.isCancelled,
+                          self.generationsBySession[sessionID] == runID,
+                          StoryImageRuntimeSettings.autoGenerateEnabled() else {
+                        return
+                    }
+                    let activeProfile = sheet.isProtagonist ? context.profile : nil
+                    let attemptKey = "\(sheet.id.uuidString):\(sheet.majorPortraitFingerprint(profile: activeProfile, stylePreset: stylePreset))"
+                    guard !failedAttempts.contains(attemptKey) else { continue }
+
+                    self.activeSessionID = sessionID
+                    self.activeCharacterName = sheet.name
+                    let turnIndex = max(sheet.effectiveTurnIndex, baseTurnIndex)
+                    do {
+                        _ = try await StoryImageGenerator.generateCharacterPortrait(
+                            for: sheet,
+                            stylePrompt: stylePrompt,
+                            configuration: config,
+                            sessionID: sessionID,
+                            effectiveTurnIndex: turnIndex,
+                            directory: directory,
+                            profile: activeProfile,
+                            stylePreset: stylePreset,
+                            automatic: true
+                        )
+                        guard !Task.isCancelled, self.generationsBySession[sessionID] == runID else { return }
+                        self.lastUpdatedToken &+= 1
+                    } catch is CancellationError {
+                        continue
+                    } catch {
+                        // Record failed fingerprint in this drain so we never retry infinitely; manual retry stays open.
+                        failedAttempts.insert(attemptKey)
+                    }
+                }
+            }
+        }
+    }
+
+    func cancel(sessionID: UUID) {
+        dirtySessions.remove(sessionID)
+        latestContextBySession.removeValue(forKey: sessionID)
+        generationsBySession[sessionID] = UUID()
+        tasksBySession[sessionID]?.cancel()
+        tasksBySession.removeValue(forKey: sessionID)
+        if activeSessionID == sessionID {
+            activeSessionID = nil
+            activeCharacterName = nil
+        }
+    }
+}
+
+// MARK: - 1. In-Session Character Card Book & Supporting Bond Cards (角色卡册与配角动态羁绊卡)
 
 @MainActor
 struct StoryCharacterProfileSheet: View {
     let session: StorySession
     let appearance: LibraryAppearance
+    var onCallCharacter: ((String) -> Void)? = nil
+    var onOpenVisuals: (() -> Void)? = nil
     let onSave: @MainActor (StoryCharacterProfile) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
+    @ObservedObject private var autoPortraitCoordinator = StoryCharacterAutoPortraitCoordinator.shared
 
+    @State private var gender: String
     @State private var worldGenre: String
     @State private var identity: String
     @State private var personality: String
@@ -22,6 +204,14 @@ struct StoryCharacterProfileSheet: View {
     @State private var traitItems: [TraitRow]
     @State private var newTraitKey: String = ""
     @State private var newTraitValue: String = ""
+    @State private var visualSheets: [StoryCharacterVisualSheet] = []
+    @State private var savedTemplates: [StoryCharacterCardTemplate] = []
+    @State private var isProtagonistFlipped = false
+    @State private var isEditingProfile = false
+    @State private var expandedBondIDs: Set<UUID> = []
+    @State private var isPresentingTemplatePicker = false
+    @State private var generatingPortraitID: UUID?
+    @State private var feedbackMessage: String?
     @State private var isSaving = false
     @State private var errorMessage: String?
 
@@ -34,12 +224,17 @@ struct StoryCharacterProfileSheet: View {
     init(
         session: StorySession,
         appearance: LibraryAppearance,
+        onCallCharacter: ((String) -> Void)? = nil,
+        onOpenVisuals: (() -> Void)? = nil,
         onSave: @escaping @MainActor (StoryCharacterProfile) async throws -> Void
     ) {
         self.session = session
         self.appearance = appearance
+        self.onCallCharacter = onCallCharacter
+        self.onOpenVisuals = onOpenVisuals
         self.onSave = onSave
         let existing = session.profile ?? StoryCharacterProfile()
+        _gender = State(initialValue: existing.gender)
         _worldGenre = State(initialValue: existing.worldGenre)
         _identity = State(initialValue: existing.identity)
         _personality = State(initialValue: existing.personality)
@@ -51,12 +246,49 @@ struct StoryCharacterProfileSheet: View {
         _traitItems = State(initialValue: sortedTraits)
     }
 
+    private var protagonistVisualSheet: StoryCharacterVisualSheet? {
+        visualSheets.first(where: { $0.isProtagonist })
+            ?? visualSheets.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == session.roleName.trimmingCharacters(in: .whitespacesAndNewlines) })
+    }
+
+    private var supportingVisualSheets: [StoryCharacterVisualSheet] {
+        let protagonistID = protagonistVisualSheet?.id
+        return visualSheets.filter { sheet in
+            !sheet.isProtagonist && sheet.id != protagonistID
+        }
+    }
+
+    private var goldAccent: Color {
+        appearance.isDarkSurface
+            ? Color(red: 0.87, green: 0.72, blue: 0.42)
+            : Color(red: 0.62, green: 0.44, blue: 0.16)
+    }
+
+    private var cardBackdropGradient: LinearGradient {
+        if appearance.isDarkSurface {
+            return LinearGradient(
+                colors: [
+                    Color(red: 0.12, green: 0.13, blue: 0.16),
+                    Color(red: 0.08, green: 0.09, blue: 0.11)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        return LinearGradient(
+            colors: [
+                appearance.surface,
+                Color(red: 0.96, green: 0.93, blue: 0.87)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerBanner
-
+                VStack(alignment: .leading, spacing: 18) {
                     if let errorMessage {
                         Text(errorMessage)
                             .font(.caption)
@@ -66,8 +298,39 @@ struct StoryCharacterProfileSheet: View {
                             .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                    coreFieldsCard
-                    traitsCard
+                    if let activeName = autoPortraitCoordinator.activeCharacterName,
+                       autoPortraitCoordinator.activeSessionID == session.id {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .tint(appearance.accent)
+                                .scaleEffect(0.75)
+                            Text("正在按主画风「\(imageStyleStore.selectedPreset.name)」自动绘制「\(activeName)」定妆照…")
+                                .font(.caption)
+                                .foregroundStyle(appearance.accent)
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.accentSoft.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    if let feedbackMessage {
+                        Text(feedbackMessage)
+                            .font(.caption)
+                            .foregroundStyle(appearance.accent)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    protagonistCardSection
+                    templateToolbarRow
+
+                    if isEditingProfile {
+                        coreFieldsCard
+                        traitsCard
+                    }
+
+                    supportingBondsSection
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 12)
@@ -76,11 +339,11 @@ struct StoryCharacterProfileSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
-            .navigationTitle("本局角色档案")
+            .navigationTitle("角色卡册与配角羁绊")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("取消") { dismiss() }
+                    Button("关闭") { dismiss() }
                         .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -93,41 +356,518 @@ struct StoryCharacterProfileSheet: View {
                     .accessibilityIdentifier("story.profile.save")
                 }
             }
+            .sheet(isPresented: $isPresentingTemplatePicker) {
+                StoryCharacterCardTemplatePickerSheet(
+                    appearance: appearance,
+                    templates: savedTemplates,
+                    onSelect: { template in
+                        applyTemplate(template)
+                        isPresentingTemplatePicker = false
+                    },
+                    onDelete: { id in
+                        try? StoryCharacterCardStore.delete(id: id)
+                        reloadLocalState()
+                    }
+                )
+            }
+            .onAppear {
+                reloadLocalState()
+            }
+            .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
+                reloadLocalState()
+            }
         }
         .accessibilityIdentifier("story.profile.sheet")
     }
 
-    private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(session.roleName)
-                    .font(.headline)
-                    .foregroundStyle(appearance.foreground)
-                Text(session.roleKind == .canon ? "原著角色" : "原创角色")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(appearance.accentSoft, in: Capsule())
+    // MARK: - Protagonist Dual-Sided Card
+
+    private var protagonistCardSection: some View {
+        let summaryLine = [personality, identity, entryHook]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "尚未填写角色判词，点按下方「编辑档案」完善人设。"
+        let genderTrimmed = gender.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayedTraits = Array(traitItems.prefix(4))
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                characterPortraitAvatar(
+                    name: session.roleName,
+                    imagePath: protagonistVisualSheet?.referenceImagePath,
+                    size: 62
+                )
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(session.roleName)
+                            .font(.system(.title3, design: .serif).weight(.bold))
+                            .foregroundStyle(appearance.foreground)
+                            .lineLimit(1)
+                        Text("主角")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(goldAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(goldAccent.opacity(0.16), in: Capsule())
+                    }
+
+                    HStack(spacing: 6) {
+                        if !genderTrimmed.isEmpty {
+                            Text(genderTrimmed)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(appearance.foreground.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(appearance.subtleSurface, in: Capsule())
+                        }
+                        Text(session.roleKind == .canon ? "原著角色" : "原创角色")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(appearance.subtleSurface.opacity(0.75), in: Capsule())
+                    }
+
+                    Text(summaryLine)
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Text("修改后将立即同步到后续每一回合的防 OOC 角色锚点，不影响已有剧情记录。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+
+            if !displayedTraits.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(displayedTraits) { trait in
+                            HStack(spacing: 4) {
+                                Text(trait.key)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(goldAccent)
+                                Text(trait.value)
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.foreground.opacity(0.88))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(appearance.subtleSurface.opacity(0.82), in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            if isProtagonistFlipped {
+                Divider().overlay(goldAccent.opacity(0.32))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    dossierDetailRow(label: "性别与称谓", value: gender)
+                    dossierDetailRow(label: "身份与立场", value: identity)
+                    dossierDetailRow(label: "性格与腔调", value: personality)
+                    dossierDetailRow(label: "出身来历", value: background)
+                    dossierDetailRow(label: "入场契机", value: entryHook)
+                    if let anchor = protagonistVisualSheet?.appearanceAnchor.trimmingCharacters(in: .whitespacesAndNewlines), !anchor.isEmpty {
+                        dossierDetailRow(label: "外貌锚点", value: anchor)
+                    }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if let onCallCharacter {
+                        Button {
+                            StoryHaptics.selection()
+                            dismiss()
+                            onCallCharacter(session.roleName)
+                        } label: {
+                            Label("@ 调用进本幕", systemImage: "at")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(goldAccent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.profile.callProtagonist")
+                    }
+
+                    let protagonistHasPortrait = protagonistVisualSheet?.referenceImagePath?.isEmpty == false
+                    let isDrawingProtagonist = generatingPortraitID != nil && generatingPortraitID == protagonistVisualSheet?.id
+                    Button {
+                        StoryHaptics.selection()
+                        triggerDirectProtagonistPortrait()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isDrawingProtagonist {
+                                ProgressView()
+                                    .tint(goldAccent)
+                                    .scaleEffect(0.68)
+                            } else {
+                                Image(systemName: protagonistHasPortrait ? "arrow.clockwise" : "sparkles")
+                                    .font(.caption2.weight(.semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(isDrawingProtagonist ? "绘制中…" : (protagonistHasPortrait ? "按主画风重绘" : "生成定妆照"))
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(goldAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(goldAccent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(generatingPortraitID != nil)
+                    .accessibilityIdentifier("story.profile.generateProtagonistPortrait")
+
+                    Button {
+                        StoryHaptics.selection()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            isProtagonistFlipped.toggle()
+                        }
+                    } label: {
+                        Label(isProtagonistFlipped ? "收起背面" : "翻看背面", systemImage: "rectangle.2.swap")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(goldAccent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(goldAccent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.profile.flipProtagonist")
+
+                    Button {
+                        StoryHaptics.selection()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            isEditingProfile.toggle()
+                        }
+                    } label: {
+                        Label(isEditingProfile ? "收起编辑" : "编辑", systemImage: "pencil")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.profile.toggleEdit")
+
+                    if let onOpenVisuals {
+                        Button {
+                            StoryHaptics.selection()
+                            dismiss()
+                            onOpenVisuals()
+                        } label: {
+                            Label("形象库", systemImage: "photo.badge.plus")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("打开生图角色形象库")
+                        .accessibilityIdentifier("story.profile.openVisuals")
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackdropGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(goldAccent.opacity(0.55), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: Color.black.opacity(appearance.isDarkSurface ? 0.35 : 0.08), radius: 10, x: 0, y: 4)
+        .accessibilityIdentifier("story.profile.protagonistCard")
+    }
+
+    private var templateToolbarRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                saveCurrentAsTemplate()
+            } label: {
+                Label("存为角色卡模板", systemImage: "square.and.arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.profile.saveTemplate")
+
+            Button {
+                reloadLocalState()
+                isPresentingTemplatePicker = true
+            } label: {
+                Label("载入模板（\(savedTemplates.count)）", systemImage: "rectangle.stack")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.profile.loadTemplate")
+        }
+    }
+
+    // MARK: - Supporting Cast Dynamic Bond Cards
+
+    private var supportingBondsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("配角动态羁绊卡")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer()
+                Text("\(supportingVisualSheets.count) 位")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+            }
+
+            if supportingVisualSheets.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("暂未收录配角羁绊卡")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("推进剧情或打开「生图角色形象库」录入配角后，此处将展示每位配角的立绘、动态好感档位与最新印象，并支持一键 @ 调用进本幕。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
+            } else {
+                ForEach(supportingVisualSheets) { sheet in
+                    supportingBondCard(sheet)
+                }
+            }
+        }
+    }
+
+    private func supportingBondCard(_ sheet: StoryCharacterVisualSheet) -> some View {
+        let isExpanded = expandedBondIDs.contains(sheet.id)
+        let tierTint = favorabilityTint(for: sheet.favorabilityTier)
+        let impression = sheet.favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = sheet.favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 12) {
+                characterPortraitAvatar(
+                    name: sheet.name,
+                    imagePath: sheet.referenceImagePath,
+                    size: 52
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(sheet.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                            .lineLimit(1)
+                        Text(sheet.favorabilityTier.displayTitle)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tierTint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(tierTint.opacity(0.15), in: Capsule())
+                        Spacer(minLength: 4)
+                    }
+
+                    if !sheet.roleTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(sheet.roleTag)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(impression.isEmpty ? sheet.favorabilityTier.promptDescription : impression)
+                        .font(.caption)
+                        .foregroundStyle(appearance.foreground.opacity(0.86))
+                        .lineLimit(isExpanded ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if isExpanded {
+                Divider().overlay(appearance.edge.opacity(0.45))
+                VStack(alignment: .leading, spacing: 6) {
+                    if !impression.isEmpty {
+                        dossierDetailRow(label: "最新印象", value: impression)
+                    }
+                    if !reason.isEmpty {
+                        dossierDetailRow(label: "羁绊变动原因", value: reason)
+                    }
+                    dossierDetailRow(label: "外貌锚点", value: sheet.appearanceTokens)
+                    dossierDetailRow(label: "常驻装束", value: sheet.outfitTokens)
+                    dossierDetailRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if let onCallCharacter {
+                        Button {
+                            StoryHaptics.selection()
+                            dismiss()
+                            onCallCharacter(sheet.name)
+                        } label: {
+                            Label("@ 调用进本幕", systemImage: "at")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(appearance.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.profile.callSupporting.\(sheet.id.uuidString)")
+                    }
+
+                    let hasPortrait = sheet.referenceImagePath?.isEmpty == false
+                    let isDrawing = generatingPortraitID == sheet.id
+                    Button {
+                        StoryHaptics.selection()
+                        triggerDirectPortrait(for: sheet, profile: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDrawing {
+                                ProgressView()
+                                    .tint(appearance.accent)
+                                    .scaleEffect(0.65)
+                            } else {
+                                Image(systemName: hasPortrait ? "arrow.clockwise" : "sparkles")
+                                    .font(.caption2.weight(.semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(isDrawing ? "绘制中…" : (hasPortrait ? "按主画风重绘" : "生成定妆照"))
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(appearance.accentSoft.opacity(0.75), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(generatingPortraitID != nil)
+                    .accessibilityIdentifier("story.profile.generateSupportingPortrait.\(sheet.id.uuidString)")
+
+                    Button {
+                        StoryHaptics.selection()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            if isExpanded {
+                                expandedBondIDs.remove(sheet.id)
+                            } else {
+                                expandedBondIDs.insert(sheet.id)
+                            }
+                        }
+                    } label: {
+                        Label(isExpanded ? "收起背面" : "翻看羁绊详情", systemImage: "rectangle.2.swap")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(tierTint.opacity(0.32), lineWidth: 0.8)
                 .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func characterPortraitAvatar(name: String, imagePath: String?, size: CGFloat) -> some View {
+        let localImage: UIImage? = {
+            guard let path = imagePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty else { return nil }
+            return UIImage(contentsOfFile: path)
+        }()
+        if let localImage {
+            Image(uiImage: localImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                        .strokeBorder(goldAccent.opacity(0.65), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [goldAccent.opacity(0.28), appearance.subtleSurface],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text(monogram.isEmpty ? "角" : monogram)
+                    .font(.system(size: size * 0.42, weight: .bold, design: .serif))
+                    .foregroundStyle(goldAccent)
+            }
+            .frame(width: size, height: size)
+            .overlay {
+                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                    .strokeBorder(goldAccent.opacity(0.55), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func dossierDetailRow(label: String, value: String) -> some View {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(goldAccent)
+                Text(trimmed)
+                    .font(.caption)
+                    .foregroundStyle(appearance.foreground.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func favorabilityTint(for tier: StoryFavorabilityTier) -> Color {
+        switch tier {
+        case .hostile: return Color(red: 0.86, green: 0.28, blue: 0.28)
+        case .wary: return Color(red: 0.84, green: 0.56, blue: 0.24)
+        case .stranger: return appearance.secondary
+        case .friendly: return Color(red: 0.28, green: 0.68, blue: 0.54)
+        case .trusted: return appearance.accent
+        case .intimate: return Color(red: 0.90, green: 0.44, blue: 0.62)
         }
     }
 
     private var coreFieldsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            labeledField(title: "作品世界观题材", text: $worldGenre, multiline: false, id: "story.profile.genre")
+            labeledField(title: "性别与称谓", text: $gender, multiline: false, id: "story.profile.gender")
             labeledField(title: "身份与立场", text: $identity, multiline: true, id: "story.profile.identity")
             labeledField(title: "核心性格与语态", text: $personality, multiline: true, id: "story.profile.personality")
             labeledField(title: "出身来历", text: $background, multiline: true, id: "story.profile.background")
@@ -140,6 +880,66 @@ struct StoryCharacterProfileSheet: View {
                 .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+    }
+
+    private func reloadLocalState() {
+        visualSheets = StoryCharacterVisualStore.load(sessionID: session.id)
+        savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
+    }
+
+    private func buildDraftProfile() -> StoryCharacterProfile {
+        var traitsDict: [String: String] = [:]
+        for row in traitItems {
+            let k = row.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty {
+                traitsDict[k] = v
+            }
+        }
+        return StoryCharacterProfile(
+            gender: gender.trimmingCharacters(in: .whitespacesAndNewlines),
+            identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
+            personality: personality.trimmingCharacters(in: .whitespacesAndNewlines),
+            background: background.trimmingCharacters(in: .whitespacesAndNewlines),
+            entryHook: entryHook.trimmingCharacters(in: .whitespacesAndNewlines),
+            worldGenre: worldGenre.trimmingCharacters(in: .whitespacesAndNewlines),
+            traits: traitsDict,
+            qaRecords: session.profile?.qaRecords ?? [],
+            tavernCard: session.profile?.tavernCard
+        )
+    }
+
+    private func saveCurrentAsTemplate() {
+        let profile = buildDraftProfile()
+        let template = StoryCharacterCardTemplate(
+            name: session.roleName,
+            profile: profile,
+            visualSheet: protagonistVisualSheet
+        )
+        do {
+            try StoryCharacterCardStore.save(template)
+            reloadLocalState()
+            StoryHaptics.success()
+            feedbackMessage = "已将「\(template.name)」存为可跨局复用的角色卡模板。"
+            errorMessage = nil
+        } catch {
+            errorMessage = "保存模板失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func applyTemplate(_ template: StoryCharacterCardTemplate) {
+        let merged = template.applying(to: buildDraftProfile())
+        gender = merged.gender
+        identity = merged.identity
+        personality = merged.personality
+        background = merged.background
+        entryHook = merged.entryHook
+        traitItems = merged.traits.keys.sorted().map {
+            TraitRow(id: UUID(), key: $0, value: merged.traits[$0] ?? "")
+        }
+        StoryHaptics.selection()
+        feedbackMessage = "已载入模板「\(template.name)」，点击右上角「保存」即可写入本局。"
+        errorMessage = nil
     }
 
     private var traitsCard: some View {
@@ -262,35 +1062,186 @@ struct StoryCharacterProfileSheet: View {
         }
     }
 
-    private func commitProfile() {
-        var traitsDict: [String: String] = [:]
-        for row in traitItems {
-            let k = row.key.trimmingCharacters(in: .whitespacesAndNewlines)
-            let v = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !k.isEmpty && !v.isEmpty {
-                traitsDict[k] = v
+    private func triggerDirectProtagonistPortrait() {
+        guard let sheet = StoryCharacterAutoPortraitCoordinator.ensureProtagonistSheetIfNeeded(
+            sessionID: session.id,
+            protagonistName: session.roleName
+        ) else { return }
+        reloadLocalState()
+        triggerDirectPortrait(for: sheet, profile: buildDraftProfile())
+    }
+
+    private func triggerDirectPortrait(for sheet: StoryCharacterVisualSheet, profile: StoryCharacterProfile?) {
+        errorMessage = nil
+        feedbackMessage = nil
+        guard let config = try? StoryImageModelVault.load() else {
+            errorMessage = "请先配置生图模型后再生成角色定妆照。"
+            return
+        }
+        let stylePreset = imageStyleStore.selectedPreset
+        let stylePrompt = StoryCharacterAutoPortraitCoordinator.resolvedWorldAnchorPrompt(
+            sessionID: session.id,
+            fallbackGenre: .general
+        )
+        let directory = StoryCharacterAutoPortraitCoordinator.portraitsDirectory
+        let turnIndex = max(
+            sheet.effectiveTurnIndex,
+            StoryContinuityLedgerStore.loadStateAnchor(sessionID: session.id).effectiveTurnIndex
+        )
+        generatingPortraitID = sheet.id
+        Task { @MainActor in
+            defer { generatingPortraitID = nil }
+            do {
+                _ = try await StoryImageGenerator.generateCharacterPortrait(
+                    for: sheet,
+                    stylePrompt: stylePrompt,
+                    configuration: config,
+                    sessionID: session.id,
+                    effectiveTurnIndex: turnIndex,
+                    directory: directory,
+                    profile: profile,
+                    stylePreset: stylePreset,
+                    automatic: false
+                )
+                reloadLocalState()
+                StoryHaptics.success()
+                feedbackMessage = "已按当前主画风「\(stylePreset.name)」更新「\(sheet.name)」定妆照。"
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = "生成「\(sheet.name)」定妆照失败：\(error.localizedDescription)"
             }
         }
-        let next = StoryCharacterProfile(
-            identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
-            personality: personality.trimmingCharacters(in: .whitespacesAndNewlines),
-            background: background.trimmingCharacters(in: .whitespacesAndNewlines),
-            entryHook: entryHook.trimmingCharacters(in: .whitespacesAndNewlines),
-            worldGenre: worldGenre.trimmingCharacters(in: .whitespacesAndNewlines),
-            traits: traitsDict,
-            qaRecords: session.profile?.qaRecords ?? [],
-            tavernCard: session.profile?.tavernCard
-        )
+    }
+
+    private func commitProfile() {
+        let next = buildDraftProfile()
         isSaving = true
         errorMessage = nil
         Task { @MainActor in
             defer { isSaving = false }
             do {
                 try await onSave(next)
+                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                    sessionID: session.id,
+                    protagonistName: session.roleName,
+                    profile: next
+                )
                 StoryHaptics.success()
                 dismiss()
             } catch {
                 errorMessage = "保存角色档案失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+@MainActor
+struct StoryCharacterCardTemplatePickerSheet: View {
+    let appearance: LibraryAppearance
+    let templates: [StoryCharacterCardTemplate]
+    let onSelect: (StoryCharacterCardTemplate) -> Void
+    let onDelete: ((UUID) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if templates.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "rectangle.stack")
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(appearance.secondary)
+                            .accessibilityHidden(true)
+                        Text("暂无已保存的角色卡模板")
+                            .font(.headline)
+                            .foregroundStyle(appearance.foreground)
+                        Text("在任意故事的角色卡册中点击「存为角色卡模板」，即可在跨局或入戏问答时一键载入。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(templates) { template in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Text(template.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(appearance.foreground)
+                                        if !template.gender.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            Text(template.gender)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(appearance.accent)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 2.5)
+                                                .background(appearance.accentSoft, in: Capsule())
+                                        }
+                                        Spacer(minLength: 4)
+                                        if let onDelete {
+                                            Button {
+                                                StoryHaptics.selection()
+                                                onDelete(template.id)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.caption)
+                                                    .foregroundStyle(appearance.sealAccent)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+
+                                    let preview = [template.identity, template.personality, template.entryHook]
+                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · ")
+                                    if !preview.isEmpty {
+                                        Text(preview)
+                                            .font(.caption)
+                                            .foregroundStyle(appearance.secondary)
+                                            .lineLimit(2)
+                                    }
+
+                                    Button {
+                                        onSelect(template)
+                                    } label: {
+                                        Text("套用此角色卡")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(appearance.accent)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(appearance.accentSoft, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(appearance.edge.opacity(0.7), lineWidth: 0.7)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, LibraryAppearance.horizontalInset)
+                        .padding(.top, 12)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+            .background(appearance.page.ignoresSafeArea())
+            .navigationTitle("角色卡模板库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .foregroundStyle(appearance.accent)
+                }
             }
         }
     }
@@ -305,6 +1256,7 @@ struct StoryCharacterVisualManagerSheet: View {
     let appearance: LibraryAppearance
     var seedPrompt: String? = nil
     var defaultWorldGenre: StoryWorldGenre = .general
+    var protagonistProfile: StoryCharacterProfile? = nil
     var embedded: Bool = false
 
     @Environment(\.dismiss) private var dismiss
@@ -608,6 +1560,7 @@ struct StoryCharacterVisualManagerSheet: View {
                 .joined(separator: ", ")
             : ""
         let turnIndex = max(sheet.effectiveTurnIndex, StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID).effectiveTurnIndex)
+        let stylePreset = StoryImageStyleObservableStore.shared.selectedPreset
         generatingPortraitSheetID = sheet.id
         Task { @MainActor in
             defer { generatingPortraitSheetID = nil }
@@ -618,7 +1571,10 @@ struct StoryCharacterVisualManagerSheet: View {
                     configuration: config,
                     sessionID: sessionID,
                     effectiveTurnIndex: turnIndex,
-                    directory: directory
+                    directory: directory,
+                    profile: sheet.isProtagonist ? protagonistProfile : nil,
+                    stylePreset: stylePreset,
+                    automatic: false
                 )
                 reload()
                 StoryHaptics.success()

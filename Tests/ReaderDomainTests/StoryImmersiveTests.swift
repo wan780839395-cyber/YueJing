@@ -24,7 +24,8 @@ struct StoryImmersiveTests {
                              roleName: "来客", premise: "", opening: "山路", presetID: p.summary.id, createdAt: Date())
         let turns = (1...11).map { StoryTurn(id: UUID(), sequence: $0, action: "走", narration: "第\($0)步") }
         func prepare() throws -> StoryGenerationDraft {
-            try StoryGenerationBuilder.prepare(session: s, turns: turns, preset: p, action: "停", configuration: saved)
+            var plain = StoryTavernConfiguration(); plain.illustrationMode = .off
+            return try StoryGenerationBuilder.prepare(session: s, turns: turns, preset: p, action: "停", configuration: saved, tavern: plain)
         }
         let d = try prepare()
         let request = try StoryModelTransport.request(configuration: saved, body: d.body, record: record)

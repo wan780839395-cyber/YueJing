@@ -130,3 +130,154 @@ extension StoryPresetPresentationTests {
         #expect(try !draft("Use xb_generate_image").permitsIllustrationDirector)
     }
 }
+
+extension StoryPresetPresentationTests {
+    @Test func staticAvatarLeavesInlineGuidanceNearActionAndDirectorRequiresConsent() throws {
+        let card = StoryTavernCard(name: "Cat", description: "", personality: "", scenario: "", firstMessage: "", mesExample: "", worldBookEntries: [], regexRules: [.init(name: "Avatar", pattern: "/panel/g", replacement: "<img src='cat.png'>", enabled: true, stages: [.display], placement: [])])
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "Book", roleKind: .original, roleName: "R", premise: "", opening: "Start", presetID: nil, createdAt: Date(), profile: card.sessionProfile)
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://example.invalid/v1/chat/completions")!, model: "m")
+        var tavern = StoryTavernConfiguration(); tavern.illustrationMode = .inline
+        let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: nil, action: "Go", configuration: config, tavern: tavern)
+        let note = try #require(draft.messages.dropLast().last)
+        #expect(note.role == "system" && note.content.contains("[img: 英文画面描述]") && note.content.contains("<game>"))
+        #expect(draft.messages.last?.content == "Go" && !draft.sceneBrief.history.contains { $0.content.contains("[img:") })
+        #expect(StoryInlineImageGuidance.shouldInject(enabled: true, definitions: ["<img src='avatar.png'>"]))
+        #expect(!StoryInlineImageGuidance.shouldInject(enabled: true, definitions: ["Use <image_prompt> for output"]))
+        #expect(throws: StoryIllustrationDirector.Failure.self) { try StoryIllustrationDirector.selectedModel(summary: nil, chat: config, follow: false) }
+        #expect(try StoryIllustrationDirector.selectedModel(summary: nil, chat: config, follow: true).credentialScope == .directorChat)
+        #expect(try StoryIllustrationDirector.selectedModel(summary: config, chat: config, follow: true).credentialScope == .directorSummary)
+    }
+
+    @Test func nestedThoughtTagsCannotExposeOuterReasoning() {
+        let stream = "<thinking>outer<think_nya>inner</think_nya><!-- </think> -->tail"
+        let pending = StoryThinkingExtractor.extract(from: stream, allowUnclosed: true)
+        #expect(pending.isStreamingThinking && pending.prose.isEmpty)
+        let settled = StoryThinkingExtractor.extract(from: stream + "</thinking>Scene")
+        #expect(settled.prose == "Scene" && settled.thinking?.contains("tail") == true)
+        #expect(StoryThinkingExtractor.extract(from: "A<think>1<think>2</think>3</think>B").prose == "AB")
+    }
+
+    @Test func attachedPanelsAndTemplatesAreOpaqueToOptions() {
+        let options = "<options><option>Panel only</option></options>"
+        let html = "<!DOCTYPE html><html><body><section><details>\(options)</details><script>void 0</script></section></body></html>"
+        let decorated = "<game>A</game>```html\n" + html + "\n```\n<background>B</background>"
+        let segments = StoryFrontendBlockParser.split(decorated)
+        #expect(segments.contains(.html(html + "\n")) && segments.contains(.details(summary: "背景剧情", body: "B")))
+        #expect(segments.first == .prose("A"))
+        for opaque in [decorated, html, "<template><template>x</template>\(options)</template>", "```txt\n\(options)\n```", "```txt\n\(options)"] {
+            #expect(StoryActionSuggestions.extractSmallBlock(from: opaque).prose == opaque)
+            #expect(StoryActionSuggestions.extractSmallBlock(from: opaque).choices.isEmpty)
+        }
+        let mixed = StoryActionSuggestions.extractSmallBlock(from: html + "<choices>Walk</choices>")
+        #expect(mixed.prose == html && mixed.choices == ["Walk"])
+    }
+
+    @Test func openingDimensionsOfferPlayableChoices() {
+        let questions = StoryImmersiveOpeningGenerator.adaptiveOfflineQuestions(for: .xianxia, roleKind: .original, roleName: "林")
+        #expect(questions.map(\.dimension) == ["登场姿态与小动作", "性格反差与口癖", "随身旧物与秘密牵绊", "开篇冲突中的本能反应"])
+        #expect(questions.allSatisfy { (3...4).contains($0.suggestions.count) && Set($0.suggestions).count == $0.suggestions.count })
+    }
+}
+
+extension StoryPresetPresentationTests {
+    @Test func legacyGenderDefaultsEmptyAndDeclaredAddressIsFirst() throws {
+        let old = try JSONDecoder().decode(StoryCharacterProfile.self, from: Data(#"{"identity":"Courier"}"#.utf8))
+        #expect(old.gender.isEmpty && !old.formattedAnchorText.contains("性别与称谓："))
+        var declared = old; declared.gender = "她 / 船长"
+        #expect(declared.formattedAnchorText.hasPrefix("性别与称谓：她 / 船长\n"))
+        #expect(try JSONDecoder().decode(StoryCharacterProfile.self, from: JSONEncoder().encode(declared)) == declared)
+    }
+
+    @Test func reusableTemplateStoresOnlyPortableCharacterFields() throws {
+        let suite = UUID().uuidString, store = StoryCharacterCardStore.self
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = StoryCharacterProfile(gender: "she", identity: "pilot", personality: "quiet", background: "harbor", entryHook: "ferry", traits: ["habit":"counts ropes"])
+        let visual = StoryCharacterVisualSheet(name: "Lin", isProtagonist: true, appearanceTokens: "silver braid")
+        var template = StoryCharacterCardTemplate(name: "Lin", profile: profile, visualSheet: visual)
+        try store.save(template, defaults: defaults)
+        template.name = "Lin II"; try store.save(template, defaults: defaults)
+        let saved = try store.load(defaults: defaults)
+        #expect(saved.map(\.name) == ["Lin II"] && saved.first?.id == template.id && saved.first?.appearanceAnchor == "silver braid")
+        let target = StoryCharacterProfile(worldGenre: "current branch", qaRecords: [.init(dimension: "old", question: "old", answer: "old")])
+        let applied = try #require(saved.first).applying(to: target)
+        #expect(applied.gender == profile.gender && applied.identity == profile.identity && applied.traits == profile.traits && applied.worldGenre == target.worldGenre && applied.qaRecords.isEmpty)
+        try store.delete(id: template.id, defaults: defaults)
+        #expect(try store.load(defaults: defaults).isEmpty)
+    }
+
+    @Test func foundationQuestionsLeadWithAddressAndFallBackByDimension() async throws {
+        typealias G = StoryImmersiveOpeningGenerator
+        let questions = G.foundationOfflineQuestions(for: .urbanModern, roleKind: .original, roleName: "林")
+        #expect(questions.compactMap(\.dimension) == ["性别与称谓", "身份与来历", "性格底色与说话腔调", "眼下入场契机"])
+        #expect(Array(questions[0].suggestions.prefix(3)) == ["男，用‘他’", "女，用‘她’", "按开篇称谓"])
+        let fixture = try EPUBLibraryFixture(); defer { fixture.remove() }
+        let book = try await fixture.install(fixture.archive()).book
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "local")
+        let draft = try G.prepareQuestionsDraft(book: book, excerpt: "手机响了。", chapterTitles: [], roleKind: .original, roleName: "林", configuration: config, foundation: true)
+        let fallback = try await G.generateQuestions(draft) { _, _ in "[]" }
+        #expect(fallback.compactMap(\.dimension) == questions.compactMap(\.dimension))
+    }
+
+    @Test func advisorUsesOnlyOpeningAndReturnsOneAnswerAndTwoIdeas() async throws {
+        typealias G = StoryImmersiveOpeningGenerator
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "local")
+        let draft = try G.prepareAdvisorDraft(excerpt: String(repeating: "前", count: 1600) + "后文标记", dimension: "身份与来历", style: "谨慎但不憋屈", configuration: config)
+        let result = try await G.generateAdvisorSuggestion(draft) { _, body in
+            let body = String(decoding: body, as: UTF8.self)
+            #expect(!body.contains("后文标记") && body.contains("身份与来历") && body.contains("谨慎但不憋屈"))
+            return #"{"answer":"先问来意。","alternatives":["站在门边。","等对方报上姓名。"]}"#
+        }
+        #expect(result.answer == "先问来意。" && result.alternatives == ["站在门边。", "等对方报上姓名。"])
+        await #expect(throws: G.AdvisorError.self) {
+            try await G.generateAdvisorSuggestion(draft) { _, _ in #"{"answer":"A","alternatives":["B","B"]}"# }
+        }
+    }
+}
+
+extension StoryPresetPresentationTests {
+    @Test func portraitCompositionUsesTheSameMainStyleForBothRoles() throws {
+        let style = try #require(StoryImageStylePreset.builtInPresets.first { $0.id == "guofeng-ink" })
+        let profile = StoryCharacterProfile(gender: "女", identity: "信使", personality: "沉静", traits: ["习惯":"挽袖"])
+        var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true, appearanceTokens: "乌发", outfitTokens: "青袍", weaponAndPropsTokens: "铜铃", roleTag: "访客", notes: "利落", favorabilityImpression: "从容")
+        func prompt() -> String { StoryImageGenerator.characterPortraitPrompt(for: sheet, stylePrompt: "临江古城", profile: profile, stylePreset: style) }
+        let hero = prompt()
+        for text in [style.promptTokens, "乌发", "青袍", "铜铃", "信使", "挽袖", "waist-up", "rim light", "临江古城"] { #expect(hero.contains(text)) }
+        sheet.isProtagonist = false
+        let supporting = prompt()
+        #expect(supporting.contains(style.promptTokens) && supporting.contains("利落") && supporting.contains("从容") && !supporting.contains("信使"))
+    }
+
+    @Test func portraitReadinessRequiresDrawableInformationNotJustAName() {
+        var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
+        #expect(!sheet.hasPortraitBasics(profile: .init(gender: "女")))
+        #expect(sheet.hasPortraitBasics(profile: .init(gender: "女", background: "山城")))
+        sheet.isProtagonist = false; sheet.outfitTokens = "青袍"
+        #expect(!sheet.hasPortraitBasics(profile: .init(gender: "女", identity: "信使")))
+        sheet.roleTag = "配角"; #expect(sheet.hasPortraitBasics())
+        sheet.roleTag = ""; sheet.outfitTokens = ""; sheet.appearanceTokens = "乌发"; #expect(sheet.hasPortraitBasics())
+        sheet.name = "  "; #expect(!sheet.hasPortraitBasics())
+    }
+
+    @Test func portraitFingerprintIgnoresRelationshipUpdatesAndRejectsConcurrentWork() throws {
+        let session = UUID(), suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        typealias Store = StoryCharacterVisualStore
+        var sheet = StoryCharacterVisualSheet(name: "林", appearanceTokens: "silver braid")
+        func pending(_ style: StoryImageStylePreset? = nil) -> [UUID] {
+            Store.portraitCandidates(sessionID: session, profile: nil, stylePreset: style, defaults: defaults).map(\.id)
+        }
+        Store.upsert(sheet, sessionID: session, defaults: defaults)
+        #expect(pending() == [sheet.id])
+        let stored = try Store.beginPortrait(sheet, sessionID: session, profile: nil, stylePreset: nil, automatic: true, defaults: defaults)
+        #expect(pending().isEmpty)
+        #expect(throws: CancellationError.self) { try Store.beginPortrait(sheet, sessionID: session, profile: nil, stylePreset: nil, automatic: true, defaults: defaults) }
+        sheet = try Store.finishPortrait(sheet, sessionID: session, profile: nil, stylePreset: nil, wasStored: stored, path: "saved-portrait", turn: 0, defaults: defaults)
+        Store.endPortrait(sheet, sessionID: session)
+        sheet.favorabilityImpression = "now friendly"; sheet.notes = "new note"; sheet.favorabilityReason = "helped"
+        Store.upsert(sheet, sessionID: session, defaults: defaults)
+        #expect(pending().isEmpty)
+        #expect(pending(StoryImageStylePreset.builtInPresets[1]) == [sheet.id])
+        sheet.outfitTokens = "new blue coat"; Store.upsert(sheet, sessionID: session, defaults: defaults)
+        #expect(pending() == [sheet.id])
+    }
+}

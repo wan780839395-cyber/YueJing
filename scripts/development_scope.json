@@ -8,32 +8,12 @@
       "name": "presetNullFieldsRegexMatchTokenDepthAndWorldBookSelectivePositionAlignWithSillyTavern"
     },
     {
-      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
-      "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
-      "name": "presetMacrosFreezeLiteralBranchValuesIntoRequest"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "littleWhiteBoxCommandsAndReplyDeltasShareCommittedBranchState"
-    },
-    {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
       "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
       "name": "stHostBridgeBroadcastsEventsAndRunsGenerateRawAndMutations"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetImportTests.swift",
-      "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
     },
     {
       "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
@@ -57,14 +37,6 @@
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "detailsAndCommentsAreNativeOutsideHTMLPanels"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "nyaTagsGameWrapperAndFencedLiterals"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
       "name": "builtInGuidanceYieldsToActiveDefinitionsInDraft"
     },
     {
@@ -73,27 +45,55 @@
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "quoteLayersAndListsKeepOriginalPunctuation"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "timelineIncludesOnlySummariesFromTheirOwnTurns"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
       "name": "illustrationModesPriorityAndSourceAnchors"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "staticAvatarLeavesInlineGuidanceNearActionAndDirectorRequiresConsent"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "nestedThoughtTagsCannotExposeOuterReasoning"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "attachedPanelsAndTemplatesAreOpaqueToOptions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "openingDimensionsOfferPlayableChoices"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "legacyGenderDefaultsEmptyAndDeclaredAddressIsFirst"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "reusableTemplateStoresOnlyPortableCharacterFields"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "foundationQuestionsLeadWithAddressAndFallBackByDimension"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "advisorUsesOnlyOpeningAndReturnsOneAnswerAndTwoIdeas"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "portraitReadinessRequiresDrawableInformationNotJustAName"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "portraitFingerprintIgnoresRelationshipUpdatesAndRejectsConcurrentWork"
     },
     {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
       "name": "generationTypeSelectsEntriesNudgePrefillAndSystemRuns"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
-      "name": "regexMacroModesAndDraftVerbs"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
-      "name": "worldBookDefaultsControlBoundaryCaseDepthAndRecursion"
     },
     {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",

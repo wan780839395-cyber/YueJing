@@ -1789,6 +1789,7 @@ enum StoryProseRichText {
                         for run in runs {
                             if run.isDialogue {
                                 combined = combined + Text(run.text)
+                                    .fontWeight(.medium)
                                     .foregroundColor(style.dialogueHighlightColor)
                             } else {
                                 combined = combined + Text(run.text)
@@ -3434,6 +3435,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
     @State private var maxImagesPerTurn: Int = StoryInlineImageGuidance.count()
     @State private var customPromptText: String = StoryInlineImageGuidance.prompt()
     @State private var isPromptEditorExpanded = false
+    @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var directorFollowChat = false
 
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
@@ -3442,7 +3444,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
     private var modeChoices: [(mode: StoryInlineImageGuidance.Mode, label: String)] {
         [
             (.off, "关闭"),
-            (.inline, "主模型直出"),
+            (.inline, "主模型直出 · 推荐"),
             (.directorAPI, "独立画面提炼 API")
         ]
     }
@@ -3537,6 +3539,21 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                             .accessibilityIdentifier("\(accessibilityPrefix).count.\(count)")
                         }
                     }
+
+                    Toggle(isOn: $directorFollowChat) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("无摘要模型时允许跟随主对话模型")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Text("默认仅使用「摘要 / 任务模型」；开启后未配摘要模型时将复用主对话模型提炼插图。")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(appearance.accent)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("\(accessibilityPrefix).directorFollowChat")
                 }
             }
 

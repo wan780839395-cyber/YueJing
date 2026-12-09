@@ -223,7 +223,7 @@ enum StoryGenerationBuilder {
         definitions += triggered.filter(\.enabled).map(\.content)
         if let card { definitions += [card.systemPrompt, card.postHistoryInstructions, card.description, card.personality, card.scenario, card.mesExample, card.firstMessage] }
         let imported = (preset?.regexRules ?? []) + (card?.regexRules ?? [])
-        definitions += imported.filter(\.enabled).flatMap { [$0.pattern, $0.replacement] }
+        definitions += imported.filter(\.enabled).map(\.pattern)
         definitions += tools.flatMap { [$0.name, $0.description] }
         for function in external.compactMap({ $0["function"] as? [String: Any] }) {
             definitions += [function["name"], function["description"]].compactMap { $0 as? String }
@@ -238,10 +238,11 @@ enum StoryGenerationBuilder {
                 premise: session.premise
             )
             let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
-            guidance = [StoryInlineImageGuidance.prompt(), visual].filter { !$0.isEmpty }.joined(separator: "\n") + "\n\n"
+            let format = "本回合最多 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 内，也在对应段落之后另起一行写 [img: 英文画面描述]，不要集中在末尾。"
+            guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
-                                   includeCardExamples: !slots.contains(.dialogueExamples), inlineImageGuidance: guidance, regexMacros: regexMacros)
+                                   includeCardExamples: !slots.contains(.dialogueExamples), regexMacros: regexMacros)
         let read = snippets.filter { !$0.spoilerGuard && !secrets.contains($0.text) }.map(\.text)
         var notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
         if !read.isEmpty {
@@ -398,6 +399,11 @@ enum StoryGenerationBuilder {
             messages += [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
         guard let historyStart else { throw StoryGenerationError.unsupported }
+        if !guidance.isEmpty {
+            // The illustration note is not a historical turn: never count it when computing preset depth.
+            let actionSlot = sceneHistory.count - (card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? 2 : 1)
+            injections[actionSlot, default: []].insert((Int.min, .init(role: "system", content: guidance)), at: 0)
+        }
         for slot in injections.keys.sorted(by: >) {
             let rows = injections[slot, default: []].sorted { $0.order < $1.order }
             messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)

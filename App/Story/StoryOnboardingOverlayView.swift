@@ -30,6 +30,16 @@ struct StoryOnboardingOverlayView: View {
     @State private var glowBreathing = false
     @State private var inferredGenre: StoryWorldGenre = .general
     @State private var questionModelLabel: String?
+    @State private var loadedExcerpt: String = ""
+    @State private var savedTemplates: [StoryCharacterCardTemplate] = []
+    @State private var isPresentingTemplatePicker = false
+    @State private var appliedTemplateProfile: StoryCharacterProfile?
+    @State private var isAdvisorExpanded = false
+    @State private var advisorStyleInput: String = ""
+    @State private var isRunningAdvisor = false
+    @State private var advisorSuggestion: StoryImmersiveOpeningGenerator.AdvisorSuggestion?
+    @State private var advisorErrorMessage: String?
+    @State private var advisorTask: Task<Void, Never>?
     @FocusState private var isEditorFocused: Bool
 
     private var currentAnswerBinding: Binding<String> {
@@ -44,6 +54,45 @@ struct StoryOnboardingOverlayView: View {
 
     private var currentAnswerTrimmed: String {
         currentAnswerBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func answerParts() -> [String] {
+        currentAnswerTrimmed
+            .components(separatedBy: "；")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func isSuggestionSelected(_ chip: String) -> Bool {
+        let target = chip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+        return answerParts().contains(target) || currentAnswerTrimmed == target
+    }
+
+    private func toggleSuggestion(_ chip: String) {
+        let target = chip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        var parts = answerParts()
+        if let idx = parts.firstIndex(of: target) {
+            parts.remove(at: idx)
+        } else {
+            parts.append(target)
+        }
+        currentAnswerBinding.wrappedValue = parts.joined(separator: "；")
+        StoryHaptics.selection()
+        atmospherePulse += 1
+    }
+
+    private func pickRandomSuggestion(from suggestions: [String]) {
+        let candidates = suggestions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return }
+        let pool = candidates.filter { $0 != currentAnswerTrimmed }
+        let picked = (pool.isEmpty ? candidates : pool).randomElement() ?? candidates[0]
+        currentAnswerBinding.wrappedValue = picked
+        StoryHaptics.selection()
+        atmospherePulse += 1
     }
 
     var body: some View {
@@ -96,6 +145,10 @@ struct StoryOnboardingOverlayView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
+            savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
+            if loadedExcerpt.isEmpty {
+                loadedExcerpt = session.opening
+            }
             if questions.isEmpty && !isLoadingQuestions {
                 loadQuestions()
             }
@@ -108,6 +161,29 @@ struct StoryOnboardingOverlayView: View {
         .onDisappear {
             activeTask?.cancel()
             activeTask = nil
+            advisorTask?.cancel()
+            advisorTask = nil
+        }
+        .sheet(isPresented: $isPresentingTemplatePicker) {
+            let appAppearance = AppAppearance.restored(
+                from: UserDefaults.standard.string(forKey: AppAppearance.storageKey) ?? ""
+            )
+            let sheetAppearance = LibraryAppearance(
+                colorScheme: style.isDark ? .dark : .light,
+                appAppearance: appAppearance
+            )
+            StoryCharacterCardTemplatePickerSheet(
+                appearance: sheetAppearance,
+                templates: savedTemplates,
+                onSelect: { template in
+                    applyCharacterTemplate(template)
+                    isPresentingTemplatePicker = false
+                },
+                onDelete: { id in
+                    try? StoryCharacterCardStore.delete(id: id)
+                    savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
+                }
+            )
         }
         .accessibilityIdentifier("story.theater.onboarding.card")
     }
@@ -164,6 +240,29 @@ struct StoryOnboardingOverlayView: View {
             }
 
             Spacer(minLength: 8)
+
+            Button {
+                isEditorFocused = false
+                savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
+                StoryHaptics.selection()
+                isPresentingTemplatePicker = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.stack")
+                        .font(.caption.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("载入角色卡")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(style.accentSoft.opacity(0.9), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isGeneratingOpening)
+            .opacity(isGeneratingOpening ? 0.45 : 1)
+            .accessibilityIdentifier("story.theater.onboarding.loadTemplate")
 
             Button {
                 isEditorFocused = false
@@ -287,18 +386,35 @@ struct StoryOnboardingOverlayView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !item.suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("灵感参考（点击填入）")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(style.secondary)
+                    HStack(spacing: 8) {
+                        Text("灵感参考（点击多选组合）")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(style.secondary)
+                        Spacer(minLength: 6)
+                        Button {
+                            pickRandomSuggestion(from: item.suggestions)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("🎲")
+                                    .font(.caption2)
+                                Text("随机手气")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(style.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(style.accentSoft.opacity(0.85), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.theater.onboarding.random")
+                    }
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(item.suggestions, id: \.self) { chip in
-                                let isSelected = currentAnswerTrimmed == chip
+                                let isSelected = isSuggestionSelected(chip)
                                 Button {
-                                    currentAnswerBinding.wrappedValue = chip
-                                    StoryHaptics.selection()
-                                    atmospherePulse += 1
+                                    toggleSuggestion(chip)
                                 } label: {
                                     HStack(spacing: 5) {
                                         if isSelected {
@@ -360,6 +476,8 @@ struct StoryOnboardingOverlayView: View {
                     }
                     .accessibilityIdentifier("story.theater.onboarding.answer")
             }
+
+            advisorInlineSection(for: item)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -372,6 +490,135 @@ struct StoryOnboardingOverlayView: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.85)
                 .allowsHitTesting(false)
+        }
+    }
+
+    private func advisorInlineSection(for item: StoryImmersiveOpeningGenerator.Question) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                StoryHaptics.selection()
+                if reduceMotion {
+                    isAdvisorExpanded.toggle()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isAdvisorExpanded.toggle()
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.accent)
+                        .accessibilityHidden(true)
+                    Text("✨ 开局参谋（输入想要的感觉，AI 帮你想这题）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.accent)
+                    Spacer(minLength: 4)
+                    Image(systemName: isAdvisorExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(style.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(style.accentSoft.opacity(0.62), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.theater.onboarding.advisorToggle")
+
+            if isAdvisorExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("如：谨慎但不憋屈的散修、毒舌护短的医修…", text: $advisorStyleInput)
+                            .font(.caption)
+                            .foregroundStyle(style.foreground)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(style.surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .accessibilityIdentifier("story.theater.onboarding.advisorInput")
+
+                        Button {
+                            requestAdvisorSuggestion(for: item)
+                        } label: {
+                            if isRunningAdvisor {
+                                ProgressView()
+                                    .tint(style.primaryButtonForeground)
+                                    .scaleEffect(0.75)
+                                    .frame(width: 68, height: 32)
+                                    .background(style.accent, in: Capsule())
+                            } else {
+                                Text("参谋建议")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(style.primaryButtonForeground)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(style.accent, in: Capsule())
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isRunningAdvisor || advisorStyleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(advisorStyleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+                        .accessibilityIdentifier("story.theater.onboarding.advisorRun")
+                    }
+
+                    if let advisorErrorMessage {
+                        Text(advisorErrorMessage)
+                            .font(.caption2)
+                            .foregroundStyle(style.sealAccent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let suggestion = advisorSuggestion {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(suggestion.answer)
+                                .font(.caption)
+                                .foregroundStyle(style.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Button {
+                                currentAnswerBinding.wrappedValue = suggestion.answer
+                                StoryHaptics.selection()
+                                atmospherePulse += 1
+                            } label: {
+                                Label("一键填入回答", systemImage: "checkmark.circle.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(style.accent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(style.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.theater.onboarding.advisorApply")
+
+                            if !suggestion.alternatives.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(suggestion.alternatives, id: \.self) { alt in
+                                            Button {
+                                                toggleSuggestion(alt)
+                                            } label: {
+                                                Text(alt)
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(style.accent)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(style.surface.opacity(0.85), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(style.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                }
+                .padding(10)
+                .background(style.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .transition(.opacity)
+            }
         }
     }
 
@@ -538,11 +785,78 @@ struct StoryOnboardingOverlayView: View {
             chapterTitles: chapterTitles
         )
         inferredGenre = genre
-        return StoryImmersiveOpeningGenerator.adaptiveOfflineQuestions(
+        return StoryImmersiveOpeningGenerator.foundationOfflineQuestions(
             for: genre,
             roleKind: session.roleKind,
             roleName: session.roleName
         )
+    }
+
+    private func applyCharacterTemplate(_ template: StoryCharacterCardTemplate) {
+        let base = appliedTemplateProfile ?? session.profile ?? StoryCharacterProfile()
+        let merged = template.applying(to: base)
+        appliedTemplateProfile = merged
+        var nextAnswers = answers
+        while nextAnswers.count < questions.count { nextAnswers.append("") }
+        for (idx, q) in questions.enumerated() {
+            let dim = q.dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if dim.contains("性别") || dim.contains("称谓") {
+                if !merged.gender.isEmpty { nextAnswers[idx] = merged.gender }
+            } else if dim.contains("身份") || dim.contains("来历") {
+                let text = [merged.identity, merged.background].filter { !$0.isEmpty }.joined(separator: "；")
+                if !text.isEmpty { nextAnswers[idx] = text }
+            } else if dim.contains("性格") || dim.contains("腔调") {
+                if !merged.personality.isEmpty { nextAnswers[idx] = merged.personality }
+            } else if dim.contains("契机") || dim.contains("入场") {
+                if !merged.entryHook.isEmpty { nextAnswers[idx] = merged.entryHook }
+            }
+        }
+        answers = nextAnswers
+        StoryHaptics.success()
+        atmospherePulse += 1
+    }
+
+    private func requestAdvisorSuggestion(for item: StoryImmersiveOpeningGenerator.Question) {
+        let vibe = advisorStyleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !vibe.isEmpty else { return }
+        let config: StoryModelConfiguration? = (try? StoryModelVault.loadOnboardingConfiguration())
+            ?? (try? StoryModelVault.loadSummaryConfiguration())
+            ?? (try? StoryModelVault.load())
+        guard let config else {
+            advisorErrorMessage = "请先配置入戏问答、摘要或主对话模型后再使用开局参谋。"
+            return
+        }
+        let excerpt = loadedExcerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? session.opening
+            : loadedExcerpt
+        let dimension = item.dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? item.question
+        isRunningAdvisor = true
+        advisorErrorMessage = nil
+        advisorSuggestion = nil
+        advisorTask?.cancel()
+        advisorTask = Task { @MainActor in
+            defer {
+                isRunningAdvisor = false
+                advisorTask = nil
+            }
+            do {
+                let draft = try StoryImmersiveOpeningGenerator.prepareAdvisorDraft(
+                    excerpt: excerpt,
+                    dimension: dimension,
+                    style: vibe,
+                    configuration: config
+                )
+                let result = try await StoryImmersiveOpeningGenerator.generateAdvisorSuggestion(draft)
+                guard !Task.isCancelled else { return }
+                advisorSuggestion = result
+                StoryHaptics.success()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                advisorErrorMessage = "参谋建议生成失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func loadQuestions() {
@@ -582,6 +896,7 @@ struct StoryOnboardingOverlayView: View {
                 }
                 let digest = try await service.storyBookContextDigest(for: book)
                 guard !Task.isCancelled else { return }
+                loadedExcerpt = digest.excerpt
                 let genreFallback = defaultAdaptiveQuestions(excerpt: digest.excerpt, chapterTitles: digest.chapterTitles)
                 let draft = try StoryImmersiveOpeningGenerator.prepareQuestionsDraft(
                     book: book,
@@ -589,7 +904,8 @@ struct StoryOnboardingOverlayView: View {
                     chapterTitles: digest.chapterTitles,
                     roleKind: session.roleKind,
                     roleName: session.roleName,
-                    configuration: config
+                    configuration: config,
+                    foundation: true
                 )
                 let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
                 guard !Task.isCancelled else { return }
@@ -607,7 +923,7 @@ struct StoryOnboardingOverlayView: View {
     }
 
     private func buildCharacterProfile() -> StoryCharacterProfile? {
-        var profile = session.profile ?? StoryCharacterProfile()
+        var profile = appliedTemplateProfile ?? session.profile ?? StoryCharacterProfile()
         var traits = profile.traits
         var records: [StoryCharacterQA] = []
         for (q, rawAnswer) in zip(questions, answers) {
@@ -617,9 +933,18 @@ struct StoryOnboardingOverlayView: View {
             if !dim.isEmpty {
                 traits[dim] = answer
             }
+            if dim.contains("性别") || dim.contains("称谓") {
+                profile.gender = answer
+            } else if dim.contains("身份") || dim.contains("来历") {
+                profile.identity = answer
+            } else if dim.contains("性格") || dim.contains("腔调") {
+                profile.personality = answer
+            } else if dim.contains("契机") || dim.contains("入场") {
+                profile.entryHook = answer
+            }
             records.append(StoryCharacterQA(dimension: dim, question: q.question, answer: answer))
         }
-        guard !records.isEmpty || !traits.isEmpty else { return session.profile }
+        guard !records.isEmpty || !traits.isEmpty || appliedTemplateProfile != nil else { return session.profile }
         if profile.worldGenre.isEmpty && inferredGenre != .general {
             profile.worldGenre = Self.genreDisplayTitle(inferredGenre)
         }
@@ -712,6 +1037,12 @@ struct StoryOnboardingOverlayView: View {
                     profile: builtProfile
                 )
                 guard !Task.isCancelled else { return }
+                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                    sessionID: updated.id,
+                    protagonistName: updated.roleName,
+                    profile: updated.profile,
+                    worldGenre: inferredGenre
+                )
                 onOpeningReady(updated)
             } catch is CancellationError {
                 return

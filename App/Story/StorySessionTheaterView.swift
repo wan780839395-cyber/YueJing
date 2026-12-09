@@ -143,9 +143,6 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingModelConfig = false
     @State private var isPresentingStyleSheet = false
     @State private var activeRecipe: StoryVisualRecipe = StoryResolvedStyle.celestialDefaultRecipe
-    @State private var pendingStyleDraft: StoryStyleDraft?
-    @State private var isDirectingStyle = false
-    @State private var styleFeedbackMessage: String?
     @State private var modelConfig: StoryModelConfiguration?
     @State private var pendingDraft: StoryGenerationDraft?
     @State private var isPreparingDraft = false
@@ -182,7 +179,6 @@ struct StorySessionTheaterView: View {
     @State private var memoryPendingGeneration = UUID()
     @State private var activePrepareID: UUID?
     @State private var activeGenerateID: UUID?
-    @State private var activeStyleID: UUID?
     @State private var activeMemoryPrepareID: UUID?
     @State private var activeMemoryRepairID: UUID?
     @State private var activeForkID: UUID?
@@ -190,7 +186,6 @@ struct StorySessionTheaterView: View {
     @State private var memoryPendingTask: Task<Void, Never>?
     @State private var prepareTask: Task<Void, Never>?
     @State private var generateTask: Task<Void, Never>?
-    @State private var styleTask: Task<Void, Never>?
     @State private var memoryPrepareTask: Task<Void, Never>?
     @State private var memoryRepairTask: Task<Void, Never>?
     @State private var forkTask: Task<Void, Never>?
@@ -268,11 +263,9 @@ struct StorySessionTheaterView: View {
     private var isOtherNetworkBusyForMemory: Bool {
         isPreparingDraft
             || isGeneratingRemote
-            || isDirectingStyle
             || isForkingSession
             || isDeletingSession
             || pendingDraft != nil
-            || pendingStyleDraft != nil
             || pendingForkTarget != nil
     }
 
@@ -293,9 +286,7 @@ struct StorySessionTheaterView: View {
             && !isLoadingTurns
             && loadErrorMessage == nil
             && !isBusyWithTurn
-            && !isDirectingStyle
             && pendingDraft == nil
-            && pendingStyleDraft == nil
             && pendingMemoryDraft == nil
             && pendingForkTarget == nil
     }
@@ -304,11 +295,9 @@ struct StorySessionTheaterView: View {
         onRequestDelete != nil
             && !isPreparingDraft
             && !isGeneratingRemote
-            && !isDirectingStyle
             && !isMemoryWorkBusy
             && !isForkingSession
             && pendingDraft == nil
-            && pendingStyleDraft == nil
             && pendingForkTarget == nil
             && !isDeletingSession
             && isRouteActive
@@ -638,7 +627,7 @@ struct StorySessionTheaterView: View {
                             tips: currentSuggestionTips,
                             currentDraft: actionDraft,
                             blockedChoice: visibleBlockedSuggestionChoice,
-                            isDisabled: isBusyWithTurn || isDirectingStyle,
+                            isDisabled: isBusyWithTurn,
                             style: style,
                             reduceMotion: reduceMotion,
                             onSelectChoice: { choice in
@@ -813,33 +802,7 @@ struct StorySessionTheaterView: View {
                     get: { activeRecipe },
                     set: { applyExplicitRecipe($0) }
                 ),
-                appearance: appearance,
-                hasModelConfig: modelConfig != nil,
-                isDirectingStyle: isDirectingStyle,
-                styleStatusMessage: styleFeedbackMessage,
-                onRequestAIDirect: {
-                    prepareAIDirectStyle()
-                },
-                onCancelAIDirect: {
-                    cancelStyleDirection(showBanner: true)
-                },
-                onOpenModelConfig: {
-                    isPresentingModelConfig = true
-                }
-            )
-        }
-        .sheet(item: $pendingStyleDraft) { draft in
-            StoryStyleConfirmSheet(
-                draft: draft,
-                appearance: appearance,
-                onConfirm: { confirmed in
-                    pendingStyleDraft = nil
-                    startAIDirectStyle(draft: confirmed)
-                },
-                onCancel: {
-                    pendingStyleDraft = nil
-                    submitBannerMessage = "已取消 AI 判型，未发起网络请求，保持当前风格。"
-                }
+                appearance: appearance
             )
         }
         .sheet(isPresented: $isPresentingMemorySheet) {
@@ -1137,7 +1100,26 @@ struct StorySessionTheaterView: View {
         .sheet(isPresented: $isPresentingCharacterProfile) {
             StoryCharacterProfileSheet(
                 session: effectiveSession,
-                appearance: appearance
+                appearance: appearance,
+                onCallCharacter: { characterName in
+                    let trimmed = characterName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    clearBlockedSuggestion()
+                    let mention = "@\(trimmed) "
+                    if actionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        actionDraft = mention
+                    } else if !actionDraft.contains("@\(trimmed)") {
+                        actionDraft = "\(mention)\(actionDraft)"
+                    }
+                    focusComposerForDraftEdit()
+                    submitBannerMessage = "已将「@\(trimmed)」呼入本幕草稿，可继续补充行动后发送。"
+                },
+                onOpenVisuals: {
+                    Task { @MainActor in
+                        await Task.yield()
+                        isPresentingCharacterVisuals = true
+                    }
+                }
             ) { updatedProfile in
                 guard let service = model.service else {
                     throw StoryTurnError.staleCount
@@ -1147,7 +1129,7 @@ struct StorySessionTheaterView: View {
                     profile: updatedProfile
                 )
                 syncedSession = updated
-                submitBannerMessage = "已更新「\(updated.roleName)」角色档案，后续回合将立即生效。"
+                submitBannerMessage = "已更新「\(updated.roleName)」角色卡册，后续回合将立即生效。"
             }
         }
         .sheet(isPresented: $isPresentingCharacterVisuals) {
@@ -1155,7 +1137,8 @@ struct StorySessionTheaterView: View {
                 sessionID: session.id,
                 protagonistName: effectiveSession.roleName,
                 appearance: appearance,
-                defaultWorldGenre: resolvedWorldGenre
+                defaultWorldGenre: resolvedWorldGenre,
+                protagonistProfile: effectiveSession.profile
             )
         }
         .sheet(isPresented: $isPresentingActionTemplates) {
@@ -1413,27 +1396,6 @@ struct StorySessionTheaterView: View {
                 }
                 .transition(.opacity)
             }
-            if isDirectingStyle {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(resolvedStyle.accent)
-                        .scaleEffect(0.85)
-                    Text("正在由模型判定本局视觉风格…")
-                        .font(.caption)
-                        .foregroundStyle(resolvedStyle.secondary)
-                    Spacer(minLength: 4)
-                    Button("取消") {
-                        cancelStyleDirection(showBanner: true)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(resolvedStyle.sealAccent)
-                    .accessibilityIdentifier("story.style.inlineCancel")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(resolvedStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .accessibilityIdentifier("story.style.directingBanner")
-            }
 
             if isRepairingMemory {
                 HStack(spacing: 8) {
@@ -1503,7 +1465,7 @@ struct StorySessionTheaterView: View {
         }
         .buttonStyle(.plain)
         .disabled(isDeletingSession)
-        .accessibilityLabel("视觉风格对照与 AI 判型，当前 \(resolvedStyle.shortLabel)")
+        .accessibilityLabel("排版字体与视觉风格，当前 \(resolvedStyle.shortLabel)")
         .accessibilityIdentifier("story.session.styleControl")
     }
 
@@ -1598,7 +1560,7 @@ struct StorySessionTheaterView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isBusyWithTurn || isDirectingStyle)
+        .disabled(isBusyWithTurn)
         .accessibilityLabel("切换全局叙事预设")
         .accessibilityHint("选择或更换全局叙事预设，下一轮续写立即生效")
         .accessibilityIdentifier("story.session.globalPreset")
@@ -1630,7 +1592,7 @@ struct StorySessionTheaterView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isBusyWithTurn || isDirectingStyle)
+        .disabled(isBusyWithTurn)
         .accessibilityLabel("扩展与状态中心")
         .accessibilityIdentifier("story.session.extensionsHub")
     }
@@ -1647,10 +1609,12 @@ struct StorySessionTheaterView: View {
                     profile: effectiveSession.profile,
                     style: style,
                     showThinkingChain: showThinkingChain,
+                    displayRegexPipeline: displayRegexPipeline,
+                    openingDepth: turns.count,
                     blockRenderEnabled: xiaoBaiXBlockRenderEnabled,
                     interactiveBridgeEnabled: xiaoBaiXInteractiveBridgeEnabled,
                     branchVariables: branchVariables,
-                    canEdit: !isBusyWithTurn && !isDirectingStyle,
+                    canEdit: !isBusyWithTurn,
                     onEdit: {
                         isActionFocused = false
                         StoryHaptics.selection()
@@ -2358,7 +2322,6 @@ struct StorySessionTheaterView: View {
         guard isViewActive,
               isRouteActive,
               !isBusyWithTurn,
-              !isDirectingStyle,
               !isGeneratingRemote,
               scope == expectedActionSuggestionScope,
               currentSuggestionScope == scope,
@@ -2375,7 +2338,6 @@ struct StorySessionTheaterView: View {
         guard isViewActive,
               isRouteActive,
               !isBusyWithTurn,
-              !isDirectingStyle,
               !isGeneratingRemote,
               scope == expectedActionSuggestionScope,
               currentSuggestionScope == scope,
@@ -2615,7 +2577,7 @@ struct StorySessionTheaterView: View {
     }
 
     private func quickActionsBar(style: StoryResolvedStyle) -> some View {
-        let isDisabled = isBusyWithTurn || isDirectingStyle
+        let isDisabled = isBusyWithTurn
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(quickActions.enumerated()), id: \.element.id) { index, action in
@@ -2666,8 +2628,7 @@ struct StorySessionTheaterView: View {
     private func applyQuickAction(_ action: StoryQuickAction) {
         guard isViewActive,
               isRouteActive,
-              !isBusyWithTurn,
-              !isDirectingStyle else { return }
+              !isBusyWithTurn else { return }
 
         StoryHaptics.selection()
 
@@ -2721,7 +2682,7 @@ struct StorySessionTheaterView: View {
                 border: resolvedStyle.edge.opacity(0.8),
                 cornerRadius: 18
             ))
-            .disabled(isBusyWithTurn || isDirectingStyle)
+            .disabled(isBusyWithTurn)
             .accessibilityLabel("快捷行动模板与常用指令收藏")
             .accessibilityIdentifier("story.action.templates")
 
@@ -2926,7 +2887,6 @@ struct StorySessionTheaterView: View {
         currentAnchorID = "bottom"
         loadErrorMessage = nil
         submitBannerMessage = nil
-        styleFeedbackMessage = nil
         pendingMemoryTurns = []
         isPresentingPresetPicker = false
         isPresentingModelConfig = false
@@ -2978,7 +2938,6 @@ struct StorySessionTheaterView: View {
         memoryPendingGeneration = UUID()
         activePrepareID = nil
         activeGenerateID = nil
-        activeStyleID = nil
         activeMemoryPrepareID = nil
         activeMemoryRepairID = nil
         activeForkID = nil
@@ -2992,8 +2951,6 @@ struct StorySessionTheaterView: View {
         prepareTask = nil
         generateTask?.cancel()
         generateTask = nil
-        styleTask?.cancel()
-        styleTask = nil
         memoryPrepareTask?.cancel()
         memoryPrepareTask = nil
         memoryRepairTask?.cancel()
@@ -3017,8 +2974,8 @@ struct StorySessionTheaterView: View {
         directorRunID = UUID()
         directorTask?.cancel()
         directorTask = nil
+        StoryCharacterAutoPortraitCoordinator.shared.cancel(sessionID: session.id)
         pendingDraft = nil
-        pendingStyleDraft = nil
         pendingMemoryDraft = nil
         pendingForkTarget = nil
         streamingHolder.store.reset()
@@ -3026,7 +2983,6 @@ struct StorySessionTheaterView: View {
         isLoadingPendingMemory = false
         isPreparingDraft = false
         isGeneratingRemote = false
-        isDirectingStyle = false
         preparingMemoryTurnID = nil
         isRepairingMemory = false
         repairingMemorySequence = nil
@@ -3448,90 +3404,6 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func cancelStyleDirection(showBanner: Bool) {
-        activeStyleID = nil
-        styleTask?.cancel()
-        styleTask = nil
-        pendingStyleDraft = nil
-        isDirectingStyle = false
-        if showBanner {
-            submitBannerMessage = "已取消 AI 判型，保持当前视觉风格。"
-        }
-    }
-
-    private func prepareAIDirectStyle() {
-        guard isViewActive,
-              isRouteActive,
-              !isDirectingStyle,
-              !isBusyWithTurn,
-              pendingDraft == nil else { return }
-        guard let config = try? StoryModelVault.load() else {
-            modelConfig = nil
-            isPresentingModelConfig = true
-            submitBannerMessage = "请先配置 OpenAI 兼容模型接口，再由 AI 判定视觉风格。"
-            return
-        }
-        modelConfig = config
-        styleFeedbackMessage = nil
-        pendingStyleDraft = StoryStyleDirector.prepare(session: effectiveSession, configuration: config)
-    }
-
-    private func startAIDirectStyle(draft: StoryStyleDraft) {
-        guard isViewActive,
-              isRouteActive,
-              !isDirectingStyle,
-              !isBusyWithTurn,
-              pendingDraft == nil else { return }
-        let targetSessionID = session.id
-        let reqID = UUID()
-
-        activeStyleID = reqID
-        isDirectingStyle = true
-        styleFeedbackMessage = nil
-        submitBannerMessage = nil
-        styleTask?.cancel()
-
-        styleTask = Task { @MainActor in
-            defer {
-                if activeStyleID == reqID {
-                    isDirectingStyle = false
-                    activeStyleID = nil
-                    styleTask = nil
-                }
-            }
-            do {
-                let recipe = try await StoryStyleDirector.generate(draft)
-                guard !Task.isCancelled,
-                      activeStyleID == reqID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
-                StoryTheaterRecipeStore.save(recipe, sessionID: targetSessionID)
-                if reduceMotion {
-                    activeRecipe = recipe
-                } else {
-                    withAnimation(.easeInOut(duration: 0.45)) {
-                        activeRecipe = recipe
-                    }
-                }
-                StoryHaptics.success()
-                let resolved = StoryResolvedStyle.resolve(recipe: recipe, base: appearance)
-                submitBannerMessage = "AI 已为本局切换为「\(resolved.shortLabel)」（随时可点击顶部风格胶囊对照或还原默认）。"
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled,
-                      activeStyleID == reqID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
-                let msg = "AI 判型失败，已维持当前风格：\(error.localizedDescription)"
-                styleFeedbackMessage = msg
-                submitBannerMessage = msg
-            }
-        }
-    }
-
     private func refreshModelConfig() {
         modelConfig = try? StoryModelVault.load()
     }
@@ -3706,7 +3578,6 @@ struct StorySessionTheaterView: View {
         guard isViewActive,
               isRouteActive,
               !isGeneratingRemote,
-              !isDirectingStyle,
               !isMemoryWorkBusy,
               !isDeletingSession,
               let service = model.service else { return }
@@ -3825,8 +3696,7 @@ struct StorySessionTheaterView: View {
                     applyHookUpdatedTurns(updatedTurns)
                     triggerLoadTavernState()
                 }
-                if StoryInlineImageGuidance.mode() == .directorAPI,
-                   let directorConfig = try? StoryModelVault.loadSummaryConfiguration() {
+                if StoryInlineImageGuidance.mode() == .directorAPI {
                     let directorDraft = draft
                     let directorTurn = newTurn
                     let runID = UUID()
@@ -3838,20 +3708,30 @@ struct StorySessionTheaterView: View {
                                 directorTask = nil
                             }
                         }
-                        guard let updatedTurn = try? await StoryIllustrationDirector.run(
-                            draft: directorDraft,
-                            turn: directorTurn,
-                            configuration: directorConfig,
-                            service: service
-                        ) else {
+                        do {
+                            guard let updatedTurn = try await StoryIllustrationDirector.run(
+                                draft: directorDraft,
+                                turn: directorTurn,
+                                service: service
+                            ) else {
+                                return
+                            }
+                            guard !Task.isCancelled,
+                                  directorRunID == runID,
+                                  isViewActive,
+                                  isRouteActive,
+                                  session.id == targetSessionID else { return }
+                            applyHookUpdatedTurns([updatedTurn])
+                        } catch is CancellationError {
                             return
+                        } catch {
+                            guard !Task.isCancelled,
+                                  directorRunID == runID,
+                                  isViewActive,
+                                  isRouteActive,
+                                  session.id == targetSessionID else { return }
+                            submitBannerMessage = "插图画面提炼未完成：\(error.localizedDescription)"
                         }
-                        guard !Task.isCancelled,
-                              directorRunID == runID,
-                              isViewActive,
-                              isRouteActive,
-                              session.id == targetSessionID else { return }
-                        applyHookUpdatedTurns([updatedTurn])
                     }
                 }
             } catch is CancellationError {
@@ -4127,6 +4007,14 @@ struct StorySessionTheaterView: View {
         favorabilityShifts = StoryCharacterVisualStore.lastFavorabilityShifts(sessionID: session.id)
         if !isEditingStateAnchor {
             syncStateAnchorDrafts(from: anchor)
+        }
+        if isViewActive && isRouteActive {
+            StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                sessionID: session.id,
+                protagonistName: effectiveSession.roleName,
+                profile: effectiveSession.profile,
+                worldGenre: resolvedWorldGenre
+            )
         }
     }
 
@@ -5062,7 +4950,7 @@ struct StorySessionTheaterView: View {
         case .send(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return "" }
-            guard !isBusyWithTurn && !isDirectingStyle else {
+            guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未替换行动草稿。"
                 return ""
             }
@@ -5080,7 +4968,7 @@ struct StorySessionTheaterView: View {
             return trimmed
 
         case .setInput(let text):
-            guard !isBusyWithTurn && !isDirectingStyle else {
+            guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未替换行动草稿。"
                 return ""
             }
@@ -5095,7 +4983,7 @@ struct StorySessionTheaterView: View {
         case .appendInput(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return actionDraft }
-            guard !isBusyWithTurn && !isDirectingStyle else {
+            guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未追加行动草稿。"
                 return ""
             }
@@ -5110,7 +4998,7 @@ struct StorySessionTheaterView: View {
         case .sendAs(let name, let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return "" }
-            guard !isBusyWithTurn && !isDirectingStyle else {
+            guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未替换行动草稿。"
                 return ""
             }
@@ -5127,7 +5015,7 @@ struct StorySessionTheaterView: View {
             return trimmed
 
         case .trigger(let arg):
-            guard !isBusyWithTurn && !isDirectingStyle else {
+            guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未触发发送。"
                 return ""
             }
@@ -5203,6 +5091,8 @@ private struct StoryImmersiveOpeningCard: View {
     let profile: StoryCharacterProfile?
     let style: StoryResolvedStyle
     var showThinkingChain: Bool = false
+    let displayRegexPipeline: StoryRegexPipeline
+    let openingDepth: Int
     let blockRenderEnabled: Bool
     let interactiveBridgeEnabled: Bool
     let branchVariables: [String: String]
@@ -5290,7 +5180,8 @@ private struct StoryImmersiveOpeningCard: View {
                 .accessibilityIdentifier("story.session.customOpening.profileTags")
             }
 
-            let thinkingSplit = StoryThinkingExtractor.extract(from: openingText, allowUnclosed: false)
+            let extractedThinking = StoryThinkingExtractor.extract(from: openingText, allowUnclosed: false)
+            let thinkingSplit = displayRegexPipeline.displayedThinking(extractedThinking, depth: openingDepth)
             if let thinking = thinkingSplit.thinking, !thinking.isEmpty {
                 StoryThinkingChainCard(
                     thinking: thinking,
@@ -5300,9 +5191,10 @@ private struct StoryImmersiveOpeningCard: View {
                     toggleAccessibilityID: "story.opening.thinking"
                 )
             }
-            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: thinkingSplit.prose).prose
+            let regexRendered = displayRegexPipeline.displayText(thinkingSplit.prose, depth: openingDepth)
+            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: regexRendered).prose
             StoryTurnNarrationContentView(
-                renderedNarration: strippedOpening.isEmpty ? thinkingSplit.prose : strippedOpening,
+                renderedNarration: strippedOpening.isEmpty ? regexRendered : strippedOpening,
                 turnSequence: 0,
                 latestFloor: 0,
                 style: style,
@@ -5929,8 +5821,8 @@ private struct StoryTheaterSettingsSheet: View {
                         )
                         settingsRow(
                             icon: "person.text.rectangle",
-                            title: "本局角色档案",
-                            detail: profileTraitCount > 0 ? "随时微调（\(profileTraitCount) 项特征）" : "查看与微调角色人设",
+                            title: "角色卡册与配角羁绊",
+                            detail: profileTraitCount > 0 ? "双面角色卡 · 配角羁绊（\(profileTraitCount) 项特征）" : "主角卡册 · 配角动态羁绊 · 模板库",
                             disabled: false,
                             action: onOpenCharacterProfile
                         )

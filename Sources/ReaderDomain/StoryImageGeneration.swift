@@ -243,18 +243,49 @@ public enum StoryImageGenerator {
         return try await StoryImageGenerationLimiter.shared.run(operation)
     }
 
+    public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String, profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
+        var parts = ["Solo character portrait of \(sheet.name); waist-up, three-quarter view at eye level, face unobstructed, hands in frame",
+                     "Soft directional key light, subtle rim light, fabric texture and material detail, 85mm portrait framing, shallow depth of field; no lettering or collage"]
+        func add(_ label: String, _ value: String) {
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { parts.append(label + ": " + text) }
+        }
+        add("Recognizable appearance", sheet.appearanceTokens); add("Outfit and silhouette", sheet.outfitTokens)
+        add("Signature weapon or prop", sheet.weaponAndPropsTokens); add("Role", sheet.roleTag)
+        if sheet.isProtagonist, let profile {
+            add("Character identity and address", profile.gender); add("Occupation and background", [profile.identity, profile.background].filter { !$0.isEmpty }.joined(separator: "; "))
+            add("Expression and bearing", profile.personality)
+            for (name, value) in profile.traits.sorted(by: { $0.key < $1.key }) { add(name, value) }
+        } else {
+            add("Character notes", sheet.notes); add("Expression and bearing", sheet.favorabilityImpression)
+        }
+        add("World and cultural setting", stylePrompt)
+        return StoryImageStylePreset.composePrompt(base: parts.joined(separator: ". "), style: stylePreset)
+    }
+
     public static func generateCharacterPortrait(for sheet: StoryCharacterVisualSheet, stylePrompt: String, configuration: StoryImageModelConfiguration,
                                                 sessionID: UUID, effectiveTurnIndex: Int, directory: URL, defaults: UserDefaults = .standard,
+                                                profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil, automatic: Bool = false,
                                                 fetch: Fetch? = nil) async throws -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
-        let prompt = ["Character portrait of \(sheet.name)", sheet.combinedDescriptor, stylePrompt].filter { !$0.isEmpty }.joined(separator: ", ")
+        try Task.checkCancellation()
+        if automatic, !StoryImageRuntimeSettings.autoGenerateEnabled(defaults: defaults) { throw CancellationError() }
+        let wasStored = try StoryCharacterVisualStore.beginPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, automatic: automatic, defaults: defaults)
+        defer { StoryCharacterVisualStore.endPortrait(sheet, sessionID: sessionID) }
+        let prompt = characterPortraitPrompt(for: sheet, stylePrompt: stylePrompt, profile: profile, stylePreset: stylePreset)
         let data = try await generate(request: .init(prompt: prompt, referenceImagePaths: sheet.referenceImagePath.map { [$0] } ?? []), configuration: configuration, fetch: fetch)
         try Task.checkCancellation()
+        if automatic, !StoryImageRuntimeSettings.autoGenerateEnabled(defaults: defaults) { throw CancellationError() }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Immutable filenames: a new portrait must never overwrite an earlier fork's image.
         let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(imageFormat(data))
         try data.write(to: url, options: .atomic)
-        let updated = StoryCharacterVisualStore.bindReferenceImage(to: sheet, sessionID: sessionID, path: url.path, turn: effectiveTurnIndex, defaults: defaults)
-        return (data, url.path, updated)
+        do {
+            let updated = try StoryCharacterVisualStore.finishPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, wasStored: wasStored, path: url.path, turn: effectiveTurnIndex, defaults: defaults)
+            return (data, url.path, updated)
+        } catch {
+            try FileManager.default.removeItem(at: url) // Only our unpublished UUID-named file.
+            throw error
+        }
     }
 
     private static func imageFormat(_ data: Data) -> String {

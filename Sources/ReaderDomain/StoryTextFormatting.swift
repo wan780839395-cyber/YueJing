@@ -14,6 +14,7 @@ public enum StoryThinkingExtractor: Sendable {
         var cursor = raw.startIndex
         var prose = "", parts: [String] = []
         var opening: (name: String, range: Range<String.Index>)?
+        var nesting = 0
         var fence = 0
         func appendThought(_ slice: Substring) {
             let trimmed = slice.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,7 +30,7 @@ public enum StoryThinkingExtractor: Sendable {
             guard fence == 0 else { continue }
             let normalized = tag.lowercased()
             if normalized == "<game>" || normalized == "</game>" || normalized.hasPrefix("<!--") {
-                if normalized.hasPrefix("<!--"), let active = opening {
+                if normalized.hasPrefix("<!--"), let active = opening, ["think", "think_nya", "report_nya"].contains(active.name), nesting == 1 {
                     prose += raw[cursor..<active.range.lowerBound]
                     appendThought(raw[active.range.upperBound..<range.lowerBound])
                     opening = nil
@@ -44,11 +45,16 @@ public enum StoryThinkingExtractor: Sendable {
             let name = normalized.dropFirst(closing ? 2 : 1).dropLast().trimmingCharacters(in: CharacterSet(charactersIn: "~"))
             if closing {
                 guard let active = opening, name == active.name else { continue }
+                nesting -= 1
+                guard nesting == 0 else { continue }
                 prose += raw[cursor..<active.range.lowerBound]
                 appendThought(raw[active.range.upperBound..<range.lowerBound])
                 opening = nil
                 cursor = range.upperBound
+            } else if let active = opening {
+                if name == active.name { nesting += 1 }
             } else {
+                nesting = 1
                 opening = (name, range)
             }
         }

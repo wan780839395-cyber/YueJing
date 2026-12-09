@@ -58,6 +58,7 @@ struct StorySceneMemory: Sendable {
 public enum StoryInlineImageGuidance {
     public static let enabledKey = "story.inlineImageGuidance.enabled"
     public enum Mode: String, CaseIterable, Sendable { case off, inline, directorAPI }
+    public static let directorFollowChatKey = "story.illustration.directorFollowChat"
     public static let modeKey = "story.illustration.mode", promptKey = "story.illustration.prompt", countKey = "story.illustration.count"
     public static func mode(defaults: UserDefaults = .standard) -> Mode {
         if let raw = defaults.string(forKey: modeKey) { return Mode(rawValue: raw) ?? .off }
@@ -68,10 +69,10 @@ public enum StoryInlineImageGuidance {
         return custom.isEmpty ? instruction : custom
     }
     public static func count(defaults: UserDefaults = .standard) -> Int { min(3, max(1, defaults.integer(forKey: countKey))) }
-    public static let instruction = "文中插图：在值得描绘的场景后单独写 [img: 人物、动作、环境与构图的简明画面描述]；无需配图时省略。"
+    public static let instruction = "文中插图：在值得描绘的段落后单独写 [img: 英文画面描述]，写出人物、动作与构图；没有合适的画面可省略。"
     static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
         enabled && !definitions.contains { text in
-            text.range(of: #"(?i)\[\s*img\s*:|<\s*(?:img|image_prompt)\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil
+            text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil
         }
     }
 }
@@ -84,7 +85,7 @@ public struct StorySceneBrief: Sendable {
     let history: [StoryModelMessage]
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
-         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, inlineImageGuidance: String = "", regexMacros: [String: String] = [:]) {
+         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, regexMacros: [String: String] = [:]) {
         let card = session.profile?.tavernCard
         regex = baseRegex.addingPresetRules(card?.regexRules ?? [], macros: regexMacros)
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
@@ -93,7 +94,7 @@ public struct StorySceneBrief: Sendable {
         let identity = StoryBriefEntry(.playerIdentity, identityText, "本局开局时由玩家指定，不是原著证据")
         let canon = StoryBriefEntry(.canonOpening, session.opening, "本书版本冻结的开篇节选；没有读取后文")
         var rows = [identity,canon] + memory.entries
-        var messages = [StoryModelMessage(role:"user",content:identity.text + "\n" + inlineImageGuidance + "原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
+        var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
         // Keep identity and frozen canon at history[0]; card instructions and examples are not events.
         if let text = card?.systemPrompt, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(.init(role: "system", content: text))

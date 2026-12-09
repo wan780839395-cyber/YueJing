@@ -137,7 +137,8 @@ struct StoryGenerationTests {
                 try StoryModelTransport.request(configuration: frozen, body: lanDraft.body, record: stale)
             }
         }
-        let one = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "听潮", configuration: config)
+        var plain = StoryTavernConfiguration(); plain.illustrationMode = .off
+        let one = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "听潮", configuration: config, tavern: plain)
         #expect(one.messages.map(\.role) == ["system","user","user","user"])
         #expect(one.messages.first?.content == "Write a novel." && one.messages.last?.content == " keep spaces ")
         #expect(!one.messages.contains { $0.content == "excluded" })

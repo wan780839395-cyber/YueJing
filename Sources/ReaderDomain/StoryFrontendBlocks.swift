@@ -6,12 +6,36 @@ public enum StoryProseSegment: Equatable, Sendable {
 
 /// Classification only: an HTML segment is untrusted content, not permission to execute it.
 public enum StoryFrontendBlockParser {
-    private static let fence = try! NSRegularExpression(pattern: #"(?ms)^[ \t]*(`{3,})([^`\r\n]*)\r?\n(.*?)^\h*\1\h*(?=\r?$)"#)
+    // These spans are opaque to native prose and choice extraction. The earliest opener owns its contents.
+    private static let boundary = try! NSRegularExpression(pattern: #"(?ims)(?:^\h*|(?<=>)|(?=`{3,}html\b))(`{3,})([^`\r\n]*)\r?\n(.*?)(?:^\h*\1\h*(?=\r?$)|\z)|(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>.*?(?:</html\s*>|\z)|<template\b[^>]*>"#)
+    private static let templateTag = try! NSRegularExpression(pattern: #"(?i)<(/?)template\b[^>]*>"#)
+    static func opaqueBlocks(in text: String) -> [(range: NSRange, body: NSRange, language: String?)] {
+        let source = text as NSString
+        var blocks: [(NSRange, NSRange, String?)] = [], cursor = 0
+        while let m = boundary.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: cursor, length: source.length-cursor)) {
+            cursor = NSMaxRange(m.range)
+            if m.range(at: 1).location != NSNotFound {
+                blocks.append((m.range, m.range(at: 3), source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()))
+            } else {
+                if source.substring(with: m.range).lowercased().hasPrefix("<template") {
+                    var depth = 1
+                    while depth > 0 {
+                        guard let token = templateTag.firstMatch(in: text, range: NSRange(location: cursor, length: source.length-cursor)) else { cursor = source.length; break }
+                        depth += token.range(at: 1).length == 0 ? 1 : -1
+                        cursor = NSMaxRange(token.range)
+                    }
+                }
+                let range = NSRange(location: m.range.location, length: cursor-m.range.location)
+                blocks.append((range, range, nil))
+            }
+        }
+        return blocks
+    }
     private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|details\b)"#
-    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment|summary)\b[^>]*>"#)
+    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment|summary|background)\b[^>]*>"#)
 
     private static let summary = try! NSRegularExpression(pattern: #"(?is)^\s*<summary\b[^>]*>(.*?)</summary\s*>"#)
-    private static let strayClose = try! NSRegularExpression(pattern: #"(?i)</(?:comment|details)\s*>"#)
+    private static let strayClose = try! NSRegularExpression(pattern: #"(?i)</(?:comment|details)\s*>|</?game\s*>"#)
 
     /// floor and latestFloor use the same numbering. nil/nonpositive depth renders all floors.
     public static func shouldRender(floor: Int, latestFloor: Int, recentFloors: Int?) -> Bool {
@@ -52,7 +76,8 @@ public enum StoryFrontendBlockParser {
                 plain(NSRange(location: cursor, length: open.range.location-cursor))
                 if native {
                     let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
-                    if tag == "summary" { segments.append(.details(summary: "剧情小总结", body: body)) }
+                    if tag == "background" { segments.append(.details(summary: "背景剧情", body: body)) }
+                    else if tag == "summary" { segments.append(.details(summary: "剧情小总结", body: body)) }
                     else if tag == "details", body.range(of: hint, options: .regularExpression) != nil {
                         segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: end-open.range.location))))
                     } else if tag == "comment" { segments.append(.comment(body)) }
@@ -67,13 +92,12 @@ public enum StoryFrontendBlockParser {
         }
         let source = text as NSString
         var cursor = 0
-        for m in fence.matches(in: text, range: NSRange(location: 0, length: source.length)) {
-            standalone(source.substring(with: NSRange(location: cursor, length: m.range.location-cursor)))
-            let language = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()
-            let body = source.substring(with: m.range(at: 3))
-            if language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
-            else { prose(source.substring(with: m.range)) }
-            cursor = NSMaxRange(m.range)
+        for block in opaqueBlocks(in: text) {
+            standalone(source.substring(with: NSRange(location: cursor, length: block.range.location-cursor)))
+            let body = source.substring(with: block.body)
+            if block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
+            else { prose(source.substring(with: block.range)) }
+            cursor = NSMaxRange(block.range)
         }
         standalone(source.substring(from: cursor))
         return segments
