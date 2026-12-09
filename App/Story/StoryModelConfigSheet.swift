@@ -2,6 +2,34 @@ import Foundation
 import ReaderDomain
 import SwiftUI
 
+@MainActor
+final class StoryModelRoleDraftStore: ObservableObject {
+    struct AuxiliaryDraft {
+        var isHydrated = false
+        var endpointText = ""
+        var modelText = ""
+        var apiKeyText = ""
+        var approvedHTTPEndpoint: String?
+        var preserveKeyAcrossOriginChange = false
+        var reuseSummaryKey = false
+        var reuseChatKey = false
+    }
+
+    struct ImageDraft {
+        var isHydrated = false
+        var endpointText = ""
+        var modelText = ""
+        var apiKeyText = ""
+        var approvedHTTPEndpoint: String?
+        var reuseChatKeyOnSave = false
+        var preserveKeyAcrossOriginChange = false
+    }
+
+    @Published var summary = AuxiliaryDraft()
+    @Published var onboarding = AuxiliaryDraft()
+    @Published var image = ImageDraft()
+}
+
 /// Native iOS 16.6 SwiftUI BYOK model configuration sheet.
 /// Reads/writes only via `StoryModelVault` static synchronous APIs; normalizes HTTP/HTTPS endpoints
 /// via `StoryModelVault.normalizedEndpoint(_:)` with explicit per-address HTTP confirmation.
@@ -10,6 +38,22 @@ struct StoryModelConfigSheet: View {
     let appearance: LibraryAppearance
     let onSaved: (StoryModelConfiguration?) -> Void
 
+    private enum RoleTab: String, CaseIterable, Identifiable {
+        case chat = "主对话"
+        case summary = "摘要/任务"
+        case onboarding = "入戏问答"
+        case image = "生图模型"
+
+        var id: String { rawValue }
+    }
+
+    @State private var selectedTab: RoleTab = .chat
+    @StateObject private var roleDrafts = StoryModelRoleDraftStore()
+    @State private var hasSavedChatKey = false
+    @State private var preserveKeyAcrossOriginChange = false
+    @State private var summaryModelName: String?
+    @State private var onboardingModelName: String?
+    @State private var imageModelName: String?
     @State private var existingConfig: StoryModelConfiguration?
     @State private var endpointText: String = ""
     @State private var programmaticEndpointSnapshot: String?
@@ -157,8 +201,17 @@ struct StoryModelConfigSheet: View {
         return normalized == saved
     }
 
+    private var isSameOriginAsSavedChat: Bool {
+        guard let normalized = normalizedEndpoint else { return false }
+        return StoryModelVault.hasSavedKey(sameOriginAs: normalized)
+    }
+
+    private var needsOriginKeyDecision: Bool {
+        trimmedKey.isEmpty && hasSavedChatKey && !isSameOriginAsSavedChat && existingConfig != nil
+    }
+
     private var canKeepSavedKey: Bool {
-        trimmedKey.isEmpty && matchesSavedEndpointExactly
+        trimmedKey.isEmpty && hasSavedChatKey && (isSameOriginAsSavedChat || preserveKeyAcrossOriginChange)
     }
 
     private var resolvedCatalogURL: URL? {
@@ -292,61 +345,36 @@ struct StoryModelConfigSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    StoryModelProfileSwitcherCard(
-                        appearance: appearance,
-                        currentEndpoint: trimmedEndpoint,
-                        currentModel: trimmedModel,
-                        currentAPIKey: trimmedKey,
-                        approvedHTTPEndpoint: approvedHTTPEndpoint,
-                        onActivated: { activatedRole in
-                            if activatedRole == .chat, let reloaded = try? StoryModelVault.load() {
-                                cancelChatHealthCheck(clearReport: true)
-                                existingConfig = reloaded
-                                endpointText = reloaded.endpoint.absoluteString
-                                modelNameText = reloaded.model
-                                applyRuntimeSettings(reloaded.runtime)
-                                onSaved(reloaded)
-                            }
-                            feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/提问模型" : "生图模型"))配置档。")
-                        }
-                    )
-                    if let existingConfig {
-                        activeConfigCard(existingConfig)
-                    }
-                    formCard
-                    runtimeSettingsCard
-                    directStorySendCard
-                    StoryImageModelConfigCard(
-                        appearance: appearance,
-                        hasChatModelConfigured: existingConfig != nil
-                    )
-                    if let feedbackMessage {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(feedbackMessage.isError ? appearance.sealAccent : appearance.accent)
-                                .accessibilityHidden(true)
-                            Text(feedbackMessage.text)
-                                .font(.footnote)
-                                .foregroundStyle(appearance.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(14)
-                        .background(
-                            feedbackMessage.isError ? appearance.sealSoft : appearance.accentSoft,
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .accessibilityIdentifier("story.model.feedback")
-                    }
+                    roleSwitcherSection
 
-                    VStack(spacing: 10) {
-                        saveButton
-                        if existingConfig != nil {
-                            clearButton
-                        }
+                    switch selectedTab {
+                    case .chat:
+                        chatRoleTabContent
+                    case .summary:
+                        StorySummaryModelConfigTab(
+                            appearance: appearance,
+                            draftStore: roleDrafts,
+                            chatEndpoint: existingConfig?.endpoint.absoluteString,
+                            hasSavedChatKey: hasSavedChatKey,
+                            onChanged: { refreshRoleSummaries() }
+                        )
+                    case .onboarding:
+                        StoryOnboardingModelConfigTab(
+                            appearance: appearance,
+                            draftStore: roleDrafts,
+                            summaryEndpoint: (try? StoryModelVault.loadSummaryConfiguration())?.endpoint.absoluteString,
+                            hasSavedSummaryKey: StoryModelVault.hasSavedSummaryKey(),
+                            chatEndpoint: existingConfig?.endpoint.absoluteString,
+                            hasSavedChatKey: hasSavedChatKey,
+                            onChanged: { refreshRoleSummaries() }
+                        )
+                    case .image:
+                        StoryImageModelConfigCard(
+                            appearance: appearance,
+                            draftStore: roleDrafts,
+                            hasChatModelConfigured: existingConfig != nil
+                        )
                     }
-                    .padding(.top, 4)
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 12)
@@ -406,11 +434,9 @@ struct StoryModelConfigSheet: View {
             }
             programmaticEndpointSnapshot = nil
             approvedHTTPEndpoint = nil
+            preserveKeyAcrossOriginChange = false
             if directStorySendEnabled {
                 directStorySendEnabled = false
-            }
-            if !apiKeyText.isEmpty {
-                apiKeyText = ""
             }
             cancelModelFetch(clearResults: true)
             cancelChatHealthCheck(clearReport: true)
@@ -440,6 +466,158 @@ struct StoryModelConfigSheet: View {
             catalogFeedback = nil
         }
         .accessibilityIdentifier("story.model.sheet")
+    }
+
+    private var roleSwitcherSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("模型角色", selection: $selectedTab) {
+                ForEach(RoleTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("story.model.rolePicker")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    roleStatusPill(
+                        title: "主对话",
+                        detail: existingConfig?.model ?? "未配置",
+                        isConfigured: existingConfig != nil,
+                        isSelected: selectedTab == .chat
+                    ) { selectedTab = .chat }
+                    roleStatusPill(
+                        title: "摘要/任务",
+                        detail: summaryModelName ?? "跟主对话",
+                        isConfigured: summaryModelName != nil,
+                        isSelected: selectedTab == .summary
+                    ) { selectedTab = .summary }
+                    roleStatusPill(
+                        title: "入戏问答",
+                        detail: onboardingModelName ?? (summaryModelName != nil ? "跟摘要" : "跟主对话"),
+                        isConfigured: onboardingModelName != nil,
+                        isSelected: selectedTab == .onboarding
+                    ) { selectedTab = .onboarding }
+                    roleStatusPill(
+                        title: "生图",
+                        detail: imageModelName ?? "未配置",
+                        isConfigured: imageModelName != nil,
+                        isSelected: selectedTab == .image
+                    ) { selectedTab = .image }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(0.75)) }
+    }
+
+    private func roleStatusPill(
+        title: String,
+        detail: String,
+        isConfigured: Bool,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isConfigured ? appearance.accent : appearance.secondary.opacity(0.45))
+                    .frame(width: 6, height: 6)
+                Text("\(title)：\(detail)")
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? appearance.foreground : appearance.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                (isSelected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.65)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.55),
+                        lineWidth: 0.75
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var chatRoleTabContent: some View {
+        if let existingConfig {
+            activeConfigCard(existingConfig)
+        }
+        formCard
+        runtimeSettingsCard
+        directStorySendCard
+        StoryModelProfileSwitcherCard(
+            appearance: appearance,
+            currentEndpoint: trimmedEndpoint,
+            currentModel: trimmedModel,
+            currentAPIKey: trimmedKey,
+            approvedHTTPEndpoint: approvedHTTPEndpoint,
+            currentRuntime: parsedRuntimeInput.settings,
+            onActivated: { activatedRole in
+                if activatedRole == .chat, let reloaded = try? StoryModelVault.load() {
+                    cancelChatHealthCheck(clearReport: true)
+                    existingConfig = reloaded
+                    let savedURL = reloaded.endpoint.absoluteString
+                    setEndpointProgrammatically(savedURL)
+                    setModelProgrammatically(reloaded.model)
+                    approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
+                    directStorySendEnabled = reloaded.directStorySend
+                    applyRuntimeSettings(reloaded.runtime)
+                    apiKeyText = ""
+                    hasSavedChatKey = StoryModelVault.hasSavedKey()
+                    preserveKeyAcrossOriginChange = false
+                    onSaved(reloaded)
+                } else if activatedRole == .summary {
+                    roleDrafts.summary.isHydrated = false
+                } else if activatedRole == .image {
+                    roleDrafts.image.isHydrated = false
+                }
+                refreshRoleSummaries()
+                feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/提问模型" : "生图模型"))配置档。")
+            }
+        )
+        if let feedbackMessage {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(feedbackMessage.isError ? appearance.sealAccent : appearance.accent)
+                    .accessibilityHidden(true)
+                Text(feedbackMessage.text)
+                    .font(.footnote)
+                    .foregroundStyle(appearance.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(
+                feedbackMessage.isError ? appearance.sealSoft : appearance.accentSoft,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .accessibilityIdentifier("story.model.feedback")
+        }
+
+        VStack(spacing: 10) {
+            saveButton
+            if existingConfig != nil {
+                clearButton
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func refreshRoleSummaries() {
+        summaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model
+        onboardingModelName = (try? StoryModelVault.loadOnboardingConfiguration())?.model
+        imageModelName = (try? StoryImageModelVault.load())?.model
     }
 
     private func activeConfigCard(_ config: StoryModelConfiguration) -> some View {
@@ -661,9 +839,15 @@ struct StoryModelConfigSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("API Key（可选）")
-                    .font(.subheadline.weight(.medium))
-                SecureField("", text: $apiKeyText)
+                HStack(spacing: 6) {
+                    Text("API Key（可选）")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    Text(hasSavedChatKey ? "已保存密钥 · 留空自动保留" : "尚未保存密钥（本地无鉴权可留空）")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(hasSavedChatKey ? appearance.accent : appearance.secondary)
+                }
+                SecureField(hasSavedChatKey ? "留空将保留已保存密钥" : "输入新密钥，本地无鉴权可留空", text: $apiKeyText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($focusedField, equals: .apiKey)
@@ -678,6 +862,27 @@ struct StoryModelConfigSheet: View {
                             .allowsHitTesting(false)
                     }
                     .accessibilityIdentifier("story.model.apiKey")
+
+                if needsOriginKeyDecision {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("更换地址后仍保留原密钥", isOn: $preserveKeyAcrossOriginChange)
+                            .font(.caption.weight(.medium))
+                            .tint(appearance.accent)
+                        Text(
+                            preserveKeyAcrossOriginChange
+                                ? "保存时会将已存密钥迁移至新地址，请确认新地址可信。"
+                                : "检测到接口域名/端口已变更：留空保存前请开启此开关，或填写新密钥，不会静默清空已存密钥。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(preserveKeyAcrossOriginChange ? appearance.accent : appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(
+                        (preserveKeyAcrossOriginChange ? appearance.accentSoft : appearance.sealSoft).opacity(0.75),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
             }
 
             runtimeHairline
@@ -856,11 +1061,13 @@ struct StoryModelConfigSheet: View {
                 applyRuntimeSettings(.default)
             }
             apiKeyText = ""
+            hasSavedChatKey = StoryModelVault.hasSavedKey()
+            preserveKeyAcrossOriginChange = false
+            refreshRoleSummaries()
         } catch {
             feedbackMessage = (true, "读取本地模型配置失败：\(error.localizedDescription)")
         }
     }
-
     private func applyRuntimeSettings(_ runtime: StoryModelRuntimeSettings) {
         streamEnabled = runtime.streamEnabled
         mergeAdjacentSystemMessages = runtime.mergeAdjacentSystemMessages
@@ -1602,11 +1809,15 @@ struct StoryModelConfigSheet: View {
         guard canSave,
               let targetEndpoint = normalizedEndpoint,
               let runtimeSettings = parsedRuntimeInput.settings else { return }
+        if needsOriginKeyDecision && !preserveKeyAcrossOriginChange {
+            feedbackMessage = (true, "检测到接口地址已更换：如需继续使用原密钥，请开启「更换地址后仍保留原密钥」；如需使用新密钥请直接填写，或先删除配置。")
+            return
+        }
         let approvedHTTP = currentApprovedHTTPEndpoint
         let allowDirectSend = directStorySendEnabled
         do {
             if canKeepSavedKey {
-                try StoryModelVault.saveKeepingKey(
+                try StoryModelVault.savePreservingKey(
                     endpoint: targetEndpoint,
                     model: trimmedModel,
                     approvedLANEndpoint: approvedHTTP,
@@ -1638,6 +1849,9 @@ struct StoryModelConfigSheet: View {
                 applyRuntimeSettings(.default)
             }
             apiKeyText = ""
+            hasSavedChatKey = StoryModelVault.hasSavedKey()
+            preserveKeyAcrossOriginChange = false
+            refreshRoleSummaries()
             let directNote = (reloaded?.directStorySend == true) ? "已开启直接发送" : "发送前确认"
             feedbackMessage = (
                 false,
@@ -1667,6 +1881,9 @@ struct StoryModelConfigSheet: View {
             setEndpointProgrammatically("")
             setModelProgrammatically("")
             apiKeyText = ""
+            hasSavedChatKey = false
+            preserveKeyAcrossOriginChange = false
+            refreshRoleSummaries()
             feedbackMessage = (false, "已删除配置。")
             onSaved(nil)
         } catch {
@@ -1954,18 +2171,44 @@ struct StoryGenerationConfirmSheet: View {
 @MainActor
 struct StoryImageModelConfigCard: View {
     let appearance: LibraryAppearance
+    @ObservedObject var draftStore: StoryModelRoleDraftStore
     var hasChatModelConfigured: Bool = false
 
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @State private var existingConfig: StoryImageModelConfiguration?
     @State private var hasSavedImageKey = false
-    @State private var reuseChatKeyOnSave = false
     @State private var isPresentingStylePicker = false
-    @State private var endpointText: String = ""
-    @State private var modelText: String = ""
-    @State private var apiKeyText: String = ""
-    @State private var approvedHTTPEndpoint: String?
     @State private var feedback: (isError: Bool, text: String)?
+
+    private var endpointText: String {
+        get { draftStore.image.endpointText }
+        nonmutating set { draftStore.image.endpointText = newValue }
+    }
+
+    private var modelText: String {
+        get { draftStore.image.modelText }
+        nonmutating set { draftStore.image.modelText = newValue }
+    }
+
+    private var apiKeyText: String {
+        get { draftStore.image.apiKeyText }
+        nonmutating set { draftStore.image.apiKeyText = newValue }
+    }
+
+    private var approvedHTTPEndpoint: String? {
+        get { draftStore.image.approvedHTTPEndpoint }
+        nonmutating set { draftStore.image.approvedHTTPEndpoint = newValue }
+    }
+
+    private var reuseChatKeyOnSave: Bool {
+        get { draftStore.image.reuseChatKeyOnSave }
+        nonmutating set { draftStore.image.reuseChatKeyOnSave = newValue }
+    }
+
+    private var preserveKeyAcrossOriginChange: Bool {
+        get { draftStore.image.preserveKeyAcrossOriginChange }
+        nonmutating set { draftStore.image.preserveKeyAcrossOriginChange = newValue }
+    }
     @State private var fetchedModels: [String] = []
     @State private var modelFilterText: String = ""
     @State private var isFetchingModels = false
@@ -2149,6 +2392,8 @@ struct StoryImageModelConfigCard: View {
                 cancelHealthCheck(clearReport: false)
             }
             .onChange(of: endpointText) { newValue in
+                reuseChatKeyOnSave = false
+                preserveKeyAcrossOriginChange = false
                 cancelModelFetch(clearResults: true)
                 catalogFeedback = nil
                 if suppressHealthResetForEndpoint == newValue {
@@ -2232,7 +2477,7 @@ struct StoryImageModelConfigCard: View {
                 Spacer(minLength: 4)
                 endpointModeSwitcher
             }
-            TextField("", text: $endpointText)
+            TextField("", text: $draftStore.image.endpointText)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
@@ -2392,7 +2637,7 @@ struct StoryImageModelConfigCard: View {
                 }
             }
 
-            TextField("", text: $modelText)
+            TextField("", text: $draftStore.image.modelText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
                 .padding(.horizontal, 12)
@@ -2532,7 +2777,7 @@ struct StoryImageModelConfigCard: View {
                         .background(appearance.accentSoft, in: Capsule())
                 }
             }
-            SecureField("", text: $apiKeyText)
+            SecureField("", text: $draftStore.image.apiKeyText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
                 .padding(.horizontal, 12)
@@ -2558,7 +2803,7 @@ struct StoryImageModelConfigCard: View {
             }
 
             if !canKeepSavedKey && effectiveChatModelConfigured && trimmedKey.isEmpty {
-                Toggle(isOn: $reuseChatKeyOnSave) {
+                Toggle(isOn: $draftStore.image.reuseChatKeyOnSave) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("沿用主模型密钥")
                             .font(.caption.weight(.semibold))
@@ -2975,15 +3220,17 @@ struct StoryImageModelConfigCard: View {
 
     private func loadConfig() {
         hasSavedImageKey = StoryImageModelVault.hasSavedKey()
-        guard let saved = try? StoryImageModelVault.load() else { return }
+        let saved = try? StoryImageModelVault.load()
         existingConfig = saved
+        guard !draftStore.image.isHydrated else { return }
+        draftStore.image.isHydrated = true
+        guard let saved else { return }
         endpointText = saved.endpoint.absoluteString
         modelText = saved.model
         if saved.endpoint.scheme?.lowercased() == "http" {
             approvedHTTPEndpoint = saved.endpoint.absoluteString
         }
     }
-
     private func saveConfig() {
         feedback = nil
         guard let normalized = normalizedEndpoint else {
@@ -2995,6 +3242,11 @@ struct StoryImageModelConfigCard: View {
         let shouldKeepKey = trimmedKey.isEmpty
             && StoryImageModelVault.hasSavedKey()
             && savedEndpoint.map { StoryImageModelVault.sameOrigin($0, normalized) } == true
+
+        if trimmedKey.isEmpty && hasSavedImageKey && !shouldKeepKey && !reuseChatKeyOnSave {
+            feedback = (true, "更换生图地址后，请填写新密钥、勾选「沿用主模型密钥」，或先清除原配置再保存。")
+            return
+        }
 
         do {
             let note: String
@@ -3138,8 +3390,8 @@ private struct StoryModelProfileSwitcherCard: View {
     let currentModel: String
     let currentAPIKey: String
     let approvedHTTPEndpoint: String?
+    let currentRuntime: StoryModelRuntimeSettings?
     let onActivated: (StoryModelProfileRole) -> Void
-
     @State private var profiles: [StoryModelProfile] = []
     @State private var activeSummaryModel: String?
     @State private var newProfileName: String = ""
@@ -3314,10 +3566,10 @@ private struct StoryModelProfileSwitcherCard: View {
                 endpoint: currentEndpoint,
                 model: currentModel,
                 apiKey: currentAPIKey,
-                approvedLANEndpoint: approvedHTTPEndpoint
+                approvedLANEndpoint: approvedHTTPEndpoint,
+                preserveSavedKeyIfEmpty: true,
+                runtime: selectedSaveRole == .chat ? currentRuntime : nil
             )
-            newProfileName = ""
-            isShowingSaveRow = false
             statusMessage = nil
             reloadProfiles()
         } catch {
@@ -3477,6 +3729,818 @@ private struct StoryEndpointHealthReportCard: View {
             return ("switchToStandard", "切换至 /v1/images/generations 并复测", "arrow.triangle.swap")
         case .reuseChatKey:
             return ("reuseChatKey", reuseChatKeyLabel, "key.fill")
+        }
+    }
+}
+
+// MARK: - Summary & Onboarding Role Config Tabs
+
+@MainActor
+private struct StorySummaryModelConfigTab: View {
+    let appearance: LibraryAppearance
+    @ObservedObject var draftStore: StoryModelRoleDraftStore
+    let chatEndpoint: String?
+    let hasSavedChatKey: Bool
+    let onChanged: () -> Void
+
+    var body: some View {
+        StoryAuxiliaryRoleModelTab(
+            role: .summary,
+            appearance: appearance,
+            draftStore: draftStore,
+            summaryEndpoint: nil,
+            hasSavedSummaryKey: false,
+            chatEndpoint: chatEndpoint,
+            hasSavedChatKey: hasSavedChatKey,
+            onChanged: onChanged
+        )
+    }
+}
+
+@MainActor
+private struct StoryOnboardingModelConfigTab: View {
+    let appearance: LibraryAppearance
+    @ObservedObject var draftStore: StoryModelRoleDraftStore
+    let summaryEndpoint: String?
+    let hasSavedSummaryKey: Bool
+    let chatEndpoint: String?
+    let hasSavedChatKey: Bool
+    let onChanged: () -> Void
+
+    var body: some View {
+        StoryAuxiliaryRoleModelTab(
+            role: .onboarding,
+            appearance: appearance,
+            draftStore: draftStore,
+            summaryEndpoint: summaryEndpoint,
+            hasSavedSummaryKey: hasSavedSummaryKey,
+            chatEndpoint: chatEndpoint,
+            hasSavedChatKey: hasSavedChatKey,
+            onChanged: onChanged
+        )
+    }
+}
+
+@MainActor
+private struct StoryAuxiliaryRoleModelTab: View {
+    enum Role {
+        case summary
+        case onboarding
+
+        var title: String {
+            switch self {
+            case .summary: return "摘要/任务模型"
+            case .onboarding: return "入戏问答模型"
+            }
+        }
+
+        var explanation: String {
+            switch self {
+            case .summary:
+                return "用于章节摘要、阶段记忆整理与后台循环任务，建议配置响应快、费用低的轻量模型；未配置时默认跟随「主对话模型」。"
+            case .onboarding:
+                return "专门用于新开局时的「入戏问答」防剧透提问生成，建议使用轻量快速模型；未单独配置时将按「摘要模型 → 主对话模型」顺序回退。"
+            }
+        }
+
+        var resetButtonTitle: String {
+            switch self {
+            case .summary: return "恢复跟随主模型"
+            case .onboarding: return "恢复自动回退"
+            }
+        }
+
+        var accessibilityPrefix: String {
+            switch self {
+            case .summary: return "story.summaryModel"
+            case .onboarding: return "story.onboardingModel"
+            }
+        }
+    }
+
+    let role: Role
+    let appearance: LibraryAppearance
+    @ObservedObject var draftStore: StoryModelRoleDraftStore
+    let summaryEndpoint: String?
+    let hasSavedSummaryKey: Bool
+    let chatEndpoint: String?
+    let hasSavedChatKey: Bool
+    let onChanged: () -> Void
+
+    @State private var existingConfig: StoryModelConfiguration?
+    @State private var programmaticEndpointSnapshot: String?
+    @State private var hasSavedOwnKey = false
+    @State private var fetchedModels: [String] = []
+
+    private var draft: StoryModelRoleDraftStore.AuxiliaryDraft {
+        get {
+            switch role {
+            case .summary: return draftStore.summary
+            case .onboarding: return draftStore.onboarding
+            }
+        }
+        nonmutating set {
+            switch role {
+            case .summary: draftStore.summary = newValue
+            case .onboarding: draftStore.onboarding = newValue
+            }
+        }
+    }
+
+    private var endpointText: String {
+        get { draft.endpointText }
+        nonmutating set { draft.endpointText = newValue }
+    }
+
+    private var modelText: String {
+        get { draft.modelText }
+        nonmutating set { draft.modelText = newValue }
+    }
+
+    private var apiKeyText: String {
+        get { draft.apiKeyText }
+        nonmutating set { draft.apiKeyText = newValue }
+    }
+
+    private var approvedHTTPEndpoint: String? {
+        get { draft.approvedHTTPEndpoint }
+        nonmutating set { draft.approvedHTTPEndpoint = newValue }
+    }
+
+    private var preserveKeyAcrossOriginChange: Bool {
+        get { draft.preserveKeyAcrossOriginChange }
+        nonmutating set { draft.preserveKeyAcrossOriginChange = newValue }
+    }
+
+    private var reuseSummaryKey: Bool {
+        get { draft.reuseSummaryKey }
+        nonmutating set { draft.reuseSummaryKey = newValue }
+    }
+
+    private var reuseChatKey: Bool {
+        get { draft.reuseChatKey }
+        nonmutating set { draft.reuseChatKey = newValue }
+    }
+
+    private func draftBinding<Value>(_ keyPath: WritableKeyPath<StoryModelRoleDraftStore.AuxiliaryDraft, Value>) -> Binding<Value> {
+        Binding(
+            get: { draft[keyPath: keyPath] },
+            set: { draft[keyPath: keyPath] = $0 }
+        )
+    }
+    @State private var isFetchingModels = false
+    @State private var catalogFeedback: (isError: Bool, text: String)?
+    @State private var fetchTask: Task<Void, Never>?
+    @State private var isCheckingHealth = false
+    @State private var healthReport: StoryEndpointHealthReport?
+    @State private var healthTask: Task<Void, Never>?
+    @State private var feedbackMessage: (isError: Bool, text: String)?
+    @State private var isConfirmingClear = false
+
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
+    private var trimmedEndpoint: String {
+        endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedModel: String {
+        modelText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedKey: String {
+        apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedEndpoint: String? {
+        guard !trimmedEndpoint.isEmpty else { return nil }
+        return StoryModelVault.normalizedEndpoint(trimmedEndpoint)
+    }
+
+    private var isPlaintextHTTP: Bool {
+        guard let normalized = normalizedEndpoint else { return false }
+        return URL(string: normalized)?.scheme?.lowercased() == "http"
+    }
+
+    private var currentApprovedHTTP: String? {
+        guard let normalized = normalizedEndpoint, isPlaintextHTTP, approvedHTTPEndpoint == normalized else {
+            return nil
+        }
+        return normalized
+    }
+
+    private var isSameOriginAsSavedOwn: Bool {
+        guard let normalized = normalizedEndpoint else { return false }
+        switch role {
+        case .summary:
+            return StoryModelVault.hasSavedSummaryKey(sameOriginAs: normalized)
+        case .onboarding:
+            return StoryModelVault.hasSavedOnboardingKey(sameOriginAs: normalized)
+        }
+    }
+
+    private var needsOriginKeyDecision: Bool {
+        trimmedKey.isEmpty && hasSavedOwnKey && !isSameOriginAsSavedOwn && !reuseSummaryKey && !reuseChatKey && existingConfig != nil
+    }
+
+    private var canSave: Bool {
+        guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty else { return false }
+        if URL(string: normalized)?.scheme?.lowercased() == "http" {
+            return currentApprovedHTTP == normalized
+        }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            explanationCard
+            if let existingConfig {
+                activeStatusCard(existingConfig)
+            }
+            formCard
+            if let feedbackMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(feedbackMessage.isError ? appearance.sealAccent : appearance.accent)
+                    Text(feedbackMessage.text)
+                        .font(.footnote)
+                        .foregroundStyle(appearance.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .background(
+                    feedbackMessage.isError ? appearance.sealSoft : appearance.accentSoft,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+            }
+            VStack(spacing: 10) {
+                Button {
+                    saveConfiguration()
+                } label: {
+                    Text("保存\(role.title)")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: appearance.accent,
+                    cornerRadius: 14
+                ))
+                .disabled(!canSave)
+                .accessibilityIdentifier("\(role.accessibilityPrefix).save")
+
+                if existingConfig != nil {
+                    Button {
+                        isConfirmingClear = true
+                    } label: {
+                        Text(role.resetButtonTitle)
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.sealAccent,
+                        surface: appearance.subtleSurface.opacity(0.65),
+                        border: appearance.sealAccent.opacity(0.28),
+                        cornerRadius: 14
+                    ))
+                    .accessibilityIdentifier("\(role.accessibilityPrefix).clear")
+                }
+            }
+        }
+        .onAppear {
+            loadCurrent()
+        }
+        .onDisappear {
+            fetchTask?.cancel()
+            healthTask?.cancel()
+        }
+        .onChange(of: endpointText) { newValue in
+            if programmaticEndpointSnapshot == newValue {
+                programmaticEndpointSnapshot = nil
+                return
+            }
+            programmaticEndpointSnapshot = nil
+            approvedHTTPEndpoint = nil
+            preserveKeyAcrossOriginChange = false
+            reuseChatKey = false
+            reuseSummaryKey = false
+            fetchedModels = []
+            catalogFeedback = nil
+            healthReport = nil
+        }
+        .confirmationDialog(
+            "\(role.resetButtonTitle)？",
+            isPresented: $isConfirmingClear,
+            titleVisibility: .visible
+        ) {
+            Button(role.resetButtonTitle, role: .destructive) {
+                clearConfiguration()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清除该角色的独立接口与密钥，改为自动回退。")
+        }
+    }
+
+    private var explanationCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: role == .summary ? "text.book.closed" : "sparkles")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .padding(.top, 1)
+            Text(role.explanation)
+                .font(.footnote)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func activeStatusCard(_ config: StoryModelConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(appearance.accent)
+                    .frame(width: 7, height: 7)
+                Text("当前已单独配置 · \(config.model)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+            }
+            Text(config.endpoint.absoluteString)
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+                .lineLimit(2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.accentSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var formCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            quickSyncRow
+            endpointSection
+            modelSection
+            apiKeySection
+            healthCheckSection
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var quickSyncRow: some View {
+        let hasSummary = role == .onboarding && summaryEndpoint != nil
+        let hasChat = chatEndpoint != nil
+        if hasSummary || hasChat {
+            HStack(spacing: 8) {
+                if hasSummary, let summaryEndpoint {
+                    Button {
+                        endpointText = summaryEndpoint
+                        if URL(string: summaryEndpoint)?.scheme?.lowercased() == "http" {
+                            approvedHTTPEndpoint = summaryEndpoint
+                        }
+                    } label: {
+                        Label("同步摘要模型地址", systemImage: "arrow.down.doc")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(appearance.accentSoft, in: Capsule())
+                            .foregroundStyle(appearance.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if hasChat, let chatEndpoint {
+                    Button {
+                        endpointText = chatEndpoint
+                        if URL(string: chatEndpoint)?.scheme?.lowercased() == "http" {
+                            approvedHTTPEndpoint = chatEndpoint
+                        }
+                    } label: {
+                        Label("同步主模型地址", systemImage: "arrow.down.doc")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(appearance.accentSoft, in: Capsule())
+                            .foregroundStyle(appearance.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var endpointSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("接口地址")
+                .font(.subheadline.weight(.medium))
+            TextField("https://api.example.com/v1/chat/completions", text: draftBinding(\.endpointText))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .keyboardType(.URL)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("\(role.accessibilityPrefix).endpoint")
+
+            if isPlaintextHTTP, let normalized = normalizedEndpoint {
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: { approvedHTTPEndpoint == normalized },
+                        set: { approvedHTTPEndpoint = $0 ? normalized : nil }
+                    )) {
+                        Text("确认使用明文 HTTP 地址")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                    }
+                    .tint(appearance.accent)
+                }
+                .padding(10)
+                .background(appearance.sealSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private var modelSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("模型名称")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 8)
+                Button {
+                    fetchModels()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isFetchingModels {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(isFetchingModels ? "获取中…" : "获取列表")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(normalizedEndpoint == nil || (isPlaintextHTTP && currentApprovedHTTP == nil) || isFetchingModels)
+            }
+
+            TextField("例如：gpt-4o-mini / deepseek-chat", text: draftBinding(\.modelText))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("\(role.accessibilityPrefix).model")
+
+            if let catalogFeedback {
+                Text(catalogFeedback.text)
+                    .font(.caption)
+                    .foregroundStyle(catalogFeedback.isError ? appearance.sealAccent : appearance.secondary)
+            }
+
+            if !fetchedModels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(fetchedModels.prefix(24), id: \.self) { candidate in
+                            Button {
+                                modelText = candidate
+                            } label: {
+                                Text(candidate)
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        (trimmedModel == candidate ? appearance.accentSoft : appearance.subtleSurface.opacity(0.75)),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(trimmedModel == candidate ? appearance.accent : appearance.foreground)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var apiKeySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("API Key（可选）")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 4)
+                Text(hasSavedOwnKey ? "已保存密钥 · 留空自动保留" : "尚未保存密钥（本地无鉴权可留空）")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(hasSavedOwnKey ? appearance.accent : appearance.secondary)
+            }
+
+            SecureField(hasSavedOwnKey ? "留空将保留已保存密钥" : "输入新密钥，或开启下方沿用开关", text: draftBinding(\.apiKeyText))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("\(role.accessibilityPrefix).apiKey")
+
+            if needsOriginKeyDecision {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("更换地址后仍保留原密钥", isOn: draftBinding(\.preserveKeyAcrossOriginChange))
+                        .font(.caption.weight(.medium))
+                        .tint(appearance.accent)
+                    Text(
+                        preserveKeyAcrossOriginChange
+                            ? "保存时会将原密钥迁移至新地址。"
+                            : "接口地址已变更：请开启此开关、开启下方沿用开关，或输入新密钥。"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(preserveKeyAcrossOriginChange ? appearance.accent : appearance.sealAccent)
+                }
+                .padding(10)
+                .background(
+                    (preserveKeyAcrossOriginChange ? appearance.accentSoft : appearance.sealSoft).opacity(0.75),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            }
+
+            if trimmedKey.isEmpty {
+                if role == .onboarding && hasSavedSummaryKey {
+                    Toggle("沿用摘要模型密钥", isOn: draftBinding(\.reuseSummaryKey))
+                        .font(.caption.weight(.medium))
+                        .tint(appearance.accent)
+                }
+                if hasSavedChatKey {
+                    Toggle("沿用主模型密钥", isOn: draftBinding(\.reuseChatKey))
+                        .font(.caption.weight(.medium))
+                        .tint(appearance.accent)
+                }
+            }
+        }
+    }
+
+    private var healthCheckSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                runHealthCheck()
+            } label: {
+                HStack(spacing: 6) {
+                    if isCheckingHealth {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "stethoscope")
+                    }
+                    Text(isCheckingHealth ? "正在自检…" : "接口自检")
+                        .font(.caption.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, minHeight: 38)
+            }
+            .buttonStyle(AppControlButtonStyle(
+                foreground: appearance.accent,
+                surface: appearance.accentSoft,
+                cornerRadius: 10
+            ))
+            .disabled(trimmedEndpoint.isEmpty || isCheckingHealth)
+
+            if let healthReport {
+                StoryEndpointHealthReportCard(
+                    report: healthReport,
+                    appearance: appearance,
+                    accessibilityPrefix: "\(role.accessibilityPrefix).health"
+                ) { action in
+                    switch action {
+                    case .useModelSuggestion(let suggested):
+                        modelText = suggested
+                        runHealthCheck()
+                    case .approveHTTP:
+                        if let normalized = normalizedEndpoint {
+                            approvedHTTPEndpoint = normalized
+                            runHealthCheck()
+                        }
+                    case .reuseChatKey:
+                        reuseChatKey = true
+                        runHealthCheck()
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func setEndpointProgrammatically(_ value: String) {
+        if endpointText != value {
+            programmaticEndpointSnapshot = value
+            endpointText = value
+        }
+    }
+
+    private func loadCurrent() {
+        let loaded: StoryModelConfiguration?
+        switch role {
+        case .summary:
+            loaded = try? StoryModelVault.loadSummaryConfiguration()
+            hasSavedOwnKey = StoryModelVault.hasSavedSummaryKey()
+        case .onboarding:
+            loaded = try? StoryModelVault.loadOnboardingConfiguration()
+            hasSavedOwnKey = StoryModelVault.hasSavedOnboardingKey()
+        }
+        existingConfig = loaded
+        guard !draft.isHydrated else { return }
+        draft.isHydrated = true
+        if let loaded {
+            let url = loaded.endpoint.absoluteString
+            setEndpointProgrammatically(url)
+            modelText = loaded.model
+            approvedHTTPEndpoint = URL(string: url)?.scheme?.lowercased() == "http" ? url : nil
+        } else {
+            approvedHTTPEndpoint = nil
+        }
+        apiKeyText = ""
+        preserveKeyAcrossOriginChange = false
+    }
+
+    private func fetchModels() {
+        guard let target = normalizedEndpoint else { return }
+        let key = trimmedKey
+        let approved = currentApprovedHTTP
+        let reuseSummary = role == .onboarding ? reuseSummaryKey : false
+        let reuseChat = reuseChatKey
+        fetchTask?.cancel()
+        isFetchingModels = true
+        catalogFeedback = nil
+        fetchTask = Task { @MainActor in
+            defer { isFetchingModels = false }
+            do {
+                let models = try await StoryModelCatalog.fetch(
+                    endpoint: target,
+                    apiKey: key,
+                    approvedLANEndpoint: approved,
+                    preferSummaryVaultKey: role == .summary,
+                    preferOnboardingVaultKey: role == .onboarding,
+                    reuseSummaryKey: reuseSummary,
+                    reuseChatKey: reuseChat
+                )
+                guard !Task.isCancelled else { return }
+                fetchedModels = models
+                catalogFeedback = (false, models.isEmpty ? "接口返回空模型列表。" : "已获取 \(models.count) 个模型，点选后请保存。")
+            } catch is CancellationError {
+                return
+            } catch {
+                catalogFeedback = (true, "获取模型列表失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func runHealthCheck() {
+        guard !trimmedEndpoint.isEmpty else { return }
+        let target = trimmedEndpoint
+        let model = trimmedModel
+        let key = trimmedKey
+        let approved = currentApprovedHTTP
+        let reuseSummary = role == .onboarding ? reuseSummaryKey : false
+        let reuseChat = reuseChatKey
+        healthTask?.cancel()
+        isCheckingHealth = true
+        healthReport = nil
+        healthTask = Task { @MainActor in
+            defer { isCheckingHealth = false }
+            do {
+                let report: StoryEndpointHealthReport
+                switch role {
+                case .summary:
+                    report = try await StoryModelHealthChecker.checkSummary(
+                        endpoint: target,
+                        model: model,
+                        apiKey: key,
+                        approvedLANEndpoint: approved,
+                        reuseChatKey: reuseChat
+                    )
+                case .onboarding:
+                    report = try await StoryModelHealthChecker.checkOnboarding(
+                        endpoint: target,
+                        model: model,
+                        apiKey: key,
+                        approvedLANEndpoint: approved,
+                        reuseSummaryKey: reuseSummary,
+                        reuseChatKey: reuseChat
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                healthReport = report
+            } catch is CancellationError {
+                return
+            } catch {
+                feedbackMessage = (true, "接口自检失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func saveConfiguration() {
+        guard let target = normalizedEndpoint, !trimmedModel.isEmpty else { return }
+        if needsOriginKeyDecision && !preserveKeyAcrossOriginChange {
+            feedbackMessage = (true, "接口地址已更换：请开启「更换地址后仍保留原密钥」、开启沿用开关，或填写新密钥。")
+            return
+        }
+        let wantsReuseOtherRoleKey = trimmedKey.isEmpty && (reuseChatKey || (role == .onboarding && reuseSummaryKey))
+        let canKeepSavedKey = trimmedKey.isEmpty && hasSavedOwnKey && (isSameOriginAsSavedOwn || preserveKeyAcrossOriginChange)
+        let keepExisting = !wantsReuseOtherRoleKey && canKeepSavedKey
+        do {
+            let saved: StoryModelConfiguration
+            switch role {
+            case .summary:
+                saved = try StoryModelVault.saveSummaryConfiguration(
+                    endpoint: target,
+                    model: trimmedModel,
+                    apiKey: trimmedKey,
+                    keepExistingKey: keepExisting,
+                    reuseChatKey: trimmedKey.isEmpty && !keepExisting && reuseChatKey,
+                    approvedLANEndpoint: currentApprovedHTTP
+                )
+                hasSavedOwnKey = StoryModelVault.hasSavedSummaryKey()
+            case .onboarding:
+                saved = try StoryModelVault.saveOnboardingConfiguration(
+                    endpoint: target,
+                    model: trimmedModel,
+                    apiKey: trimmedKey,
+                    keepExistingKey: keepExisting,
+                    reuseChatKey: trimmedKey.isEmpty && !keepExisting && reuseChatKey,
+                    reuseSummaryKey: trimmedKey.isEmpty && !keepExisting && reuseSummaryKey,
+                    approvedLANEndpoint: currentApprovedHTTP
+                )
+                hasSavedOwnKey = StoryModelVault.hasSavedOnboardingKey()
+            }
+            existingConfig = saved
+            setEndpointProgrammatically(saved.endpoint.absoluteString)
+            modelText = saved.model
+            apiKeyText = ""
+            preserveKeyAcrossOriginChange = false
+            reuseChatKey = false
+            reuseSummaryKey = false
+            feedbackMessage = (false, "已保存\(role.title)：\(saved.model)")
+            onChanged()
+        } catch {
+            feedbackMessage = (true, "保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func clearConfiguration() {
+        do {
+            switch role {
+            case .summary:
+                try StoryModelVault.clearSummaryConfiguration()
+            case .onboarding:
+                try StoryModelVault.clearOnboardingConfiguration()
+            }
+            existingConfig = nil
+            setEndpointProgrammatically("")
+            modelText = ""
+            apiKeyText = ""
+            approvedHTTPEndpoint = nil
+            hasSavedOwnKey = false
+            preserveKeyAcrossOriginChange = false
+            reuseSummaryKey = false
+            reuseChatKey = false
+            fetchedModels = []
+            healthReport = nil
+            feedbackMessage = (false, "已\(role.resetButtonTitle)。")
+            onChanged()
+        } catch {
+            feedbackMessage = (true, "清除失败：\(error.localizedDescription)")
         }
     }
 }

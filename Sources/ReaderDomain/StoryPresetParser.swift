@@ -126,6 +126,15 @@ public enum StoryCustomTaskScope: Hashable, Codable, Sendable {
 
 public enum StoryCustomScheduledTaskStore {
     private static let lock = NSLock()
+    public static let masterEnabledKey = "story.xiaobaix.scheduledTasks.enabled"
+
+    public static func isMasterEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: masterEnabledKey) == nil || defaults.bool(forKey: masterEnabledKey)
+    }
+
+    public static func setMasterEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: masterEnabledKey)
+    }
 
     private static func read(_ scope: StoryCustomTaskScope, _ defaults: UserDefaults) -> [StoryPresetScheduledTask] {
         guard let data = defaults.data(forKey: scope.defaultsKey) else { return [] }

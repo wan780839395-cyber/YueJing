@@ -103,9 +103,38 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(Custom.load(scope: .character(fork.id)).isEmpty && Custom.load(scope: scope) == [custom])
 
         let due = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "Explore again", configuration: config)
-        _ = try await f.service.runConfirmedStoryGeneration(due, analysisCompletion: { _, _ in "[summary]Automatic[/summary]" }) { _, _ in "Found a key" }
+        let turn = try await f.service.runConfirmedStoryGeneration(due, analysisCompletion: { _, _ in "[summary]Automatic[/summary]" }) { _, _ in "Found a key" }
         let afterTurn = try await f.service.exportStoryVariables(sessionID: session.id).values
         #expect(afterTurn["EngineMain.summary"] == "Automatic" && afterTurn["CharacterRecap.summary"] == "Automatic")
+
+        #expect(Custom.isMasterEnabled(defaults: defaults))
+        Custom.setMasterEnabled(false, defaults: defaults)
+        #expect(!Custom.isMasterEnabled(defaults: defaults))
+        await f.store.runDuePresetTasks(session: session, presetID: stored.summary.id, turn: turn,
+                                        defaults: UserDefaults(suiteName: suite)!) { _ in
+            Issue.record("A disabled automatic task requested a transport")
+            return manual
+        }
+        #expect(try await f.service.exportStoryVariables(sessionID: session.id).values == afterTurn)
+        Custom.setMasterEnabled(true, defaults: defaults)
+        #expect(Custom.isMasterEnabled(defaults: defaults))
+        await f.store.runDuePresetTasks(session: session, presetID: stored.summary.id, turn: turn,
+                                        defaults: UserDefaults(suiteName: suite)!) { _ in manual }
+        let resumed = try await f.service.exportStoryVariables(sessionID: session.id).values
+        #expect(resumed["EngineMain.summary"] == "Updated" && resumed["CharacterRecap.summary"] == "Updated")
+
+        edited.scheduledTasks[0].disabled = true
+        let disabledPreset = try await f.service.updateStoryPresetVersion(edited)
+        let disabled = try #require(disabledPreset.scheduledTasks.first)
+        #expect(disabled.disabled && disabled.autoEnabled)
+        let nextTransport = StoryModelTransport(configuration: config) { _, _ in "[summary]Next[/summary]" }
+        await f.store.runDuePresetTasks(session: session, presetID: disabledPreset.summary.id, turn: turn,
+                                        defaults: UserDefaults(suiteName: suite)!) { candidate in
+            #expect(candidate.name != disabled.name)
+            return nextTransport
+        }
+        let filtered = try await f.service.exportStoryVariables(sessionID: session.id).values
+        #expect(filtered["EngineMain.summary"] == "Updated" && filtered["CharacterRecap.summary"] == "Next")
     }
 
     @Test func pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies() throws {

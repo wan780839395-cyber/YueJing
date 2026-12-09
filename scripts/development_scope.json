@@ -64,10 +64,6 @@
       "name": "localPresetImportChecksOrderAndPinsImmutableStoryVersion"
     },
     {
-      "file": "ReaderDomainTests/StoryExperienceRepairTests.swift",
-      "name": "transportSeparatesHandshakeAndTrust"
-    },
-    {
       "file": "ReaderDomainTests/StoryPresetImportTests.swift",
       "name": "editedPresetEntriesRoundTripWithoutResetOnReimport"
     },
@@ -86,6 +82,10 @@
     {
       "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
       "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "healthChecksGateHTTPAndSanitizeFailures"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",

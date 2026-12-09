@@ -1625,8 +1625,10 @@ struct StoryLaunchView: View {
         let kind = roleKind
         guard !name.isEmpty else { return }
 
-        let latestConfig = try? StoryModelVault.load()
-        modelConfig = latestConfig
+        let latestConfig = (try? StoryModelVault.loadOnboardingConfiguration())
+            ?? (try? StoryModelVault.loadSummaryConfiguration())
+            ?? (try? StoryModelVault.load())
+        modelConfig = (try? StoryModelVault.load()) ?? latestConfig
         currentQuestionIndex = 0
 
         guard let config = latestConfig else {

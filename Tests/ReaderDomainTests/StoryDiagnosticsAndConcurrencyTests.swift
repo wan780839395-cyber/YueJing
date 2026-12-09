@@ -51,11 +51,106 @@ struct StoryDiagnosticsAndConcurrencyTests {
         }
     }
 
+    private func checkSavedTextCredentials() throws {
+        typealias Vault = StoryModelVault
+        let runtime = StoryModelRuntimeSettings(streamEnabled: false)
+        let chat = Vault.Record(endpoint: root + "/chat/completions", model: "chat", apiKey: "chat-key",
+                                approvedLANEndpoint: nil, runtime: runtime)
+        let moved = "https://other.invalid/custom/chat/completions"
+        var written: Vault.Record?
+        try Vault.savePreservingKey(endpoint: moved, model: "updated", readRecord: { chat }, writeRecord: { written = $0 })
+        #expect(written?.apiKey == chat.apiKey && written?.endpoint == moved && written?.model == "updated")
+        #expect(written?.runtime == runtime)
+        do {
+            try Vault.savePreservingKey(endpoint: moved, model: "updated", readRecord: { nil },
+                                        writeRecord: { _ in Issue.record("Wrote without an existing record") })
+            Issue.record("Expected a missing configuration error")
+        } catch StoryModelVaultError.configurationChanged { }
+
+        var data: Data?
+        let storage = Vault.ProfileStorage(read: { data }, write: { data = $0 })
+        func summaryKey(_ endpoint: String, reuse: Bool = false) throws -> String? {
+            try Vault.summaryKey(sameOriginAs: endpoint, reuseChatKey: reuse, storage: storage, readChat: { chat })
+        }
+        let first = try Vault.saveSummaryConfiguration(endpoint: root, model: chat.model, apiKey: "summary-key",
+                                                       keepExistingKey: true, reuseChatKey: true, runtime: runtime,
+                                                       storage: storage, readChat: { throw StoryModelVaultError.unavailable })
+        #expect(first.runtime == runtime)
+        #expect(try summaryKey(root) == "summary-key")
+        let primary = try chat.validated()
+        #expect(first == primary && first.credentialScope == .summary && primary.credentialScope == .chat)
+        #expect(try transportKey(first) == "summary-key")
+        #expect(try transportKey(primary) == chat.apiKey)
+        try Vault.saveSummaryConfiguration(endpoint: moved, model: "summary", apiKey: "", keepExistingKey: true,
+                                          reuseChatKey: true, storage: storage, readChat: { throw StoryModelVaultError.unavailable })
+        #expect(try summaryKey(moved) == "summary-key")
+        #expect(try summaryKey(root) == nil)
+        #expect(try summaryKey(root, reuse: true) == chat.apiKey)
+
+        func onboarding(_ endpoint: String, _ key: String = "", keep: Bool = false, summary: Bool = false,
+                        primary: Bool = false) throws -> StoryModelConfiguration {
+            try Vault.saveOnboardingConfiguration(endpoint: endpoint, model: chat.model, apiKey: key, keepExistingKey: keep,
+                                                 reuseChatKey: primary, reuseSummaryKey: summary, runtime: runtime,
+                                                 storage: storage, readChat: { chat })
+        }
+        func transportKey(_ config: StoryModelConfiguration) throws -> String? {
+            guard let record = try Vault.readRecord(matching: config, storage: storage, readChat: { chat }) else { return nil }
+            return try Vault.credential(for: config, record: record)
+        }
+        #expect(try Vault.loadOnboardingConfiguration(storage: storage) == nil)
+        // Even at the identical chat endpoint/model, each configuration selects its own credential.
+        let dedicated = try onboarding(root, "onboarding-key", keep: true, summary: true, primary: true)
+        let loaded = try #require(try Vault.loadOnboardingConfiguration(storage: storage))
+        #expect(loaded == dedicated && loaded.runtime == runtime)
+        #expect(try transportKey(loaded) == "onboarding-key")
+        #expect(try transportKey(chat.validated()) == chat.apiKey)
+        let preserved = try onboarding(moved, keep: true, summary: true, primary: true)
+        #expect(try transportKey(preserved) == "onboarding-key")
+        #expect(try Vault.onboardingKey(sameOriginAs: root, reuseSummaryKey: false, reuseChatKey: false,
+                                       storage: storage, readChat: { chat }) == nil)
+        let reusedSummary = try onboarding(root, summary: true, primary: true)
+        #expect(try transportKey(reusedSummary) == "summary-key")
+        try Vault.clearOnboardingConfiguration(storage: storage)
+        #expect(try Vault.loadOnboardingConfiguration(storage: storage) == nil)
+        // With the preferred slot gone, only an exact endpoint/model match can supply a fallback.
+        #expect(try transportKey(reusedSummary) == chat.apiKey)
+        #expect(try transportKey(preserved) == nil)
+        #expect(try summaryKey(moved) == "summary-key")
+
+        try Vault.clearSummaryConfiguration(storage: storage)
+        do {
+            _ = try onboarding(root, keep: true, summary: true)
+            Issue.record("Missing onboarding and summary credentials should reject the save")
+        } catch StoryModelVaultError.invalidKey { }
+        let reusedChat = try onboarding(moved, keep: true, summary: true, primary: true)
+        #expect(try transportKey(reusedChat) == chat.apiKey)
+        #expect(try summaryKey(moved) == nil)
+        #expect(try summaryKey(moved, reuse: true) == chat.apiKey)
+        do {
+            try Vault.saveSummaryConfiguration(endpoint: moved, model: "summary", apiKey: "", keepExistingKey: true,
+                                              storage: storage, readChat: { chat })
+            Issue.record("Silently reused chat without permission")
+        } catch StoryModelVaultError.invalidKey { }
+        try Vault.saveSummaryConfiguration(endpoint: moved, model: "summary", apiKey: "", keepExistingKey: true,
+                                          reuseChatKey: true, storage: storage, readChat: { chat })
+        #expect(try summaryKey(moved) == chat.apiKey)
+        let local = "http://localhost/v1/chat/completions"
+        let anonymous = try Vault.saveSummaryConfiguration(endpoint: local, model: "local", apiKey: "", approvedLANEndpoint: local,
+                                                           storage: storage, readChat: { throw StoryModelVaultError.unavailable })
+        #expect(anonymous.endpoint.absoluteString == local)
+        #expect(try summaryKey(local) == nil)
+    }
+
     @Test func healthChecksGateHTTPAndSanitizeFailures() async throws {
+        try checkSavedTextCredentials()
+        let summary = try await Checker.checkSummary(endpoint: "http://localhost", model: "", apiKey: "",
+                                                     approvedLANEndpoint: nil, reuseChatKey: true)
         let chat = try await Checker.checkChat(endpoint: "http://localhost", model: "", apiKey: "", approvedLANEndpoint: nil)
         let image = try await Checker.checkImage(endpoint: "http://localhost", model: "", apiKey: "",
                                                  approvedLANEndpoint: "http://localhost/v1/chat/completions", runMinimalGenerationProbe: true)
-        for report in [chat, image] {
+        let onboarding = try await Checker.checkOnboarding(endpoint: "http://localhost", model: "", apiKey: "",
+                                                           approvedLANEndpoint: nil, reuseSummaryKey: true, reuseChatKey: true)
+        for report in [chat, summary, onboarding, image] {
             #expect(report.status == .warning && report.suggestedAction == .approveHTTP && report.latencyMs == nil)
         }
         for code in [401, 403, 404, 503] {

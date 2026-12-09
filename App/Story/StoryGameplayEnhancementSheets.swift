@@ -1679,6 +1679,7 @@ struct StoryPresetScheduledTasksSheet: View {
     var hasActiveSession: Bool = true
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(StoryCustomScheduledTaskStore.masterEnabledKey) private var masterTasksEnabled = true
     @State private var selectedScope: TaskScopeTab = .preset
     @State private var hasInitializedScope = false
     @State private var globalTasks: [StoryPresetScheduledTask] = []
@@ -1888,6 +1889,26 @@ struct StoryPresetScheduledTasksSheet: View {
             Text("动态解析当前导入预设内的 scheduledTasks、关联条目开关与 <<taskjs>> 交互脚本面板；所有修改自动持久化至预设快照与当前分支变量。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
+            Divider()
+                .overlay(appearance.edge.opacity(0.6))
+                .padding(.vertical, 4)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用循环任务")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text("总开关：控制预设与自定义周期任务，以及随预设附带的 `<<taskjs>>` 后台脚本。关闭后仅保留手动面板运行。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("启用循环任务", isOn: $masterTasksEnabled)
+                    .labelsHidden()
+                    .tint(appearance.accent)
+                    .accessibilityLabel("启用循环任务")
+                    .accessibilityIdentifier("story.presetTasks.masterToggle")
+            }
         }
         .padding(14)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -3097,7 +3118,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let rawScript = Self.stripTaskJSTag(from: parent.task.commands)
             let rewrittenScript = Self.rewriteRelativeImports(in: rawScript)
             let tasksPayload = Self.serializeTasksForJS(currentVersion.scheduledTasks)
-            let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion.entries)
+            let activeModelName = (try? StoryModelVault.load())?.model
+            let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion.entries, modelName: activeModelName)
+            let hiddenModelControls = Self.hiddenModelControlsHTML(modelName: activeModelName)
             let variablesPayload = Self.serializeVariablesForJS(currentVariables)
             let chatPayload = Self.serializeChatForJS(turns: turns, name1: name1, name2: name2)
             let savedProfilesPayload = Self.serializeSavedProfilesForJS()
@@ -3119,6 +3142,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       let str = String(data: data, encoding: .utf8) else { return "[]" }
                 return str
             }()
+            let masterTasksEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
+            let tasksEnabledLiteral = masterTasksEnabled ? "true" : "false"
             return """
             <!doctype html>
             <html>
@@ -3537,11 +3562,11 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 window.__xbRenderScriptButtonsBar = renderScriptButtonsBar;
                 const extSettings = {
                   LittleWhiteBox: {
-                    tasksEnabled: true,
+                    tasksEnabled: \(tasksEnabledLiteral),
                     presetTasks: presetTaskMap
                   },
                   xiaobai_ext: {
-                    tasksEnabled: true,
+                    tasksEnabled: \(tasksEnabledLiteral),
                     presetTasks: presetTaskMap,
                     scheduledTasks: initialTasks
                   }
@@ -4199,6 +4224,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               <div id="chat" style="display:none"></div>
               <form id="send_form" style="display:none"><textarea id="send_textarea"></textarea></form>
               <button id="update_oai_preset" style="display:none"></button>
+              \(hiddenModelControls)
               <div id="xb-taskjs-host"></div>
               <script>
               (function() {
@@ -4515,45 +4541,10 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
 
         private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]]) async {
             guard let service = parent.service else { return }
-            var enabledByIdentifier: [String: Bool] = [:]
-            var contentByIdentifier: [String: String] = [:]
-            for item in prompts {
-                guard let id = item["identifier"] as? String else { continue }
-                if let enabled = item["enabled"] as? Bool {
-                    enabledByIdentifier[id] = enabled
-                }
-                if let content = item["content"] as? String {
-                    contentByIdentifier[id] = content
-                }
-            }
-            for item in order {
-                if let id = item["identifier"] as? String, let enabled = item["enabled"] as? Bool {
-                    enabledByIdentifier[id] = enabled
-                }
-            }
-            guard !enabledByIdentifier.isEmpty || !contentByIdentifier.isEmpty else { return }
+            let merged = Self.mergedPresetEntries(existing: currentVersion.entries, order: order, prompts: prompts)
+            guard merged.changed else { return }
             var updated = currentVersion
-            var changed = false
-            for idx in updated.entries.indices {
-                let old = updated.entries[idx]
-                let nextEnabled = enabledByIdentifier[old.identifier] ?? old.enabled
-                let nextContent = contentByIdentifier[old.identifier] ?? old.content
-                if nextEnabled != old.enabled || nextContent != old.content {
-                    updated.entries[idx] = StoryPresetEntry(
-                        identifier: old.identifier,
-                        name: old.name,
-                        role: old.role,
-                        enabled: nextEnabled,
-                        content: nextContent,
-                        isHistory: old.isHistory,
-                        injectionPosition: old.injectionPosition,
-                        injectionDepth: old.injectionDepth,
-                        injectionOrder: old.injectionOrder
-                    )
-                    changed = true
-                }
-            }
-            guard changed else { return }
+            updated.entries = merged.entries
             do {
                 let saved = try await service.updateStoryPresetVersion(updated)
                 currentVersion = saved
@@ -4890,7 +4881,392 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             return str
         }
 
-        static func serializeOAISettingsForJS(_ entries: [StoryPresetEntry]) -> String {
+        static func inferModelMetadata(modelName: String?) -> (source: String, model: String) {
+            let trimmed = (modelName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if lower.contains("gemini") {
+                return ("makersuite", trimmed)
+            } else if lower.contains("claude") {
+                return ("claude", trimmed)
+            } else {
+                return ("openai", trimmed)
+            }
+        }
+
+        private static func escapeHTMLAttribute(_ raw: String) -> String {
+            raw
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+
+        static func hiddenModelControlsHTML(modelName: String?) -> String {
+            let meta = inferModelMetadata(modelName: modelName)
+            let source = escapeHTMLAttribute(meta.source)
+            let model = escapeHTMLAttribute(meta.model)
+            return """
+            <div style="display:none" aria-hidden="true">
+              <select id="chat_completion_source"><option value="\(source)" selected>\(source)</option></select>
+              <select id="model_openai_select"><option value="\(model)" selected>\(model)</option></select>
+              <select id="model_google_select"><option value="\(model)" selected>\(model)</option></select>
+              <select id="model_claude_select"><option value="\(model)" selected>\(model)</option></select>
+              <input id="custom_model_id" value="\(model)" />
+            </div>
+            """
+        }
+
+        static func mergedPresetEntries(
+            existing: [StoryPresetEntry],
+            order: [[String: Any]],
+            prompts: [[String: Any]]
+        ) -> (entries: [StoryPresetEntry], changed: Bool) {
+            let builtinSlotIDs: Set<String> = [
+                "chatHistory", "dialogueExamples", "personaDescription",
+                "charDescription", "charPersonality", "scenario",
+                "worldInfoBefore", "worldInfoAfter", "main", "nsfw", "jailbreak"
+            ]
+            let validRoles: Set<String> = ["system", "user", "assistant"]
+
+            var existingByID: [String: StoryPresetEntry] = [:]
+            for entry in existing {
+                existingByID[entry.identifier] = entry
+            }
+
+            var promptByID: [String: [String: Any]] = [:]
+            var promptIDOrder: [String] = []
+            for item in prompts {
+                guard let id = (item["identifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty else { continue }
+                promptByID[id] = item
+                promptIDOrder.append(id)
+            }
+
+            var orderEnabledByID: [String: Bool] = [:]
+            var orderedIDs: [String] = []
+            var seenOrderIDs = Set<String>()
+            for item in order {
+                guard let id = (item["identifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty else { continue }
+                if let enabled = item["enabled"] as? Bool {
+                    orderEnabledByID[id] = enabled
+                }
+                if seenOrderIDs.insert(id).inserted {
+                    orderedIDs.append(id)
+                }
+            }
+
+            guard !promptByID.isEmpty || !orderEnabledByID.isEmpty || !orderedIDs.isEmpty else {
+                return (existing, false)
+            }
+
+            func buildEntry(for id: String) -> StoryPresetEntry? {
+                let old = existingByID[id]
+                let raw = promptByID[id]
+                guard old != nil || raw != nil else { return nil }
+
+                let name = (raw?["name"] as? String) ?? old?.name ?? id
+                let rawRole = (raw?["role"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let role = (rawRole != nil && validRoles.contains(rawRole!)) ? rawRole! : (old?.role ?? "system")
+                let content = (raw?["content"] as? String) ?? old?.content ?? ""
+                let isHistory = (raw?["marker"] as? Bool) ?? old?.isHistory ?? (id == "chatHistory")
+
+                let rawPos = (raw?["injection_position"] as? Int) ?? (raw?["injection_position"] as? NSNumber)?.intValue
+                let injectionPosition = (rawPos == 0 || rawPos == 1) ? rawPos! : (old?.injectionPosition ?? 0)
+
+                let rawDepth = (raw?["injection_depth"] as? Int) ?? (raw?["injection_depth"] as? NSNumber)?.intValue
+                let injectionDepth = (rawDepth != nil && rawDepth! >= 0) ? rawDepth! : (old?.injectionDepth ?? 0)
+
+                let rawOrder = (raw?["injection_order"] as? Int) ?? (raw?["injection_order"] as? NSNumber)?.intValue
+                let injectionOrder = rawOrder ?? old?.injectionOrder ?? 100
+
+                var enabled = orderEnabledByID[id] ?? (raw?["enabled"] as? Bool) ?? old?.enabled ?? false
+                if !isHistory && !builtinSlotIDs.contains(id) && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    enabled = false
+                }
+
+                return StoryPresetEntry(
+                    identifier: id,
+                    name: name,
+                    role: role,
+                    enabled: enabled,
+                    content: content,
+                    isHistory: isHistory,
+                    injectionPosition: injectionPosition,
+                    injectionDepth: injectionDepth,
+                    injectionOrder: injectionOrder
+                )
+            }
+
+            var result: [StoryPresetEntry] = []
+            var emitted = Set<String>()
+            if !orderedIDs.isEmpty {
+                for id in orderedIDs {
+                    if let entry = buildEntry(for: id), emitted.insert(id).inserted {
+                        result.append(entry)
+                    }
+                }
+            }
+            for id in promptIDOrder where !emitted.contains(id) {
+                if let created = buildEntry(for: id), emitted.insert(id).inserted {
+                    result.append(created)
+                }
+            }
+            if !emitted.contains("chatHistory"),
+               let chatHistory = existingByID["chatHistory"] {
+                result.append(chatHistory)
+            }
+
+            let changed = result != existing
+            return (result, changed)
+        }
+
+        static func jQueryShimJS() -> String {
+            return """
+            (function setupJQueryShim() {
+              if (window.jQuery && window.$) return;
+              function isHtmlString(str) {
+                return typeof str === 'string' && str.trim().charAt(0) === '<';
+              }
+              function parseHtml(html) {
+                const tpl = document.createElement('template');
+                tpl.innerHTML = String(html || '').trim();
+                return Array.prototype.slice.call(tpl.content.childNodes);
+              }
+              function toNodes(input) {
+                if (!input) return [];
+                if (input instanceof JQ) return input.els.slice();
+                if (typeof input === 'string') {
+                  return isHtmlString(input) ? parseHtml(input) : [document.createTextNode(input)];
+                }
+                if (input.nodeType) return [input];
+                if (Array.isArray(input) || (typeof input.length === 'number' && typeof input !== 'function')) {
+                  const out = [];
+                  for (let i = 0; i < input.length; i++) {
+                    const sub = toNodes(input[i]);
+                    for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+                  }
+                  return out;
+                }
+                return [];
+              }
+              function JQ(selector, context) {
+                this.els = [];
+                if (!selector) { this.length = 0; return; }
+                if (typeof selector === 'function') {
+                  if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', selector);
+                  } else {
+                    setTimeout(selector, 0);
+                  }
+                  this.length = 0;
+                  return;
+                }
+                if (selector instanceof JQ) {
+                  this.els = selector.els.slice();
+                } else if (typeof selector === 'string') {
+                  const trimmed = selector.trim();
+                  if (isHtmlString(trimmed)) {
+                    this.els = parseHtml(trimmed);
+                  } else {
+                    const root = (context instanceof JQ ? context.els[0] : context) || document;
+                    try {
+                      this.els = Array.prototype.slice.call(root.querySelectorAll(trimmed));
+                    } catch (_) {
+                      this.els = [];
+                    }
+                  }
+                } else if (selector === window || selector === document || selector.nodeType) {
+                  this.els = [selector];
+                } else if (Array.isArray(selector) || typeof selector.length === 'number') {
+                  this.els = Array.prototype.slice.call(selector).filter(Boolean);
+                }
+                this.length = this.els.length;
+                for (let i = 0; i < this.els.length; i++) this[i] = this.els[i];
+              }
+              JQ.prototype.each = function(fn) {
+                for (let i = 0; i < this.els.length; i++) {
+                  if (fn.call(this.els[i], i, this.els[i]) === false) break;
+                }
+                return this;
+              };
+              JQ.prototype.map = function(fn) {
+                const out = [];
+                for (let i = 0; i < this.els.length; i++) {
+                  const v = fn.call(this.els[i], i, this.els[i]);
+                  if (v !== null && v !== undefined) out.push(v);
+                }
+                return new JQ(out);
+              };
+              JQ.prototype.append = function() {
+                const args = arguments;
+                return this.each(function(idx, el) {
+                  if (!el || !el.appendChild) return;
+                  for (let a = 0; a < args.length; a++) {
+                    const nodes = toNodes(args[a]);
+                    for (let n = 0; n < nodes.length; n++) {
+                      el.appendChild(idx === 0 ? nodes[n] : nodes[n].cloneNode(true));
+                    }
+                  }
+                });
+              };
+              JQ.prototype.prepend = function() {
+                const args = arguments;
+                return this.each(function(idx, el) {
+                  if (!el || !el.insertBefore) return;
+                  for (let a = args.length - 1; a >= 0; a--) {
+                    const nodes = toNodes(args[a]);
+                    for (let n = nodes.length - 1; n >= 0; n--) {
+                      el.insertBefore(idx === 0 ? nodes[n] : nodes[n].cloneNode(true), el.firstChild);
+                    }
+                  }
+                });
+              };
+              JQ.prototype.val = function(v) {
+                if (arguments.length === 0) {
+                  const el = this.els[0];
+                  if (!el) return '';
+                  return el.value !== undefined ? el.value : '';
+                }
+                return this.each(function(_, el) { if (el && 'value' in el) el.value = v == null ? '' : String(v); });
+              };
+              JQ.prototype.text = function(v) {
+                if (arguments.length === 0) return this.els.map(function(el) { return el.textContent || ''; }).join('');
+                return this.each(function(_, el) { el.textContent = v == null ? '' : String(v); });
+              };
+              JQ.prototype.html = function(v) {
+                if (arguments.length === 0) return this.els[0] ? (this.els[0].innerHTML || '') : '';
+                return this.each(function(_, el) { el.innerHTML = v == null ? '' : String(v); });
+              };
+              JQ.prototype.attr = function(k, v) {
+                if (arguments.length === 1) return this.els[0] && this.els[0].getAttribute ? this.els[0].getAttribute(k) : undefined;
+                return this.each(function(_, el) { if (el && el.setAttribute) el.setAttribute(k, String(v)); });
+              };
+              JQ.prototype.prop = function(k, v) {
+                if (arguments.length === 1) return this.els[0] ? this.els[0][k] : undefined;
+                return this.each(function(_, el) { if (el) el[k] = v; });
+              };
+              JQ.prototype.data = function(k, v) {
+                if (arguments.length === 1) return this.els[0] && this.els[0].dataset ? this.els[0].dataset[k] : undefined;
+                return this.each(function(_, el) { if (el && el.dataset) el.dataset[k] = String(v); });
+              };
+              JQ.prototype.on = function(events, selectorOrHandler, maybeHandler) {
+                const handler = typeof selectorOrHandler === 'function' ? selectorOrHandler : maybeHandler;
+                const delegateSel = typeof selectorOrHandler === 'string' ? selectorOrHandler : null;
+                if (typeof handler !== 'function') return this;
+                const evList = String(events || '').split(/\\s+/).filter(Boolean);
+                return this.each(function(_, el) {
+                  if (!el || !el.addEventListener) return;
+                  evList.forEach(function(ev) {
+                    const baseEv = ev.split('.')[0];
+                    if (!baseEv) return;
+                    el.addEventListener(baseEv, function(e) {
+                      if (delegateSel) {
+                        const target = e.target && e.target.closest ? e.target.closest(delegateSel) : null;
+                        if (target && el.contains(target)) handler.call(target, e);
+                      } else {
+                        handler.call(el, e);
+                      }
+                    });
+                  });
+                });
+              };
+              JQ.prototype.off = function() { return this; };
+              JQ.prototype.trigger = function(ev) {
+                const name = typeof ev === 'string' ? ev.split('.')[0] : (ev && ev.type ? ev.type : '');
+                if (!name) return this;
+                return this.each(function(_, el) {
+                  if (el && el.dispatchEvent) {
+                    try { el.dispatchEvent(new Event(name, { bubbles: true, cancelable: true })); } catch (_) {}
+                  }
+                });
+              };
+              JQ.prototype.click = function(fn) { return typeof fn === 'function' ? this.on('click', fn) : this.trigger('click'); };
+              JQ.prototype.change = function(fn) { return typeof fn === 'function' ? this.on('change', fn) : this.trigger('change'); };
+              JQ.prototype.find = function(sel) {
+                const out = [];
+                this.each(function(_, el) {
+                  if (!el || !el.querySelectorAll) return;
+                  try {
+                    const found = el.querySelectorAll(sel);
+                    for (let i = 0; i < found.length; i++) out.push(found[i]);
+                  } catch (_) {}
+                });
+                return new JQ(out);
+              };
+              JQ.prototype.children = function() {
+                const out = [];
+                this.each(function(_, el) {
+                  if (el && el.children) {
+                    for (let i = 0; i < el.children.length; i++) out.push(el.children[i]);
+                  }
+                });
+                return new JQ(out);
+              };
+              JQ.prototype.parent = function() {
+                const out = [];
+                this.each(function(_, el) { if (el && el.parentElement) out.push(el.parentElement); });
+                return new JQ(out);
+              };
+              JQ.prototype.closest = function(sel) {
+                const out = [];
+                this.each(function(_, el) {
+                  if (el && el.closest) {
+                    const hit = el.closest(sel);
+                    if (hit) out.push(hit);
+                  }
+                });
+                return new JQ(out);
+              };
+              JQ.prototype.addClass = function(c) {
+                const list = String(c || '').split(/\\s+/).filter(Boolean);
+                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.add(n); }); });
+              };
+              JQ.prototype.removeClass = function(c) {
+                const list = String(c || '').split(/\\s+/).filter(Boolean);
+                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.remove(n); }); });
+              };
+              JQ.prototype.toggleClass = function(c) {
+                const list = String(c || '').split(/\\s+/).filter(Boolean);
+                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.toggle(n); }); });
+              };
+              JQ.prototype.hasClass = function(c) {
+                return !!(this.els[0] && this.els[0].classList && this.els[0].classList.contains(c));
+              };
+              JQ.prototype.css = function(k, v) {
+                if (typeof k === 'object' && k) {
+                  return this.each(function(_, el) { if (el && el.style) Object.assign(el.style, k); });
+                }
+                if (arguments.length === 1) return this.els[0] && this.els[0].style ? this.els[0].style[k] : '';
+                return this.each(function(_, el) { if (el && el.style) el.style[k] = v; });
+              };
+              JQ.prototype.show = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = ''; }); };
+              JQ.prototype.hide = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = 'none'; }); };
+              JQ.prototype.is = function(sel) {
+                const el = this.els[0];
+                if (!el || !el.matches) return false;
+                try { return el.matches(sel); } catch (_) { return false; }
+              };
+              JQ.prototype.remove = function() { return this.each(function(_, el) { if (el && el.parentNode) el.parentNode.removeChild(el); }); };
+              JQ.prototype.empty = function() { return this.each(function(_, el) { if (el) el.innerHTML = ''; }); };
+              JQ.prototype.ready = function(fn) {
+                if (typeof fn === 'function') {
+                  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn);
+                  else setTimeout(fn, 0);
+                }
+                return this;
+              };
+              const $ = function(sel, ctx) { return new JQ(sel, ctx); };
+              $.fn = JQ.prototype;
+              $.ajax = function() { return Promise.reject(new Error('Blocked in headless hook')); };
+              window.$ = $;
+              window.jQuery = $;
+            })();
+            """
+        }
+
+        static func serializeOAISettingsForJS(_ entries: [StoryPresetEntry], modelName: String? = nil) -> String {
+            let meta = inferModelMetadata(modelName: modelName)
             let prompts: [[String: Any]] = entries.map { entry in
                 [
                     "identifier": entry.identifier,
@@ -4910,7 +5286,10 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "enabled": entry.enabled
                 ]
             }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
+                "chat_completion_source": meta.source,
+                "openai_model": meta.model,
+                "custom_model": meta.model,
                 "prompts": prompts,
                 "prompt_order": [
                     [
@@ -4919,6 +5298,11 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     ]
                 ]
             ]
+            if meta.source == "makersuite" {
+                payload["google_model"] = meta.model
+            } else if meta.source == "claude" {
+                payload["claude_model"] = meta.model
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let str = String(data: data, encoding: .utf8) else {
                 return "{\"prompts\":[],\"prompt_order\":[{\"character_id\":100001,\"order\":[]}]}"
@@ -5064,14 +5448,25 @@ struct StoryUniversalExtensionsHostSheet: View {
 @MainActor
 final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
     private enum HookPhase {
+        case chatChanged
         case preGeneration
         case postReply(replyText: String)
+
+        var jsPhaseName: String {
+            switch self {
+            case .chatChanged: return "chat_changed"
+            case .preGeneration: return "pre_generation"
+            case .postReply: return "post_reply"
+            }
+        }
     }
 
     private var currentVersion: StoryPresetVersion
     private let hasRealPreset: Bool
     private var currentVariables: [String: String]
     private let session: StorySession
+    private let modelName: String?
+    private let masterTasksEnabled: Bool
     private let service: LibraryService
     private var didMutatePreset = false
     private var didMutateVariables = false
@@ -5083,12 +5478,16 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         preset: StoryPresetVersion,
         hasRealPreset: Bool,
         variables: [String: String],
+        modelName: String?,
+        masterTasksEnabled: Bool,
         service: LibraryService
     ) {
         self.session = session
         self.currentVersion = preset
         self.hasRealPreset = hasRealPreset
         self.currentVariables = variables
+        self.modelName = modelName
+        self.masterTasksEnabled = masterTasksEnabled
         self.service = service
     }
 
@@ -5110,28 +5509,71 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         }
     }
 
-    static func applyPreGenerationHooks(
-        session: StorySession,
-        preset: StoryPresetVersion?,
-        turns: [StoryTurn],
-        service: LibraryService
-    ) async -> StoryPresetVersion? {
-        let hookTasks = (preset?.scheduledTasks ?? []).filter { task in
+    private static func eligibleBackgroundHookTasks(in preset: StoryPresetVersion?, masterEnabled: Bool) -> [StoryPresetScheduledTask] {
+        guard masterEnabled else { return [] }
+        return (preset?.scheduledTasks ?? []).filter { task in
             task.autoEnabled
                 && !task.disabled
                 && !task.buttonActivated
                 && task.scaffold.isEmpty
                 && task.commands.localizedCaseInsensitiveContains("<<taskjs>>")
         }
+    }
+
+    @discardableResult
+    static func applyChatChangedHooks(
+        session: StorySession,
+        preset: StoryPresetVersion?,
+        turns: [StoryTurn],
+        modelName: String? = nil,
+        service: LibraryService
+    ) async -> StoryPresetVersion? {
+        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
+        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
         let pluginScripts = enabledPluginScripts()
         guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return preset }
 
+        let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
         let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
         let runner = StoryPresetScriptHookRunner(
             session: session,
             preset: preset ?? emptyPresetPlaceholder(),
             hasRealPreset: preset != nil,
             variables: variables,
+            modelName: resolvedModel,
+            masterTasksEnabled: masterEnabled,
+            service: service
+        )
+        let updated = await runner.run(
+            hookTasks: hookTasks,
+            extraScripts: pluginScripts,
+            turns: turns,
+            phase: .chatChanged
+        )
+        return preset != nil ? updated : nil
+    }
+
+    static func applyPreGenerationHooks(
+        session: StorySession,
+        preset: StoryPresetVersion?,
+        turns: [StoryTurn],
+        modelName: String? = nil,
+        service: LibraryService
+    ) async -> StoryPresetVersion? {
+        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
+        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
+        let pluginScripts = enabledPluginScripts()
+        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return preset }
+
+        let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
+        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        let runner = StoryPresetScriptHookRunner(
+            session: session,
+            preset: preset ?? emptyPresetPlaceholder(),
+            hasRealPreset: preset != nil,
+            variables: variables,
+            modelName: resolvedModel,
+            masterTasksEnabled: masterEnabled,
             service: service
         )
         let updated = await runner.run(
@@ -5145,22 +5587,29 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
 
     static func applyPostReplyHooks(
         session: StorySession,
+        preset: StoryPresetVersion? = nil,
         turns: [StoryTurn],
         replyText: String,
+        modelName: String? = nil,
         service: LibraryService
     ) async {
+        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
+        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
         let pluginScripts = enabledPluginScripts()
-        guard !pluginScripts.isEmpty else { return }
+        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return }
+        let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
         let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
         let runner = StoryPresetScriptHookRunner(
             session: session,
-            preset: emptyPresetPlaceholder(),
-            hasRealPreset: false,
+            preset: preset ?? emptyPresetPlaceholder(),
+            hasRealPreset: preset != nil,
             variables: variables,
+            modelName: resolvedModel,
+            masterTasksEnabled: masterEnabled,
             service: service
         )
         _ = await runner.run(
-            hookTasks: [],
+            hookTasks: hookTasks,
             extraScripts: pluginScripts,
             turns: turns,
             phase: .postReply(replyText: replyText)
@@ -5186,7 +5635,7 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
             self.continuation = cont
             wv.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: 3_200_000_000)
                 self?.finishIfNeeded()
             }
         }
@@ -5221,6 +5670,10 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
             let orderArray = (dict["order"] as? [[String: Any]]) ?? []
             let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
             applySyncPresetEntriesInMemory(order: orderArray, prompts: promptsArray)
+        case "setProps":
+            let targetName = (dict["name"] as? String) ?? ""
+            let props = (dict["props"] as? [String: Any]) ?? [:]
+            applySetPropsInMemory(targetName: targetName, props: props)
         case "replaceVariables":
             if let rawVars = dict["variables"] as? [String: Any] {
                 applyReplaceVariablesInMemory(rawVars)
@@ -5259,43 +5712,45 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         }
     }
 
+    private func applySetPropsInMemory(targetName: String, props: [String: Any]) {
+        let trimmedTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty, !props.isEmpty else { return }
+        guard let idx = currentVersion.scheduledTasks.firstIndex(where: { $0.name == trimmedTarget || $0.id == trimmedTarget }) else {
+            return
+        }
+        var task = currentVersion.scheduledTasks[idx]
+        var changed = false
+        if let disabled = props["disabled"] as? Bool, disabled != task.disabled {
+            task.disabled = disabled
+            changed = true
+        }
+        if let interval = (props["interval"] as? Int) ?? (props["interval"] as? NSNumber)?.intValue, interval != task.interval {
+            task.interval = max(0, interval)
+            changed = true
+        }
+        if let commands = props["commands"] as? String, commands != task.commands {
+            task.commands = commands
+            changed = true
+        }
+        if let buttonActivated = props["buttonActivated"] as? Bool, buttonActivated != task.buttonActivated {
+            task.buttonActivated = buttonActivated
+            changed = true
+        }
+        if changed {
+            currentVersion.scheduledTasks[idx] = task
+            didMutatePreset = true
+        }
+    }
+
     private func applySyncPresetEntriesInMemory(order: [[String: Any]], prompts: [[String: Any]]) {
-        var enabledByIdentifier: [String: Bool] = [:]
-        var contentByIdentifier: [String: String] = [:]
-        for item in prompts {
-            guard let id = item["identifier"] as? String else { continue }
-            if let enabled = item["enabled"] as? Bool {
-                enabledByIdentifier[id] = enabled
-            }
-            if let content = item["content"] as? String {
-                contentByIdentifier[id] = content
-            }
-        }
-        for item in order {
-            if let id = item["identifier"] as? String, let enabled = item["enabled"] as? Bool {
-                enabledByIdentifier[id] = enabled
-            }
-        }
-        guard !enabledByIdentifier.isEmpty || !contentByIdentifier.isEmpty else { return }
-        for idx in currentVersion.entries.indices {
-            let old = currentVersion.entries[idx]
-            let nextEnabled = enabledByIdentifier[old.identifier] ?? old.enabled
-            let nextContent = contentByIdentifier[old.identifier] ?? old.content
-            if nextEnabled != old.enabled || nextContent != old.content {
-                currentVersion.entries[idx] = StoryPresetEntry(
-                    identifier: old.identifier,
-                    name: old.name,
-                    role: old.role,
-                    enabled: nextEnabled,
-                    content: nextContent,
-                    isHistory: old.isHistory,
-                    injectionPosition: old.injectionPosition,
-                    injectionDepth: old.injectionDepth,
-                    injectionOrder: old.injectionOrder
-                )
-                didMutatePreset = true
-            }
-        }
+        let merged = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
+            existing: currentVersion.entries,
+            order: order,
+            prompts: prompts
+        )
+        guard merged.changed else { return }
+        currentVersion.entries = merged.entries
+        didMutatePreset = true
     }
 
     private func applyReplaceVariablesInMemory(_ rawVars: [String: Any]) {
@@ -5325,12 +5780,14 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         let name1 = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "User" : session.roleName
         let name2 = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Character" : session.bookTitle
         let tasksPayload = Host.serializeTasksForJS(currentVersion.scheduledTasks)
-        let oaiSettingsPayload = Host.serializeOAISettingsForJS(currentVersion.entries)
+        let oaiSettingsPayload = Host.serializeOAISettingsForJS(currentVersion.entries, modelName: modelName)
+        let hiddenModelControls = Host.hiddenModelControlsHTML(modelName: modelName)
         let variablesPayload = Host.serializeVariablesForJS(currentVariables)
         let chatPayload = Host.serializeChatForJS(turns: turns, name1: name1, name2: name2)
         let presetNameJSON = Host.jsonLiteral(currentVersion.summary.name)
         let name1JSON = Host.jsonLiteral(name1)
         let name2JSON = Host.jsonLiteral(name2)
+        let jqShim = Host.jQueryShimJS()
 
         let taskScripts: [String] = hookTasks.map { task in
             let stripped = Host.stripTaskJSTag(from: task.commands)
@@ -5349,73 +5806,83 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
             return str
         }()
 
-        let isPostReply: Bool
+        let phaseNameJSON = Host.jsonLiteral(phase.jsPhaseName)
         let replyTextJSON: String
         switch phase {
-        case .preGeneration:
-            isPostReply = false
+        case .chatChanged, .preGeneration:
             replyTextJSON = "\"\""
         case .postReply(let replyText):
-            isPostReply = true
             replyTextJSON = Host.jsonLiteral(replyText)
         }
+        let tasksEnabledLiteral = masterTasksEnabled ? "true" : "false"
 
         return """
         <!doctype html>
         <html>
         <head>
           <meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline';">
           <script>
           (function() {
-            if (!window.$) {
-              function noopJQ() {
-                const api = {
-                  length: 0,
-                  append: function() { return api; }, prepend: function() { return api; },
-                  html: function() { return arguments.length ? api : ''; },
-                  text: function() { return arguments.length ? api : ''; },
-                  val: function() { return arguments.length ? api : ''; },
-                  attr: function() { return arguments.length > 1 ? api : undefined; },
-                  prop: function() { return arguments.length > 1 ? api : undefined; },
-                  data: function() { return arguments.length > 1 ? api : undefined; },
-                  on: function() { return api; }, off: function() { return api; },
-                  click: function() { return api; }, change: function() { return api; },
-                  trigger: function() { return api; }, find: function() { return api; },
-                  children: function() { return api; }, parent: function() { return api; },
-                  closest: function() { return api; }, each: function() { return api; },
-                  map: function() { return api; }, addClass: function() { return api; },
-                  removeClass: function() { return api; }, toggleClass: function() { return api; },
-                  hasClass: function() { return false; }, css: function() { return api; },
-                  show: function() { return api; }, hide: function() { return api; },
-                  is: function() { return false; }, remove: function() { return api; },
-                  empty: function() { return api; }, ready: function(fn) { if (typeof fn === 'function') setTimeout(fn, 0); return api; }
-                };
-                return api;
-              }
-              const $ = function(sel) {
-                if (typeof sel === 'function') setTimeout(sel, 0);
-                return noopJQ();
-              };
-              $.fn = {};
-              $.ajax = function() { return Promise.reject(new Error('Blocked in headless hook')); };
-              window.$ = $;
-              window.jQuery = $;
+            const blockedNetErr = function(api) { return new Error('Network blocked in headless hook sandbox: ' + api); };
+            window.fetch = function() { return Promise.reject(blockedNetErr('fetch')); };
+            window.XMLHttpRequest = function() { throw blockedNetErr('XMLHttpRequest'); };
+            if (navigator) {
+              try { navigator.sendBeacon = function() { return false; }; } catch (_) {}
             }
+            window.WebSocket = function() { throw blockedNetErr('WebSocket'); };
+            window.EventSource = function() { throw blockedNetErr('EventSource'); };
+            const nativeSetTimeout = window.setTimeout.bind(window);
+            const nativeClearTimeout = window.clearTimeout.bind(window);
+            const pendingShortTimers = new Set();
+            window.setTimeout = function(fn, delay) {
+              const ms = Number(delay) || 0;
+              const args = Array.prototype.slice.call(arguments, 2);
+              if (typeof fn === 'function' && ms <= 2500) {
+                let id = 0;
+                id = nativeSetTimeout(function() {
+                  pendingShortTimers.delete(id);
+                  try { fn.apply(window, args); } catch (_) {}
+                }, ms);
+                pendingShortTimers.add(id);
+                return id;
+              }
+              return nativeSetTimeout.apply(window, arguments);
+            };
+            window.clearTimeout = function(id) {
+              pendingShortTimers.delete(id);
+              return nativeClearTimeout(id);
+            };
+            function waitForShortTimers(maxMs) {
+              return new Promise(function(resolve) {
+                const deadline = Date.now() + (maxMs || 2400);
+                function check() {
+                  if (pendingShortTimers.size === 0 || Date.now() >= deadline) {
+                    resolve();
+                  } else {
+                    nativeSetTimeout(check, 35);
+                  }
+                }
+                nativeSetTimeout(check, 20);
+              });
+            }
+            \(jqShim)
             const presetName = \(presetNameJSON);
             const initialTasks = \(tasksPayload);
             const initialOAISettings = \(oaiSettingsPayload);
             const initialChat = \(chatPayload);
             const userName1 = \(name1JSON);
             const charName2 = \(name2JSON);
-            const isPostReplyPhase = \(isPostReply ? "true" : "false");
+            const hookPhase = \(phaseNameJSON);
             const latestReplyText = \(replyTextJSON);
             let currentVariables = \(variablesPayload);
             const presetTaskMap = {};
             presetTaskMap[presetName] = initialTasks;
             const extSettings = {
-              LittleWhiteBox: { tasksEnabled: true, presetTasks: presetTaskMap },
-              xiaobai_ext: { tasksEnabled: true, presetTasks: presetTaskMap, scheduledTasks: initialTasks }
+              LittleWhiteBox: { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap },
+              xiaobai_ext: { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap, scheduledTasks: initialTasks }
             };
+            window.extension_settings = extSettings;
             const eventListeners = {};
             const stEventTypes = {
               MESSAGE_SENT: 'message_sent',
@@ -5592,6 +6059,12 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                   characters: [{ name: charName2, avatar: 'character.png' }],
                   eventSource: stEventSource,
                   event_types: stEventTypes,
+                  getPresetManager: function() {
+                    return {
+                      getSelectedPresetName: function() { return presetName; },
+                      getCompletionPresetByName: function() { return initialOAISettings; }
+                    };
+                  },
                   setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
                   injectPrompts: window.TavernHelper.injectPrompts,
                   uninjectPrompts: window.TavernHelper.uninjectPrompts,
@@ -5611,8 +6084,103 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                 }
                 return null;
               },
-              setProps: async function() { return true; }
+              setProps: async function(name, props, scope) {
+                const targetName = String(name || '');
+                const ref = window.XBTasks.find(targetName, scope);
+                const target = (ref && ref.task) ? ref.task : ref;
+                if (target && props && typeof props === 'object') {
+                  Object.assign(target, props);
+                  if (props.x && props.x.LittleWhiteBox && typeof props.x.LittleWhiteBox === 'object') {
+                    target.LittleWhiteBox = Object.assign(target.LittleWhiteBox || {}, props.x.LittleWhiteBox);
+                    Object.assign(target, props.x.LittleWhiteBox);
+                  }
+                  if (typeof props.disabled === 'boolean') {
+                    target.autoEnabled = !props.disabled;
+                  }
+                }
+                if (targetName && props && typeof props === 'object') {
+                  postBridge({ type: 'setProps', name: targetName, props: props });
+                }
+                return true;
+              }
             };
+            function buildOrderedPromptReadyList() {
+              const prompts = Array.isArray(initialOAISettings.prompts) ? initialOAISettings.prompts : [];
+              const promptById = {};
+              for (let i = 0; i < prompts.length; i++) {
+                const p = prompts[i];
+                if (p && p.identifier) promptById[p.identifier] = p;
+              }
+              const orderGroup = Array.isArray(initialOAISettings.prompt_order) && initialOAISettings.prompt_order.length > 0
+                ? initialOAISettings.prompt_order[0]
+                : null;
+              const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
+              const list = [];
+              if (orderList.length > 0) {
+                for (let i = 0; i < orderList.length; i++) {
+                  const item = orderList[i];
+                  if (!item || !item.identifier) continue;
+                  const p = promptById[item.identifier];
+                  if (!p || p.marker) continue;
+                  const isEnabled = (typeof item.enabled === 'boolean') ? item.enabled : !!p.enabled;
+                  if (!isEnabled) continue;
+                  list.push({
+                    role: p.role || 'system',
+                    content: p.content || '',
+                    identifier: p.identifier,
+                    name: p.name || '',
+                    enabled: true
+                  });
+                }
+              } else {
+                for (let i = 0; i < prompts.length; i++) {
+                  const p = prompts[i];
+                  if (!p || !p.enabled || p.marker) continue;
+                  list.push({
+                    role: p.role || 'system',
+                    content: p.content || '',
+                    identifier: p.identifier || '',
+                    name: p.name || '',
+                    enabled: true
+                  });
+                }
+              }
+              return list;
+            }
+            function applyPromptReadyEditsBack(promptReadyList) {
+              if (!Array.isArray(promptReadyList)) return;
+              const prompts = Array.isArray(initialOAISettings.prompts) ? initialOAISettings.prompts : [];
+              const promptById = {};
+              for (let i = 0; i < prompts.length; i++) {
+                const p = prompts[i];
+                if (p && p.identifier) promptById[p.identifier] = p;
+              }
+              const orderGroup = Array.isArray(initialOAISettings.prompt_order) && initialOAISettings.prompt_order.length > 0
+                ? initialOAISettings.prompt_order[0]
+                : null;
+              const orderById = {};
+              if (orderGroup && Array.isArray(orderGroup.order)) {
+                for (let i = 0; i < orderGroup.order.length; i++) {
+                  const o = orderGroup.order[i];
+                  if (o && o.identifier) orderById[o.identifier] = o;
+                }
+              }
+              for (let i = 0; i < promptReadyList.length; i++) {
+                const item = promptReadyList[i];
+                if (!item || !item.identifier) continue;
+                const target = promptById[item.identifier];
+                if (!target) continue;
+                if (typeof item.content === 'string') {
+                  target.content = item.content;
+                }
+                if (typeof item.enabled === 'boolean') {
+                  target.enabled = item.enabled;
+                  if (orderById[item.identifier]) {
+                    orderById[item.identifier].enabled = item.enabled;
+                  }
+                }
+              }
+            }
             window.__runHeadlessHooks = async function() {
               const encodedList = \(scriptsArrayJSON);
               const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
@@ -5626,19 +6194,31 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
                   await fn();
                 } catch (_) {}
               }
-              if (isPostReplyPhase) {
+              await new Promise(function(r) { nativeSetTimeout(r, 0); });
+              if (hookPhase === 'post_reply') {
                 const msgIndex = Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 1) - 1);
                 try { await stEventSource.emit(stEventTypes.MESSAGE_RECEIVED, msgIndex); } catch (_) {}
                 try { await stEventSource.emit(stEventTypes.GENERATION_ENDED, latestReplyText); } catch (_) {}
+                await waitForShortTimers(2400);
+                syncPresetEntriesToHost();
+              } else if (hookPhase === 'chat_changed') {
+                try { await stEventSource.emit(stEventTypes.CHAT_CHANGED, presetName); } catch (_) {}
+                try { await stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName); } catch (_) {}
+                try { await stEventSource.emit(stEventTypes.SETTINGS_UPDATED); } catch (_) {}
+                await waitForShortTimers(2400);
+                syncPresetEntriesToHost();
               } else {
                 try { await stEventSource.emit(stEventTypes.GENERATION_STARTED, 'normal', {}, false); } catch (_) {}
                 try { await stEventSource.emit(stEventTypes.CHAT_COMPLETION_SETTINGS_READY, initialOAISettings); } catch (_) {}
+                const promptReadyList = buildOrderedPromptReadyList();
                 try {
                   await stEventSource.emit(stEventTypes.CHAT_COMPLETION_PROMPT_READY, {
-                    chat: initialOAISettings.prompts,
+                    chat: promptReadyList,
                     dryRun: false
                   });
                 } catch (_) {}
+                applyPromptReadyEditsBack(promptReadyList);
+                await waitForShortTimers(2400);
                 syncPresetEntriesToHost();
               }
               postBridge({ type: 'hookDone' });
@@ -5649,6 +6229,7 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         <body>
           <div id="extensions_settings"></div>
           <div id="extensions_settings2"></div>
+          \(hiddenModelControls)
           <script>
             window.__runHeadlessHooks && window.__runHeadlessHooks();
           </script>

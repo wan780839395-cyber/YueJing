@@ -24,6 +24,22 @@ public enum StoryModelHealthChecker: Sendable {
         }
     }
 
+    public static func checkSummary(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
+                                    reuseChatKey: Bool = false) async throws -> StoryEndpointHealthReport {
+        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint) { target in
+            try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
+                                              preferSummaryVaultKey: true, reuseChatKey: reuseChatKey)
+        }
+    }
+
+    public static func checkOnboarding(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
+                                       reuseSummaryKey: Bool = false, reuseChatKey: Bool = false) async throws -> StoryEndpointHealthReport {
+        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint) { target in
+            try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
+                                              preferOnboardingVaultKey: true, reuseSummaryKey: reuseSummaryKey, reuseChatKey: reuseChatKey)
+        }
+    }
+
     public static func checkImage(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
                                   runMinimalGenerationProbe: Bool = false) async throws -> StoryEndpointHealthReport {
         let probe: Probe? = runMinimalGenerationProbe ? { @Sendable config in

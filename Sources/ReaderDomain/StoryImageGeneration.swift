@@ -66,7 +66,7 @@ public enum StoryImageModelVault {
         }
     }
 
-    private static func read() throws -> Record? {
+    static func read() throws -> Record? {
         var query = identity
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne

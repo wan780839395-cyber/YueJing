@@ -224,7 +224,6 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingCharacterProfile = false
     @State private var isPresentingCharacterVisuals = false
     @State private var isPresentingActionTemplates = false
-    @State private var isPresentingPresetTasksSheet = false
     @State private var isPresentingExtensionsHub = false
     @State private var activePresetVersion: StoryPresetVersion?
     @State private var editingTurn: StoryTurn?
@@ -943,18 +942,11 @@ struct StorySessionTheaterView: View {
                         isPresentingModelConfig = true
                     }
                 },
-                onOpenTavernWorkshop: {
+                onOpenExtensionsHub: {
                     isPresentingSettingsSheet = false
                     Task { @MainActor in
                         await Task.yield()
-                        isPresentingTavernWorkshop = true
-                    }
-                },
-                onOpenWorldBook: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
-                        isPresentingWorldBookManager = true
+                        isPresentingExtensionsHub = true
                     }
                 },
                 onOpenVisualStyle: {
@@ -1012,13 +1004,6 @@ struct StorySessionTheaterView: View {
                     Task { @MainActor in
                         await Task.yield()
                         isPresentingCharacterVisuals = true
-                    }
-                },
-                onOpenPresetTasks: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
-                        isPresentingPresetTasksSheet = true
                     }
                 },
                 onDeleteSession: onRequestDelete.map { handler in
@@ -1140,14 +1125,6 @@ struct StorySessionTheaterView: View {
                 focusComposerForDraftEdit()
             }
         }
-        .sheet(isPresented: $isPresentingPresetTasksSheet) {
-            StoryPresetScheduledTasksSheet(
-                sessionID: session.id,
-                presetID: effectiveSession.presetID ?? (globalPresetID.isEmpty ? nil : globalPresetID),
-                service: model.service,
-                appearance: appearance
-            )
-        }
         .sheet(isPresented: $isPresentingExtensionsHub) {
             StoryExtensionsAndStateHubSheet(
                 sessionID: session.id,
@@ -1259,11 +1236,7 @@ struct StorySessionTheaterView: View {
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetName()
             triggerLoadTavernState()
-        }
-        .onChange(of: isPresentingPresetTasksSheet) { presented in
-            if !presented {
-                triggerLoadTavernState()
-            }
+            triggerChatChangedHooksIfNeeded()
         }
         .onChange(of: isPresentingExtensionsHub) { presented in
             if !presented {
@@ -2889,7 +2862,6 @@ struct StorySessionTheaterView: View {
         isPresentingCharacterProfile = false
         isPresentingCharacterVisuals = false
         isPresentingActionTemplates = false
-        isPresentingPresetTasksSheet = false
         isPresentingExtensionsHub = false
         highlightedMemoryTurnID = nil
         memoryStatusMessage = nil
@@ -3531,18 +3503,19 @@ struct StorySessionTheaterView: View {
                 tavern.vectorMemory = StoryVectorMemorySettings.makeConfig()
                 tavern.declarativePlugins = StoryDeclarativePluginSettings.enabledPlugins()
                 var resolvedPreset: StoryPresetVersion?
-                if let activeID = effectiveGlobalPresetID {
+                if let activeID = currentSession.presetID ?? effectiveGlobalPresetID {
                     resolvedPreset = try? await service.store.storyPreset(id: activeID)
                 } else {
                     resolvedPreset = nil
                 }
-                let hasBackgroundPresetHooks = resolvedPreset?.scheduledTasks.contains(where: {
-                    $0.autoEnabled
-                        && !$0.disabled
-                        && !$0.buttonActivated
-                        && $0.scaffold.isEmpty
-                        && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
-                }) ?? false
+                let hasBackgroundPresetHooks = StoryXiaoBaiXRuntimeSettings.scheduledTasksEnabled()
+                    && (resolvedPreset?.scheduledTasks.contains(where: {
+                        $0.autoEnabled
+                            && !$0.disabled
+                            && !$0.buttonActivated
+                            && $0.scaffold.isEmpty
+                            && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
+                    }) ?? false)
                 let hasEnabledPluginScripts = StoryDeclarativePluginSettings.enabledPlugins().contains(where: {
                     !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 })
@@ -3551,6 +3524,7 @@ struct StorySessionTheaterView: View {
                         session: currentSession,
                         preset: resolvedPreset,
                         turns: turns,
+                        modelName: config.model,
                         service: service
                     )
                 }
@@ -3726,11 +3700,18 @@ struct StorySessionTheaterView: View {
                 let postReplySession = session
                 let postReplyTurns = turns
                 let postReplyText = newTurn.narration
+                let postReplyPresetID = postReplySession.presetID ?? effectiveGlobalPresetID
                 Task { @MainActor in
+                    var postReplyPreset: StoryPresetVersion?
+                    if let postReplyPresetID {
+                        postReplyPreset = try? await service.store.storyPreset(id: postReplyPresetID)
+                    }
                     await StoryPresetScriptHookRunner.applyPostReplyHooks(
                         session: postReplySession,
+                        preset: postReplyPreset,
                         turns: postReplyTurns,
                         replyText: postReplyText,
+                        modelName: modelConfig?.model,
                         service: service
                     )
                 }
@@ -3805,6 +3786,7 @@ struct StorySessionTheaterView: View {
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
                 triggerLoadTavernState()
+                triggerChatChangedHooksIfNeeded()
             } catch {
                 guard !Task.isCancelled,
                       loadGeneration == generation,
@@ -3813,6 +3795,43 @@ struct StorySessionTheaterView: View {
                       session.id == targetSessionID else { return }
                 loadErrorMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func triggerChatChangedHooksIfNeeded() {
+        guard isViewActive, isRouteActive, let service = model.service else { return }
+        let currentSession = effectiveSession
+        let currentTurns = turns
+        let activePresetID = currentSession.presetID ?? effectiveGlobalPresetID
+        let activeModelName = modelConfig?.model ?? (try? StoryModelVault.load())?.model
+        let masterTasksEnabled = StoryXiaoBaiXRuntimeSettings.scheduledTasksEnabled()
+        let hasEnabledPluginScripts = StoryDeclarativePluginSettings.enabledPlugins().contains(where: {
+            !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        })
+        guard masterTasksEnabled || hasEnabledPluginScripts else { return }
+        Task { @MainActor in
+            var resolvedPreset: StoryPresetVersion?
+            if let activePresetID {
+                resolvedPreset = try? await service.store.storyPreset(id: activePresetID)
+            }
+            let hasBackgroundPresetHooks = masterTasksEnabled
+                && (resolvedPreset?.scheduledTasks.contains(where: {
+                    $0.autoEnabled
+                        && !$0.disabled
+                        && !$0.buttonActivated
+                        && $0.scaffold.isEmpty
+                        && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
+                }) ?? false)
+            guard hasBackgroundPresetHooks || hasEnabledPluginScripts else { return }
+            _ = await StoryPresetScriptHookRunner.applyChatChangedHooks(
+                session: currentSession,
+                preset: resolvedPreset,
+                turns: currentTurns,
+                modelName: activeModelName,
+                service: service
+            )
+            guard isViewActive, isRouteActive, session.id == currentSession.id else { return }
+            triggerLoadTavernState()
         }
     }
 
@@ -5640,8 +5659,7 @@ private struct StoryTheaterSettingsSheet: View {
     let onOpenConfigCenter: () -> Void
     let onSelectPreset: () -> Void
     let onOpenModelConfig: () -> Void
-    let onOpenTavernWorkshop: () -> Void
-    let onOpenWorldBook: () -> Void
+    let onOpenExtensionsHub: () -> Void
     let onOpenVisualStyle: () -> Void
     let onRefreshTurns: () -> Void
     let onToggleImmersive: () -> Void
@@ -5651,216 +5669,197 @@ private struct StoryTheaterSettingsSheet: View {
     let onOpenOpeningEditor: () -> Void
     let onOpenCharacterProfile: () -> Void
     let onOpenCharacterVisuals: () -> Void
-    let onOpenPresetTasks: () -> Void
     let onDeleteSession: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
 
+    private var combinedModelDetail: String {
+        let chatText = modelName.map { "对话：\($0)" } ?? "对话：未配置"
+        let imgText = imageModelName.map { "生图：\($0)" } ?? "生图：可选"
+        return "\(chatText) · \(imgText)"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    settingsRow(
-                        icon: "gearshape",
-                        title: "故事配置中心",
-                        detail: "模型 · 预设 · 扩展与酒馆",
-                        disabled: isBusyWithTurn,
-                        action: onOpenConfigCenter
-                    )
-                    Divider()
-                        .overlay(appearance.edge.opacity(0.6))
-                        .padding(.vertical, 4)
-                    settingsRow(
-                        icon: "slider.horizontal.3",
-                        title: "切换全局预设",
-                        detail: activePresetName ?? "未绑定",
-                        disabled: isBusyWithTurn,
-                        action: onSelectPreset
-                    )
-                    settingsRow(
-                        icon: "key",
-                        title: "模型配置",
-                        detail: modelName ?? "未配置",
-                        disabled: isBusyWithTurn,
-                        action: onOpenModelConfig
-                    )
-                    settingsRow(
-                        icon: "photo.on.rectangle.angled",
-                        title: "生图模型配置",
-                        detail: imageModelName ?? "可选",
-                        disabled: isBusyWithTurn,
-                        action: onOpenModelConfig
-                    )
-                    settingsRow(
-                        icon: "wrench.and.screwdriver",
-                        title: "内置酒馆工坊",
-                        detail: "世界书 · 正则 · 快捷行动",
-                        disabled: false,
-                        action: onOpenTavernWorkshop
-                    )
-                    settingsRow(
-                        icon: "books.vertical",
-                        title: "世界书管理",
-                        detail: "开关与编辑本局 / 全局世界书",
-                        disabled: false,
-                        action: onOpenWorldBook
-                    )
-                    settingsRow(
-                        icon: "wand.and.stars",
-                        title: "排版字体与视觉风格",
-                        detail: "字体字号 · 行距段距 · 色板氛围",
-                        disabled: false,
-                        action: onOpenVisualStyle
-                    )
+                VStack(alignment: .leading, spacing: 18) {
+                    sectionBlock(title: "本局创作与视觉") {
+                        settingsRow(
+                            icon: "wand.and.stars",
+                            title: "排版字体与视觉风格",
+                            detail: "字体字号 · 行距段距 · 色板氛围",
+                            disabled: false,
+                            action: onOpenVisualStyle
+                        )
+                        settingsRow(
+                            icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
+                            title: "本局记忆",
+                            detail: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看与整理",
+                            disabled: false,
+                            action: onOpenMemory
+                        )
+                        settingsRow(
+                            icon: "arrow.triangle.branch",
+                            title: "分支图谱与回溯",
+                            detail: "查看分支或回溯分叉",
+                            disabled: isBusyWithTurn,
+                            action: onOpenBranchGraph
+                        )
+                        settingsRow(
+                            icon: "person.text.rectangle",
+                            title: "本局角色档案",
+                            detail: profileTraitCount > 0 ? "随时微调（\(profileTraitCount) 项特征）" : "查看与微调角色人设",
+                            disabled: false,
+                            action: onOpenCharacterProfile
+                        )
+                        settingsRow(
+                            icon: "person.2.crop.square.stack",
+                            title: "生图角色形象库",
+                            detail: characterVisualCount > 0 ? "已锁定 \(characterVisualCount) 位角色" : "统一主角与配角形象及武器",
+                            disabled: false,
+                            action: onOpenCharacterVisuals
+                        )
+                        settingsRow(
+                            icon: "photo.stack",
+                            title: "生图画廊",
+                            detail: generatedImageCount > 0 ? "已生成 \(generatedImageCount) 张" : "暂无插画",
+                            disabled: false,
+                            action: onOpenImageGallery
+                        )
+                        settingsRow(
+                            icon: "sparkles",
+                            title: hasCustomOpening ? "编辑沉浸开场白" : "编撰沉浸开场白",
+                            detail: hasCustomOpening ? "修改或重新生成" : "自定义序幕",
+                            disabled: isBusyWithTurn,
+                            action: onOpenOpeningEditor
+                        )
+                        HStack(spacing: 12) {
+                            Image(systemName: "brain.head.profile")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            Toggle(isOn: $showThinkingChain) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("显示思维链（CoT）")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(appearance.foreground)
+                                    Text("默认折叠隐藏，开启后自动展开模型思考过程")
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(appearance.accent)
+                            .accessibilityIdentifier("story.settings.showThinkingChain")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                        HStack(spacing: 12) {
+                            Image(systemName: "photo.artframe")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            Toggle(isOn: $autoGenerateImages) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("正文自动生图")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(appearance.foreground)
+                                    Text("关闭后不自动触发网络绘图；本地画廊已缓存插画仍即时展示，未缓存可手动点击「生成画面」")
+                                        .font(.caption2)
+                                        .foregroundStyle(appearance.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(appearance.accent)
+                            .onChange(of: autoGenerateImages) { newValue in
+                                StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
+                            }
+                            .accessibilityIdentifier("story.settings.autoGenerateImages")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                                .allowsHitTesting(false)
+                        }
+                    }
 
-                    Divider()
-                        .overlay(appearance.edge.opacity(0.6))
-                        .padding(.vertical, 4)
+                    sectionBlock(title: "模型、预设与扩展") {
+                        settingsRow(
+                            icon: "key",
+                            title: "模型接口配置（对话 / 摘要 / 入戏问答 / 生图）",
+                            detail: combinedModelDetail,
+                            disabled: isBusyWithTurn,
+                            action: onOpenModelConfig
+                        )
+                        settingsRow(
+                            icon: "slider.horizontal.3",
+                            title: "切换全局预设",
+                            detail: activePresetName ?? "未绑定",
+                            disabled: isBusyWithTurn,
+                            action: onSelectPreset
+                        )
+                        settingsRow(
+                            icon: "sparkles.tv",
+                            title: "扩展与循环任务（预设任务 / 脚本）",
+                            detail: "预设任务 · 人物与随身 · 已导入脚本",
+                            disabled: isBusyWithTurn,
+                            action: onOpenExtensionsHub
+                        )
+                        settingsRow(
+                            icon: "gearshape",
+                            title: "故事配置中心（导入角色卡 / 工坊 / 世界书）",
+                            detail: "角色卡 · 内置酒馆工坊 · 世界书与正则",
+                            disabled: isBusyWithTurn,
+                            action: onOpenConfigCenter
+                        )
+                    }
 
-                    settingsRow(
-                        icon: "arrow.clockwise",
-                        title: "刷新回合",
-                        detail: "同步本地最新存档",
-                        disabled: isBusyWithTurn,
-                        action: onRefreshTurns
-                    )
-                    settingsRow(
-                        icon: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed",
-                        title: isImmersiveReading ? "退出专注阅读" : "专注阅读模式",
-                        detail: isImmersiveReading ? "恢复底部行动栏" : "收起外围控件",
-                        disabled: false,
-                        action: onToggleImmersive
-                    )
-                    HStack(spacing: 12) {
-                        Image(systemName: "brain.head.profile")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .frame(width: 24)
-                            .accessibilityHidden(true)
-                        Toggle(isOn: $showThinkingChain) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("显示思维链（CoT）")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(appearance.foreground)
-                                Text("默认折叠隐藏，开启后自动展开模型思考过程")
-                                    .font(.caption2)
-                                    .foregroundStyle(appearance.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                    sectionBlock(title: "其他操作") {
+                        settingsRow(
+                            icon: "arrow.clockwise",
+                            title: "刷新回合",
+                            detail: "同步本地最新存档",
+                            disabled: isBusyWithTurn,
+                            action: onRefreshTurns
+                        )
+                        settingsRow(
+                            icon: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed",
+                            title: isImmersiveReading ? "退出专注阅读" : "专注阅读模式",
+                            detail: isImmersiveReading ? "恢复底部行动栏" : "收起外围控件",
+                            disabled: false,
+                            action: onToggleImmersive
+                        )
+                        if let onDeleteSession {
+                            Button(role: .destructive, action: onDeleteSession) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("删除本局故事")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer(minLength: 0)
+                                }
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
+                            .buttonStyle(.plain)
+                            .disabled(!canDelete)
+                            .opacity(canDelete ? 1 : 0.45)
                         }
-                        .tint(appearance.accent)
-                        .accessibilityIdentifier("story.settings.showThinkingChain")
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                    HStack(spacing: 12) {
-                        Image(systemName: "photo.artframe")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .frame(width: 24)
-                            .accessibilityHidden(true)
-                        Toggle(isOn: $autoGenerateImages) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("正文自动生图")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(appearance.foreground)
-                                Text("关闭后不自动触发网络绘图；本地画廊已缓存插画仍即时展示，未缓存可手动点击「生成画面」")
-                                    .font(.caption2)
-                                    .foregroundStyle(appearance.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .tint(appearance.accent)
-                        .onChange(of: autoGenerateImages) { newValue in
-                            StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
-                        }
-                        .accessibilityIdentifier("story.settings.autoGenerateImages")
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                    settingsRow(
-                        icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
-                        title: "本局记忆",
-                        detail: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看与整理",
-                        disabled: false,
-                        action: onOpenMemory
-                    )
-                    settingsRow(
-                        icon: "arrow.triangle.branch",
-                        title: "分支图谱与回溯",
-                        detail: "查看分支或回溯分叉",
-                        disabled: isBusyWithTurn,
-                        action: onOpenBranchGraph
-                    )
-                    settingsRow(
-                        icon: "person.text.rectangle",
-                        title: "本局角色档案",
-                        detail: profileTraitCount > 0 ? "随时微调（\(profileTraitCount) 项特征）" : "查看与微调角色人设",
-                        disabled: false,
-                        action: onOpenCharacterProfile
-                    )
-                    settingsRow(
-                        icon: "person.2.crop.square.stack",
-                        title: "生图角色形象库",
-                        detail: characterVisualCount > 0 ? "已锁定 \(characterVisualCount) 位角色" : "统一主角与配角形象及武器",
-                        disabled: false,
-                        action: onOpenCharacterVisuals
-                    )
-                    settingsRow(
-                        icon: "sparkles.tv",
-                        title: "预设任务",
-                        detail: "周期任务 · <<taskjs>> 脚本面板",
-                        disabled: isBusyWithTurn,
-                        action: onOpenPresetTasks
-                    )
-                    settingsRow(
-                        icon: "photo.stack",
-                        title: "生图画廊",
-                        detail: generatedImageCount > 0 ? "已生成 \(generatedImageCount) 张" : "暂无插画",
-                        disabled: false,
-                        action: onOpenImageGallery
-                    )
-                    settingsRow(
-                        icon: "sparkles",
-                        title: hasCustomOpening ? "编辑沉浸开场白" : "编撰沉浸开场白",
-                        detail: hasCustomOpening ? "修改或重新生成" : "自定义序幕",
-                        disabled: isBusyWithTurn,
-                        action: onOpenOpeningEditor
-                    )
-                    if let onDeleteSession {
-                        Divider()
-                            .overlay(appearance.edge.opacity(0.6))
-                            .padding(.vertical, 4)
-                        Button(role: .destructive, action: onDeleteSession) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "trash")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("删除本局故事")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer(minLength: 0)
-                            }
-                            .foregroundStyle(appearance.sealAccent)
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canDelete)
-                        .opacity(canDelete ? 1 : 0.45)
                     }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -5880,6 +5879,17 @@ private struct StoryTheaterSettingsSheet: View {
             }
         }
         .accessibilityIdentifier("story.settings.sheet")
+    }
+
+    @ViewBuilder
+    private func sectionBlock<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 4)
+            content()
+        }
     }
 
     private func settingsRow(

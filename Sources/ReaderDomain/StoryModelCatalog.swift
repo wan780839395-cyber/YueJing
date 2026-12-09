@@ -42,7 +42,9 @@ public enum StoryModelCatalog {
         try request(endpoint: endpoint, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint, preferImageVaultKey: false, read: read)
     }
 
-    static func request(endpoint: String, apiKey: String, approvedLANEndpoint: String?, preferImageVaultKey: Bool,
+    static func request(endpoint: String, apiKey: String, approvedLANEndpoint: String?, preferImageVaultKey: Bool = false,
+                        preferSummaryVaultKey: Bool = false, preferOnboardingVaultKey: Bool = false,
+                        reuseSummaryKey: Bool = false, reuseChatKey: Bool = false,
                         imageKey: (URL) throws -> String? = StoryImageModelVault.existingKey(sameOriginAs:),
                         read: () throws -> StoryModelVault.Record?) throws -> URLRequest {
         let chat = try StoryModelVault.configuration(endpoint: endpoint, model: "catalog", approvedLANEndpoint: approvedLANEndpoint).endpoint
@@ -55,6 +57,11 @@ public enum StoryModelCatalog {
                     _ = try record.validated()
                     key = record.apiKey
                 }
+            } else if preferOnboardingVaultKey {
+                key = try StoryModelVault.onboardingKey(sameOriginAs: chat.absoluteString, reuseSummaryKey: reuseSummaryKey,
+                                                       reuseChatKey: reuseChatKey, readChat: read) ?? ""
+            } else if preferSummaryVaultKey {
+                key = try StoryModelVault.summaryKey(sameOriginAs: chat.absoluteString, reuseChatKey: reuseChatKey, readChat: read) ?? ""
             } else {
                 key = try StoryModelVault.existingKey(endpoint: chat.absoluteString, record: read()) ?? ""
             }
@@ -68,10 +75,13 @@ public enum StoryModelCatalog {
     }
 
     public static func fetch(endpoint: String, apiKey: String, approvedLANEndpoint: String? = nil,
-                             preferImageVaultKey: Bool = false) async throws -> [String] {
+                             preferImageVaultKey: Bool = false, preferSummaryVaultKey: Bool = false,
+                             preferOnboardingVaultKey: Bool = false, reuseSummaryKey: Bool = false, reuseChatKey: Bool = false) async throws -> [String] {
         try Task.checkCancellation()
         let request = try Self.request(endpoint: endpoint, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
-                                       preferImageVaultKey: preferImageVaultKey, read: StoryModelVault.read)
+                                       preferImageVaultKey: preferImageVaultKey, preferSummaryVaultKey: preferSummaryVaultKey,
+                                       preferOnboardingVaultKey: preferOnboardingVaultKey, reuseSummaryKey: reuseSummaryKey,
+                                       reuseChatKey: reuseChatKey, read: StoryModelVault.read)
         do {
             return try await StoryModelSessionPolicy.withDeadline(seconds: request.timeoutInterval) {
                 let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)

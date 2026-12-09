@@ -14,7 +14,10 @@ struct StoryConfigCenterView: View {
     var onSessionCreated: ((StorySession) -> Void)? = nil
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage(StoryCustomScheduledTaskStore.masterEnabledKey) private var scheduledTasksEnabled = true
     @State private var textModelName: String?
+    @State private var summaryModelName: String?
+    @State private var onboardingModelName: String?
     @State private var imageModelName: String?
     @State private var activePresetName: String?
     @State private var installedPluginCount = 0
@@ -25,7 +28,6 @@ struct StoryConfigCenterView: View {
     @State private var isPresentingImageStylePicker = false
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
-    @State private var isPresentingWorldBook = false
     @State private var presetRefreshTask: Task<Void, Never>?
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isImportingTavernFile = false
@@ -40,16 +42,20 @@ struct StoryConfigCenterView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var modelSummaryText: String {
-        switch (textModelName, imageModelName) {
-        case let (text?, image?):
-            return "\(text) · 生图 \(image)"
-        case let (text?, nil):
-            return text
-        case let (nil, image?):
-            return "文本未配置 · 生图 \(image)"
-        case (nil, nil):
-            return "未配置"
+        var extraRoles: [String] = []
+        if summaryModelName != nil { extraRoles.append("摘要") }
+        if onboardingModelName != nil { extraRoles.append("问答") }
+        if imageModelName != nil { extraRoles.append("生图") }
+        if let textModelName {
+            if extraRoles.isEmpty {
+                return textModelName
+            }
+            return "\(textModelName) · +\(extraRoles.joined(separator: "/"))"
         }
+        if !extraRoles.isEmpty {
+            return "主对话未配 · \(extraRoles.joined(separator: "/"))"
+        }
+        return "未配置"
     }
 
     private var presetSummaryText: String {
@@ -60,10 +66,11 @@ struct StoryConfigCenterView: View {
     }
 
     private var extensionSummaryText: String {
+        let taskPart = scheduledTasksEnabled ? "循环任务开" : "循环任务关"
         if installedPluginCount == 0 {
-            return "暂无扩展"
+            return taskPart
         }
-        return "已装 \(installedPluginCount) 个 · 启用 \(enabledPluginCount) 个"
+        return "扩展 \(enabledPluginCount)/\(installedPluginCount) · \(taskPart)"
     }
 
     var body: some View {
@@ -118,14 +125,6 @@ struct StoryConfigCenterView: View {
                 model: model,
                 appearance: appearance,
                 mode: .manage
-            )
-        }
-        .sheet(isPresented: $isPresentingWorldBook) {
-            StoryWorldBookManagerSheet(
-                appearance: appearance,
-                service: model.service,
-                sessionID: sessionID,
-                sessionTitle: nil
             )
         }
         .sheet(isPresented: $isPresentingTavernWorkshop, onDismiss: {
@@ -193,10 +192,10 @@ struct StoryConfigCenterView: View {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "key",
-                        title: "模型接口与生图配置",
-                        subtitle: "管理对话模型、API 密钥与场景生图模型",
+                        title: "模型接口与多角色配置",
+                        subtitle: "分别配置主对话、摘要/任务、入戏问答与生图接口及密钥",
                         badgeText: modelSummaryText,
-                        isHighlighted: textModelName != nil
+                        isHighlighted: textModelName != nil || summaryModelName != nil || onboardingModelName != nil || imageModelName != nil
                     )
                 }
                 .buttonStyle(.plain)
@@ -264,35 +263,14 @@ struct StoryConfigCenterView: View {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "puzzlepiece.extension",
-                        title: "扩展管理",
-                        subtitle: "通过 URL 或本地文件导入兼容扩展",
+                        title: "扩展与循环任务",
+                        subtitle: "管理兼容扩展与后台循环任务总开关",
                         badgeText: extensionSummaryText,
-                        isHighlighted: enabledPluginCount > 0
+                        isHighlighted: enabledPluginCount > 0 || scheduledTasksEnabled
                     )
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.extensions")
-
-                Divider()
-                    .overlay(appearance.edge.opacity(0.55))
-                    .padding(.leading, 56)
-
-                Button {
-                    isPresentingWorldBook = true
-                } label: {
-                    StoryConfigActionRow(
-                        appearance: appearance,
-                        icon: "books.vertical",
-                        title: "世界书管理",
-                        subtitle: "查看与开关全局或本局世界书条目",
-                        badgeText: "World Info",
-                        isHighlighted: false
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(model.service == nil)
-                .opacity(model.service == nil ? 0.55 : 1)
-                .accessibilityIdentifier("story.config.worldBook")
 
                 Divider()
                     .overlay(appearance.edge.opacity(0.55))
@@ -304,8 +282,8 @@ struct StoryConfigCenterView: View {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "books.vertical",
-                        title: "酒馆工坊",
-                        subtitle: "世界书 · 正则规则 · 快捷动作",
+                        title: "酒馆工坊（世界书 · 正则 · 快捷动作）",
+                        subtitle: "统一管理世界书条目、正则替换规则与快捷动作",
                         badgeText: "进入",
                         isHighlighted: false
                     )
@@ -638,9 +616,14 @@ struct StoryConfigCenterView: View {
         let textConfig = try? StoryModelVault.load()
         textModelName = Self.nonEmptyTrimmed(textConfig?.model)
 
+        let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
+        summaryModelName = Self.nonEmptyTrimmed(summaryConfig?.model)
+
+        let onboardingConfig = try? StoryModelVault.loadOnboardingConfiguration()
+        onboardingModelName = Self.nonEmptyTrimmed(onboardingConfig?.model)
+
         let imageConfig = try? StoryImageModelVault.load()
         imageModelName = Self.nonEmptyTrimmed(imageConfig?.model)
-
         let plugins = StoryDeclarativePluginSettings.loadAll()
         installedPluginCount = plugins.count
         enabledPluginCount = plugins.filter(\.enabled).count

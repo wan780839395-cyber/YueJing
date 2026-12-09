@@ -70,6 +70,7 @@ enum StoryXiaoBaiXRuntimeSettings {
     static let recurringAnalysisIntervalKey = StoryRecurringAnalysisSettings.intervalKey
     static let customAnalysisPromptKey = StoryRecurringAnalysisSettings.customPromptKey
     static let toolModeEnabledKey = StoryTavernToolModeSettings.enabledKey
+    static let scheduledTasksEnabledKey = StoryCustomScheduledTaskStore.masterEnabledKey
 
     // MARK: Options & Defaults
     static let renderFloorLimitOptions = [5, 10, 20, 0]
@@ -146,6 +147,10 @@ enum StoryXiaoBaiXRuntimeSettings {
         StoryTavernToolModeSettings.isEnabled(defaults: defaults)
     }
 
+    static func scheduledTasksEnabled(defaults: UserDefaults = .standard) -> Bool {
+        StoryCustomScheduledTaskStore.isMasterEnabled(defaults: defaults)
+    }
+
     /// Activates the recommended XiaoBaiX runtime defaults when the user installs a
     /// third-party plugin matched to `小白X 兼容套件`.
     static func applySuiteInstallDefaults(defaults: UserDefaults = .standard) {
@@ -153,6 +158,9 @@ enum StoryXiaoBaiXRuntimeSettings {
         defaults.set(true, forKey: interactiveBridgeEnabledKey)
         defaults.set(true, forKey: variableSystemEnabledKey)
         defaults.set(true, forKey: toolModeEnabledKey)
+        if defaults.object(forKey: scheduledTasksEnabledKey) == nil {
+            defaults.set(true, forKey: scheduledTasksEnabledKey)
+        }
     }
 }
 
@@ -2641,6 +2649,7 @@ struct StoryXiaoBaiXSettingsView: View {
     @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var variablePanelEnabled = true
 
     // Recurring Analysis & Tool Calling (Preserved Legacy Keys)
+    @AppStorage(StoryXiaoBaiXRuntimeSettings.scheduledTasksEnabledKey) private var scheduledTasksEnabled = true
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
     @AppStorage(StoryRecurringAnalysisSettings.customPromptKey) private var customAnalysisPrompt = ""
@@ -2694,6 +2703,7 @@ struct StoryXiaoBaiXSettingsView: View {
                         StoryXiaoBaiXRecurringSectionCard(
                             appearance: appearance,
                             reduceMotion: reduceMotion,
+                            scheduledTasksEnabled: $scheduledTasksEnabled,
                             recurringAnalysisEnabled: $recurringAnalysisEnabled,
                             recurringAnalysisInterval: $recurringAnalysisInterval,
                             customAnalysisPrompt: $customAnalysisPrompt,
@@ -3385,6 +3395,7 @@ private struct StoryXiaoBaiXVariablesSectionCard: View {
 private struct StoryXiaoBaiXRecurringSectionCard: View {
     let appearance: LibraryAppearance
     let reduceMotion: Bool
+    @Binding var scheduledTasksEnabled: Bool
     @Binding var recurringAnalysisEnabled: Bool
     @Binding var recurringAnalysisInterval: Int
     @Binding var customAnalysisPrompt: String
@@ -3406,6 +3417,28 @@ private struct StoryXiaoBaiXRecurringSectionCard: View {
                 .padding(.horizontal, 4)
 
             VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("启用循环任务")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("总开关：控制预设与自定义周期任务，以及随预设附带的 `<<taskjs>>` 后台脚本（如动态切换破限/防标记节点、聊天切换同步与变量更新）。关闭后仅保留手动面板运行。")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("启用循环任务", isOn: $scheduledTasksEnabled)
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .accessibilityLabel("启用循环任务")
+                        .accessibilityIdentifier("story.tavern.xiaobaix.scheduledTasks.toggle")
+                }
+
+                hairline
+
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("后台剧情分析")

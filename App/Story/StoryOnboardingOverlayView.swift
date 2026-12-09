@@ -29,6 +29,7 @@ struct StoryOnboardingOverlayView: View {
     @State private var atmospherePulse = 0
     @State private var glowBreathing = false
     @State private var inferredGenre: StoryWorldGenre = .general
+    @State private var questionModelLabel: String?
     @FocusState private var isEditorFocused: Bool
 
     private var currentAnswerBinding: Binding<String> {
@@ -237,6 +238,17 @@ struct StoryOnboardingOverlayView: View {
                 .font(.subheadline)
                 .foregroundStyle(style.secondary)
                 .multilineTextAlignment(.center)
+            if let questionModelLabel, !questionModelLabel.isEmpty {
+                Text(questionModelLabel)
+                    .font(.caption)
+                    .foregroundStyle(style.secondary.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(style.accent.opacity(0.12))
+                    )
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 64)
@@ -540,11 +552,23 @@ struct StoryOnboardingOverlayView: View {
             answers = Array(repeating: "", count: questions.count)
             return
         }
-        guard let config = try? StoryModelVault.load() else {
+        let resolved: (config: StoryModelConfiguration, label: String)?
+        if let onboarding = try? StoryModelVault.loadOnboardingConfiguration() {
+            resolved = (onboarding, "入戏问答模型 · \(onboarding.model)")
+        } else if let summary = try? StoryModelVault.loadSummaryConfiguration() {
+            resolved = (summary, "摘要模型 · \(summary.model)")
+        } else if let chat = try? StoryModelVault.load() {
+            resolved = (chat, "主对话模型 · \(chat.model)")
+        } else {
+            resolved = nil
+        }
+        guard let (config, modelLabel) = resolved else {
+            questionModelLabel = nil
             questions = localFallback
             answers = Array(repeating: "", count: questions.count)
             return
         }
+        questionModelLabel = modelLabel
         isLoadingQuestions = true
         errorMessage = nil
         activeTask?.cancel()
