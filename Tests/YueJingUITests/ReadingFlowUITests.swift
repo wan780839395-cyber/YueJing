@@ -158,10 +158,15 @@ final class ReadingFlowUITests: XCTestCase {
             }
             var rowIDs: [String: String] = [:]
             let enterRole: (String) -> Void = { role in
+                let scroll = app.scrollViews.firstMatch
                 let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
                     "story.session.item.", "继续故事，UITest-Short-B，原创角色，\(role)")).element
                 XCTAssertTrue(row.waitForExistence(timeout: 10))
-                self.revealSetting(row, app, in: app.scrollViews.firstMatch)
+                self.revealSetting(row, app, in: scroll)
+                for _ in 0..<4 where scroll.exists && row.frame.maxY > scroll.frame.maxY - 24 {
+                    scroll.swipeUp(velocity: .slow)
+                }
+                self.waitHittable(row)
                 if let id = rowIDs[role] { XCTAssertEqual(row.identifier, id) }
                 else { rowIDs[role] = row.identifier }
                 row.tap()
