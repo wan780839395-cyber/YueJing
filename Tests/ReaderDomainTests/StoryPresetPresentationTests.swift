@@ -249,13 +249,13 @@ extension StoryPresetPresentationTests {
 
     @Test func portraitReadinessRequiresDrawableInformationNotJustAName() {
         var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
-        #expect(!sheet.hasPortraitBasics(profile: .init(gender: "女")))
-        #expect(sheet.hasPortraitBasics(profile: .init(gender: "女", background: "山城")))
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女")) == false)
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", background: "山城")))
         sheet.isProtagonist = false; sheet.outfitTokens = "青袍"
-        #expect(!sheet.hasPortraitBasics(profile: .init(gender: "女", identity: "信使")))
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", identity: "信使")) == false)
         sheet.roleTag = "配角"; #expect(sheet.hasPortraitBasics())
         sheet.roleTag = ""; sheet.outfitTokens = ""; sheet.appearanceTokens = "乌发"; #expect(sheet.hasPortraitBasics())
-        sheet.name = "  "; #expect(!sheet.hasPortraitBasics())
+        sheet.name = "  "; #expect(sheet.hasPortraitBasics() == false)
     }
 
     @Test func portraitFingerprintIgnoresRelationshipUpdatesAndRejectsConcurrentWork() throws {
