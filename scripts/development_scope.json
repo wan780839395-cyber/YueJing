@@ -5,27 +5,11 @@
   "cases": [
     {
       "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
-      "name": "pluginMapperImportsTavernHelperScriptJSONAndReportsHostDependencies"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
-      "name": "remoteInstallerAcceptsDirectTavernHelperScriptJSON"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
-      "name": "macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
       "name": "presetNullFieldsRegexMatchTokenDepthAndWorldBookSelectivePositionAlignWithSillyTavern"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
       "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
-      "name": "presetScheduledTasksParseExecuteAndSyncVariablesAndWorldBook"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCoreTests.swift",
