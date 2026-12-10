@@ -308,7 +308,7 @@ extension StoryPresetPresentationTests {
         #expect(sheet.majorPortraitFingerprint(profile: .init(age: "十八岁")) != sheet.majorPortraitFingerprint(profile: .init(age: "三十岁")))
         let template = StoryCharacterCardTemplate(name: "林", profile: profile, visualSheet: sheet)
         let restored = try JSONDecoder().decode(StoryCharacterCardTemplate.self, from: JSONEncoder().encode(template))
-        #expect(restored.age == "十八岁" && restored.attributes == attrs)
+        #expect(restored.age == "十八岁" && restored.attributes == profile.attributes)
     }
 
     @Test func situationQuestionsAndAdvisorStripThinkingAndReferenceAttributes() async throws {
