@@ -151,3 +151,92 @@ struct StoryCharacterBuildAndDeconstructionTests {
         #expect(!fallback.origins.isEmpty && !fallback.keepsakes.isEmpty)
     }
 }
+
+extension StoryCharacterBuildAndDeconstructionTests {
+    @Test func worldDeconstructionCachePersistsUpdatesClearsAndEvictsOldestBeyondTwentyFour() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        func sample(_ summary: String) -> StoryWorldDeconstructionResult {
+            .init(worldGenre: .xianxia, worldSummary: summary, powerSystem: "灵气", ageSuggestions: ["青年"],
+                  races: ["人族"], origins: ["散修"], canonRoles: [], keepsakes: [])
+        }
+        let bookID = String(repeating: "a1", count: 32)
+        StoryWorldDeconstructionCache.save(sample("SHA"), bookID: bookID, defaults: defaults)
+        #expect(StoryWorldDeconstructionCache.load(bookID: bookID, defaults: defaults)?.worldSummary == "SHA")
+        StoryWorldDeconstructionCache.clear(bookID: bookID, defaults: defaults)
+        #expect(StoryWorldDeconstructionCache.load(bookID: bookID, defaults: defaults) == nil)
+
+        let ids = (0..<26).map { _ in UUID() }
+        for (i, id) in ids.enumerated() {
+            StoryWorldDeconstructionCache.save(sample("世界\(i)"), bookID: id, defaults: defaults)
+        }
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[0], defaults: defaults) == nil)
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[1], defaults: defaults) == nil)
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[2], defaults: defaults)?.worldSummary == "世界2")
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[25], defaults: defaults)?.worldSummary == "世界25")
+
+        StoryWorldDeconstructionCache.save(sample("新版2"), bookID: ids[2], defaults: defaults)
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[2], defaults: defaults)?.worldSummary == "新版2")
+        StoryWorldDeconstructionCache.clear(bookID: ids[2], defaults: defaults)
+        #expect(StoryWorldDeconstructionCache.load(bookID: ids[2], defaults: defaults) == nil)
+    }
+
+    @Test func visualStoreDecodeCacheReflectsUpsertClearAndDirectDefaultsWrites() throws {
+        let suite = UUID().uuidString, sessionID = UUID()
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let first = StoryCharacterVisualSheet(name: "林", appearanceTokens: "乌发")
+        StoryCharacterVisualStore.upsert(first, sessionID: sessionID, defaults: defaults)
+        #expect(StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults) == [first])
+        #expect(StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults) == [first])
+
+        let second = StoryCharacterVisualSheet(id: first.id, name: "林", appearanceTokens: "银发")
+        StoryCharacterVisualStore.upsert(second, sessionID: sessionID, defaults: defaults)
+        #expect(StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults) == [second])
+
+        let external = [StoryCharacterVisualSheet(name: "阿青", appearanceTokens: "青衫")]
+        defaults.set(try JSONEncoder().encode(external), forKey: "story.characterVisuals.v1." + sessionID.uuidString)
+        #expect(StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults) == external)
+
+        StoryCharacterVisualStore.clear(sessionID: sessionID, defaults: defaults)
+        #expect(StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults).isEmpty)
+    }
+}
+
+extension StoryCharacterBuildAndDeconstructionTests {
+    @Test func thirdTurnImageGuidanceFollowsPresetTailAndIgnoresReasoningMarkers() throws {
+        let json = #"""
+        {"assistant_prefill":"Prefill","squash_system_messages":true,
+         "prompts":[{"identifier":"chatHistory","marker":true},{"identifier":"tail","role":"system","content":"Depth zero checklist","injection_position":1,"injection_depth":0}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true},{"identifier":"tail","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Fixture")
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "Fixture", roleKind: .original, roleName: "R", premise: "", opening: "Start", presetID: nil, createdAt: Date())
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let turns = (1...2).map { StoryTurn(id: UUID(), sequence: $0, action: "Go", narration: "Scene \($0)") }
+        var tavern = StoryTavernConfiguration(); tavern.illustrationMode = .inline
+        let draft = try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: "Continue", configuration: config, tavern: tavern)
+        let tail = Array(draft.messages.suffix(3))
+        try #require(tail.count == 3)
+        #expect(tail[0].content.contains("Depth zero checklist") && tail[1].role == "system" && tail[1].content.contains("[img:") && tail[2].content == "Prefill")
+        let raw = "<thinking>Considering image_prompt</thinking><game>Moonlight on the water.</game>"
+        let plan = try #require(try StoryIllustrationDirector.plan(raw, limit: 1))
+        #expect(plan.paragraphs.map(\.text) == ["Moonlight on the water."])
+        #expect(try StoryIllustrationDirector.plan(raw + "[img: sufficient]", limit: 1) == nil)
+    }
+
+    @Test func startingRealmCostsRespectBudgetAndOpeningStageIsOptional() throws {
+        let result = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(#"{"realmOptions":[{"id":"r1","name":"见习","cost":3,"summary":"初步训练","promptRule":"只能施展入门技法"}]}"#.utf8))
+        let realm = try #require(result.realmOptions.first)
+        #expect(try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data("{}".utf8)).realmOptions.isEmpty)
+        func ledger(_ difficulty: StoryCharacterDifficulty) -> StoryCharacterBuildLedger {
+            .compute(difficulty: difficulty, attributes: .balanced, pickedTraits: [], pickedKeepsakes: [], realmSpent: realm.cost)
+        }
+        #expect(ledger(.normal).realmSpent == 3 && ledger(.normal).remainingPoints == 3 && ledger(.unlimited).remainingPoints == nil)
+        let profile = StoryCharacterProfile(entryHook: "远峰访友", realm: realm)
+        #expect(profile.formattedAnchorText.contains("开局境界与实力定位：见习。只能施展入门技法"))
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "Fixture", roleKind: .original, roleName: "R", premise: "", opening: "山下渡口", presetID: nil, createdAt: Date(), profile: profile)
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(session: session, configuration: config)
+        #expect(draft.messages.contains { $0.content.contains("远峰访友") && $0.content.contains("不强行同地") })
+    }
+}

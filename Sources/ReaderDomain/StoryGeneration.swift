@@ -210,7 +210,7 @@ enum StoryGenerationBuilder {
         // An auto-seeded world-book row can repeat a recalled passage. Secrecy wins on either route.
         let info = hits.ordinary.mapValues { $0.filter { !secrets.contains($0.content) } }
         let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
-        var definitions = attempt.context.promptNotes + hostItems.map(\.content)
+        var definitions = hostItems.map(\.content)
         definitions += specs.compactMap(\.scriptSource)
         definitions += worldBook.entries.filter { worldBook.isEnabled($0) }.map(\.content)
         for task in preset?.scheduledTasks ?? [] where !task.disabled {
@@ -238,7 +238,7 @@ enum StoryGenerationBuilder {
                 premise: session.premise
             )
             let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
-            let format = "本回合写入 1 到 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 等容器内，也要在对应段落之后另起一行写 [img: 英文画面描述]，逐张落在各自画面的段落后，不要集中放在末尾或省略。"
+            let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 等容器内，也要在对应段落之后另起一行写 [img: 英文画面描述]，逐张落在各自画面的段落后，不要集中放在末尾或省略。"
             guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
@@ -399,7 +399,7 @@ enum StoryGenerationBuilder {
             messages += [.init(role: "system", content: instructions.joined(separator: "\n"))] + history
         }
         guard let historyStart else { throw StoryGenerationError.unsupported }
-        if !guidance.isEmpty {
+        if preset == nil, !guidance.isEmpty {
             // The illustration note is not a historical turn: never count it when computing preset depth.
             let actionSlot = sceneHistory.count - (card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? 2 : 1)
             injections[actionSlot, default: []].insert((Int.min, .init(role: "system", content: guidance)), at: 0)
@@ -418,7 +418,6 @@ enum StoryGenerationBuilder {
             if !text.isEmpty { messages.append(.init(role: role, content: text)) }
         }
         if tavern.generationType == .continue { try appendTemplate(format?.continueNudge, role: "system") }
-        try appendTemplate(format?.assistantPrefill, role: "assistant")
         if let squash = format?.chatSquash {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages, separator: squash.separator).map {
                 $0.role == "system" ? .init(role: "system", content: squash.prefix + $0.content + squash.suffix) : $0
@@ -426,6 +425,8 @@ enum StoryGenerationBuilder {
         } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
         }
+        if preset != nil, !guidance.isEmpty { messages.append(.init(role: "system", content: guidance)) }
+        try appendTemplate(format?.assistantPrefill, role: "assistant")
         var parameters: [String: String] = [:]
         parameters["temperature"] = runtime.defaultTemperature.map { String($0) }
         parameters["top_p"] = runtime.defaultTopP.map { String($0) }

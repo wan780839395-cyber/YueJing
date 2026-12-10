@@ -271,8 +271,26 @@ public enum StoryModelVault {
         return data
     }
 
+    private final class ConfigCache: @unchecked Sendable {
+        var chat: StoryModelConfiguration??
+        var summary: StoryModelConfiguration??
+        var onboarding: StoryModelConfiguration??
+    }
+    private static let cacheLock = NSLock()
+    private static let configCache = ConfigCache()
+
+    // Serialize misses with successful Keychain mutations. Only validated metadata escapes the loader.
+    private static func cachedConfiguration(_ slot: ReferenceWritableKeyPath<ConfigCache, StoryModelConfiguration??>, read: () throws -> StoryModelConfiguration?) rethrows -> StoryModelConfiguration? {
+        try cacheLock.withLock {
+            if let cached = configCache[keyPath: slot] { return cached }
+            let value = try read()
+            configCache[keyPath: slot] = .some(value)
+            return value
+        }
+    }
+
     public static func load() throws -> StoryModelConfiguration? {
-        try read()?.validated(scope: .chat)
+        try cachedConfiguration(\.chat) { try read()?.validated(scope: .chat) }
     }
 
     static func credential(for expected: StoryModelConfiguration, record: Record?, requireDirectApproval: Bool = false) throws -> String {
@@ -357,7 +375,10 @@ public enum StoryModelVault {
 
     private static func write(_ record: Record) throws {
         guard let data = try? JSONEncoder().encode(record) else { throw StoryModelVaultError.unavailable }
-        try writeData(data, identity: identity)
+        try cacheLock.withLock {
+            try writeData(data, identity: identity)
+            configCache.chat = nil
+        }
     }
 
     private static func writeData(_ data: Data, identity: [String: Any]) throws {
@@ -374,8 +395,11 @@ public enum StoryModelVault {
     }
 
     public static func clear() throws {
-        let status = SecItemDelete(identity as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
+        try cacheLock.withLock {
+            let status = SecItemDelete(identity as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
+            configCache.chat = .some(nil)
+        }
     }
 }
 
@@ -410,10 +434,11 @@ extension StoryModelVault {
     struct ProfileStorage {
         let read: () throws -> Data?
         let write: (Data) throws -> Void
+        var isDefault: Bool = false
     }
 
     private static var keychainProfiles: ProfileStorage {
-        ProfileStorage(read: { try readData(profilesIdentity) }, write: { try writeData($0, identity: profilesIdentity) })
+        ProfileStorage(read: { try readData(profilesIdentity) }, write: { try writeData($0, identity: profilesIdentity) }, isDefault: true)
     }
 
     private static func readProfiles(_ storage: ProfileStorage = keychainProfiles) throws -> Profiles {
@@ -423,7 +448,13 @@ extension StoryModelVault {
     }
 
     private static func writeProfiles(_ profiles: Profiles, to storage: ProfileStorage = keychainProfiles) throws {
-        try storage.write(JSONEncoder().encode(profiles))
+        let data = try JSONEncoder().encode(profiles)
+        guard storage.isDefault else { return try storage.write(data) }
+        try cacheLock.withLock {
+            try storage.write(data)
+            configCache.summary = nil
+            configCache.onboarding = nil
+        }
     }
 
     public static func listProfiles() throws -> [StoryModelProfile] {
@@ -510,7 +541,7 @@ extension StoryModelVault {
     }
 
     public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {
-        try readProfiles().activeSummary?.textRecord.validated(scope: .summary)
+        try cachedConfiguration(\.summary) { try readProfiles().activeSummary?.textRecord.validated(scope: .summary) }
     }
 
     public static func hasSavedSummaryKey() -> Bool {
@@ -522,7 +553,7 @@ extension StoryModelVault {
     }
 
     public static func loadOnboardingConfiguration() throws -> StoryModelConfiguration? {
-        try loadOnboardingConfiguration(storage: keychainProfiles)
+        try cachedConfiguration(\.onboarding) { try loadOnboardingConfiguration(storage: keychainProfiles) }
     }
 
     static func loadOnboardingConfiguration(storage: ProfileStorage) throws -> StoryModelConfiguration? {

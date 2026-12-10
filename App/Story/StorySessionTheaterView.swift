@@ -132,7 +132,9 @@ struct StorySessionTheaterView: View {
     @State private var submitBannerMessage: String?
     @State private var recoveredPartialProse: String? = nil
     @State private var toolCallingUnsupportedAlertMessage: String?
-    @State private var actionDraft: String = ""
+    @StateObject private var actionDraftHolder = StoryActionDraftHolder()
+    @State private var settingsBadgeSnapshot = StorySettingsBadgeSnapshot()
+    @State private var settingsBadgeTask: Task<Void, Never>?
     @State private var isOpeningExpanded = true
     @State private var isImmersiveReading = false
     @State private var isImmersiveChromeVisible = false
@@ -251,7 +253,7 @@ struct StorySessionTheaterView: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
 
     private var trimmedAction: String {
-        actionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        actionDraftHolder.store.trimmedText
     }
 
     private var isMemoryWorkBusy: Bool {
@@ -304,7 +306,7 @@ struct StorySessionTheaterView: View {
             && !isDeletingSession
             && isRouteActive
     }
-    private var canSubmitRemoteAction: Bool {
+    private var canSubmitBaseWithoutDraft: Bool {
         isRouteActive
             && model.service != nil
             && hasLoadedTurns
@@ -312,7 +314,38 @@ struct StorySessionTheaterView: View {
             && loadErrorMessage == nil
             && !isLoadingTurns
             && !isBusyWithTurn
-            && !trimmedAction.isEmpty
+    }
+
+    private var canSubmitRemoteAction: Bool {
+        canSubmitBaseWithoutDraft && !trimmedAction.isEmpty
+    }
+
+    private var isAtmospherePaused: Bool {
+        !isViewActive
+            || !isRouteActive
+            || isGeneratingRemote
+            || shouldShowOnboardingOverlay
+            || isPresentingPresetPicker
+            || isPresentingModelConfig
+            || isPresentingStyleSheet
+            || isPresentingMemorySheet
+            || isPresentingOpeningEditor
+            || isPresentingBranchGraph
+            || isPresentingRecapSheet
+            || isPresentingImageGallery
+            || isPresentingSettingsSheet
+            || isPresentingTavernWorkshop
+            || isPresentingConfigCenter
+            || isPresentingWorldBookManager
+            || isPresentingCharacterProfile
+            || isPresentingCharacterVisuals
+            || isPresentingActionTemplates
+            || isPresentingExtensionsHub
+            || pendingDraft != nil
+            || pendingForkTarget != nil
+            || editingTurn != nil
+            || isEditingStateAnchor
+            || toolCallingUnsupportedAlertMessage != nil
     }
 
     private var resolvedStyle: StoryResolvedStyle {
@@ -385,8 +418,7 @@ struct StorySessionTheaterView: View {
               let expected = expectedActionSuggestionScope,
               blockedSuggestionScope == expected,
               currentSuggestionScope == expected,
-              currentSuggestions.contains(choice),
-              !actionDraft.isEmpty else {
+              currentSuggestions.contains(choice) else {
             return nil
         }
         return choice
@@ -526,6 +558,7 @@ struct StorySessionTheaterView: View {
                         onOpenSettings: {
                             isActionFocused = false
                             StoryHaptics.selection()
+                            refreshSettingsBadgeSnapshot()
                             isPresentingSettingsSheet = true
                         }
                     )
@@ -600,8 +633,12 @@ struct StorySessionTheaterView: View {
             .accessibilityHidden(true)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
 
-            StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
-                .ignoresSafeArea()
+            StoryStyledAtmosphereCanvas(
+                style: style,
+                pulseToken: atmospherePulse,
+                isPaused: isAtmospherePaused
+            )
+            .ignoresSafeArea()
         }
     }
 
@@ -621,13 +658,13 @@ struct StorySessionTheaterView: View {
                     openingReadingSection
                     turnsSection
                     if let suggestionState = visibleActionSuggestions {
-                        StoryActionSuggestionsStrip(
+                        StoryActionSuggestionsDraftWrapper(
+                            draftStore: actionDraftHolder.store,
                             actLabel: suggestionState.scope.turnSequence > 0
                                 ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
                                 : "开篇后 · 行动参考",
                             choices: suggestionState.choices,
                             tips: currentSuggestionTips,
-                            currentDraft: actionDraft,
                             blockedChoice: visibleBlockedSuggestionChoice,
                             isDisabled: isBusyWithTurn,
                             style: style,
@@ -903,11 +940,11 @@ struct StorySessionTheaterView: View {
                 style: resolvedStyle,
                 activePresetName: activePresetName,
                 modelName: modelConfig?.model,
-                imageModelName: (try? StoryImageModelVault.load())?.model,
+                imageModelName: settingsBadgeSnapshot.imageModelName,
                 pendingMemoryCount: pendingMemoryTurns.count,
-                recapEntryCount: StoryTurnSummaryRecap.entries(from: turns).count,
-                generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: session.id).count,
-                characterVisualCount: StoryCharacterVisualStore.load(sessionID: session.id).count,
+                recapEntryCount: settingsBadgeSnapshot.recapEntryCount,
+                generatedImageCount: settingsBadgeSnapshot.generatedImageCount,
+                characterVisualCount: settingsBadgeSnapshot.characterVisualCount,
                 profileTraitCount: effectiveSession.profile?.traits.count ?? 0,
                 hasCustomOpening: displayedCustomOpening != nil,
                 isImmersiveReading: isImmersiveReading,
@@ -1108,10 +1145,11 @@ struct StorySessionTheaterView: View {
                     guard !trimmed.isEmpty else { return }
                     clearBlockedSuggestion()
                     let mention = "@\(trimmed) "
-                    if actionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        actionDraft = mention
-                    } else if !actionDraft.contains("@\(trimmed)") {
-                        actionDraft = "\(mention)\(actionDraft)"
+                    let current = actionDraftHolder.store.text
+                    if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        actionDraftHolder.store.text = mention
+                    } else if !current.contains("@\(trimmed)") {
+                        actionDraftHolder.store.text = "\(mention)\(current)"
                     }
                     focusComposerForDraftEdit()
                     submitBannerMessage = "已将「@\(trimmed)」呼入本幕草稿，可继续补充行动后发送。"
@@ -1145,11 +1183,11 @@ struct StorySessionTheaterView: View {
         }
         .sheet(isPresented: $isPresentingActionTemplates) {
             StoryActionTemplatesSheet(
-                currentDraft: actionDraft,
+                currentDraft: actionDraftHolder.store.text,
                 appearance: appearance
             ) { templateText, mode in
                 clearBlockedSuggestion()
-                actionDraft = StoryActionTemplateStore.insert(templateText, into: actionDraft, mode: mode)
+                actionDraftHolder.store.text = StoryActionTemplateStore.insert(templateText, into: actionDraftHolder.store.text, mode: mode)
                 focusComposerForDraftEdit()
             }
         }
@@ -1236,8 +1274,10 @@ struct StorySessionTheaterView: View {
             atmospherePulse &+= 1
             onResolvedRecipeChange?(recipe)
         }
-        .onChange(of: actionDraft) { _ in
-            clearBlockedSuggestion()
+        .onReceive(actionDraftHolder.store.$text) { _ in
+            if blockedSuggestionChoice != nil || blockedSuggestionScope != nil {
+                clearBlockedSuggestion()
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -1260,6 +1300,7 @@ struct StorySessionTheaterView: View {
             refreshStateAnchorAndShifts()
             triggerLoadTurns()
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
+            refreshSettingsBadgeSnapshot()
         }
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetName()
@@ -1282,6 +1323,7 @@ struct StorySessionTheaterView: View {
             refreshStateAnchorAndShifts()
             triggerLoadTurns()
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
+            refreshSettingsBadgeSnapshot()
         }
         .onChange(of: session.customOpening) { newOpening in
             if syncedSession?.id != session.id {
@@ -1917,6 +1959,7 @@ struct StorySessionTheaterView: View {
                     immersiveTemplatePattern: xiaoBaiXImmersiveTemplatePattern,
                     branchVariables: branchVariables,
                     precomputedSegments: cached.segments,
+                    precomputedHasStructuredSegment: cached.hasStructuredSegment,
                     onBridgeCommand: { request in
                         await handleSTscriptBridgeRequest(request)
                     }
@@ -2190,7 +2233,7 @@ struct StorySessionTheaterView: View {
             do {
                 _ = try await service.popLastStoryTurn(sessionID: session.id, expectedCount: expectedCount)
                 turns.removeAll { $0.id == turn.id }
-                actionDraft = originalAction
+                actionDraftHolder.store.text = originalAction
                 triggerPrepareRemoteGeneration(generationType: .regenerate)
             } catch {
                 submitBannerMessage = "重新生成失败：\(error.localizedDescription)"
@@ -2337,9 +2380,7 @@ struct StorySessionTheaterView: View {
                             Image(systemName: "pencil.and.outline")
                                 .font(.subheadline.weight(.semibold))
                                 .accessibilityHidden(true)
-                            Text(trimmedAction.isEmpty ? "执笔行动" : "继续草稿（\(trimmedAction.count)字）")
-                                .font(.subheadline.weight(.semibold))
-                                .multilineTextAlignment(.center)
+                            StoryImmersiveComposeButtonLabel(draftStore: actionDraftHolder.store)
                         }
                         .foregroundStyle(primaryButtonForeground)
                         .padding(.horizontal, 20)
@@ -2471,7 +2512,7 @@ struct StorySessionTheaterView: View {
               currentSuggestions.contains(choice) else { return }
 
         applySuggestionDecision(
-            StoryDraftChoiceEdit.decide(draft: actionDraft, choice: choice, appendConfirmed: false),
+            StoryDraftChoiceEdit.decide(draft: actionDraftHolder.store.text, choice: choice, appendConfirmed: false),
             choice: choice,
             scope: scope
         )
@@ -2489,7 +2530,7 @@ struct StorySessionTheaterView: View {
               blockedSuggestionScope == scope else { return }
 
         applySuggestionDecision(
-            StoryDraftChoiceEdit.decide(draft: actionDraft, choice: choice, appendConfirmed: true),
+            StoryDraftChoiceEdit.decide(draft: actionDraftHolder.store.text, choice: choice, appendConfirmed: true),
             choice: choice,
             scope: scope
         )
@@ -2504,7 +2545,7 @@ struct StorySessionTheaterView: View {
         case .fill(let updatedDraft):
             StoryHaptics.selection()
             clearBlockedSuggestion()
-            actionDraft = updatedDraft
+            actionDraftHolder.store.text = updatedDraft
             focusComposerForDraftEdit()
         case .focus:
             StoryHaptics.selection()
@@ -2656,7 +2697,7 @@ struct StorySessionTheaterView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            actionDraft = partial
+                            actionDraftHolder.store.text = partial
                             recoveredPartialProse = nil
                         } label: {
                             Text("填入续写草稿")
@@ -2778,7 +2819,7 @@ struct StorySessionTheaterView: View {
         let trimmedDraft = action.draftText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedDraft.isEmpty {
             clearBlockedSuggestion()
-            actionDraft = trimmedDraft
+            actionDraftHolder.store.text = trimmedDraft
             focusComposerForDraftEdit()
         }
 
@@ -2809,120 +2850,34 @@ struct StorySessionTheaterView: View {
         }
     }
     private var configuredInputRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            Button {
+        StoryActionComposerInputRow(
+            draftStore: actionDraftHolder.store,
+            style: resolvedStyle,
+            primaryButtonForeground: primaryButtonForeground,
+            isActionFocused: $isActionFocused,
+            isBusyWithTurn: isBusyWithTurn,
+            isPreparingDraft: isPreparingDraft,
+            isGeneratingRemote: isGeneratingRemote,
+            hasModelConfig: modelConfig != nil,
+            isDirectSend: modelConfig?.directStorySend == true,
+            canSubmitBaseWithoutDraft: canSubmitBaseWithoutDraft,
+            reduceMotion: reduceMotion,
+            onOpenTemplates: {
                 StoryHaptics.selection()
                 isActionFocused = false
                 isPresentingActionTemplates = true
-            } label: {
-                Image(systemName: "text.badge.star")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 42)
+            },
+            onOpenModelConfig: {
+                isActionFocused = false
+                isPresentingModelConfig = true
+            },
+            onPreviewRequest: {
+                triggerPrepareRemoteGeneration(forcePreview: true)
+            },
+            onSend: {
+                triggerPrepareRemoteGeneration(forcePreview: false)
             }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: resolvedStyle.accent,
-                surface: resolvedStyle.subtleSurface,
-                border: resolvedStyle.edge.opacity(0.8),
-                cornerRadius: 18
-            ))
-            .disabled(isBusyWithTurn)
-            .accessibilityLabel("快捷行动模板与常用指令收藏")
-            .accessibilityIdentifier("story.action.templates")
-
-            TextField(
-                "写下你的行动或台词…",
-                text: $actionDraft,
-                prompt: Text("写下你的行动或台词…")
-                    .foregroundColor(resolvedStyle.secondary.opacity(0.9)),
-                axis: .vertical
-            )
-            .font(.subheadline)
-            .foregroundStyle(resolvedStyle.foreground)
-            .lineLimit(1...4)
-            .focused($isActionFocused)
-            .disabled(isBusyWithTurn)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(resolvedStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(
-                        isActionFocused ? resolvedStyle.accent.opacity(0.85) : resolvedStyle.edge.opacity(0.85),
-                        lineWidth: isActionFocused ? 1.25 : 0.75
-                    )
-                    .allowsHitTesting(false)
-            }
-            .shadow(
-                color: isActionFocused ? resolvedStyle.accent.opacity(resolvedStyle.isDark ? 0.22 : 0.14) : .clear,
-                radius: 8,
-                x: 0,
-                y: 2
-            )
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused)
-            .accessibilityIdentifier("story.action.input")
-
-            if modelConfig == nil {
-                Button {
-                    isActionFocused = false
-                    isPresentingModelConfig = true
-                } label: {
-                    Text("去配置")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
-                }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: primaryButtonForeground,
-                    surface: resolvedStyle.accent,
-                    cornerRadius: 22
-                ))
-                .disabled(isBusyWithTurn)
-                .accessibilityLabel("配置自带密钥模型接口以发送行动")
-                .accessibilityIdentifier("story.action.configureModel")
-            } else {
-                let isDirectSend = modelConfig?.directStorySend == true
-                if isDirectSend {
-                    Button {
-                        triggerPrepareRemoteGeneration(forcePreview: true)
-                    } label: {
-                        Image(systemName: "eye")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 40, height: 44)
-                    }
-                    .buttonStyle(AppControlButtonStyle(
-                        foreground: resolvedStyle.accent,
-                        surface: resolvedStyle.accentSoft,
-                        border: resolvedStyle.accent.opacity(0.35),
-                        cornerRadius: 20
-                    ))
-                    .disabled(!canSubmitRemoteAction)
-                    .accessibilityLabel("预览本次发送清单")
-                    .accessibilityIdentifier("story.action.previewRequest")
-                }
-                Button {
-                    triggerPrepareRemoteGeneration(forcePreview: false)
-                } label: {
-                    Group {
-                        if isPreparingDraft || isGeneratingRemote {
-                            ProgressView()
-                                .tint(primaryButtonForeground)
-                        } else {
-                            Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
-                                .font(.subheadline.weight(.bold))
-                        }
-                    }
-                    .frame(width: 44, height: 44)
-                }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: primaryButtonForeground,
-                    surface: resolvedStyle.accent,
-                    cornerRadius: 22
-                ))
-                .disabled(!canSubmitRemoteAction)
-                .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
-                .accessibilityIdentifier("story.action.generateRemote")
-            }
-        }
+        )
     }
 
     // MARK: - Formatting & Helpers
@@ -3051,7 +3006,8 @@ struct StorySessionTheaterView: View {
         syncedSession = nil
         restoreRecipeForCurrentSession()
         isImmersiveReading = false
-        actionDraft = ""
+        actionDraftHolder.store.text = ""
+        settingsBadgeSnapshot = StorySettingsBadgeSnapshot()
         syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
         isStateAnchorExpanded = false
         isEditingStateAnchor = false
@@ -3106,6 +3062,8 @@ struct StorySessionTheaterView: View {
         forkTask = nil
         quickActionVarTask?.cancel()
         quickActionVarTask = nil
+        settingsBadgeTask?.cancel()
+        settingsBadgeTask = nil
         tavernLoadTask?.cancel()
         tavernLoadTask = nil
         chatChangedHookID = UUID()
@@ -3136,6 +3094,32 @@ struct StorySessionTheaterView: View {
         batchMemoryProgressText = nil
         isForkingSession = false
         clearBlockedSuggestion()
+    }
+
+    private func refreshSettingsBadgeSnapshot() {
+        let targetSessionID = session.id
+        let turnsSnapshot = turns
+        settingsBadgeTask?.cancel()
+        settingsBadgeTask = Task {
+            let computed: (imageModelName: String?, recapCount: Int, visualCount: Int) = await Task.detached(priority: .utility) {
+                let imageModelName = (try? StoryImageModelVault.load())?.model
+                let recapCount = StoryTurnSummaryRecap.entries(from: turnsSnapshot).count
+                let visualCount = StoryCharacterVisualStore.load(sessionID: targetSessionID).count
+                return (imageModelName, recapCount, visualCount)
+            }.value
+            await MainActor.run {
+                guard !Task.isCancelled, isViewActive, session.id == targetSessionID else { return }
+                let next = StorySettingsBadgeSnapshot(
+                    imageModelName: computed.imageModelName,
+                    recapEntryCount: computed.recapCount,
+                    generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: targetSessionID).count,
+                    characterVisualCount: computed.visualCount
+                )
+                if settingsBadgeSnapshot != next {
+                    settingsBadgeSnapshot = next
+                }
+            }
+        }
     }
 
     private func requestForkStory(afterSequence: Int) {
@@ -3797,12 +3781,13 @@ struct StorySessionTheaterView: View {
                     swipeCandidates = [newTurn.narration]
                     swipeActiveIndex = 0
                 }
-                actionDraft = ""
+                actionDraftHolder.store.text = ""
                 recoveredPartialProse = nil
                 atmospherePulse &+= 1
                 StoryHaptics.success()
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
+                refreshSettingsBadgeSnapshot()
                 let postReplySession = effectiveSession
                 let postReplyTurns = turns
                 let postReplyText = newTurn.narration
@@ -3841,6 +3826,7 @@ struct StorySessionTheaterView: View {
                     applyHookUpdatedTurns(updatedTurns)
                     triggerLoadTavernState()
                 }
+                let hookTask = postReplyHookTask
                 if StoryInlineImageGuidance.mode() == .directorAPI,
                    StoryInlineImageGuidance.autoIllustrate() {
                     let directorDraft = draft
@@ -3854,10 +3840,19 @@ struct StorySessionTheaterView: View {
                                 directorTask = nil
                             }
                         }
+                        if let hookTask {
+                            _ = await hookTask.value
+                        }
+                        guard !Task.isCancelled,
+                              directorRunID == runID,
+                              isViewActive,
+                              isRouteActive,
+                              session.id == targetSessionID else { return }
+                        let latestTurn = turns.first(where: { $0.id == directorTurn.id }) ?? directorTurn
                         do {
                             guard let updatedTurn = try await StoryIllustrationDirector.run(
                                 draft: directorDraft,
-                                turn: directorTurn,
+                                turn: latestTurn,
                                 service: service
                             ) else {
                                 return
@@ -5102,7 +5097,7 @@ struct StorySessionTheaterView: View {
             }
             StoryHaptics.selection()
             clearBlockedSuggestion()
-            actionDraft = trimmed
+            actionDraftHolder.store.text = trimmed
             if request.userTriggered,
                modelConfig?.directStorySend == true,
                canSubmitRemoteAction {
@@ -5121,25 +5116,26 @@ struct StorySessionTheaterView: View {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             StoryHaptics.selection()
             clearBlockedSuggestion()
-            actionDraft = trimmed
+            actionDraftHolder.store.text = trimmed
             focusComposerForDraftEdit()
             submitBannerMessage = trimmed.isEmpty ? "已由交互卡片清空行动草稿。" : "已由交互卡片替换行动草稿。"
             return trimmed
 
         case .appendInput(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return actionDraft }
+            guard !trimmed.isEmpty else { return actionDraftHolder.store.text }
             guard !isBusyWithTurn else {
                 submitBannerMessage = "当前正在处理中，暂未追加行动草稿。"
                 return ""
             }
             StoryHaptics.selection()
             clearBlockedSuggestion()
-            let existing = actionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            actionDraft = existing.isEmpty ? trimmed : "\(existing)\n\(trimmed)"
+            let existing = actionDraftHolder.store.trimmedText
+            let merged = existing.isEmpty ? trimmed : "\(existing)\n\(trimmed)"
+            actionDraftHolder.store.text = merged
             focusComposerForDraftEdit()
             submitBannerMessage = "已由交互卡片追加到行动草稿。"
-            return actionDraft
+            return merged
 
         case .sendAs(let name, let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5150,7 +5146,7 @@ struct StorySessionTheaterView: View {
             }
             StoryHaptics.selection()
             clearBlockedSuggestion()
-            actionDraft = trimmed
+            actionDraftHolder.store.text = trimmed
             focusComposerForDraftEdit()
             let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanName.isEmpty {
@@ -5168,7 +5164,7 @@ struct StorySessionTheaterView: View {
             let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 clearBlockedSuggestion()
-                actionDraft = trimmed
+                actionDraftHolder.store.text = trimmed
             }
             if request.userTriggered,
                modelConfig?.directStorySend == true,
@@ -6574,6 +6570,202 @@ private struct StoryTurnEditSheet: View {
     }
 }
 
+// MARK: - Isolated Action Draft State & Settings Badge Snapshot
+
+private struct StorySettingsBadgeSnapshot: Equatable {
+    var imageModelName: String? = nil
+    var recapEntryCount: Int = 0
+    var generatedImageCount: Int = 0
+    var characterVisualCount: Int = 0
+}
+
+@MainActor
+private final class StoryActionDraftStore: ObservableObject {
+    @Published var text: String = ""
+
+    var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Owns `StoryActionDraftStore` without `@Published` properties so typing, `/setinput`,
+/// or clearing the draft never triggers `StorySessionTheaterView.body` redraws.
+@MainActor
+private final class StoryActionDraftHolder: ObservableObject {
+    let store = StoryActionDraftStore()
+}
+
+@MainActor
+private struct StoryImmersiveComposeButtonLabel: View {
+    @ObservedObject var draftStore: StoryActionDraftStore
+
+    var body: some View {
+        let trimmed = draftStore.trimmedText
+        Text(trimmed.isEmpty ? "执笔行动" : "继续草稿（\(trimmed.count)字）")
+            .font(.subheadline.weight(.semibold))
+            .multilineTextAlignment(.center)
+    }
+}
+
+@MainActor
+private struct StoryActionSuggestionsDraftWrapper: View {
+    @ObservedObject var draftStore: StoryActionDraftStore
+    let actLabel: String
+    let choices: [String]
+    var tips: String? = nil
+    let blockedChoice: String?
+    let isDisabled: Bool
+    let style: StoryResolvedStyle
+    let reduceMotion: Bool
+    let onSelectChoice: (String) -> Void
+    let onAppendBlockedChoice: (String) -> Void
+    let onDismissBlockedChoice: () -> Void
+
+    var body: some View {
+        StoryActionSuggestionsStrip(
+            actLabel: actLabel,
+            choices: choices,
+            tips: tips,
+            currentDraft: draftStore.text,
+            blockedChoice: draftStore.text.isEmpty ? nil : blockedChoice,
+            isDisabled: isDisabled,
+            style: style,
+            reduceMotion: reduceMotion,
+            onSelectChoice: onSelectChoice,
+            onAppendBlockedChoice: onAppendBlockedChoice,
+            onDismissBlockedChoice: onDismissBlockedChoice
+        )
+    }
+}
+
+@MainActor
+private struct StoryActionComposerInputRow: View {
+    @ObservedObject var draftStore: StoryActionDraftStore
+    let style: StoryResolvedStyle
+    let primaryButtonForeground: Color
+    let isActionFocused: FocusState<Bool>.Binding
+    let isBusyWithTurn: Bool
+    let isPreparingDraft: Bool
+    let isGeneratingRemote: Bool
+    let hasModelConfig: Bool
+    let isDirectSend: Bool
+    let canSubmitBaseWithoutDraft: Bool
+    let reduceMotion: Bool
+    let onOpenTemplates: () -> Void
+    let onOpenModelConfig: () -> Void
+    let onPreviewRequest: () -> Void
+    let onSend: () -> Void
+
+    private var canSubmit: Bool {
+        canSubmitBaseWithoutDraft && !draftStore.trimmedText.isEmpty
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Button(action: onOpenTemplates) {
+                Image(systemName: "text.badge.star")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 38, height: 42)
+            }
+            .buttonStyle(AppControlButtonStyle(
+                foreground: style.accent,
+                surface: style.subtleSurface,
+                border: style.edge.opacity(0.8),
+                cornerRadius: 18
+            ))
+            .disabled(isBusyWithTurn)
+            .accessibilityLabel("快捷行动模板与常用指令收藏")
+            .accessibilityIdentifier("story.action.templates")
+
+            TextField(
+                "写下你的行动或台词…",
+                text: $draftStore.text,
+                prompt: Text("写下你的行动或台词…")
+                    .foregroundColor(style.secondary.opacity(0.9)),
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .foregroundStyle(style.foreground)
+            .lineLimit(1...4)
+            .focused(isActionFocused)
+            .disabled(isBusyWithTurn)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(style.subtleSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        isActionFocused.wrappedValue ? style.accent.opacity(0.85) : style.edge.opacity(0.85),
+                        lineWidth: isActionFocused.wrappedValue ? 1.25 : 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
+            .shadow(
+                color: isActionFocused.wrappedValue ? style.accent.opacity(style.isDark ? 0.22 : 0.14) : .clear,
+                radius: 8,
+                x: 0,
+                y: 2
+            )
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused.wrappedValue)
+            .accessibilityIdentifier("story.action.input")
+
+            if !hasModelConfig {
+                Button(action: onOpenModelConfig) {
+                    Text("去配置")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: style.accent,
+                    cornerRadius: 22
+                ))
+                .disabled(isBusyWithTurn)
+                .accessibilityLabel("配置自带密钥模型接口以发送行动")
+                .accessibilityIdentifier("story.action.configureModel")
+            } else {
+                if isDirectSend {
+                    Button(action: onPreviewRequest) {
+                        Image(systemName: "eye")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 40, height: 44)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: style.accent,
+                        surface: style.accentSoft,
+                        border: style.accent.opacity(0.35),
+                        cornerRadius: 20
+                    ))
+                    .disabled(!canSubmit)
+                    .accessibilityLabel("预览本次发送清单")
+                    .accessibilityIdentifier("story.action.previewRequest")
+                }
+                Button(action: onSend) {
+                    Group {
+                        if isPreparingDraft || isGeneratingRemote {
+                            ProgressView()
+                                .tint(primaryButtonForeground)
+                        } else {
+                            Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
+                                .font(.subheadline.weight(.bold))
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: style.accent,
+                    cornerRadius: 22
+                ))
+                .disabled(!canSubmit)
+                .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
+                .accessibilityIdentifier("story.action.generateRemote")
+            }
+        }
+    }
+}
+
 // MARK: - Isolated High-Frequency Streaming State & Card
 
 @MainActor
@@ -6582,18 +6774,56 @@ private final class StoryStreamingStore: ObservableObject {
     @Published var narration: String = ""
     @Published var startedAt: Date?
 
+    private var pendingNarration: String?
+    private var lastPublishedAt: Date?
+    private var flushTask: Task<Void, Never>?
+    private static let throttleInterval: TimeInterval = 0.06
+
     func begin(actionText: String) {
+        flushTask?.cancel()
+        flushTask = nil
+        pendingNarration = nil
+        lastPublishedAt = nil
         self.actionText = actionText
         self.narration = ""
         self.startedAt = Date()
     }
 
     func update(narration: String) {
-        guard self.narration != narration else { return }
-        self.narration = narration
+        guard self.narration != narration || pendingNarration != nil else { return }
+        let now = Date()
+        let isFirstNonEmpty = self.narration.isEmpty && !narration.isEmpty
+        let elapsed = lastPublishedAt.map { now.timeIntervalSince($0) } ?? Self.throttleInterval
+        if isFirstNonEmpty || elapsed >= Self.throttleInterval {
+            flushTask?.cancel()
+            flushTask = nil
+            pendingNarration = nil
+            self.narration = narration
+            lastPublishedAt = now
+            return
+        }
+        pendingNarration = narration
+        guard flushTask == nil else { return }
+        let remaining = max(0.01, Self.throttleInterval - elapsed)
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.flushTask = nil
+            if let pending = self.pendingNarration {
+                self.pendingNarration = nil
+                if self.narration != pending {
+                    self.narration = pending
+                }
+                self.lastPublishedAt = Date()
+            }
+        }
     }
 
     func reset() {
+        flushTask?.cancel()
+        flushTask = nil
+        pendingNarration = nil
+        lastPublishedAt = nil
         actionText = ""
         narration = ""
         self.startedAt = nil
@@ -6628,6 +6858,7 @@ private struct StoryCachedTurnRender {
     let smallBlock: StorySmallBlock
     let proseNarration: String
     let segments: [StoryProseSegment]
+    let hasStructuredSegment: Bool
 }
 
 /// Caches per-turn CoT extraction, display regex output, `<small>` action block extraction,
@@ -6665,13 +6896,27 @@ private final class StoryTurnRenderCache {
             tips: extracted.tips
         )
         let proseNarration = smallBlock.prose
-        let segments = StoryFrontendBlockParser.split(proseNarration)
+        let segments = StoryFrontendBlockParser.split(proseNarration).filter { segment in
+            if case .html(let htmlFragment) = segment {
+                return !StoryTurnNarrationContentView.isBlankHTMLFragment(htmlFragment)
+            }
+            return true
+        }
+        let hasStructuredSegment = segments.contains { segment in
+            switch segment {
+            case .prose:
+                return false
+            case .html, .details, .comment:
+                return true
+            }
+        }
         let computed = StoryCachedTurnRender(
             thinkingSplit: thinkingSplit,
             renderedNarration: renderedNarration,
             smallBlock: smallBlock,
             proseNarration: proseNarration,
-            segments: segments
+            segments: segments,
+            hasStructuredSegment: hasStructuredSegment
         )
         storage[key] = computed
         insertionOrder.append(key)
@@ -6876,7 +7121,7 @@ private struct StoryRecapTimelineSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                                 HStack(alignment: .top, spacing: 12) {
                                     VStack(spacing: 0) {

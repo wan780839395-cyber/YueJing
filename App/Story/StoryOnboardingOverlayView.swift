@@ -23,6 +23,7 @@ struct StoryOnboardingOverlayView: View {
     @State private var transitionForward = true
     @State private var isLoadingQuestions = false
     @State private var isGeneratingOpening = false
+    @State private var hasAttemptedAutoOpening = false
     @State private var streamingPreview: String = ""
     @State private var errorMessage: String?
     @State private var activeTask: Task<Void, Never>?
@@ -116,6 +117,9 @@ struct StoryOnboardingOverlayView: View {
                         if isGeneratingOpening {
                             generatingOpeningStage
                                 .transition(.opacity)
+                        } else if errorMessage != nil {
+                            retryOpeningStage
+                                .transition(.opacity)
                         } else if isLoadingQuestions && questions.isEmpty {
                             loadingQuestionsStage
                                 .transition(.opacity)
@@ -123,6 +127,9 @@ struct StoryOnboardingOverlayView: View {
                             questionStage(questions[currentIndex])
                                 .id(currentIndex)
                                 .transition(questionTransition)
+                        } else {
+                            generatingOpeningStage
+                                .transition(.opacity)
                         }
 
                         if let errorMessage {
@@ -149,8 +156,14 @@ struct StoryOnboardingOverlayView: View {
             if loadedExcerpt.isEmpty {
                 loadedExcerpt = session.opening
             }
-            if questions.isEmpty && !isLoadingQuestions {
-                loadQuestions()
+            inferredGenre = StoryImmersiveOpeningGenerator.inferWorldGenre(
+                bookTitle: session.bookTitle,
+                excerpt: session.opening,
+                chapterTitles: []
+            )
+            if !hasAttemptedAutoOpening && !isGeneratingOpening {
+                hasAttemptedAutoOpening = true
+                generateCustomOpening()
             }
             if !reduceMotion {
                 withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
@@ -225,7 +238,7 @@ struct StoryOnboardingOverlayView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(style.accent)
                         .accessibilityHidden(true)
-                    Text("入戏问答")
+                    Text("序幕编撰")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(style.accent)
                 }
@@ -243,37 +256,15 @@ struct StoryOnboardingOverlayView: View {
 
             Button {
                 isEditorFocused = false
-                savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
-                StoryHaptics.selection()
-                isPresentingTemplatePicker = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "rectangle.stack")
-                        .font(.caption.weight(.semibold))
-                        .accessibilityHidden(true)
-                    Text("载入角色卡")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(style.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(style.accentSoft.opacity(0.9), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isGeneratingOpening)
-            .opacity(isGeneratingOpening ? 0.45 : 1)
-            .accessibilityIdentifier("story.theater.onboarding.loadTemplate")
-
-            Button {
-                isEditorFocused = false
                 activeTask?.cancel()
+                activeTask = nil
                 StoryHaptics.selection()
                 onSkip()
             } label: {
-                Text("跳过")
-                    .font(.subheadline.weight(.medium))
+                Text("跳过序幕直接开演")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(style.secondary)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 13)
                     .padding(.vertical, 7)
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay {
@@ -283,9 +274,7 @@ struct StoryOnboardingOverlayView: View {
                     }
             }
             .buttonStyle(.plain)
-            .disabled(isGeneratingOpening)
-            .opacity(isGeneratingOpening ? 0.45 : 1)
-            .accessibilityLabel("跳过入戏问答，直接进入故事剧场")
+            .accessibilityLabel("跳过序幕直接开演，进入故事剧场")
             .accessibilityIdentifier("story.theater.onboarding.skip")
         }
     }
@@ -631,7 +620,7 @@ struct StoryOnboardingOverlayView: View {
                     Text("正在为你编撰专属序幕…")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(style.foreground)
-                    Text("结合原著开篇与你的入戏回答实时生成")
+                    Text("已载入角色建档与原著开篇，正在实时生成开场白")
                         .font(.caption2)
                         .foregroundStyle(style.secondary)
                 }
@@ -669,6 +658,69 @@ struct StoryOnboardingOverlayView: View {
                 .allowsHitTesting(false)
         }
         .shadow(color: style.accent.opacity(style.isDark ? 0.24 : 0.14), radius: 18, x: 0, y: 6)
+    }
+
+    private var retryOpeningStage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(style.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("专属序幕编撰未完成")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(style.foreground)
+                    Text("你可以重试生成专属开场白，或直接跳过序幕进入故事剧场。")
+                        .font(.caption2)
+                        .foregroundStyle(style.secondary)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    StoryHaptics.selection()
+                    atmospherePulse += 1
+                    generateCustomOpening()
+                } label: {
+                    Label("重试编撰序幕", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(style.primaryButtonForeground)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                        .background(style.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.theater.onboarding.retry")
+
+                Button {
+                    StoryHaptics.selection()
+                    activeTask?.cancel()
+                    activeTask = nil
+                    onSkip()
+                } label: {
+                    Text("直接开演")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(style.foreground)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                        .background(style.subtleSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(
+            style.surface.opacity(style.isDark ? 0.56 : 0.72),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(style.edge.opacity(0.6), lineWidth: 0.9)
+                .allowsHitTesting(false)
+        }
     }
 
     private func errorBanner(_ message: String) -> some View {

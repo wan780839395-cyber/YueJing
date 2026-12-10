@@ -78,7 +78,18 @@ public enum StoryImageModelVault {
         return record
     }
 
-    public static func load() throws -> StoryImageModelConfiguration? { try read()?.validated() }
+    private final class ConfigCache: @unchecked Sendable { var value: StoryImageModelConfiguration?? }
+    private static let cacheLock = NSLock()
+    private static let configCache = ConfigCache()
+
+    public static func load() throws -> StoryImageModelConfiguration? {
+        try cacheLock.withLock {
+            if let cached = configCache.value { return cached }
+            let loaded = try read()?.validated()
+            configCache.value = .some(loaded)
+            return loaded
+        }
+    }
 
     public static func hasSavedKey() -> Bool { (try? read()?.apiKey.isEmpty) == false }
 
@@ -113,13 +124,16 @@ public enum StoryImageModelVault {
         _ = try record.validated()
         let values: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(record),
                                      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        let query = identity as CFDictionary
-        var status = SecItemUpdate(query, values as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(identity.merging(values) { _, new in new } as CFDictionary, nil)
-            if status == errSecDuplicateItem { status = SecItemUpdate(query, values as CFDictionary) }
+        try cacheLock.withLock {
+            let query = identity as CFDictionary
+            var status = SecItemUpdate(query, values as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(identity.merging(values) { _, new in new } as CFDictionary, nil)
+                if status == errSecDuplicateItem { status = SecItemUpdate(query, values as CFDictionary) }
+            }
+            guard status == errSecSuccess else { throw StoryModelVaultError.unavailable }
+            configCache.value = nil
         }
-        guard status == errSecSuccess else { throw StoryModelVaultError.unavailable }
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, size: String = "1024x1024") throws {
@@ -135,8 +149,11 @@ public enum StoryImageModelVault {
     }
 
     public static func clear() throws {
-        let status = SecItemDelete(identity as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
+        try cacheLock.withLock {
+            let status = SecItemDelete(identity as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
+            configCache.value = .some(nil)
+        }
     }
 
     fileprivate static func credential(for configuration: StoryImageModelConfiguration) throws -> String {

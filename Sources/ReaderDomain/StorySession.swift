@@ -26,6 +26,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var origin: String = ""
     public var appearanceNote: String = ""
     public var initialRelationship: String = ""
+    public var realm: StoryCharacterRealmOption? = nil
     public var difficulty: StoryCharacterDifficulty? = nil
     public var pickedTraits: [StoryCharacterTrait] = []
     public var rolledTraits: [StoryCharacterTrait] = []
@@ -49,9 +50,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
                 difficulty: StoryCharacterDifficulty? = nil, pickedTraits: [StoryCharacterTrait] = [], rolledTraits: [StoryCharacterTrait] = [],
                 pickedKeepsakes: [StoryCharacterKeepsake] = [], rolledKeepsakes: [StoryCharacterKeepsake] = [],
                 rollTicketsSpent: Int = 0, misfortuneCompensation: Int = 0,
-                personalityCompass: StoryPersonalityCompass? = nil, companion: StoryOpeningCompanion? = nil) {
+                personalityCompass: StoryPersonalityCompass? = nil, companion: StoryOpeningCompanion? = nil, realm: StoryCharacterRealmOption? = nil) {
         self.gender = gender; self.age = age; self.attributes = attributes
         self.race = race; self.origin = origin; self.appearanceNote = appearanceNote; self.initialRelationship = initialRelationship
+        self.realm = realm
         self.difficulty = difficulty; self.pickedTraits = pickedTraits; self.rolledTraits = rolledTraits
         self.pickedKeepsakes = pickedKeepsakes; self.rolledKeepsakes = rolledKeepsakes
         self.rollTicketsSpent = rollTicketsSpent; self.misfortuneCompensation = misfortuneCompensation
@@ -71,6 +73,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         origin = try fields.decodeIfPresent(String.self, forKey: .origin) ?? ""
         appearanceNote = try fields.decodeIfPresent(String.self, forKey: .appearanceNote) ?? ""
         initialRelationship = try fields.decodeIfPresent(String.self, forKey: .initialRelationship) ?? ""
+        realm = try fields.decodeIfPresent(StoryCharacterRealmOption.self, forKey: .realm)
         difficulty = try fields.decodeIfPresent(StoryCharacterDifficulty.self, forKey: .difficulty)
         pickedTraits = try fields.decodeIfPresent([StoryCharacterTrait].self, forKey: .pickedTraits) ?? []
         rolledTraits = try fields.decodeIfPresent([StoryCharacterTrait].self, forKey: .rolledTraits) ?? []
@@ -105,6 +108,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         var head: [String] = []
         if !clean(gender).isEmpty { head.append("性别：" + clean(gender)) }
         if !clean(age).isEmpty { head.append("年龄：" + clean(age)) }
+        if let realm { head.append("开局境界与实力定位：\(realm.name)。\(realm.promptRule) 越阶需有情节依据，不因玩家自述直接晋级。") }
         if !clean(race).isEmpty { head.append("种族：" + clean(race)) }
         if !clean(origin).isEmpty { head.append("出身：" + clean(origin)) }
         if !clean(appearanceNote).isEmpty { head.append("外貌与仪态：" + clean(appearanceNote)) }

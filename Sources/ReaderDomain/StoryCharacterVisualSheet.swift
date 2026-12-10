@@ -392,15 +392,31 @@ public enum StoryCharacterVisualStore {
         }
     }
 
+    private final class DecodeCache: @unchecked Sendable {
+        struct Key: Hashable { let defaultsID: ObjectIdentifier, sessionID: UUID }
+        struct Entry { let rawData: Data, sheets: [StoryCharacterVisualSheet] }
+        var entries: [Key: Entry] = [:]
+    }
+    private static let cacheLock = NSLock()
+    private static let decodeCache = DecodeCache()
+
     private static func storageKey(for sessionID: UUID) -> String {
         keyPrefix + sessionID.uuidString
     }
 
     public static func load(sessionID: UUID, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
-        guard let data = defaults.data(forKey: storageKey(for: sessionID)),
-              let list = try? JSONDecoder().decode([StoryCharacterVisualSheet].self, from: data) else {
+        let key = DecodeCache.Key(defaultsID: ObjectIdentifier(defaults), sessionID: sessionID)
+        guard let data = defaults.data(forKey: storageKey(for: sessionID)) else {
+            cacheLock.withLock { _ = decodeCache.entries.removeValue(forKey: key) }
             return []
         }
+        if let cached = cacheLock.withLock({ decodeCache.entries[key] }), cached.rawData == data {
+            return cached.sheets
+        }
+        guard let list = try? JSONDecoder().decode([StoryCharacterVisualSheet].self, from: data) else {
+            return []
+        }
+        cacheLock.withLock { decodeCache.entries[key] = .init(rawData: data, sheets: list) }
         return list
     }
 

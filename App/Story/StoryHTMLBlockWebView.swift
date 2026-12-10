@@ -136,6 +136,42 @@ struct StoryHTMLStyleTokens: Equatable {
     let fontStack: String
     let baseFontSizePx: Int
 
+    private struct CacheKey: Hashable {
+        let palette: StoryResolvedStyle.PaletteKind
+        let typography: StoryResolvedStyle.TypographyKind
+        let isDark: Bool
+        let followPresetHTMLFont: Bool
+        let fontSizeRounded: Int
+        let fontFamily: StoryReadingFontFamily
+        let customFontName: String
+    }
+
+    @MainActor
+    private static var cache: [CacheKey: StoryHTMLStyleTokens] = [:]
+
+    @MainActor
+    static func cached(for style: StoryResolvedStyle) -> StoryHTMLStyleTokens {
+        let reading = style.readingTypography.validated
+        let key = CacheKey(
+            palette: style.palette,
+            typography: style.typography,
+            isDark: style.isDark,
+            followPresetHTMLFont: reading.followPresetHTMLFont,
+            fontSizeRounded: Int(reading.fontSize.rounded()),
+            fontFamily: reading.fontFamily,
+            customFontName: style.customFontName ?? ""
+        )
+        if let existing = cache[key] {
+            return existing
+        }
+        let tokens = StoryHTMLStyleTokens(style: style)
+        if cache.count >= 32 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = tokens
+        return tokens
+    }
+
     @MainActor
     init(style: StoryResolvedStyle) {
         self.isDark = style.isDark
@@ -871,6 +907,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
 
     static let heightMessageName = "yjHeight"
     static let stscriptMessageName = "yjSTscript"
+    private static let sharedProcessPool = WKProcessPool()
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -884,6 +921,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.processPool = Self.sharedProcessPool
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.allowsInlineMediaPlayback = false
@@ -1207,7 +1245,7 @@ struct StoryHTMLBlockWebView: View {
     }
 
     var body: some View {
-        let tokens = StoryHTMLStyleTokens(style: style)
+        let tokens = StoryHTMLStyleTokens.cached(for: style)
         VStack(alignment: .leading, spacing: 0) {
             headerBar
 
@@ -1447,6 +1485,7 @@ struct StoryTurnNarrationContentView: View {
     let immersiveTemplatePattern: String
     let branchVariables: [String: String]
     var precomputedSegments: [StoryProseSegment]? = nil
+    var precomputedHasStructuredSegment: Bool? = nil
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     var body: some View {
@@ -1481,19 +1520,20 @@ struct StoryTurnNarrationContentView: View {
         )
     }
 
-    private static func isBlankHTMLFragment(_ html: String) -> Bool {
+    private static let blankStripRegexes: [NSRegularExpression] = [
+        #"<!--.*?-->"#,
+        #"<script\b[^>]*>.*?</script>"#,
+        #"<style\b[^>]*>.*?</style>"#,
+        #"<template\b[^>]*>.*?</template>"#
+    ].compactMap { try? NSRegularExpression(pattern: "(?is)\($0)") }
+
+    private static let blankTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#)
+
+    static func isBlankHTMLFragment(_ html: String) -> Bool {
         var stripped = html
-        let stripPatterns = [
-            #"(?is)<!--.*?-->"#,
-            #"(?is)<script\b[^>]*>.*?</script>"#,
-            #"(?is)<style\b[^>]*>.*?</style>"#,
-            #"(?is)<template\b[^>]*>.*?</template>"#
-        ]
-        for pattern in stripPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
-                stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
-            }
+        for regex in blankStripRegexes {
+            let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+            stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
         }
         let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
@@ -1506,7 +1546,7 @@ struct StoryTurnNarrationContentView: View {
         if hasMediaOrInteractive {
             return false
         }
-        if let tagRegex = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#) {
+        if let tagRegex = blankTagStripRegex {
             let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             let visibleText = tagRegex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1530,16 +1570,21 @@ struct StoryTurnNarrationContentView: View {
     @ViewBuilder
     private func segmentedContentBlock(renderHTMLPanels: Bool) -> some View {
         let segments = precomputedSegments ?? StoryFrontendBlockParser.split(renderedNarration)
-        let hasStructuredSegment = segments.contains { segment in
-            switch segment {
-            case .prose:
-                return false
-            case .html(let htmlFragment):
-                return renderHTMLPanels && !Self.isBlankHTMLFragment(htmlFragment)
-            case .details, .comment:
-                return true
+        let hasStructuredSegment: Bool = {
+            if let precomputed = precomputedHasStructuredSegment, renderHTMLPanels {
+                return precomputed
             }
-        }
+            return segments.contains { segment in
+                switch segment {
+                case .prose:
+                    return false
+                case .html(let htmlFragment):
+                    return renderHTMLPanels && !Self.isBlankHTMLFragment(htmlFragment)
+                case .details, .comment:
+                    return true
+                }
+            }
+        }()
 
         if !hasStructuredSegment {
             StoryFormattedProseView(text: renderedNarration, style: style)
@@ -2183,8 +2228,28 @@ struct StoryFormattedProseView: View {
         let paragraphs: [String]
     }
 
+    private static let maxCacheEntries = 120
+    private static var parseCache: [String: FormattedBlock] = [:]
+    private static var parseCacheOrder: [String] = []
+    private static var imageSplitCache: [String: [StoryImageTagSegment]] = [:]
+    private static var imageSplitCacheOrder: [String] = []
+
+    private static func cachedImageSplit(_ raw: String) -> [StoryImageTagSegment] {
+        if let cached = imageSplitCache[raw] {
+            return cached
+        }
+        let parsed = StoryImageTagParser.split(raw)
+        if imageSplitCache.count >= maxCacheEntries, let oldest = imageSplitCacheOrder.first {
+            imageSplitCacheOrder.removeFirst()
+            imageSplitCache.removeValue(forKey: oldest)
+        }
+        imageSplitCache[raw] = parsed
+        imageSplitCacheOrder.append(raw)
+        return parsed
+    }
+
     var body: some View {
-        let imageSegments = StoryImageTagParser.split(text)
+        let imageSegments = Self.cachedImageSplit(text)
         let hasImagePrompt = imageSegments.contains {
             if case .imagePrompt = $0 { return true }
             return false
@@ -2224,6 +2289,9 @@ struct StoryFormattedProseView: View {
     }
 
     private static func parse(_ raw: String) -> FormattedBlock {
+        if let cached = parseCache[raw] {
+            return cached
+        }
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -2233,17 +2301,25 @@ struct StoryFormattedProseView: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        guard !lines.isEmpty else {
-            return FormattedBlock(chapterHeading: nil, paragraphs: [raw])
-        }
-
-        if lines.count >= 2, looksLikeChapterHeading(lines[0]) {
-            return FormattedBlock(
+        let result: FormattedBlock
+        if lines.isEmpty {
+            result = FormattedBlock(chapterHeading: nil, paragraphs: [raw])
+        } else if lines.count >= 2, looksLikeChapterHeading(lines[0]) {
+            result = FormattedBlock(
                 chapterHeading: lines[0],
                 paragraphs: Array(lines.dropFirst())
             )
+        } else {
+            result = FormattedBlock(chapterHeading: nil, paragraphs: lines)
         }
-        return FormattedBlock(chapterHeading: nil, paragraphs: lines)
+
+        if parseCache.count >= maxCacheEntries, let oldest = parseCacheOrder.first {
+            parseCacheOrder.removeFirst()
+            parseCache.removeValue(forKey: oldest)
+        }
+        parseCache[raw] = result
+        parseCacheOrder.append(raw)
+        return result
     }
 
     private static func looksLikeChapterHeading(_ line: String) -> Bool {
@@ -2314,14 +2390,120 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         var updatedAt: Date
     }
 
+    struct GenerationKey: Hashable {
+        let sessionID: UUID?
+        let normalizedPrompt: String
+    }
+
+    enum GenerationStatus: Equatable {
+        case generating
+        case failed(String)
+    }
+
     static let shared = StoryGeneratedImageGalleryStore()
 
     @Published private(set) var items: [Item] = []
+    @Published private(set) var generationStatuses: [GenerationKey: GenerationStatus] = [:]
 
     private let ioQueue = DispatchQueue(label: "com.yuejing.story.imageGallery.io", qos: .utility)
     @Published private(set) var loadedSessionIDs: Set<UUID> = []
     private var loadingSessionIDs: Set<UUID> = []
     private var fileNamesByID: [UUID: String] = [:]
+    private var activeGenerationTasks: [GenerationKey: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    func generationKey(sessionID: UUID?, prompt: String) -> GenerationKey {
+        GenerationKey(sessionID: sessionID, normalizedPrompt: Self.normalizedPrompt(prompt))
+    }
+
+    func generationStatus(for sessionID: UUID?, prompt: String) -> GenerationStatus? {
+        let key = generationKey(sessionID: sessionID, prompt: prompt)
+        guard !key.normalizedPrompt.isEmpty else { return nil }
+        return generationStatuses[key]
+    }
+
+    func enqueueManagedGeneration(
+        sessionID: UUID?,
+        promptToUse: String,
+        effectivePrompt: String,
+        visualSheets: [StoryCharacterVisualSheet],
+        existingGalleryItemID: UUID?,
+        configuration: StoryImageModelConfiguration,
+        forceRestart: Bool = false
+    ) {
+        let key = generationKey(sessionID: sessionID, prompt: promptToUse)
+        guard !key.normalizedPrompt.isEmpty else { return }
+        if !forceRestart, activeGenerationTasks[key] != nil {
+            return
+        }
+        if forceRestart {
+            activeGenerationTasks.removeValue(forKey: key)?.task.cancel()
+        }
+        let runID = UUID()
+        generationStatuses[key] = .generating
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeGenerationTasks[key]?.id == runID {
+                    self.activeGenerationTasks.removeValue(forKey: key)
+                }
+            }
+            do {
+                let refPaths = StoryIllustrationDirector.referencePaths(
+                    forPrompt: effectivePrompt,
+                    sheets: visualSheets
+                )
+                var refData: [Data] = []
+                if StoryInlineImageGuidance.batchMode() == .sequential,
+                   let sid = sessionID,
+                   let prevItem = self.items(for: sid).first,
+                   prevItem.id != existingGalleryItemID,
+                   let jpeg = prevItem.image.jpegData(compressionQuality: 0.78) {
+                    refData.append(jpeg)
+                }
+                let data = try await StoryImageGenerator.generate(
+                    prompt: promptToUse,
+                    referenceImagePaths: refPaths,
+                    referenceImageData: refData,
+                    configuration: configuration
+                )
+                guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else {
+                    return
+                }
+                guard let image = UIImage(data: data) else {
+                    self.generationStatuses[key] = .failed("返回的图片数据无法解码。")
+                    return
+                }
+                if let existingID = existingGalleryItemID,
+                   self.items.contains(where: { $0.id == existingID }) {
+                    self.update(id: existingID, prompt: promptToUse, image: image)
+                } else {
+                    _ = self.record(
+                        sessionID: sessionID,
+                        prompt: promptToUse,
+                        image: image
+                    )
+                }
+                self.generationStatuses.removeValue(forKey: key)
+            } catch is CancellationError {
+                if self.activeGenerationTasks[key]?.id == runID,
+                   self.generationStatuses[key] == .generating {
+                    self.generationStatuses.removeValue(forKey: key)
+                }
+            } catch {
+                guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else {
+                    return
+                }
+                self.generationStatuses[key] = .failed("画面生成失败：\(error.localizedDescription)")
+            }
+        }
+        activeGenerationTasks[key] = (id: runID, task: task)
+    }
+
+    func cancelManagedGeneration(sessionID: UUID?, prompt: String) {
+        let key = generationKey(sessionID: sessionID, prompt: prompt)
+        activeGenerationTasks.removeValue(forKey: key)?.task.cancel()
+        generationStatuses.removeValue(forKey: key)
+    }
 
     func items(for sessionID: UUID) -> [Item] {
         items.filter { $0.sessionID == sessionID }
@@ -2329,36 +2511,7 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
 
     func cachedItem(for sessionID: UUID?, prompt: String) -> Item? {
         if let sessionID {
-            if !loadedSessionIDs.contains(sessionID) {
-                let directory = Self.sessionDirectoryURL(for: sessionID)
-                let loaded = Self.loadRecordsFromDisk(in: directory)
-                loadedSessionIDs.insert(sessionID)
-                loadingSessionIDs.remove(sessionID)
-                if !loaded.isEmpty {
-                    var existingIDs = Set(items.map(\.id))
-                    var appended = false
-                    for entry in loaded {
-                        fileNamesByID[entry.record.id] = entry.record.fileName
-                        guard !existingIDs.contains(entry.record.id) else { continue }
-                        existingIDs.insert(entry.record.id)
-                        items.append(
-                            Item(
-                                id: entry.record.id,
-                                sessionID: entry.record.sessionID ?? sessionID,
-                                prompt: entry.record.prompt,
-                                image: entry.image,
-                                updatedAt: entry.record.updatedAt
-                            )
-                        )
-                        appended = true
-                    }
-                    if appended {
-                        items.sort { $0.updatedAt > $1.updatedAt }
-                    }
-                }
-            } else {
-                ensureLoaded(for: sessionID)
-            }
+            ensureLoaded(for: sessionID)
         }
         let normalizedTarget = Self.normalizedPrompt(prompt)
         guard !normalizedTarget.isEmpty else { return nil }
@@ -2798,31 +2951,24 @@ struct StoryInlineImageCard: View {
             if let sid = sessionID {
                 visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
                 worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+                StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: sid)
             }
-            let targetPrompt = composedPrompt
-            if generatedImage == nil,
-               let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: targetPrompt) {
-                generatedImage = cached.image
-                galleryItemID = cached.id
-                lastGeneratedComposedPrompt = targetPrompt
-                hasAutoTriggered = true
-                return
-            }
-            if StoryImageRuntimeSettings.autoGenerateEnabled(),
-               generatedImage == nil,
-               !isGenerating,
-               !hasAutoTriggered,
-               errorMessage == nil,
-               (try? StoryImageModelVault.load()) != nil {
-                hasAutoTriggered = true
-                triggerGenerate()
-            }
+            syncFromGalleryStore(for: composedPrompt)
+            attemptAutoGenerateIfReady()
+        }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$items) { _ in
+            syncFromGalleryStore(for: composedPrompt)
+        }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$generationStatuses) { _ in
+            syncFromGalleryStore(for: composedPrompt)
+        }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$loadedSessionIDs) { _ in
+            syncFromGalleryStore(for: composedPrompt)
+            attemptAutoGenerateIfReady()
         }
         .onDisappear {
-            if isGenerating && generatedImage == nil {
-                hasAutoTriggered = false
-            }
-            cancelGeneration()
+            // Keep auto-queued generation tasks alive in StoryGeneratedImageGalleryStore
+            // so scrolling a long chapter never aborts or drops pending illustrations.
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.inlineImage.card")
@@ -2854,7 +3000,7 @@ struct StoryInlineImageCard: View {
                         customPrompt = trimmed
                     }
                     isEditingPrompt = false
-                    triggerGenerate()
+                    triggerGenerate(forceRestart: true)
                 } label: {
                     Label("应用并重绘", systemImage: "sparkles")
                         .font(.caption.weight(.semibold))
@@ -2894,7 +3040,7 @@ struct StoryInlineImageCard: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button {
-                    triggerGenerate()
+                    triggerGenerate(forceRestart: true)
                 } label: {
                     Label(primaryTitle, systemImage: primaryIcon)
                         .font(.caption.weight(.semibold))
@@ -3009,105 +3155,108 @@ struct StoryInlineImageCard: View {
         let variant = Self.momentFramingVariants[momentVariantIndex % Self.momentFramingVariants.count]
         momentVariantIndex += 1
         customPrompt = "\(base), \(variant)"
-        triggerGenerate()
+        triggerGenerate(forceRestart: true)
     }
 
     private func triggerCycleStyleAndRegenerate() {
         let presets = styleStore.presets
         guard presets.count > 1 else {
-            triggerGenerate()
+            triggerGenerate(forceRestart: true)
             return
         }
         let currentIndex = presets.firstIndex(where: { $0.id == activeStyle.id }) ?? 0
         let nextPreset = presets[(currentIndex + 1) % presets.count]
         applySelectedStyle(nextPreset)
-        triggerGenerate()
+        triggerGenerate(forceRestart: true)
     }
 
     private func applySelectedStyle(_ picked: StoryImageStylePreset) {
         overrideStyleID = picked.id
         errorMessage = nil
         let nextPrompt = StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: picked)
-        if let cached = StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, prompt: nextPrompt) {
-            generatedImage = cached.image
-            galleryItemID = cached.id
-            lastGeneratedComposedPrompt = nextPrompt
+        syncFromGalleryStore(for: nextPrompt)
+    }
+
+    private func syncFromGalleryStore(for targetPrompt: String) {
+        let store = StoryGeneratedImageGalleryStore.shared
+        if let cached = store.cachedItem(for: sessionID, prompt: targetPrompt) {
+            if galleryItemID != cached.id || lastGeneratedComposedPrompt != targetPrompt || generatedImage == nil {
+                generatedImage = cached.image
+                galleryItemID = cached.id
+                lastGeneratedComposedPrompt = targetPrompt
+            }
+            if isGenerating { isGenerating = false }
+            if isQueued { isQueued = false }
+            if errorMessage != nil { errorMessage = nil }
+            hasAutoTriggered = true
+            return
         }
+        switch store.generationStatus(for: sessionID, prompt: targetPrompt) {
+        case .generating:
+            if !isGenerating { isGenerating = true }
+            if isQueued { isQueued = false }
+            if errorMessage != nil { errorMessage = nil }
+            hasAutoTriggered = true
+        case .failed(let message):
+            if isGenerating { isGenerating = false }
+            if isQueued { isQueued = false }
+            if errorMessage != message { errorMessage = message }
+        case nil:
+            if isGenerating && generateTask == nil {
+                isGenerating = false
+                isQueued = false
+            }
+        }
+    }
+
+    private func attemptAutoGenerateIfReady() {
+        if let sid = sessionID, !StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid) {
+            return
+        }
+        guard StoryImageRuntimeSettings.autoGenerateEnabled(),
+              generatedImage == nil,
+              !isGenerating,
+              !hasAutoTriggered,
+              errorMessage == nil,
+              (try? StoryImageModelVault.load()) != nil else {
+            return
+        }
+        hasAutoTriggered = true
+        triggerGenerate(forceRestart: false)
     }
 
     private func cancelGeneration() {
         activeGenerateID = nil
         generateTask?.cancel()
         generateTask = nil
+        StoryGeneratedImageGalleryStore.shared.cancelManagedGeneration(
+            sessionID: sessionID,
+            prompt: composedPrompt
+        )
         isGenerating = false
         isQueued = false
     }
 
-    private func triggerGenerate() {
-        guard !isGenerating else { return }
+    private func triggerGenerate(forceRestart: Bool = false) {
+        if !forceRestart, isGenerating { return }
         errorMessage = nil
         guard let config = try? StoryImageModelVault.load() else {
             errorMessage = "尚未配置生图模型，请先在右上角「设置 → 模型配置」中填写生图模型。"
             return
         }
         let promptToUse = composedPrompt
-        let requestID = UUID()
-        activeGenerateID = requestID
+        let existingIDForUpdate = (lastGeneratedComposedPrompt == promptToUse) ? galleryItemID : nil
         isGenerating = true
         isQueued = false
-        generateTask?.cancel()
-        generateTask = Task { @MainActor in
-            defer {
-                if activeGenerateID == requestID {
-                    isGenerating = false
-                    isQueued = false
-                    activeGenerateID = nil
-                    generateTask = nil
-                }
-            }
-            do {
-                let refPaths = StoryIllustrationDirector.referencePaths(
-                    forPrompt: effectivePrompt,
-                    sheets: visualSheets
-                )
-                var refData: [Data] = []
-                if StoryInlineImageGuidance.batchMode() == .sequential,
-                   let sid = sessionID,
-                   let prevItem = StoryGeneratedImageGalleryStore.shared.items(for: sid).first,
-                   prevItem.id != galleryItemID,
-                   let jpeg = prevItem.image.jpegData(compressionQuality: 0.78) {
-                    refData.append(jpeg)
-                }
-                let data = try await StoryImageGenerator.generate(
-                    prompt: promptToUse,
-                    referenceImagePaths: refPaths,
-                    referenceImageData: refData,
-                    configuration: config
-                )
-                guard !Task.isCancelled, activeGenerateID == requestID else { return }
-                guard let image = UIImage(data: data) else {
-                    errorMessage = "返回的图片数据无法解码。"
-                    return
-                }
-                generatedImage = image
-                if let existingID = galleryItemID, lastGeneratedComposedPrompt == promptToUse {
-                    StoryGeneratedImageGalleryStore.shared.update(id: existingID, prompt: promptToUse, image: image)
-                } else {
-                    let recorded = StoryGeneratedImageGalleryStore.shared.record(
-                        sessionID: sessionID,
-                        prompt: promptToUse,
-                        image: image
-                    )
-                    galleryItemID = recorded.id
-                }
-                lastGeneratedComposedPrompt = promptToUse
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, activeGenerateID == requestID else { return }
-                errorMessage = "画面生成失败：\(error.localizedDescription)"
-            }
-        }
+        StoryGeneratedImageGalleryStore.shared.enqueueManagedGeneration(
+            sessionID: sessionID,
+            promptToUse: promptToUse,
+            effectivePrompt: effectivePrompt,
+            visualSheets: visualSheets,
+            existingGalleryItemID: existingIDForUpdate,
+            configuration: config,
+            forceRestart: forceRestart
+        )
     }
 }
 

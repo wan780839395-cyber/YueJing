@@ -507,8 +507,10 @@ public enum StoryImmersiveOpeningGenerator {
 
     public static func prepareOpeningDraft(session: StorySession, configuration: StoryModelConfiguration,
                                            preset: StoryPresetVersion? = nil) throws -> Draft {
+        let stage = session.profile?.entryHook.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stageRule = stage.isEmpty ? "" : "请判断开局舞台、人际关系与近期目标能否自然接入原著开篇：能则自然相遇；若身处别峰或独立门庭，就从玩家所在地与身边人物写起，把原著开篇当作同期背景线索，不强行同地，也不提前达成目标。\n"
         let prompt = "根据原著开篇与角色档案写本分支序幕，以可立即回应的入场钩子收尾。不替玩家决定行动。\n"
-            + (session.profile?.promptText ?? session.premise)
+            + stageRule + (session.profile?.promptText ?? session.premise)
         var seed = session
         seed.customOpening = nil
         let draft = try StoryGenerationBuilder.prepare(session: seed, turns: [], preset: preset, action: prompt,

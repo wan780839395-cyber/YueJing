@@ -66,10 +66,16 @@ struct StoryLaunchView: View {
     @State private var misfortuneCompensation: Int = 0
     @State private var personalityCompass: StoryPersonalityCompass = StoryPersonalityCompass()
     @State private var openingCompanion: StoryOpeningCompanion = StoryOpeningCompanion()
+    @State private var selectedRealm: StoryCharacterRealmOption? = nil
     @State private var worldDeconstruction: StoryWorldDeconstructionResult? = nil
     @State private var isDeconstructingWorld = false
     @State private var deconstructionError: String? = nil
     @State private var deconstructionTask: Task<Void, Never>? = nil
+    @State private var deconstructedBookID: String? = nil
+    @State private var activeDeconstructionBookID: String? = nil
+    @State private var wizardPage: StorySetupWizardPage = .bookAndIdentity
+    @State private var wizardTransitionForward = true
+    @State private var isOpeningPreviewExpanded = false
     @State private var profileIdentity: String = ""
     @State private var profilePersonality: String = ""
     @State private var profileBackground: String = ""
@@ -170,7 +176,8 @@ struct StoryLaunchView: View {
             pickedKeepsakes: pickedKeepsakes,
             rolledKeepsakes: rolledKeepsakes,
             rollTicketsSpent: rollTicketsSpent,
-            misfortuneCompensation: misfortuneCompensation
+            misfortuneCompensation: misfortuneCompensation,
+            realmSpent: selectedRealm?.cost ?? 0
         )
     }
 
@@ -196,7 +203,8 @@ struct StoryLaunchView: View {
             rollTicketsSpent: rollTicketsSpent,
             misfortuneCompensation: misfortuneCompensation,
             personalityCompass: personalityCompass,
-            companion: openingCompanion.enabled ? openingCompanion : nil
+            companion: openingCompanion.enabled ? openingCompanion : nil,
+            realm: selectedRealm
         )
         return profile
     }
@@ -254,6 +262,43 @@ struct StoryLaunchView: View {
         return false
     }
 
+    private var isSetupRoute: Bool {
+        route == .setup
+    }
+
+    private var canAdvanceFromPage1: Bool {
+        selectedBook != nil && !trimmedRoleName.isEmpty && !model.importing
+    }
+
+    private var isHubAtmospherePaused: Bool {
+        !isViewActive
+            || !isRouteActive
+            || isPresentingConfigCenter
+            || isPresentingModelConfig
+            || isPresentingCardTemplatePicker
+            || pendingDeleteSession != nil
+    }
+
+    private var wizardBottomHint: String? {
+        switch wizardPage {
+        case .bookAndIdentity:
+            if model.importing {
+                return "正在导入书籍，请等待导入完成。"
+            }
+            if selectedBook == nil {
+                return "请先选择一本小说，或点击「导入新书」。"
+            }
+            if trimmedRoleName.isEmpty {
+                return "请填写角色名后再进入下一步。"
+            }
+            return nil
+        case .personality, .raceAndOrigin:
+            return nil
+        case .buildAndLaunch:
+            return setupSubmitHint
+        }
+    }
+
     private var activeTheaterStyle: StoryResolvedStyle? {
         guard case .session(let active) = route else { return nil }
         let recipe = sessionNavigationRecipe
@@ -290,8 +335,12 @@ struct StoryLaunchView: View {
             if case .session = route {
                 EmptyView()
             } else {
-                StoryAtmosphereCanvas(appearance: appearance, pulseToken: hubAtmospherePulse)
-                    .ignoresSafeArea()
+                StoryAtmosphereCanvas(
+                    appearance: appearance,
+                    pulseToken: hubAtmospherePulse,
+                    isPaused: isHubAtmospherePaused
+                )
+                .ignoresSafeArea()
             }
 
             Group {
@@ -315,33 +364,11 @@ struct StoryLaunchView: View {
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(route != .hub)
-        .toolbar(isSessionRoute ? .hidden : .visible, for: .navigationBar)
+        .toolbar((isSessionRoute || isSetupRoute) ? .hidden : .visible, for: .navigationBar)
         .toolbarBackground(navigationBarBackgroundColor, for: .navigationBar)
-        .toolbarBackground(isSessionRoute ? .hidden : .visible, for: .navigationBar)
+        .toolbarBackground((isSessionRoute || isSetupRoute) ? .hidden : .visible, for: .navigationBar)
         .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
         .toolbar {
-            if route == .setup {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        returnToHub()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                                .font(.subheadline.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text("故事列表")
-                                .font(AppVisualStyle.actionFont)
-                        }
-                        .foregroundStyle(navigationLeadingAccent)
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(AppControlButtonStyle(foreground: navigationLeadingAccent, cornerRadius: 12))
-                    .accessibilityLabel("返回故事列表")
-                    .accessibilityIdentifier("story.nav.back")
-                }
-            }
             if route == .hub {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -470,6 +497,25 @@ struct StoryLaunchView: View {
         }
         .onChange(of: preselectedBookID) { _ in
             applyPreselectedBookIfNeeded()
+        }
+        .onChange(of: selectedBookID) { newBookID in
+            guard route == .setup else { return }
+            guard let newBookID else {
+                deconstructionTask?.cancel()
+                deconstructionTask = nil
+                isDeconstructingWorld = false
+                activeDeconstructionBookID = nil
+                worldDeconstruction = nil
+                deconstructedBookID = nil
+                deconstructionError = nil
+                return
+            }
+            if deconstructedBookID != newBookID {
+                worldDeconstruction = nil
+                deconstructionError = nil
+                selectedRealm = nil
+            }
+            triggerWorldDeconstruction(forceRefresh: false)
         }
     }
 
@@ -1073,68 +1119,277 @@ struct StoryLaunchView: View {
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 
-    // MARK: - Setup View
+    // MARK: - Setup 4-Page Immersive Wizard
+
+    private var wizardPageTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .move(edge: wizardTransitionForward ? .trailing : .leading).combined(with: .opacity),
+            removal: .move(edge: wizardTransitionForward ? .leading : .trailing).combined(with: .opacity)
+        )
+    }
+
+    private func navigateWizard(to target: StorySetupWizardPage) {
+        guard target != wizardPage else { return }
+        focusedField = nil
+        wizardTransitionForward = target.rawValue >= wizardPage.rawValue
+        StoryHaptics.selection()
+        if reduceMotion {
+            wizardPage = target
+        } else {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                wizardPage = target
+            }
+        }
+    }
 
     private var setupContent: some View {
         VStack(spacing: 0) {
-            StoryBuildLedgerPillBar(
-                ledger: currentBuildLedger,
-                appearance: appearance
+            StorySetupWizardTopBar(
+                currentPage: wizardPage,
+                canAdvanceFromPage1: canAdvanceFromPage1,
+                isDeconstructingWorld: isDeconstructingWorld,
+                hasWorldDeconstruction: worldDeconstruction != nil,
+                isBusy: isStartingStory || isGeneratingOpening,
+                appearance: appearance,
+                onClose: { returnToHub() },
+                onSelectPage: { page in navigateWizard(to: page) }
             )
-            .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    bookSelectionSection
-                    if selectedBook != nil {
-                        StoryWorldIntelCard(
-                            result: worldDeconstruction,
-                            isLoading: isDeconstructingWorld,
-                            errorMessage: deconstructionError,
-                            appearance: appearance,
-                            onDeconstruct: { triggerWorldDeconstruction() }
-                        )
-                    }
-                    roleSetupSection
-                    StoryCharacterTraitsBuildPanel(
-                        difficulty: profileDifficulty,
-                        ledger: currentBuildLedger,
-                        pickedTraits: $pickedTraits,
-                        rolledTraits: $rolledTraits,
-                        rollTicketsSpent: $rollTicketsSpent,
-                        misfortuneCompensation: $misfortuneCompensation,
-                        appearance: appearance
-                    )
-                    StoryCharacterKeepsakesBuildPanel(
-                        difficulty: profileDifficulty,
-                        ledger: currentBuildLedger,
-                        recommendedKeepsakes: worldDeconstruction?.keepsakes ?? [],
-                        pickedKeepsakes: $pickedKeepsakes,
-                        rolledKeepsakes: $rolledKeepsakes,
-                        rollTicketsSpent: $rollTicketsSpent,
-                        appearance: appearance
-                    )
-                    StoryOpeningCompanionCard(
-                        companion: $openingCompanion,
-                        appearance: appearance
-                    )
-                    StoryPersonalityCompassCard(
-                        compass: $personalityCompass,
-                        appearance: appearance
-                    )
-                    if let startErrorMessage {
-                        startErrorCard(message: startErrorMessage)
-                    }
-                    startActionSection
-                }
+            if wizardPage == .buildAndLaunch
+                || (wizardPage == .raceAndOrigin && !(worldDeconstruction?.realmOptions.isEmpty ?? true)) {
+                StoryBuildLedgerPillBar(
+                    ledger: currentBuildLedger,
+                    appearance: appearance
+                )
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 8)
-                .padding(.bottom, 32)
+                .padding(.bottom, 6)
             }
-            .scrollDismissesKeyboard(.interactively)
+
+            ZStack {
+                switch wizardPage {
+                case .bookAndIdentity:
+                    wizardPage1Content
+                        .id(StorySetupWizardPage.bookAndIdentity)
+                        .transition(wizardPageTransition)
+                case .personality:
+                    wizardPage2Content
+                        .id(StorySetupWizardPage.personality)
+                        .transition(wizardPageTransition)
+                case .raceAndOrigin:
+                    wizardPage3Content
+                        .id(StorySetupWizardPage.raceAndOrigin)
+                        .transition(wizardPageTransition)
+                case .buildAndLaunch:
+                    wizardPage4Content
+                        .id(StorySetupWizardPage.buildAndLaunch)
+                        .transition(wizardPageTransition)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            StorySetupWizardBottomBar(
+                currentPage: wizardPage,
+                canAdvanceFromPage1: canAdvanceFromPage1,
+                canSubmitStory: canSubmitStory,
+                isStartingStory: isStartingStory,
+                isGeneratingOpening: isGeneratingOpening,
+                hintText: wizardBottomHint,
+                appearance: appearance,
+                primaryButtonForeground: primaryButtonForeground,
+                onPrevious: {
+                    if let prev = wizardPage.previousPage {
+                        navigateWizard(to: prev)
+                    }
+                },
+                onNext: {
+                    if let next = wizardPage.nextPage {
+                        navigateWizard(to: next)
+                    }
+                },
+                onStartStory: { beginStartStory() }
+            )
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("story.setup.wizard")
+    }
+
+    private var wizardPage1Content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                bookSelectionSection
+                roleSetupSection
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var wizardPage2Content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                StoryPersonalityCompassCard(
+                    compass: $personalityCompass,
+                    appearance: appearance
+                )
+                StorySetupStageAndGoalCard(
+                    entryHook: $profileEntryHook,
+                    appearance: appearance
+                )
+                StorySetupInitialRelationshipCard(
+                    initialRelationship: $profileInitialRelationship,
+                    appearance: appearance,
+                    primaryButtonForeground: primaryButtonForeground
+                )
+                if isDeconstructingWorld {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(appearance.accent)
+                        Text("摘要模型正在后台深度拆解原著世界观，下一页将自动填入专属种族与出身推荐…")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.accentSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var wizardPage3Content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if selectedBook != nil {
+                    StoryWorldIntelCard(
+                        result: worldDeconstruction,
+                        isLoading: isDeconstructingWorld,
+                        errorMessage: deconstructionError,
+                        appearance: appearance,
+                        onDeconstruct: { triggerWorldDeconstruction(forceRefresh: true) }
+                    )
+                }
+                StorySetupRaceOriginSection(
+                    worldDeconstruction: worldDeconstruction,
+                    isDeconstructingWorld: isDeconstructingWorld,
+                    profileRace: $profileRace,
+                    profileOrigin: $profileOrigin,
+                    appearance: appearance,
+                    primaryButtonForeground: primaryButtonForeground
+                )
+                StorySetupRealmSection(
+                    realmOptions: worldDeconstruction?.realmOptions ?? [],
+                    selectedRealm: $selectedRealm,
+                    difficulty: profileDifficulty,
+                    remainingPoints: currentBuildLedger.remainingPoints,
+                    appearance: appearance,
+                    primaryButtonForeground: primaryButtonForeground
+                )
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var wizardPage4Content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 12) {
+                    StoryCharacterAttributesAllocatorView(
+                        attributes: $profileAttributes,
+                        appearance: appearance,
+                        compact: true,
+                        useExternalBudget: true,
+                        budgetRemaining: currentBuildLedger.remainingPoints,
+                        budgetHint: "六维属性（共享 \(profileDifficulty.title) 难度总预算）",
+                        defaultResetAttributes: profileDifficulty.defaultAttributes
+                    )
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+
+                StoryCharacterTraitsBuildPanel(
+                    difficulty: profileDifficulty,
+                    ledger: currentBuildLedger,
+                    pickedTraits: $pickedTraits,
+                    rolledTraits: $rolledTraits,
+                    rollTicketsSpent: $rollTicketsSpent,
+                    misfortuneCompensation: $misfortuneCompensation,
+                    appearance: appearance
+                )
+
+                StoryCharacterKeepsakesBuildPanel(
+                    difficulty: profileDifficulty,
+                    ledger: currentBuildLedger,
+                    recommendedKeepsakes: worldDeconstruction?.keepsakes ?? [],
+                    pickedKeepsakes: $pickedKeepsakes,
+                    rolledKeepsakes: $rolledKeepsakes,
+                    rollTicketsSpent: $rollTicketsSpent,
+                    appearance: appearance
+                )
+
+                StoryOpeningCompanionCard(
+                    companion: $openingCompanion,
+                    appearance: appearance
+                )
+
+                DisclosureGroup(isExpanded: $isOpeningPreviewExpanded) {
+                    immersiveOpeningSection
+                        .padding(.top, 10)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "text.book.closed")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自定义序幕与开篇预览（选填）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(appearance.foreground)
+                            Text(trimmedCustomOpening.isEmpty ? "不填则进入剧场后自动为你实时编撰专属序幕" : "已填写自定义序幕（\(trimmedCustomOpening.count) 字）")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+
+                if let startErrorMessage {
+                    startErrorCard(message: startErrorMessage)
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private var nextToQuestionnaireButton: some View {
@@ -1676,70 +1931,6 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("种族 / 血脉（选填）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    if let races = worldDeconstruction?.races, !races.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(races, id: \.self) { race in
-                                    let selected = profileRace == race
-                                    Button {
-                                        StoryHaptics.selection()
-                                        profileRace = selected ? "" : race
-                                    } label: {
-                                        Text(race)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 5)
-                                            .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    TextField("如：人族、半妖血脉、精灵、自然人…", text: $profileRace)
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("开局出身 / 职业（选填）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    if let origins = worldDeconstruction?.origins, !origins.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(origins, id: \.self) { origin in
-                                    let selected = profileOrigin == origin
-                                    Button {
-                                        StoryHaptics.selection()
-                                        profileOrigin = selected ? "" : origin
-                                    } label: {
-                                        Text(origin)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 5)
-                                            .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    TextField("如：边城散修、落魄世家子弟、自由调查员…", text: $profileOrigin)
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
                     Text("外貌初印象（选填）")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
@@ -1748,48 +1939,12 @@ struct StoryLaunchView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("可选初见关系（不填则按原著自然展开）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(["陌生偶遇", "同门故旧", "欢喜冤家", "临时债主", "潜在宿敌"], id: \.self) { rel in
-                                let selected = profileInitialRelationship == rel
-                                Button {
-                                    StoryHaptics.selection()
-                                    profileInitialRelationship = selected ? "" : rel
-                                } label: {
-                                    Text(rel)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 5)
-                                        .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                                .allowsHitTesting(false)
                         }
-                    }
-                    TextField("自定义初见关系（选填）", text: $profileInitialRelationship)
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-
-                StoryCharacterAttributesAllocatorView(
-                    attributes: $profileAttributes,
-                    appearance: appearance,
-                    compact: true,
-                    useExternalBudget: true,
-                    budgetRemaining: currentBuildLedger.remainingPoints,
-                    budgetHint: "六维属性（共享 \(profileDifficulty.title) 难度总预算）",
-                    defaultResetAttributes: profileDifficulty.defaultAttributes
-                )
-
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2091,10 +2246,17 @@ struct StoryLaunchView: View {
         misfortuneCompensation = 0
         personalityCompass = StoryPersonalityCompass()
         openingCompanion = StoryOpeningCompanion()
+        selectedRealm = nil
         worldDeconstruction = nil
         deconstructionError = nil
         deconstructionTask?.cancel()
         deconstructionTask = nil
+        isDeconstructingWorld = false
+        deconstructedBookID = nil
+        activeDeconstructionBookID = nil
+        wizardPage = .bookAndIdentity
+        wizardTransitionForward = true
+        isOpeningPreviewExpanded = false
         profileIdentity = ""
         profilePersonality = ""
         profileBackground = ""
@@ -2117,6 +2279,9 @@ struct StoryLaunchView: View {
         pendingImportTicket = nil
         sessionNavigationRecipe = nil
         route = .setup
+        if selectedBook != nil {
+            triggerWorldDeconstruction(forceRefresh: false)
+        }
     }
 
     private func transitionToSetupStep(_ step: SetupStep) {
@@ -2167,38 +2332,67 @@ struct StoryLaunchView: View {
         }
     }
 
-    private func triggerWorldDeconstruction() {
+    private func triggerWorldDeconstruction(forceRefresh: Bool = false) {
         guard let service = model.service, let book = selectedBook else { return }
+        let targetBookID = book.id
+
+        if !forceRefresh {
+            if let cached = StoryWorldDeconstructionCache.load(bookID: targetBookID) {
+                deconstructionTask?.cancel()
+                deconstructionTask = nil
+                isDeconstructingWorld = false
+                activeDeconstructionBookID = nil
+                deconstructionError = nil
+                worldDeconstruction = cached
+                deconstructedBookID = targetBookID
+                return
+            }
+            if isDeconstructingWorld && activeDeconstructionBookID == targetBookID {
+                return
+            }
+        }
+
         deconstructionTask?.cancel()
+        activeDeconstructionBookID = targetBookID
         isDeconstructingWorld = true
         deconstructionError = nil
         deconstructionTask = Task { @MainActor in
             defer {
-                isDeconstructingWorld = false
-                deconstructionTask = nil
+                if activeDeconstructionBookID == targetBookID {
+                    isDeconstructingWorld = false
+                    activeDeconstructionBookID = nil
+                    deconstructionTask = nil
+                }
             }
             do {
                 let context = try await service.storyWorldDeconstructionContext(for: book)
-                guard !Task.isCancelled else { return }
-                let config = (try? StoryModelVault.loadOnboardingConfiguration())
-                    ?? (try? StoryModelVault.loadSummaryConfiguration())
+                guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                let config = (try? StoryModelVault.loadSummaryConfiguration())
                     ?? (try? StoryModelVault.load())
                 if let config {
                     let draft = try StoryWorldDeconstructor.prepareDraft(context: context, configuration: config)
                     let result = try await StoryWorldDeconstructor.deconstruct(draft)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                    StoryWorldDeconstructionCache.save(result, bookID: targetBookID)
                     worldDeconstruction = result
+                    deconstructedBookID = targetBookID
                 } else {
                     worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
+                    deconstructedBookID = targetBookID
                 }
-                StoryHaptics.success()
+                if forceRefresh {
+                    StoryHaptics.success()
+                }
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
-                deconstructionError = "模型拆书暂不可用，已使用本地基础世界情报。"
-                if let context = try? await service.storyWorldDeconstructionContext(for: book) {
+                guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                deconstructionError = "摘要模型拆书暂不可用，已使用本地基础世界情报。"
+                if let context = try? await service.storyWorldDeconstructionContext(for: book),
+                   !Task.isCancelled,
+                   selectedBookID == targetBookID {
                     worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
+                    deconstructedBookID = targetBookID
                 }
             }
         }
@@ -2311,6 +2505,10 @@ struct StoryLaunchView: View {
         focusedField = nil
         cancelActiveStart()
         cancelActiveOpeningGeneration()
+        deconstructionTask?.cancel()
+        deconstructionTask = nil
+        isDeconstructingWorld = false
+        activeDeconstructionBookID = nil
         pendingImportTicket = nil
         importStatusBanner = nil
         startErrorMessage = nil
@@ -2499,6 +2697,10 @@ struct StoryLaunchView: View {
         guard canSubmitStory, startTask == nil, let service = model.service, let book = selectedBook else { return }
         focusedField = nil
         cancelActiveOpeningGeneration()
+        deconstructionTask?.cancel()
+        deconstructionTask = nil
+        isDeconstructingWorld = false
+        activeDeconstructionBookID = nil
         let name = trimmedRoleName
         let detail = composedPremiseSummary
         let profile = composedProfile
@@ -2654,6 +2856,10 @@ struct StoryLaunchView: View {
         cancelActiveOpeningGeneration()
         cancelActiveStart()
         cancelActiveDelete()
+        deconstructionTask?.cancel()
+        deconstructionTask = nil
+        isDeconstructingWorld = false
+        activeDeconstructionBookID = nil
         consumedPreselectedBookID = nil
         if clearPendingImport {
             pendingImportTicket = nil

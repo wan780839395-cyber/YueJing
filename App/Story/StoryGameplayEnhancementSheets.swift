@@ -1216,6 +1216,12 @@ struct StoryCharacterProfileSheet: View {
                             dossierDetailRow(label: "年龄", value: age)
                             dossierDetailRow(label: "种族", value: session.profile?.race ?? "")
                             dossierDetailRow(label: "出身", value: session.profile?.origin ?? "")
+                            if let realm = session.profile?.realm, !realm.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                dossierDetailRow(
+                                    label: "初始境界",
+                                    value: realm.summary.isEmpty ? realm.name : "\(realm.name)（\(realm.summary)）"
+                                )
+                            }
                             dossierDetailRow(label: "身份与立场", value: identity)
                             dossierDetailRow(label: "性格与腔调", value: personality)
                             dossierDetailRow(label: "出身来历", value: background)
@@ -1714,19 +1720,17 @@ struct StoryCharacterProfileSheet: View {
                 traitsDict[k] = v
             }
         }
-        return StoryCharacterProfile(
-            gender: gender.trimmingCharacters(in: .whitespacesAndNewlines),
-            age: age.trimmingCharacters(in: .whitespacesAndNewlines),
-            attributes: attributes,
-            identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
-            personality: personality.trimmingCharacters(in: .whitespacesAndNewlines),
-            background: background.trimmingCharacters(in: .whitespacesAndNewlines),
-            entryHook: entryHook.trimmingCharacters(in: .whitespacesAndNewlines),
-            worldGenre: worldGenre.trimmingCharacters(in: .whitespacesAndNewlines),
-            traits: traitsDict,
-            qaRecords: session.profile?.qaRecords ?? [],
-            tavernCard: session.profile?.tavernCard
-        )
+        var updated = session.profile ?? StoryCharacterProfile()
+        updated.gender = gender.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.age = age.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.attributes = attributes
+        updated.identity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.personality = personality.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.background = background.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.entryHook = entryHook.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.worldGenre = worldGenre.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.traits = traitsDict
+        return updated
     }
 
     private func saveCurrentAsTemplate() {

@@ -7,24 +7,34 @@ import UIKit
 /// Lightweight tactile feedback helper for Story interactions.
 @MainActor
 enum StoryHaptics {
+    #if canImport(UIKit)
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private static let heavyImpactGenerator = UIImpactFeedbackGenerator(style: .heavy)
+    private static let notificationGenerator = UINotificationFeedbackGenerator()
+    #endif
+
     static func selection() {
         #if canImport(UIKit)
-        let generator = UISelectionFeedbackGenerator()
-        generator.selectionChanged()
+        selectionGenerator.selectionChanged()
         #endif
     }
 
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
         #if canImport(UIKit)
-        let generator = UIImpactFeedbackGenerator(style: style)
-        generator.impactOccurred()
+        switch style {
+        case .light: lightImpactGenerator.impactOccurred()
+        case .medium: mediumImpactGenerator.impactOccurred()
+        case .heavy: heavyImpactGenerator.impactOccurred()
+        default: UIImpactFeedbackGenerator(style: style).impactOccurred()
+        }
         #endif
     }
 
     static func success() {
         #if canImport(UIKit)
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
+        notificationGenerator.notificationOccurred(.success)
         #endif
     }
 }
@@ -34,6 +44,7 @@ enum StoryHaptics {
 struct StoryAtmosphereCanvas: View {
     let appearance: LibraryAppearance
     let pulseToken: Int
+    var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rippleStartDate: Date?
@@ -61,10 +72,10 @@ struct StoryAtmosphereCanvas: View {
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if isPaused || reduceMotion {
                 staticBackdrop
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
                     animatedBackdrop(date: timeline.date)
                 }
             }
@@ -72,7 +83,7 @@ struct StoryAtmosphereCanvas: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onChange(of: pulseToken) { _ in
-            guard !reduceMotion else { return }
+            guard !isPaused, !reduceMotion else { return }
             rippleStartDate = Date()
         }
     }

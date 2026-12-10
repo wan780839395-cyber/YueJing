@@ -72,6 +72,9 @@ struct StoryBuildLedgerPillBar: View {
                         receiptRow("六维属性消耗", "-\(ledger.attributeSpent) 点")
                         receiptRow("自选特质消耗", "-\(ledger.pickedTraitSpent) 点")
                         receiptRow("自选随身物消耗", "-\(ledger.pickedKeepsakeSpent) 点")
+                        if ledger.realmSpent > 0 {
+                            receiptRow("初始境界 / 位阶消耗", "-\(ledger.realmSpent) 点")
+                        }
                         receiptRow("盲盒 Roll 门票（不退）", "-\(ledger.rollTicketsSpent) 点")
                         if ledger.negativeBonus > 0 {
                             receiptRow("负向短板返还", "+\(ledger.negativeBonus) 点")
@@ -160,6 +163,23 @@ struct StoryWorldIntelCard: View {
                 .accessibilityIdentifier("story.setup.deconstructBook")
             }
 
+            if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(appearance.accent)
+                    Text("摘要模型正在后台深度拆解原著世界观…")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(appearance.accentSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("story.setup.deconstructStatus")
+            }
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.caption2)
@@ -180,7 +200,7 @@ struct StoryWorldIntelCard: View {
                     }
                 }
             } else if !isLoading {
-                Text("点击「开始拆书」读取前 28 章目录、开篇与设定词碎片，自动生成适配本书的种族、出身、年龄、原著角色与奇物推荐。")
+                Text("选书后将自动优先由摘要模型后台拆解前 28 章目录与设定碎片，生成适配本书的种族、出身、年龄、原著角色与奇物推荐；也可手动点击「重新拆书」。")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -890,5 +910,705 @@ struct StoryPersonalityCompassCard: View {
                 .allowsHitTesting(false)
         }
         .accessibilityIdentifier("story.setup.personalityCompass")
+    }
+}
+
+// MARK: - 4-Page Fullscreen Character Creation Wizard Chrome & Sections
+
+enum StorySetupWizardPage: Int, CaseIterable, Equatable, Identifiable {
+    case bookAndIdentity = 0
+    case personality = 1
+    case raceAndOrigin = 2
+    case buildAndLaunch = 3
+
+    var id: Int { rawValue }
+    var stepNumber: Int { rawValue + 1 }
+
+    var title: String {
+        switch self {
+        case .bookAndIdentity: return "选书与铸印"
+        case .personality: return "性情罗盘"
+        case .raceAndOrigin: return "种族与出身"
+        case .buildAndLaunch: return "筋骨奇物与搭子"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .bookAndIdentity: return "选定原著与主角轮廓，后台同步拆解世界观"
+        case .personality: return "微调六轴性情罗盘与可选初见关系"
+        case .raceAndOrigin: return "参考原著情报定下种族血脉与开局出身"
+        case .buildAndLaunch: return "分配六维属性、特质奇物与开局搭子"
+        }
+    }
+
+    var previousPage: StorySetupWizardPage? {
+        StorySetupWizardPage(rawValue: rawValue - 1)
+    }
+
+    var nextPage: StorySetupWizardPage? {
+        StorySetupWizardPage(rawValue: rawValue + 1)
+    }
+}
+
+@MainActor
+struct StorySetupWizardTopBar: View {
+    let currentPage: StorySetupWizardPage
+    let canAdvanceFromPage1: Bool
+    let isDeconstructingWorld: Bool
+    let hasWorldDeconstruction: Bool
+    let isBusy: Bool
+    let appearance: LibraryAppearance
+    let onClose: () -> Void
+    let onSelectPage: (StorySetupWizardPage) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button(action: onClose) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("故事列表")
+                            .font(AppVisualStyle.actionFont)
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+                .accessibilityLabel("返回故事列表")
+                .accessibilityIdentifier("story.nav.back")
+
+                Spacer(minLength: 4)
+
+                VStack(spacing: 1) {
+                    Text(currentPage.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(appearance.foreground)
+                        .lineLimit(1)
+                    Text("第 \(currentPage.stepNumber) / \(StorySetupWizardPage.allCases.count) 步")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if isDeconstructingWorld {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(appearance.accent)
+                        Text("拆书中")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(appearance.accentSoft, in: Capsule())
+                } else if hasWorldDeconstruction {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.accent)
+                            .accessibilityHidden(true)
+                        Text("已拆书")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(appearance.accentSoft.opacity(0.8), in: Capsule())
+                } else {
+                    Color.clear
+                        .frame(width: 64, height: 26)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(StorySetupWizardPage.allCases) { page in
+                    let isReached = page.rawValue <= currentPage.rawValue
+                    let isCurrent = page == currentPage
+                    let isUnlocked = page == .bookAndIdentity || canAdvanceFromPage1
+                    Button {
+                        guard isUnlocked, !isBusy, page != currentPage else { return }
+                        StoryHaptics.selection()
+                        onSelectPage(page)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Capsule()
+                                .fill(
+                                    isCurrent
+                                        ? appearance.accent
+                                        : (isReached ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.45))
+                                )
+                                .frame(height: isCurrent ? 5 : 4)
+                            Text(page.title)
+                                .font(.system(size: 10, weight: isCurrent ? .bold : .medium))
+                                .foregroundStyle(isCurrent ? appearance.accent : appearance.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isUnlocked || isBusy)
+                    .opacity(isUnlocked ? 1 : 0.55)
+                }
+            }
+            .accessibilityIdentifier("story.setup.stepProgress")
+
+            Text(currentPage.subtitle)
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, LibraryAppearance.horizontalInset)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+        .background(appearance.surface.opacity(0.95))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(appearance.edge.opacity(0.65))
+                .frame(height: 0.6)
+        }
+    }
+}
+
+@MainActor
+struct StorySetupWizardBottomBar: View {
+    let currentPage: StorySetupWizardPage
+    let canAdvanceFromPage1: Bool
+    let canSubmitStory: Bool
+    let isStartingStory: Bool
+    let isGeneratingOpening: Bool
+    let hintText: String?
+    let appearance: LibraryAppearance
+    let primaryButtonForeground: Color
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+    let onStartStory: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let hintText, !hintText.isEmpty {
+                Text(hintText)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 2)
+            }
+
+            HStack(spacing: 10) {
+                if currentPage != .bookAndIdentity {
+                    Button(action: onPrevious) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text("上一步")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.foreground,
+                        surface: appearance.subtleSurface,
+                        border: appearance.edge.opacity(0.75),
+                        cornerRadius: 16
+                    ))
+                    .disabled(isStartingStory || isGeneratingOpening)
+                    .accessibilityIdentifier("story.setup.wizard.prev")
+                }
+
+                if let nextPage = currentPage.nextPage {
+                    let canNext = currentPage != .bookAndIdentity || canAdvanceFromPage1
+                    Button(action: onNext) {
+                        HStack(spacing: 6) {
+                            Text("下一步：\(nextPage.title)")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.right")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: primaryButtonForeground,
+                        surface: appearance.accent,
+                        cornerRadius: 16
+                    ))
+                    .disabled(!canNext || isStartingStory || isGeneratingOpening)
+                    .opacity((canNext && !isStartingStory && !isGeneratingOpening) ? 1 : 0.45)
+                    .accessibilityIdentifier("story.setup.wizard.next")
+                } else {
+                    Button(action: onStartStory) {
+                        HStack(spacing: 8) {
+                            if isStartingStory {
+                                ProgressView()
+                                    .tint(primaryButtonForeground)
+                                Text("正在读取书内开篇…")
+                                    .font(.subheadline.weight(.semibold))
+                            } else {
+                                Image(systemName: "sparkles")
+                                    .font(.subheadline.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text("开启故事")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: primaryButtonForeground,
+                        surface: appearance.accent,
+                        cornerRadius: 16
+                    ))
+                    .disabled(!canSubmitStory)
+                    .opacity(canSubmitStory ? 1 : 0.45)
+                    .accessibilityHint("读取书内真实开篇并在本地创建故事存档，进入剧场后直接编撰专属序幕")
+                    .accessibilityIdentifier("story.setup.start")
+                }
+            }
+        }
+        .padding(.horizontal, LibraryAppearance.horizontalInset)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(appearance.surface.opacity(0.97))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(appearance.edge.opacity(0.7))
+                .frame(height: 0.6)
+        }
+    }
+}
+
+@MainActor
+struct StorySetupInitialRelationshipCard: View {
+    @Binding var initialRelationship: String
+    let appearance: LibraryAppearance
+    let primaryButtonForeground: Color
+
+    private let relationshipPresets = ["陌生偶遇", "同门故旧", "欢喜冤家", "临时债主", "潜在宿敌"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.2.wave.2")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.sealAccent)
+                    .accessibilityHidden(true)
+                Text("可选初见关系（不填则按原著自然展开）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(relationshipPresets, id: \.self) { rel in
+                        let selected = initialRelationship == rel
+                        Button {
+                            StoryHaptics.selection()
+                            initialRelationship = selected ? "" : rel
+                        } label: {
+                            Text(rel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            TextField("自定义初见关系（选填）", text: $initialRelationship)
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+@MainActor
+struct StorySetupRaceOriginSection: View {
+    let worldDeconstruction: StoryWorldDeconstructionResult?
+    let isDeconstructingWorld: Bool
+    @Binding var profileRace: String
+    @Binding var profileOrigin: String
+    let appearance: LibraryAppearance
+    let primaryButtonForeground: Color
+
+    private static let fallbackRaces = ["人族", "半妖血脉", "灵族", "异人", "自然人"]
+    private static let fallbackOrigins = ["边城散修", "落魄世家", "自由行者", "宗门外门", "江湖游侠"]
+
+    private var displayedRaces: [String] {
+        if let races = worldDeconstruction?.races, !races.isEmpty {
+            return races
+        }
+        return Self.fallbackRaces
+    }
+
+    private var displayedOrigins: [String] {
+        if let origins = worldDeconstruction?.origins, !origins.isEmpty {
+            return origins
+        }
+        return Self.fallbackOrigins
+    }
+
+    private var usesDeconstructedChips: Bool {
+        let hasRaces = !(worldDeconstruction?.races.isEmpty ?? true)
+        let hasOrigins = !(worldDeconstruction?.origins.isEmpty ?? true)
+        return hasRaces || hasOrigins
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("种族 / 血脉（选填）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Text(usesDeconstructedChips ? "原著拆书推荐" : (isDeconstructingWorld ? "本地预置 · 拆书完成后自动刷新" : "通用预置"))
+                        .font(.caption2)
+                        .foregroundStyle(usesDeconstructedChips ? appearance.accent : appearance.secondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(displayedRaces, id: \.self) { race in
+                            let selected = profileRace == race
+                            Button {
+                                StoryHaptics.selection()
+                                profileRace = selected ? "" : race
+                            } label: {
+                                Text(race)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                TextField("如：人族、半妖血脉、精灵、自然人…", text: $profileRace)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.setup.roleRace")
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("开局出身 / 职业（选填）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Text(usesDeconstructedChips ? "原著拆书推荐" : "通用预置")
+                        .font(.caption2)
+                        .foregroundStyle(usesDeconstructedChips ? appearance.accent : appearance.secondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(displayedOrigins, id: \.self) { origin in
+                            let selected = profileOrigin == origin
+                            Button {
+                                StoryHaptics.selection()
+                                profileOrigin = selected ? "" : origin
+                            } label: {
+                                Text(origin)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                TextField("如：边城散修、落魄世家子弟、自由调查员…", text: $profileOrigin)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("story.setup.roleOrigin")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+@MainActor
+struct StorySetupStageAndGoalCard: View {
+    @Binding var entryHook: String
+    let appearance: LibraryAppearance
+
+    private static let inspirationBubbles: [String] = [
+        "身处偏远师门，有疼爱我的师父与古灵精怪的小师妹",
+        "独自在边城客栈落脚，想先攒够盘缠打听江湖风声",
+        "暗中立志登顶剑道绝巅，成为名动天下的第一剑仙",
+        "隐姓埋名蛰伏外门，打算低调发育再择机入局主线",
+        "与原著主角萍水相逢于微末，想趁机改变既定命运"
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "signpost.right.and.left")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityHidden(true)
+                Text("背景与目标（选填）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+            }
+
+            Text("可写开局身处何地、身边人际（如疼爱你的师父与小师妹）或个人近期目标；留空则由 AI 顺着原著开篇自然带你入场，无需受限于第一章位置。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Self.inspirationBubbles, id: \.self) { idea in
+                        let alreadyIncluded = entryHook.contains(idea)
+                        Button {
+                            StoryHaptics.selection()
+                            let trimmed = entryHook.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                entryHook = idea
+                            } else if !alreadyIncluded {
+                                entryHook = "\(trimmed)；\(idea)"
+                            }
+                        } label: {
+                            Text(idea)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(alreadyIncluded ? appearance.secondary : appearance.accent)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    alreadyIncluded ? appearance.subtleSurface : appearance.accentSoft,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            TextField(
+                "例：在青云偏峰跟随疼爱我的师父修行，身边有爱拌嘴的小师妹，立志三年内跻身宗门剑榜…",
+                text: $entryHook,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .lineLimit(3...6)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityIdentifier("story.setup.profile.entryHook")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+@MainActor
+struct StorySetupRealmSection: View {
+    let realmOptions: [StoryCharacterRealmOption]
+    @Binding var selectedRealm: StoryCharacterRealmOption?
+    let difficulty: StoryCharacterDifficulty
+    let remainingPoints: Int?
+    let appearance: LibraryAppearance
+    let primaryButtonForeground: Color
+
+    var body: some View {
+        if !realmOptions.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "flame.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .accessibilityHidden(true)
+                    Text("初始境界 / 位阶（消耗点数）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 4)
+                    Text(selectedRealm.map { "\($0.name) · \($0.cost == 0 ? "0点" : "-\($0.cost)点")" } ?? "随缘留空 · 0点")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(selectedRealm == nil ? appearance.secondary : appearance.accent)
+                }
+
+                VStack(spacing: 8) {
+                    let isBlankSelected = selectedRealm == nil
+                    Button {
+                        StoryHaptics.selection()
+                        selectedRealm = nil
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("随缘留空")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isBlankSelected ? primaryButtonForeground : appearance.foreground)
+                                Text("不额外指定初始境界，交由原著开局自然铺开")
+                                    .font(.caption2)
+                                    .foregroundStyle(isBlankSelected ? primaryButtonForeground.opacity(0.85) : appearance.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Text("0 点")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(isBlankSelected ? primaryButtonForeground : appearance.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isBlankSelected ? Color.white.opacity(0.2) : appearance.subtleSurface,
+                                    in: Capsule()
+                                )
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            isBlankSelected ? appearance.accent : appearance.subtleSurface.opacity(0.55),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.setup.realm.none")
+
+                    ForEach(realmOptions) { option in
+                        let isSelected = selectedRealm?.id == option.id
+                        let currentSpent = selectedRealm?.cost ?? 0
+                        let deltaNeeded = max(0, option.cost - currentSpent)
+                        let isAffordable = difficulty == .unlimited
+                            || isSelected
+                            || (remainingPoints ?? Int.max) >= deltaNeeded
+                        Button {
+                            guard isAffordable else { return }
+                            StoryHaptics.selection()
+                            selectedRealm = isSelected ? nil : option
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(option.name)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                                    if !option.summary.isEmpty {
+                                        Text(option.summary)
+                                            .font(.caption2)
+                                            .foregroundStyle(isSelected ? primaryButtonForeground.opacity(0.88) : appearance.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if !isAffordable {
+                                        Text("剩余点数不足（还需 \(deltaNeeded) 点）")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(appearance.sealAccent)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                Text(option.cost == 0 ? "0 点起步" : "-\(option.cost) 点")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(
+                                        isSelected
+                                            ? primaryButtonForeground
+                                            : (option.cost == 0 ? appearance.secondary : appearance.accent)
+                                    )
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        isSelected
+                                            ? Color.white.opacity(0.2)
+                                            : (option.cost == 0 ? appearance.subtleSurface : appearance.accentSoft),
+                                        in: Capsule()
+                                    )
+                            }
+                            .padding(11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isSelected ? appearance.accent : appearance.subtleSurface.opacity(0.55),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? appearance.accent : appearance.edge.opacity(0.65),
+                                        lineWidth: isSelected ? 1.2 : 0.7
+                                    )
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isAffordable)
+                        .opacity(isAffordable ? 1 : 0.45)
+                        .accessibilityIdentifier("story.setup.realm.\(option.id)")
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityIdentifier("story.setup.realmSection")
+        }
     }
 }

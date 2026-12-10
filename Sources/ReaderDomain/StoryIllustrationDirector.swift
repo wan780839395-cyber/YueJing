@@ -74,14 +74,13 @@ public enum StoryIllustrationDirector {
 
     static func plan(_ source: String, limit: Int) throws -> Plan? {
         guard source.utf8.count <= 128 * 1024 else { throw Failure.oversized }
-        guard StoryInlineImageGuidance.shouldInject(enabled: true, definitions: [source]) else { return nil }
-        if source.range(of: #"(?i)<img\b"#, options: .regularExpression) != nil,
-           StoryFrontendBlockParser.split(source).contains(where: { segment in
+        let split = StoryThinkingExtractor.extract(from: source, allowUnclosed: true)
+        guard !split.isStreamingThinking, StoryInlineImageGuidance.shouldInject(enabled: true, definitions: [split.prose]) else { return nil }
+        if split.prose.range(of: #"(?i)<img\b"#, options: .regularExpression) != nil,
+           StoryFrontendBlockParser.split(split.prose).contains(where: { segment in
                guard case let .prose(text) = segment else { return false }
                return text.range(of: #"(?i)<img\b"#, options: .regularExpression) != nil
            }) { return nil }
-        // An unfinished thought may have no closing tag in storage; do not send its tail.
-        guard !StoryThinkingExtractor.extract(from: source, allowUnclosed: true).isStreamingThinking else { return nil }
         let raw = source as NSString
         var paragraphs: [Paragraph] = [], starts: [Int] = [], ends: [Int] = []
         func collect(_ range: NSRange) {

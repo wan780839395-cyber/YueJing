@@ -32,6 +32,7 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
     public var races: [String]
     public var origins: [String]
     public var canonRoles: [String]
+    public var realmOptions: [StoryCharacterRealmOption]
     public var keepsakes: [StoryCharacterKeepsake]
 
     public init(
@@ -42,7 +43,7 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         races: [String],
         origins: [String],
         canonRoles: [String],
-        keepsakes: [StoryCharacterKeepsake]
+        keepsakes: [StoryCharacterKeepsake], realmOptions: [StoryCharacterRealmOption] = []
     ) {
         self.worldGenre = worldGenre
         self.worldSummary = worldSummary
@@ -51,6 +52,7 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         self.races = races
         self.origins = origins
         self.canonRoles = canonRoles
+        self.realmOptions = realmOptions
         self.keepsakes = keepsakes
     }
 
@@ -64,6 +66,7 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         races = try c.decodeIfPresent([String].self, forKey: .races) ?? []
         origins = try c.decodeIfPresent([String].self, forKey: .origins) ?? []
         canonRoles = try c.decodeIfPresent([String].self, forKey: .canonRoles) ?? []
+        realmOptions = try c.decodeIfPresent([StoryCharacterRealmOption].self, forKey: .realmOptions) ?? []
         keepsakes = try c.decodeIfPresent([StoryCharacterKeepsake].self, forKey: .keepsakes) ?? []
     }
 }
@@ -76,6 +79,21 @@ public enum StoryWorldDeconstructor {
         public let configuration: StoryModelConfiguration
         let body: Data
         let fallback: StoryWorldDeconstructionResult
+    }
+
+    private static func startingRealms(for genre: StoryWorldGenre) -> [StoryCharacterRealmOption] {
+        let names: [String]
+        switch genre {
+        case .xianxia: names = ["尚未引气", "练气入门", "筑基修士", "金丹修士"]
+        case .wuxiaHistorical: names = ["初入江湖", "习武学徒", "门中好手", "一派名家"]
+        case .westernFantasy: names = ["未授职", "见习施法者", "持徽术士", "高阶导师"]
+        case .scifiCyber: names = ["平民身份", "见习技师", "持证工程师", "首席专家"]
+        case .urbanModern, .mysterySuspense, .general: return []
+        }
+        let levels = [(0, "从普通人起步", "不得凭空掌握专业能力。"), (3, "初步训练", "熟悉入门技法，复杂挑战仍需援手。"), (8, "能独当一面", "可以处理本阶常见挑战，但不可跳过准备与代价。"), (15, "久经历练", "在本领域有成熟本领，不等于无敌或天然获得他人服从。")]
+        return zip(names, levels).enumerated().map { index, item in
+            .init(id: "realm_\(genre.rawValue)_\(index)", name: item.0, cost: item.1.0, summary: item.1.1, promptRule: item.1.2)
+        }
     }
 
     public static func offlineFallback(for context: StoryWorldDeconstructionContext) -> StoryWorldDeconstructionResult {
@@ -130,7 +148,7 @@ public enum StoryWorldDeconstructor {
             races: races,
             origins: origins,
             canonRoles: [],
-            keepsakes: Array(StoryCharacterKeepsake.builtInCatalog.prefix(6))
+            keepsakes: Array(StoryCharacterKeepsake.builtInCatalog.prefix(6)), realmOptions: startingRealms(for: genre)
         )
     }
 
@@ -150,6 +168,7 @@ public enum StoryWorldDeconstructor {
                - races: 2~6 个可选种族/血脉（现代都市写 ["普通现代人"] 即可）
                - origins: 4~6 个贴合开篇的出身背景
                - canonRoles: 0~5 个开篇阶段可代入的原著角色名（没有可为空数组）
+               - realmOptions: 按作品实际力量或社会体系列出 0~5 个初始境界，每项含 id、name、cost、summary、promptRule。先给 0 点起步，再按 3、8、15 点拉开差距；没有明确位阶可返回 []，不把位阶等同于无敌。
                - keepsakes: 4~6 个贴合本书体系的开局随身物，每项含 id, name, tier (common|treasured|relic), cost (凡物1~2、秘宝3~4、异宝5~7), description, promptRule。
             """
         let payload: [String: Any] = [
@@ -200,6 +219,10 @@ public enum StoryWorldDeconstructor {
                 let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_ks_\(idx)" : item.id
                 return .init(id: cleanID, name: item.name, tier: item.tier, cost: clamped, description: item.description, promptRule: item.promptRule)
             }
+            var realmIDs = Set<String>()
+            parsed.realmOptions = Array(parsed.realmOptions.filter { item in
+                [0, 3, 8, 15].contains(item.cost) && !item.name.isEmpty && !item.id.isEmpty && realmIDs.insert(item.id).inserted
+            }.prefix(5))
             if parsed.keepsakes.isEmpty { parsed.keepsakes = draft.fallback.keepsakes }
             return parsed
         } catch is CancellationError {
@@ -275,5 +298,64 @@ extension LibraryService {
         let snippets = try await localBookSnippets(for: StoryWorldDeconstructor.keywords, book: book, maxSnippets: 18)
         let genre = StoryImmersiveOpeningGenerator.inferWorldGenre(bookTitle: book.title, excerpt: prose, chapterTitles: titles)
         return .init(bookTitle: book.title, chapterTitles: titles, openingProse: prose, worldSnippets: snippets, worldGenre: genre)
+    }
+}
+
+public enum StoryWorldDeconstructionCache {
+    private static let key = "story.worldDeconstructionCache.v1"
+    private static let maxEntries = 24
+    private static let lock = NSLock()
+
+    private struct Entry: Codable {
+        let bookID: String
+        let result: StoryWorldDeconstructionResult
+    }
+
+    public static func load(bookID: UUID, defaults: UserDefaults = .standard) -> StoryWorldDeconstructionResult? {
+        load(bookID: bookID.uuidString, defaults: defaults)
+    }
+
+    public static func save(_ result: StoryWorldDeconstructionResult, bookID: UUID, defaults: UserDefaults = .standard) {
+        save(result, bookID: bookID.uuidString, defaults: defaults)
+    }
+
+    public static func clear(bookID: UUID, defaults: UserDefaults = .standard) {
+        clear(bookID: bookID.uuidString, defaults: defaults)
+    }
+
+    private static func readAll(defaults: UserDefaults) -> [Entry] {
+        guard let data = defaults.data(forKey: key),
+              let entries = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
+        return entries
+    }
+
+    public static func load(bookID: String, defaults: UserDefaults = .standard) -> StoryWorldDeconstructionResult? {
+        lock.withLock {
+            readAll(defaults: defaults).first { $0.bookID == bookID }?.result
+        }
+    }
+
+    public static func save(_ result: StoryWorldDeconstructionResult, bookID: String, defaults: UserDefaults = .standard) {
+        lock.withLock {
+            var entries = readAll(defaults: defaults)
+            entries.removeAll { $0.bookID == bookID }
+            entries.insert(.init(bookID: bookID, result: result), at: 0)
+            if entries.count > maxEntries { entries.removeSubrange(maxEntries...) }
+            if let data = try? JSONEncoder().encode(entries) {
+                defaults.set(data, forKey: key)
+            }
+        }
+    }
+
+    public static func clear(bookID: String, defaults: UserDefaults = .standard) {
+        lock.withLock {
+            var entries = readAll(defaults: defaults)
+            entries.removeAll { $0.bookID == bookID }
+            if entries.isEmpty {
+                defaults.removeObject(forKey: key)
+            } else if let data = try? JSONEncoder().encode(entries) {
+                defaults.set(data, forKey: key)
+            }
+        }
     }
 }

@@ -494,6 +494,7 @@ enum StoryTheaterRecipeStore {
 struct StoryStyledAtmosphereCanvas: View {
     let style: StoryResolvedStyle
     let pulseToken: Int
+    var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseStartDate: Date?
@@ -521,12 +522,12 @@ struct StoryStyledAtmosphereCanvas: View {
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if isPaused || reduceMotion {
                 Canvas { context, size in
                     drawFrame(in: context, size: size, time: 0, pulseElapsed: nil)
                 }
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
                     let elapsed: Double? = pulseStartDate.map { timeline.date.timeIntervalSince($0) }
                     Canvas { context, size in
                         drawFrame(
@@ -542,7 +543,7 @@ struct StoryStyledAtmosphereCanvas: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onChange(of: pulseToken) { _ in
-            guard !reduceMotion else { return }
+            guard !isPaused, !reduceMotion else { return }
             pulseStartDate = Date()
         }
     }

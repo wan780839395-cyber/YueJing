@@ -22,6 +22,7 @@ struct StoryTavernCoreTests {
         #expect(preset.summary.canSelect)
         let a = session(presetID: preset.summary.id), b = session(presetID: preset.summary.id)
         var tavern = StoryTavernConfiguration()
+        tavern.illustrationMode = .off // Assert the preset/history payload without an optional illustration note.
         tavern.characterName = "守门人"
         tavern.branchVariables[a.id] = ["印记": #"$1\{{char}}"#]
         func draft(_ s: StorySession) throws -> StoryGenerationDraft {
@@ -48,8 +49,9 @@ struct StoryTavernCoreTests {
             """#
             let preset = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "占位符")
             #expect(preset.summary.canSelect)
+            var tavern = StoryTavernConfiguration(); tavern.illustrationMode = .off
             return try StoryGenerationBuilder.prepare(session: session(presetID: preset.summary.id), turns: [], preset: preset,
-                                                      action: "过桥", configuration: config)
+                                                      action: "过桥", configuration: config, tavern: tavern)
         }
         let prompts = #"""
         {"identifier":"empty","marker":true,"content":""},
@@ -402,7 +404,8 @@ struct StoryTavernCoreTests {
         let s = session(presetID: preset.summary.id)
         let turn = StoryTurn(id: UUID(), sequence: 1, action: "推旧门", narration: "旧门旁还有旧门")
         func preview(_ tavern: StoryTavernConfiguration = .init()) throws -> StoryGenerationDraft {
-            try StoryGenerationBuilder.prepare(session: s, turns: [turn], preset: preset, action: "过旧门", configuration: config, tavern: tavern)
+            var plain = tavern; plain.illustrationMode = .off
+            return try StoryGenerationBuilder.prepare(session: s, turns: [turn], preset: preset, action: "过旧门", configuration: config, tavern: plain)
         }
         struct Payload: Decodable { let messages: [StoryModelMessage] }
         let automatic = try preview()

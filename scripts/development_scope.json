@@ -20,24 +20,8 @@
       "name": "healthChecksGateHTTPAndSanitizeFailures"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testV1ShelfRoutesAndStoryDraftWithoutSending"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryCachedIllustrationOpensFromProseAndGallery"
-    },
-    {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
       "name": "sixAttributesEnforceBudgetAndTranslateExtremeScores"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "situationQuestionsAndAdvisorStripThinkingAndReferenceAttributes"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
@@ -48,8 +32,8 @@
       "name": "htmlFenceWithInnerBackticksAndInlineTagsParseAndDetectInteractiveOptions"
     },
     {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "difficultyBudgetsAndLedgerTrackPickedKeepsakesAndTraits"
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "staticAvatarLeavesInlineGuidanceNearActionAndDirectorRequiresConsent"
     },
     {
       "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
@@ -57,43 +41,19 @@
     },
     {
       "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "traitCatalogMeetsMinimumCountAndHasUniqueValidEntries"
+      "name": "worldDeconstructionCachePersistsUpdatesClearsAndEvictsOldestBeyondTwentyFour"
     },
     {
       "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "personalityCompassCompanionAndAntiCheatAnchorText"
+      "name": "visualStoreDecodeCacheReflectsUpsertClearAndDirectDefaultsWrites"
     },
     {
       "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "threeLayerDeconstructionContextAndResultParseJSON"
+      "name": "thirdTurnImageGuidanceFollowsPresetTailAndIgnoresReasoningMarkers"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "reusableTemplateStoresOnlyPortableCharacterFields"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "foundationQuestionsLeadWithAddressAndFallBackByDimension"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "advisorUsesOnlyOpeningAndReturnsOneAnswerAndTwoIdeas"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitReadinessRequiresDrawableInformationNotJustAName"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitFingerprintIgnoresRelationshipUpdatesAndRejectsConcurrentWork"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
-      "name": "generationTypeSelectsEntriesNudgePrefillAndSystemRuns"
+      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "name": "startingRealmCostsRespectBudgetAndOpeningStageIsOptional"
     },
     {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",

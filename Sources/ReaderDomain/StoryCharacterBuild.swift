@@ -127,12 +127,21 @@ public struct StoryCharacterKeepsake: Identifiable, Codable, Equatable, Sendable
     ]
 }
 
+public struct StoryCharacterRealmOption: Identifiable, Codable, Equatable, Sendable {
+    public let id: String, name: String, cost: Int, summary: String, promptRule: String
+
+    public init(id: String, name: String, cost: Int, summary: String, promptRule: String) {
+        self.id = id; self.name = name; self.cost = cost; self.summary = summary; self.promptRule = promptRule
+    }
+}
+
 public struct StoryCharacterBuildLedger: Equatable, Sendable {
     public static let rollCost = 2
     public static let maxNegativeTraits = 2
 
     public let difficulty: StoryCharacterDifficulty
     public let baseBudget: Int?
+    public let realmSpent: Int
     public let attributeSpent: Int
     public let pickedTraitSpent: Int
     public let pickedKeepsakeSpent: Int
@@ -149,7 +158,7 @@ public struct StoryCharacterBuildLedger: Equatable, Sendable {
         pickedKeepsakes: [StoryCharacterKeepsake],
         rolledKeepsakes: [StoryCharacterKeepsake] = [],
         rollTicketsSpent: Int = 0,
-        misfortuneCompensation: Int = 0
+        misfortuneCompensation: Int = 0, realmSpent: Int = 0
     ) -> Self {
         let attrSpent = attributes.enabled ? attributes.totalAllocated : 0
         let traitSpent = pickedTraits.reduce(0) { $0 + $1.spentPoints }
@@ -157,13 +166,14 @@ public struct StoryCharacterBuildLedger: Equatable, Sendable {
         let negBonus = (pickedTraits + rolledTraits).reduce(0) { $0 + $1.bonusPoints }
         let tickets = difficulty == .unlimited ? 0 : max(0, rollTicketsSpent)
         let comp = difficulty == .unlimited ? 0 : max(0, misfortuneCompensation)
+        let realm = max(0, realmSpent)
         let remaining = difficulty.pointBudget.map {
-            $0 + negBonus + comp - attrSpent - traitSpent - keepsakeSpent - tickets
+            $0 + negBonus + comp - attrSpent - traitSpent - keepsakeSpent - tickets - realm
         }
         return .init(
             difficulty: difficulty,
             baseBudget: difficulty.pointBudget,
-            attributeSpent: attrSpent,
+            realmSpent: realm, attributeSpent: attrSpent,
             pickedTraitSpent: traitSpent,
             pickedKeepsakeSpent: keepsakeSpent,
             rollTicketsSpent: tickets,
