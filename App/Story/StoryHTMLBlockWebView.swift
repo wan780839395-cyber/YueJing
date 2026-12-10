@@ -142,7 +142,7 @@ struct StoryHTMLStyleTokens: Equatable {
         let isDark: Bool
         let followPresetHTMLFont: Bool
         let fontSizeRounded: Int
-        let fontFamily: StoryReadingFontFamily
+        let fontFamily: StoryFontFamilyOption
         let customFontName: String
     }
 
@@ -2231,10 +2231,10 @@ struct StoryFormattedProseView: View {
     private static let maxCacheEntries = 120
     private static var parseCache: [String: FormattedBlock] = [:]
     private static var parseCacheOrder: [String] = []
-    private static var imageSplitCache: [String: [StoryImageTagSegment]] = [:]
+    private static var imageSplitCache: [String: [StoryImageSegment]] = [:]
     private static var imageSplitCacheOrder: [String] = []
 
-    private static func cachedImageSplit(_ raw: String) -> [StoryImageTagSegment] {
+    private static func cachedImageSplit(_ raw: String) -> [StoryImageSegment] {
         if let cached = imageSplitCache[raw] {
             return cached
         }
