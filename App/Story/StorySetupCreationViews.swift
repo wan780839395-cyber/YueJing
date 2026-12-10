@@ -181,9 +181,33 @@ struct StoryWorldIntelCard: View {
             }
 
             if let errorMessage {
-                Text(errorMessage)
-                    .font(.caption2)
-                    .foregroundStyle(appearance.sealAccent)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.sealAccent)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(errorMessage)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.sealAccent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button(action: onDeconstruct) {
+                        Label(isLoading ? "正在重试拆书…" : "重试拆书", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLoading)
+                    .accessibilityIdentifier("story.setup.deconstructRetry")
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.sealSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if let result {
@@ -217,7 +241,7 @@ struct StoryWorldIntelCard: View {
     }
 }
 
-// MARK: - Traits Panel (74 Tiered Traits + 2-Point Blind Box Roll)
+// MARK: - Traits Panel (Tiered Traits + Single-Roll Blind Box)
 
 @MainActor
 struct StoryCharacterTraitsBuildPanel: View {
@@ -271,14 +295,31 @@ struct StoryCharacterTraitsBuildPanel: View {
         }
     }
 
+    private func performSingleTraitRoll() {
+        StoryHaptics.selection()
+        if let offer = StoryBuildRollEngine.rollTraits(
+            excluding: ownedIDs,
+            negativeCount: negativeCount,
+            ledger: ledger
+        ) {
+            rollTicketsSpent += offer.chargedTickets
+            activeOffer = offer
+            noticeMessage = nil
+        } else {
+            noticeMessage = "点数不足或剩余特质已抽空，无法开启单抽盲盒。"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let rollCharge = difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
+        let canRoll = (ledger.remainingPoints.map { $0 >= rollCharge } ?? true)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("分级特质（\(StoryCharacterTraitCatalog.all.count) 项 · 短板最多 \(StoryCharacterBuildLedger.maxNegativeTraits) 个）")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Text("自选可退点；盲盒三选一固定扣 2 点不退券（抽中纯短板退券并 +1 厄运补偿）")
+                    Text("自选可退点；单抽盲盒固定扣 \(StoryCharacterBuildLedger.rollCost) 点不退券（按品阶稀有度加权，抽中短板退券并 +1 厄运补偿）")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                 }
@@ -324,7 +365,7 @@ struct StoryCharacterTraitsBuildPanel: View {
                             Button {
                                 StoryHaptics.selection()
                                 rolledTraits.removeAll { $0.id == trait.id }
-                                noticeMessage = "已卸下盲盒特质「\(trait.name)」（原盲盒 2 点门票不退还）。"
+                                noticeMessage = "已卸下盲盒特质「\(trait.name)」（原盲盒 \(StoryCharacterBuildLedger.rollCost) 点门票不退还）。"
                             } label: {
                                 Text("🎲 \(trait.name) ×")
                                     .font(.caption2.weight(.semibold))
@@ -339,25 +380,12 @@ struct StoryCharacterTraitsBuildPanel: View {
                 }
             }
 
-            // Blind box roll bar
+            // Single-roll blind box bar
             HStack(spacing: 8) {
-                let rollCharge = difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
-                let canRoll = (ledger.remainingPoints.map { $0 >= rollCharge } ?? true)
                 Button {
-                    StoryHaptics.selection()
-                    if let offer = StoryBuildRollEngine.rollTraits(
-                        excluding: ownedIDs,
-                        negativeCount: negativeCount,
-                        ledger: ledger
-                    ) {
-                        rollTicketsSpent += offer.chargedTickets
-                        activeOffer = offer
-                        noticeMessage = nil
-                    } else {
-                        noticeMessage = "点数不足或剩余特质不足 3 个，无法开启盲盒。"
-                    }
+                    performSingleTraitRoll()
                 } label: {
-                    Text(difficulty == .unlimited ? "🎲 盲盒三选一（免费）" : "🎲 盲盒三选一（-2点·不退券）")
+                    Text(difficulty == .unlimited ? "🎲 单抽盲盒（免费）" : "🎲 单抽盲盒（-\(rollCharge)点·不退券）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
                         .padding(.horizontal, 12)
@@ -369,7 +397,8 @@ struct StoryCharacterTraitsBuildPanel: View {
                 .accessibilityIdentifier("story.setup.rollTraits")
 
                 if activeOffer != nil {
-                    Button("放弃本次") {
+                    Button("放弃") {
+                        StoryHaptics.selection()
                         activeOffer = nil
                     }
                     .font(.caption2.weight(.medium))
@@ -377,13 +406,45 @@ struct StoryCharacterTraitsBuildPanel: View {
                 }
             }
 
-            if let offer = activeOffer {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("盲盒候选（3 选 1，重 Roll 将再扣 2 点不退旧券）")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(goldAccent)
-                    ForEach(offer.candidates) { candidate in
-                        let tint = tierColor(candidate.tier)
+            if let offer = activeOffer, let candidate = offer.candidates.first {
+                let tint = tierColor(candidate.tier)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text(candidate.tier.title)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(tint.opacity(0.16), in: Capsule())
+                        Text(candidate.name)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 4)
+                        Text(candidate.category)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+
+                    Text(candidate.summary)
+                        .font(.caption)
+                        .foregroundStyle(appearance.foreground.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !candidate.promptRule.isEmpty {
+                        Text("规则锚点：\(candidate.promptRule)")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if candidate.tier == .flaw {
+                        Text("抽中负向短板：收下将退还 \(offer.chargedTickets) 点门票并额外给予 +1 厄运补偿。")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(tint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
                         Button {
                             let settled = StoryBuildRollEngine.acceptRolledTrait(
                                 candidate,
@@ -398,43 +459,48 @@ struct StoryCharacterTraitsBuildPanel: View {
                                 activeOffer = nil
                                 StoryHaptics.success()
                                 if settled.misfortuneBonus > 0 {
-                                    noticeMessage = "抽中负向短板「\(candidate.name)」：已退回 2 点门票并额外给予 +1 厄运补偿。"
+                                    noticeMessage = "抽中负向短板「\(candidate.name)」：已退回 \(settled.ticketRefund) 点门票并额外给予 +\(settled.misfortuneBonus) 厄运补偿。"
                                 } else {
                                     noticeMessage = nil
                                 }
                             } else {
-                                noticeMessage = "负向短板已达上限（\(StoryCharacterBuildLedger.maxNegativeTraits) 个），无法再选。"
+                                noticeMessage = "负向短板已达上限（\(StoryCharacterBuildLedger.maxNegativeTraits) 个），无法再收下。"
                             }
                         } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("[\(candidate.tier.title)] \(candidate.name)")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(tint)
-                                    Spacer()
-                                    Text("选定")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(tint)
-                                }
-                                Text(candidate.summary)
-                                    .font(.caption2)
-                                    .foregroundStyle(appearance.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(appearance.subtleSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(tint.opacity(0.55), lineWidth: 0.8)
-                                    .allowsHitTesting(false)
-                            }
+                            Label("收下加入", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 7)
+                                .background(tint, in: Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            performSingleTraitRoll()
+                        } label: {
+                            Text(difficulty == .unlimited ? "重新单抽（免费）" : "重新单抽（再扣 \(rollCharge) 点）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(canRoll ? goldAccent : appearance.secondary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(appearance.subtleSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canRoll)
+                        .opacity(canRoll ? 1 : 0.45)
+
+                        Spacer(minLength: 0)
                     }
                 }
-                .padding(10)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(goldAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(tint.opacity(0.55), lineWidth: 0.9)
+                        .allowsHitTesting(false)
+                }
             }
 
             // Tier filter chips + search
@@ -550,7 +616,7 @@ struct StoryCharacterTraitsBuildPanel: View {
     }
 }
 
-// MARK: - Keepsakes Panel (Self-Pick + 2-Point Blind Box Roll)
+// MARK: - Keepsakes Panel (Self-Pick + Single-Roll Blind Box)
 
 @MainActor
 struct StoryCharacterKeepsakesBuildPanel: View {
@@ -581,11 +647,43 @@ struct StoryCharacterKeepsakesBuildPanel: View {
         Set((pickedKeepsakes + rolledKeepsakes).map(\.id))
     }
 
+    private func keepsakeTierColor(_ tier: StoryKeepsakeTier) -> Color {
+        switch tier {
+        case .common: return appearance.secondary
+        case .treasured: return Color(red: 0.28, green: 0.58, blue: 0.88)
+        case .relic: return appearance.isDarkSurface
+            ? Color(red: 0.87, green: 0.72, blue: 0.42)
+            : Color(red: 0.62, green: 0.44, blue: 0.16)
+        }
+    }
+
+    private func performSingleKeepsakeRoll() {
+        StoryHaptics.selection()
+        if let offer = StoryBuildRollEngine.rollKeepsakes(
+            excluding: ownedIDs,
+            pool: mergedCatalog,
+            ledger: ledger
+        ) {
+            rollTicketsSpent += offer.chargedTickets
+            activeOffer = offer
+            noticeMessage = nil
+        } else {
+            noticeMessage = "点数不足或剩余奇物已抽空，无法开启单抽盲盒。"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("开局随身物（凡物 / 秘宝 / 异宝）")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(appearance.foreground)
+        let charge = difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
+        let canRoll = ledger.remainingPoints.map { $0 >= charge } ?? true
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("开局随身物（\(mergedCatalog.count) 件 · 凡物 / 秘宝 / 异宝）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text("自选可退点；单抽盲盒固定扣 \(StoryCharacterBuildLedger.rollCost) 点不退券（按凡物/秘宝/异宝权重随机直出 1 件）")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
 
             if let noticeMessage {
                 Text(noticeMessage)
@@ -594,23 +692,10 @@ struct StoryCharacterKeepsakesBuildPanel: View {
             }
 
             HStack(spacing: 8) {
-                let charge = difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
-                let canRoll = ledger.remainingPoints.map { $0 >= charge } ?? true
                 Button {
-                    StoryHaptics.selection()
-                    if let offer = StoryBuildRollEngine.rollKeepsakes(
-                        excluding: ownedIDs,
-                        pool: mergedCatalog,
-                        ledger: ledger
-                    ) {
-                        rollTicketsSpent += offer.chargedTickets
-                        activeOffer = offer
-                        noticeMessage = nil
-                    } else {
-                        noticeMessage = "点数不足或剩余奇物不足 3 件。"
-                    }
+                    performSingleKeepsakeRoll()
                 } label: {
-                    Text(difficulty == .unlimited ? "🎲 奇物盲盒（免费）" : "🎲 奇物盲盒三选一（-2点·不退券）")
+                    Text(difficulty == .unlimited ? "🎲 单抽盲盒（免费）" : "🎲 单抽盲盒（-\(charge)点·不退券）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
                         .padding(.horizontal, 12)
@@ -622,39 +707,83 @@ struct StoryCharacterKeepsakesBuildPanel: View {
                 .accessibilityIdentifier("story.setup.rollKeepsakes")
 
                 if activeOffer != nil {
-                    Button("放弃") { activeOffer = nil }
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
+                    Button("放弃") {
+                        StoryHaptics.selection()
+                        activeOffer = nil
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
                 }
             }
 
-            if let offer = activeOffer {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(offer.candidates) { item in
+            if let offer = activeOffer, let item = offer.candidates.first {
+                let tint = keepsakeTierColor(item.tier)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Text(item.tier.title)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(tint.opacity(0.16), in: Capsule())
+                        Text(item.name)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 4)
+                    }
+
+                    Text(item.description)
+                        .font(.caption)
+                        .foregroundStyle(appearance.foreground.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !item.promptRule.isEmpty {
+                        Text("规则锚点：\(item.promptRule)")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
                         Button {
                             rolledKeepsakes.append(item)
                             activeOffer = nil
+                            noticeMessage = nil
                             StoryHaptics.success()
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("[\(item.tier.title)] \(item.name)")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text(item.description)
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                }
-                                Spacer()
-                                Text("收入")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                            }
-                            .padding(9)
-                            .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            Label("收下加入", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 7)
+                                .background(tint, in: Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            performSingleKeepsakeRoll()
+                        } label: {
+                            Text(difficulty == .unlimited ? "重新单抽（免费）" : "重新单抽（再扣 \(charge) 点）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(canRoll ? appearance.accent : appearance.secondary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(appearance.subtleSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canRoll)
+                        .opacity(canRoll ? 1 : 0.45)
+
+                        Spacer(minLength: 0)
                     }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.accentSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(tint.opacity(0.55), lineWidth: 0.9)
+                        .allowsHitTesting(false)
                 }
             }
 
@@ -676,7 +805,7 @@ struct StoryCharacterKeepsakesBuildPanel: View {
                             } else if isRolled {
                                 StoryHaptics.selection()
                                 rolledKeepsakes.removeAll { $0.id == item.id }
-                                noticeMessage = "已卸下盲盒奇物「\(item.name)」（原 2 点盲盒券不退还）。"
+                                noticeMessage = "已卸下盲盒奇物「\(item.name)」（原 \(StoryCharacterBuildLedger.rollCost) 点盲盒券不退还）。"
                             } else if canAdd {
                                 StoryHaptics.selection()
                                 pickedKeepsakes.append(item)

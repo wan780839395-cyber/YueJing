@@ -165,11 +165,6 @@ struct StoryOnboardingOverlayView: View {
                 hasAttemptedAutoOpening = true
                 generateCustomOpening()
             }
-            if !reduceMotion {
-                withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
-                    glowBreathing = true
-                }
-            }
         }
         .onDisappear {
             activeTask?.cancel()
@@ -551,10 +546,27 @@ struct StoryOnboardingOverlayView: View {
                     }
 
                     if let advisorErrorMessage {
-                        Text(advisorErrorMessage)
-                            .font(.caption2)
-                            .foregroundStyle(style.sealAccent)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(advisorErrorMessage)
+                                .font(.caption2)
+                                .foregroundStyle(style.sealAccent)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button {
+                                StoryHaptics.selection()
+                                requestAdvisorSuggestion(for: item)
+                            } label: {
+                                Label("重试", systemImage: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(style.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(style.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isRunningAdvisor)
+                            .accessibilityIdentifier("story.theater.onboarding.advisorRetry")
+                        }
                     }
 
                     if let suggestion = advisorSuggestion {
@@ -733,6 +745,22 @@ struct StoryOnboardingOverlayView: View {
                 .font(.caption)
                 .foregroundStyle(style.sealAccent)
                 .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if !isGeneratingOpening && !isLoadingQuestions && !questions.isEmpty {
+                Button {
+                    StoryHaptics.selection()
+                    loadQuestions()
+                } label: {
+                    Label("重试提问", systemImage: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(style.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(style.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.theater.onboarding.retryQuestions")
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -967,7 +995,7 @@ struct StoryOnboardingOverlayView: View {
                     foundation: true,
                     traitSummary: traitSummary
                 )
-                let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
+                let generated = try await StoryImmersiveOpeningGenerator.generateQuestionsForUI(draft)
                 guard !Task.isCancelled else { return }
                 questions = generated.isEmpty ? genreFallback : generated
                 answers = Array(repeating: "", count: questions.count)
@@ -975,9 +1003,11 @@ struct StoryOnboardingOverlayView: View {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 questions = localFallback
                 answers = Array(repeating: "", count: questions.count)
                 currentIndex = 0
+                errorMessage = "提问模型失败，已切换本地离线问题：\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
             }
         }
     }

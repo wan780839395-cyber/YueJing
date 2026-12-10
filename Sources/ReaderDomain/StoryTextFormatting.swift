@@ -11,11 +11,19 @@ public enum StoryThinkingExtractor: Sendable {
     private static let openings = ["<thinking>", "<think>", "<thought_process>", "<think_nya>", "<think_nya~>", "<report_nya>", "<report_nya~>"]
 
     public static func extract(from raw: String, allowUnclosed: Bool = false) -> StoryThinkingSplit {
+        extract(from: raw, allowUnclosed: allowUnclosed, onProse: { _ in })
+    }
+
+    static func extract(from raw: String, allowUnclosed: Bool, onProse: (Range<String.Index>) -> Void) -> StoryThinkingSplit {
         var cursor = raw.startIndex
         var prose = "", parts: [String] = []
         var opening: (name: String, range: Range<String.Index>)?
         var nesting = 0
         var fence = 0
+        func appendProse(_ range: Range<String.Index>) {
+            guard !range.isEmpty else { return }
+            prose += raw[range]; onProse(range)
+        }
         func appendThought(_ slice: Substring) {
             let trimmed = slice.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { parts.append(trimmed) }
@@ -31,12 +39,12 @@ public enum StoryThinkingExtractor: Sendable {
             let normalized = tag.lowercased()
             if normalized == "<game>" || normalized == "</game>" || normalized.hasPrefix("<!--") {
                 if normalized.hasPrefix("<!--"), let active = opening, ["think", "think_nya", "report_nya"].contains(active.name), nesting == 1 {
-                    prose += raw[cursor..<active.range.lowerBound]
+                    appendProse(cursor..<active.range.lowerBound)
                     appendThought(raw[active.range.upperBound..<range.lowerBound])
                     opening = nil
                     cursor = range.upperBound
                 } else if opening == nil {
-                    prose += raw[cursor..<range.lowerBound]
+                    appendProse(cursor..<range.lowerBound)
                     cursor = range.upperBound
                 }
                 continue
@@ -47,7 +55,7 @@ public enum StoryThinkingExtractor: Sendable {
                 guard let active = opening, name == active.name else { continue }
                 nesting -= 1
                 guard nesting == 0 else { continue }
-                prose += raw[cursor..<active.range.lowerBound]
+                appendProse(cursor..<active.range.lowerBound)
                 appendThought(raw[active.range.upperBound..<range.lowerBound])
                 opening = nil
                 cursor = range.upperBound
@@ -59,7 +67,7 @@ public enum StoryThinkingExtractor: Sendable {
             }
         }
         if allowUnclosed, let active = opening {
-            prose += raw[cursor..<active.range.lowerBound]
+            appendProse(cursor..<active.range.lowerBound)
             appendThought(raw[active.range.upperBound...])
             return .init(thinking: parts.isEmpty ? nil : parts.joined(separator: "\n\n"), prose: prose, isStreamingThinking: true)
         }
@@ -68,7 +76,7 @@ public enum StoryThinkingExtractor: Sendable {
            // Only inspect a possible short tag prefix, not an entire trailing chapter.
            tail[lt...].utf8.count < "<thought_process>".utf8.count,
            openings.contains(where: { $0.hasPrefix(tail[lt...].lowercased()) }) { tail = tail[..<lt] }
-        prose += tail
+        appendProse(tail.startIndex..<tail.endIndex)
         return .init(thinking: parts.isEmpty ? nil : parts.joined(separator: "\n\n"), prose: prose, isStreamingThinking: false)
     }
 }

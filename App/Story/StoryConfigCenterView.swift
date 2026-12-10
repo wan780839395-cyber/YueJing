@@ -31,6 +31,7 @@ struct StoryConfigCenterView: View {
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
     @State private var presetRefreshTask: Task<Void, Never>?
+    @State private var localSummariesTask: Task<Void, Never>?
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isImportingTavernFile = false
     @State private var importFeedbackMessage: String?
@@ -163,6 +164,8 @@ struct StoryConfigCenterView: View {
         .onDisappear {
             presetRefreshTask?.cancel()
             presetRefreshTask = nil
+            localSummariesTask?.cancel()
+            localSummariesTask = nil
             importTask?.cancel()
             importTask = nil
             cardStartTask?.cancel()
@@ -679,21 +682,35 @@ struct StoryConfigCenterView: View {
     // MARK: - Refresh Helpers
 
     private func refreshLocalSummaries() {
-        let textConfig = try? StoryModelVault.load()
-        textModelName = Self.nonEmptyTrimmed(textConfig?.model)
-
-        let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
-        summaryModelName = Self.nonEmptyTrimmed(summaryConfig?.model)
-
-        let onboardingConfig = try? StoryModelVault.loadOnboardingConfiguration()
-        onboardingModelName = Self.nonEmptyTrimmed(onboardingConfig?.model)
-
-        let imageConfig = try? StoryImageModelVault.load()
-        imageModelName = Self.nonEmptyTrimmed(imageConfig?.model)
-        let plugins = StoryDeclarativePluginSettings.loadAll()
-        installedPluginCount = plugins.count
-        enabledPluginCount = plugins.filter(\.enabled).count
-        imageStyleStore.reload()
+        localSummariesTask?.cancel()
+        localSummariesTask = Task {
+            let snapshot: (text: String?, summary: String?, onboarding: String?, image: String?, totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
+                let textConfig = try? StoryModelVault.load()
+                let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
+                let onboardingConfig = try? StoryModelVault.loadOnboardingConfiguration()
+                let imageConfig = try? StoryImageModelVault.load()
+                let plugins = StoryDeclarativePluginSettings.loadAll()
+                return (
+                    text: Self.nonEmptyTrimmed(textConfig?.model),
+                    summary: Self.nonEmptyTrimmed(summaryConfig?.model),
+                    onboarding: Self.nonEmptyTrimmed(onboardingConfig?.model),
+                    image: Self.nonEmptyTrimmed(imageConfig?.model),
+                    totalPlugins: plugins.count,
+                    enabledPlugins: plugins.filter(\.enabled).count
+                )
+            }.value
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                textModelName = snapshot.text
+                summaryModelName = snapshot.summary
+                onboardingModelName = snapshot.onboarding
+                imageModelName = snapshot.image
+                installedPluginCount = snapshot.totalPlugins
+                enabledPluginCount = snapshot.enabledPlugins
+                imageStyleStore.reload()
+                localSummariesTask = nil
+            }
+        }
     }
 
     private func refreshActivePresetSummary() {
@@ -820,7 +837,6 @@ private struct StoryConfigReadinessHeroCard: View {
                 .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .shadow(color: appearance.cardShadow.opacity(0.65), radius: 6, x: 0, y: 2)
         .accessibilityIdentifier("story.config.readinessHero")
     }
 

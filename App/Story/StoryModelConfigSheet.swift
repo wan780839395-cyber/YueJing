@@ -2396,8 +2396,10 @@ struct StoryImageModelConfigCard: View {
         trimmedKey.isEmpty && hasSavedImageKey && isSameOriginAsSaved
     }
 
+    @State private var hasSavedChatModelInVault = false
+
     private var effectiveChatModelConfigured: Bool {
-        hasChatModelConfigured || ((try? StoryModelVault.load()) != nil)
+        hasChatModelConfigured || hasSavedChatModelInVault
     }
 
     private var canSave: Bool {
@@ -3301,16 +3303,27 @@ struct StoryImageModelConfigCard: View {
     }
 
     private func loadConfig() {
-        hasSavedImageKey = StoryImageModelVault.hasSavedKey()
-        let saved = try? StoryImageModelVault.load()
-        existingConfig = saved
-        guard !draftStore.image.isHydrated else { return }
-        draftStore.image.isHydrated = true
-        guard let saved else { return }
-        endpointText = saved.endpoint.absoluteString
-        modelText = saved.model
-        if saved.endpoint.scheme?.lowercased() == "http" {
-            approvedHTTPEndpoint = saved.endpoint.absoluteString
+        Task {
+            let loaded: (hasKey: Bool, saved: StoryImageModelConfiguration?, hasChat: Bool) = await Task.detached(priority: .userInitiated) {
+                let hasKey = StoryImageModelVault.hasSavedKey()
+                let saved = try? StoryImageModelVault.load()
+                let hasChat = (try? StoryModelVault.load()) != nil
+                return (hasKey, saved, hasChat)
+            }.value
+            await MainActor.run {
+                guard isViewActive else { return }
+                hasSavedImageKey = loaded.hasKey
+                existingConfig = loaded.saved
+                hasSavedChatModelInVault = loaded.hasChat
+                guard !draftStore.image.isHydrated else { return }
+                draftStore.image.isHydrated = true
+                guard let saved = loaded.saved else { return }
+                endpointText = saved.endpoint.absoluteString
+                modelText = saved.model
+                if saved.endpoint.scheme?.lowercased() == "http" {
+                    approvedHTTPEndpoint = saved.endpoint.absoluteString
+                }
+            }
         }
     }
     private func saveConfig() {

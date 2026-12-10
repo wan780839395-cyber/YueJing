@@ -1577,7 +1577,9 @@ extension LibraryStore {
         let preset = try storyPreset(id: id)
         guard let task = preset.scheduledTasks.first(where: { $0.id == taskID }) ?? preset.scheduledTasks.first(where: { $0.name == taskID })
         else { throw StoryPresetStorageError.unavailable }
-        return try await execute(task, source: .preset(preset), session: session, expectedTurn: nil, transport: transport)
+        let updates = try await execute(task, source: .preset(preset), session: session, expectedTurn: nil, transport: transport)
+        await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: sessionID, kind: .scheduledTask, taskID: task.id, source: .preset(id))
+        return updates
     }
 
     public func runStoryCustomScheduledTask(sessionID: UUID, task: StoryPresetScheduledTask,
@@ -1590,6 +1592,23 @@ extension LibraryStore {
             StoryModelTransport(configuration: Self.resolvedTaskConfiguration(for: task, fallback: $0.configuration), fetch: $0.fetch)
         }
         return try await execute(task, source: .custom(scope), session: session, expectedTurn: nil, transport: resolved)
+    }
+
+    func retryAuxiliaryScheduledTask(_ failure: StoryAuxiliaryModelFailure) async throws -> [String: String] {
+        guard let taskID = failure.taskID, let source = failure.source else { throw StoryPresetStorageError.unavailable }
+        let session = try taskSession(failure.sessionID)
+        let tasks: [StoryPresetScheduledTask], executionSource: TaskSource
+        switch source {
+        case .preset(let id):
+            let preset = try storyPreset(id: id)
+            tasks = preset.scheduledTasks; executionSource = .preset(preset)
+        case .custom(let scope):
+            tasks = StoryCustomScheduledTaskStore.load(scope: scope); executionSource = .custom(scope)
+        }
+        guard let task = tasks.first(where: { $0.id == taskID && !$0.disabled }) else { throw StoryPresetStorageError.unavailable }
+        let updates = try await execute(task, source: executionSource, session: session, expectedTurn: nil, transport: nil)
+        await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: session.id, kind: .scheduledTask, taskID: taskID, source: source)
+        return updates
     }
 
     private enum TaskSource {
@@ -1614,8 +1633,21 @@ extension LibraryStore {
                     && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
                 guard !Task.isCancelled else { return }
                 // A follow-up failure cannot undo a committed turn or prevent another independent task.
-                _ = try? await execute(task, source: source, session: session, expectedTurn: turn.id,
-                                       transport: transportForTask?(task), defaultsSuiteName: defaultsSuiteName)
+                let transport = transportForTask?(task)
+                do {
+                    _ = try await execute(task, source: source, session: session, expectedTurn: turn.id,
+                                          transport: transport, defaultsSuiteName: defaultsSuiteName)
+                } catch is CancellationError { continue }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    let origin: StoryAuxiliaryModelFailure.Source
+                    switch source {
+                    case .preset(let preset): origin = .preset(preset.summary.id)
+                    case .custom(let scope): origin = .custom(scope)
+                    }
+                    let model = transport?.configuration.model ?? Self.resolveTaskConfiguration(for: task)?.model
+                    await StoryAuxiliaryModelNoticeCenter.shared.report(.init(kind: .scheduledTask, sessionID: session.id, taskID: task.id, taskName: task.name, modelName: model, error: error, source: origin))
+                }
             }
         }
         if let presetID, let preset = try? storyPreset(id: presetID) {

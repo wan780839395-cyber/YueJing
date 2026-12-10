@@ -56,6 +56,22 @@
       "name": "startingRealmCostsRespectBudgetAndOpeningStageIsOptional"
     },
     {
+      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "name": "seededSingleDrawUsesTierWeightsRatherThanCatalogSize"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "name": "directorSkipsMalformedTagsInsideReasoningWithoutMovingUTF16Anchors"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "name": "recurringAnalysisFailureReportsAuxiliaryNoticeWithoutFailingTurn"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "name": "duePresetTaskFailureReportsAuxiliaryNoticeWithoutBlockingRemainingTasks"
+    },
+    {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
       "name": "staleScriptEditCannotOverwriteNewerTurn"
     }

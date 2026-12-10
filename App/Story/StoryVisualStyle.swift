@@ -521,31 +521,11 @@ struct StoryStyledAtmosphereCanvas: View {
     }
 
     var body: some View {
-        Group {
-            if isPaused || reduceMotion {
-                Canvas { context, size in
-                    drawFrame(in: context, size: size, time: 0, pulseElapsed: nil)
-                }
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-                    let elapsed: Double? = pulseStartDate.map { timeline.date.timeIntervalSince($0) }
-                    Canvas { context, size in
-                        drawFrame(
-                            in: context,
-                            size: size,
-                            time: timeline.date.timeIntervalSinceReferenceDate,
-                            pulseElapsed: elapsed
-                        )
-                    }
-                }
-            }
+        Canvas { context, size in
+            drawFrame(in: context, size: size, time: 0, pulseElapsed: nil)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onChange(of: pulseToken) { _ in
-            guard !isPaused, !reduceMotion else { return }
-            pulseStartDate = Date()
-        }
     }
 
     private func drawFrame(in context: GraphicsContext, size: CGSize, time: Double, pulseElapsed: Double?) {

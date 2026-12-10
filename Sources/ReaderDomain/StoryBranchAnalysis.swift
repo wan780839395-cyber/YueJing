@@ -186,7 +186,7 @@ extension LibraryService {
         } else {
             throw StoryModelVaultError.configurationChanged
         }
-        return try await StoryBranchAnalysis.run(
+        let result = try await StoryBranchAnalysis.run(
             turn: latest,
             interval: max(1, interval),
             sessionID: sessionID,
@@ -196,5 +196,7 @@ extension LibraryService {
         ) { config, bytes in
             try await StoryModelTransport.complete(configuration: config, body: bytes) { _ in }
         }
+        await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: sessionID, kind: .stageSummary)
+        return result
     }
 }

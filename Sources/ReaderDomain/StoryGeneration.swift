@@ -425,7 +425,9 @@ enum StoryGenerationBuilder {
         } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
             messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
         }
-        if preset != nil, !guidance.isEmpty { messages.append(.init(role: "system", content: guidance)) }
+        if preset != nil, !guidance.isEmpty {
+            messages.append(.init(role: "system", content: guidance + "\n无论序幕或上一幕是否已配图，本回合均须在正文对应段落后另起一行输出 [img: 英文画面描述]。"))
+        }
         try appendTemplate(format?.assistantPrefill, role: "assistant")
         var parameters: [String: String] = [:]
         parameters["temperature"] = runtime.defaultTemperature.map { String($0) }
@@ -608,9 +610,18 @@ extension LibraryService {
             return StoryModelTransport(configuration: configuration, fetch: analysisCompletion)
         }
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
-            let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
-            return try? await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
-                                                      customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
+            var modelName: String?
+            do {
+                let summaryConfig = try StoryModelVault.loadSummaryConfiguration() ?? config
+                modelName = summaryConfig.model
+                return try await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
+                                                         customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
+            } catch is CancellationError { return nil }
+            catch {
+                guard !Task.isCancelled else { return nil }
+                await StoryAuxiliaryModelNoticeCenter.shared.report(.init(kind: .stageSummary, sessionID: key, taskName: "阶段摘要", modelName: modelName, error: error))
+                return nil
+            }
         }
         // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
         if let changes {

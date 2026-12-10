@@ -101,6 +101,10 @@ public actor LibraryService {
         try await store.updateStoryPresetEntryEnabled(presetID: presetID, identifier: identifier, enabled: enabled)
     }
 
+    public func retryAuxiliaryScheduledTask(_ failure: StoryAuxiliaryModelFailure) async throws -> [String: String] {
+        try await store.retryAuxiliaryScheduledTask(failure)
+    }
+
     public func runStoryCustomScheduledTask(sessionID: UUID, task: StoryPresetScheduledTask,
                                             transport: StoryModelTransport? = nil) async throws -> [String: String] {
         try await store.runStoryCustomScheduledTask(sessionID: sessionID, task: task, transport: transport)

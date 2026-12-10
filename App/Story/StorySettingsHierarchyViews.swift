@@ -33,7 +33,6 @@ struct StoryConfigGroupCard<Content: View>: View {
                         .strokeBorder(appearance.edge.opacity(0.78), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
-                .shadow(color: appearance.cardShadow.opacity(0.65), radius: 5, x: 0, y: 2)
         }
     }
 }

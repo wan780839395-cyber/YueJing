@@ -463,35 +463,43 @@ public enum StoryImmersiveOpeningGenerator {
         }
     }
 
-    static func generateQuestions(_ draft: Draft, completion: StoryCompletion) async throws -> [Question] {
-        try Task.checkCancellation()
-        do {
-            let raw = try await completion(draft.configuration, draft.body)
-            try Task.checkCancellation()
-            var json = raw.replacingOccurrences(of: #"(?is)<(thought|thinking)>.*?</\1>"#, with: "", options: .regularExpression)
-            // Prefer the fenced array: explanatory prose on either side can contain brackets too.
-            if let fence = json.range(of: #"(?is)```(?:json)?\s*\[.*?\]\s*```"#, options: .regularExpression) {
-                json = String(json[fence])
-            }
-            guard let first = json.firstIndex(of: "["), let last = json.lastIndex(of: "]"), first < last else {
-                return draft.fallbackQuestions
-            }
-            let questions = try JSONDecoder().decode([Question].self, from: Data(json[first...last].utf8))
-            let valid = questions.filter { !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.placeholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if draft.foundation {
-                // Any 3-4 complete situation questions are usable; labels are model-authored.
-                let complete = valid.filter { question in
-                    let options = question.suggestions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    return (3...4).contains(options.count) && !options.contains("") && Set(options).count == options.count
-                }
-                return complete.count >= 3 ? Array(complete.prefix(4)) : draft.fallbackQuestions
-            }
-            return valid.count >= 3 ? Array(valid.prefix(6)) : draft.fallbackQuestions
-        } catch is CancellationError { throw CancellationError() }
-        catch {
-            try Task.checkCancellation()
-            return draft.fallbackQuestions
+    public static func generateQuestionsForUI(_ draft: Draft) async throws -> [Question] {
+        try await generateQuestionsStrict(draft) { config, body in
+            try await StoryModelTransport.complete(configuration: config, body: body) { _ in }
         }
+    }
+
+    static func generateQuestions(_ draft: Draft, completion: StoryCompletion) async throws -> [Question] {
+        do { return try await generateQuestionsStrict(draft, completion: completion) }
+        catch is CancellationError { throw CancellationError() }
+        catch { try Task.checkCancellation(); return draft.fallbackQuestions }
+    }
+
+    private static func generateQuestionsStrict(_ draft: Draft, completion: StoryCompletion) async throws -> [Question] {
+        try Task.checkCancellation()
+        let raw = try await completion(draft.configuration, draft.body)
+        try Task.checkCancellation()
+        var json = raw.replacingOccurrences(of: #"(?is)<(thought|thinking)>.*?</\1>"#, with: "", options: .regularExpression)
+        // Prefer the fenced array: explanatory prose on either side can contain brackets too.
+        if let fence = json.range(of: #"(?is)```(?:json)?\s*\[.*?\]\s*```"#, options: .regularExpression) {
+            json = String(json[fence])
+        }
+        guard let first = json.firstIndex(of: "["), let last = json.lastIndex(of: "]"), first < last else {
+            throw StoryModelTransportError.malformed
+        }
+        let questions = try JSONDecoder().decode([Question].self, from: Data(json[first...last].utf8))
+        let valid = questions.filter { !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.placeholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if draft.foundation {
+            // Any 3-4 complete situation questions are usable; labels are model-authored.
+            let complete = valid.filter { question in
+                let options = question.suggestions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                return (3...4).contains(options.count) && !options.contains("") && Set(options).count == options.count
+            }
+            guard complete.count >= 3 else { throw StoryModelTransportError.malformed }
+            return Array(complete.prefix(4))
+        }
+        guard valid.count >= 3 else { throw StoryModelTransportError.malformed }
+        return Array(valid.prefix(6))
     }
 
     /// Prepare a preview in the launch wizard, before creating a durable session.

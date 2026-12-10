@@ -98,6 +98,7 @@ struct StoryMemoryRepairSheet: View {
                     StoryContinuityAndSummarySection(
                         sessionID: sessionID,
                         latestStageSummary: latestStageSummary,
+                        stageSummaryErrorMessage: (statusMessage?.contains("未完成") == true || statusMessage?.contains("失败") == true) ? statusMessage : nil,
                         hasModelConfig: hasModelConfig,
                         isRunningStageSummary: isRunningStageSummary,
                         isOtherBusy: isOtherNetworkBusy || isRepairing || isBatchRepairing || preparingTurnID != nil,

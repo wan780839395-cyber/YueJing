@@ -123,7 +123,28 @@ public struct StoryCharacterKeepsake: Identifiable, Codable, Equatable, Sendable
         .init(id: "ks_ledger_token", name: "黑铁行会筹牌", tier: .treasured, cost: 4, description: "地下行当通行的老筹牌，认识它的人不多。", promptRule: "持有黑铁行会筹牌，在黑市、客栈暗桩或消息贩子处可换取一次问路或赊账便利，但会留下踪迹。"),
         .init(id: "ks_soul_lantern", name: "幽微引路灯", tier: .relic, cost: 5, description: "无油自燃的寸许小灯，只在险地微亮。", promptRule: "随身携有幽微引路灯，靠近诡异、杀机或隐蔽阵法时灯焰会轻晃示警，但不替角色做出应对决定。"),
         .init(id: "ks_mirror_shard", name: "半片古镜", tier: .relic, cost: 6, description: "镜面映人略慢半拍，偶尔照出言行之外的破绽。", promptRule: "怀有半片古镜，对镜自照或暗中映照他人时能察觉轻微伪装或幻象波动，强行窥探会消耗心神。"),
-        .init(id: "ks_seal_stone", name: "无字镇魂印", tier: .relic, cost: 7, description: "重逾寻常石块，握在掌心时杂念自消。", promptRule: "持有无字镇魂印，遭遇精神冲击、魅惑或极度混乱场面时可稳住神智一次，之后会暂失灵光数日。")
+        .init(id: "ks_seal_stone", name: "无字镇魂印", tier: .relic, cost: 7, description: "重逾寻常石块，握在掌心时杂念自消。", promptRule: "持有无字镇魂印，遭遇精神冲击、魅惑或极度混乱场面时可稳住神智一次，之后会暂失灵光数日。"),
+        .init(id: "ks_tale_01", name: "漏砂怀表", tier: .common, cost: 1, description: "表盘上留有钟匠修过的刻痕。", promptRule: "可与当地报时对照，不能倒转时间。"),
+        .init(id: "ks_tale_02", name: "彩窗糖纸", tier: .common, cost: 1, description: "透光时显出几缕暖色。", promptRule: "适合做换景色样，不能穿透遮蔽物。"),
+        .init(id: "ks_tale_03", name: "雨港登船签", tier: .common, cost: 1, description: "已作废的木签留着渡口印记。", promptRule: "可认出曾经的航线，不能冒作当日船票。"),
+        .init(id: "ks_tale_04", name: "旧袍反光扣", tier: .common, cost: 2, description: "日光下会投下一小块亮斑。", promptRule: "能给看得见的人发预定信号，不会传递陌生暗语。"),
+        .init(id: "ks_tale_05", name: "半张戏单", tier: .common, cost: 1, description: "演员名册残存一角。", promptRule: "能确认纸上列出的场次，不能据此断定某人到场。"),
+        .init(id: "ks_tale_06", name: "棋院计时砂", tier: .common, cost: 2, description: "流尽一回约合短局思考时间。", promptRule: "便于训练节奏，颠簸时读数不准。"),
+        .init(id: "ks_tale_07", name: "蓝边药签", tier: .common, cost: 1, description: "清楚标着三种常见草木。", promptRule: "只辅助辨识列明的植物，不证明药效。"),
+        .init(id: "ks_tale_08", name: "银丝书夹", tier: .common, cost: 2, description: "夹住页面便不再轻易滑落。", promptRule: "能快速翻回亲手标记的页，不会替持有者找到答案。"),
+        .init(id: "ks_tale_09", name: "无字车窗票", tier: .common, cost: 1, description: "票角印着一座钟楼剪影。", promptRule: "可用作询路的线索，不能免去乘车费用。"),
+        .init(id: "ks_tale_10", name: "月纹杯垫", tier: .common, cost: 2, description: "纹路让杯子在船上不易滑动。", promptRule: "只在轻微颠簸时有用，不能稳住整张桌子。"),
+        .init(id: "ks_tale_11", name: "藏色旧斗篷", tier: .treasured, cost: 3, description: "织线会泛出周遭环境的颜色。", promptRule: "远看不显眼但近看仍有轮廓，不会令角色隐身。"),
+        .init(id: "ks_tale_12", name: "绿瓷晨露盏", tier: .treasured, cost: 3, description: "盏底有一圈极细的水量刻度。", promptRule: "能对照两株植物每夜凝露量，不能加速生长。"),
+        .init(id: "ks_tale_13", name: "换景绯面", tier: .treasured, cost: 3, description: "半边笑半边愁的戏台面具。", promptRule: "适合借舞台灯光换一种神态，不能借此冒充熟人。"),
+        .init(id: "ks_tale_14", name: "旧庭黄卷", tier: .treasured, cost: 4, description: "记有前人行止作息的小册。", promptRule: "依卷练习有助形成习惯，不能直接获得前人的修为。"),
+        .init(id: "ks_tale_15", name: "塔楼报时簧", tier: .treasured, cost: 4, description: "与制作者的钟声能短暂共鸣。", promptRule: "在同一座钟楼附近校时可靠，不能遥听其他城市。"),
+        .init(id: "ks_tale_16", name: "折光墨水瓶", tier: .treasured, cost: 3, description: "干墨随观察角度显出浅纹。", promptRule: "只有亲自写下的文字能借角度辨明，不会读出旁人书信。"),
+        .init(id: "ks_tale_17", name: "星港旧印匣", tier: .treasured, cost: 4, description: "匣内留存已停用的货栈标记。", promptRule: "可让老货商认出来历，不代表仍获通行权。"),
+        .init(id: "ks_tale_18", name: "赛场留声扣", tier: .treasured, cost: 3, description: "只保存按下时听见的一小段声音。", promptRule: "可复听片段原声，不能补齐缺失的上下文。"),
+        .init(id: "ks_tale_19", name: "昼影罗尺", tier: .relic, cost: 5, description: "刻度对同一地点前后两次影长特别灵敏。", promptRule: "可比较亲测的变化，不能据此看见过去。"),
+        .init(id: "ks_tale_20", name: "覆雪灯罩", tier: .relic, cost: 6, description: "风雪里仍能护住一盏小火。", promptRule: "在近处为同伴留下路标，并不能驱散整场风雪。"),
+        .init(id: "ks_tale_21", name: "双城回音瓷", tier: .relic, cost: 7, description: "与同窑另一只瓷杯有短暂共鸣。", promptRule: "只可察觉另一杯被敲响，不能定位、传话或窥看持有者。")
     ]
 }
 
@@ -136,7 +157,7 @@ public struct StoryCharacterRealmOption: Identifiable, Codable, Equatable, Senda
 }
 
 public struct StoryCharacterBuildLedger: Equatable, Sendable {
-    public static let rollCost = 2
+    public static let rollCost = 3
     public static let maxNegativeTraits = 2
 
     public let difficulty: StoryCharacterDifficulty
@@ -224,6 +245,18 @@ public enum StoryBuildRollEngine {
         public let chargedTickets: Int
     }
 
+    private static func draw<Item, Tier: Hashable, G: RandomNumberGenerator>(_ groups: [Tier: [Item]], weights: [(Tier, Int)], using generator: inout G) -> Item? {
+        let available = weights.filter { groups[$0.0] != nil }
+        let total = available.reduce(0) { $0 + $1.1 }
+        guard total > 0 else { return nil }
+        var ticket = Int.random(in: 0..<total, using: &generator)
+        for (tier, weight) in available {
+            if ticket < weight { return groups[tier]?.randomElement(using: &generator) }
+            ticket -= weight
+        }
+        return nil
+    }
+
     public static func rollTraits<G: RandomNumberGenerator>(
         excluding ownedIDs: Set<String>,
         negativeCount: Int,
@@ -233,22 +266,15 @@ public enum StoryBuildRollEngine {
     ) -> TraitRollOffer? {
         let charge = ledger.difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
         if let remaining = ledger.remainingPoints, remaining < charge { return nil }
-        let allowFlaw = negativeCount < StoryCharacterBuildLedger.maxNegativeTraits
-        let pool = catalog.filter { !ownedIDs.contains($0.id) && (allowFlaw || $0.tier != .flaw) }
-        guard pool.count >= 3 else { return nil }
-        var nonFlaws = pool.filter { $0.tier != .flaw }.shuffled(using: &generator)
-        var flaws = pool.filter { $0.tier == .flaw }.shuffled(using: &generator)
-        var picks: [StoryCharacterTrait] = []
-        if allowFlaw, !flaws.isEmpty, Int.random(in: 0..<5, using: &generator) == 0 {
-            picks.append(flaws.removeFirst())
+        let groups = Dictionary(grouping: catalog.filter { !ownedIDs.contains($0.id) }, by: \.tier)
+        let pick: StoryCharacterTrait?
+        if negativeCount < StoryCharacterBuildLedger.maxNegativeTraits, let flaws = groups[.flaw],
+           groups.count == 1 || Int.random(in: 0..<100, using: &generator) < 15 {
+            pick = flaws.randomElement(using: &generator)
+        } else {
+            pick = draw(groups, weights: [(.common, 58), (.fine, 28), (.rare, 11), (.legendary, 3)], using: &generator)
         }
-        while picks.count < 3, !nonFlaws.isEmpty {
-            picks.append(nonFlaws.removeFirst())
-        }
-        while picks.count < 3, !flaws.isEmpty {
-            picks.append(flaws.removeFirst())
-        }
-        return .init(candidates: picks.shuffled(using: &generator), chargedTickets: charge)
+        return pick.map { .init(candidates: [$0], chargedTickets: charge) }
     }
 
     public static func rollTraits(
@@ -284,9 +310,9 @@ public enum StoryBuildRollEngine {
     ) -> KeepsakeRollOffer? {
         let charge = ledger.difficulty == .unlimited ? 0 : StoryCharacterBuildLedger.rollCost
         if let remaining = ledger.remainingPoints, remaining < charge { return nil }
-        let available = pool.filter { !ownedIDs.contains($0.id) }.shuffled(using: &generator)
-        guard !available.isEmpty else { return nil }
-        return .init(candidates: Array(available.prefix(3)), chargedTickets: charge)
+        let groups = Dictionary(grouping: pool.filter { !ownedIDs.contains($0.id) }, by: \.tier)
+        return draw(groups, weights: [(.common, 62), (.treasured, 30), (.relic, 8)], using: &generator)
+            .map { .init(candidates: [$0], chargedTickets: charge) }
     }
 
     public static func rollKeepsakes(

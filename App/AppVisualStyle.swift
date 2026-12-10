@@ -247,11 +247,5 @@ struct YueJingBrandMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .onAppear {
-            guard animated, !reduceMotion else { return }
-            withAnimation(.linear(duration: 28).repeatForever(autoreverses: false)) {
-                orbitPhase = true
-            }
-        }
     }
 }

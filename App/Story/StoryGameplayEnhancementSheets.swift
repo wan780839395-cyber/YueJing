@@ -1,8 +1,173 @@
 import Foundation
+import ImageIO
 import ReaderDomain
 import SwiftUI
 import UIKit
 import WebKit
+
+// MARK: - 0A. Async Downsampled Local Portrait Image Cache
+
+final class StoryLocalImageCache: @unchecked Sendable {
+    static let shared = StoryLocalImageCache()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 80
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    private func cacheKey(path: String, maxPixelSize: Int) -> NSString {
+        "\(path)#\(maxPixelSize)" as NSString
+    }
+
+    func cachedImage(forPath path: String, maxPixelSize: Int) -> UIImage? {
+        cache.object(forKey: cacheKey(path: path, maxPixelSize: maxPixelSize))
+    }
+
+    func loadDownsampled(path: String, maxPixelSize: Int) async -> UIImage? {
+        let key = cacheKey(path: path, maxPixelSize: maxPixelSize)
+        if let existing = cache.object(forKey: key) {
+            return existing
+        }
+        let image: UIImage? = await Task.detached(priority: .userInitiated) {
+            Self.decodeDownsampled(path: path, maxPixelSize: maxPixelSize)
+        }.value
+        if let image {
+            let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+            cache.setObject(image, forKey: key, cost: max(1, cost))
+        }
+        return image
+    }
+
+    func loadFullImage(path: String) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            UIImage(contentsOfFile: path)
+        }.value
+    }
+
+    private static func decodeDownsampled(path: String, maxPixelSize: Int) -> UIImage? {
+        let url = URL(fileURLWithPath: path)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return UIImage(contentsOfFile: path)
+        }
+        let downsampleOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions as CFDictionary) else {
+            return UIImage(contentsOfFile: path)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+@MainActor
+private struct StoryCachedLocalImageView<Placeholder: View>: View {
+    let path: String?
+    let maxPixelSize: Int
+    let alignment: Alignment
+    let onTapImage: ((UIImage) -> Void)?
+    let placeholder: () -> Placeholder
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedPath: String?
+    @State private var fullLoadTask: Task<Void, Never>?
+
+    init(
+        path: String?,
+        maxPixelSize: Int,
+        alignment: Alignment = .center,
+        onTapImage: ((UIImage) -> Void)? = nil,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.path = path
+        self.maxPixelSize = maxPixelSize
+        self.alignment = alignment
+        self.onTapImage = onTapImage
+        self.placeholder = placeholder
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty,
+           let cached = StoryLocalImageCache.shared.cachedImage(forPath: trimmed, maxPixelSize: maxPixelSize) {
+            _loadedImage = State(initialValue: cached)
+            _loadedPath = State(initialValue: trimmed)
+        } else {
+            _loadedImage = State(initialValue: nil)
+            _loadedPath = State(initialValue: nil)
+        }
+    }
+
+    private var normalizedPath: String {
+        path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var displayedImage: UIImage? {
+        guard !normalizedPath.isEmpty else { return nil }
+        if loadedPath == normalizedPath, let loadedImage {
+            return loadedImage
+        }
+        return StoryLocalImageCache.shared.cachedImage(forPath: normalizedPath, maxPixelSize: maxPixelSize)
+    }
+
+    var body: some View {
+        Group {
+            if let img = displayedImage {
+                if let onTapImage {
+                    Button {
+                        StoryHaptics.selection()
+                        let targetPath = normalizedPath
+                        fullLoadTask?.cancel()
+                        fullLoadTask = Task { @MainActor in
+                            let full = await StoryLocalImageCache.shared.loadFullImage(path: targetPath)
+                            guard !Task.isCancelled else { return }
+                            onTapImage(full ?? img)
+                        }
+                    } label: {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                            .clipped()
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                        .clipped()
+                }
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: "\(normalizedPath)#\(maxPixelSize)") {
+            let target = normalizedPath
+            guard !target.isEmpty else {
+                loadedImage = nil
+                loadedPath = nil
+                return
+            }
+            if let cached = StoryLocalImageCache.shared.cachedImage(forPath: target, maxPixelSize: maxPixelSize) {
+                loadedImage = cached
+                loadedPath = target
+                return
+            }
+            let decoded = await StoryLocalImageCache.shared.loadDownsampled(path: target, maxPixelSize: maxPixelSize)
+            guard !Task.isCancelled, normalizedPath == target else { return }
+            loadedImage = decoded
+            loadedPath = target
+        }
+        .onDisappear {
+            fullLoadTask?.cancel()
+            fullLoadTask = nil
+        }
+    }
+}
 
 // MARK: - 0. Unified Auto Character Portrait Coordinator (主角与配角统一自动定妆照协调器)
 
@@ -13,6 +178,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
     @Published private(set) var activeSessionID: UUID?
     @Published private(set) var activeCharacterName: String?
     @Published private(set) var lastUpdatedToken: Int = 0
+    @Published private(set) var failureMessageBySession: [UUID: String] = [:]
 
     private struct SessionContext {
         let protagonistName: String
@@ -83,6 +249,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
             worldGenre: worldGenre
         )
         dirtySessions.insert(sessionID)
+        failureMessageBySession.removeValue(forKey: sessionID)
 
         // If a drain task is already running for this session, let it finish and re-scan via dirtySessions.
         guard tasksBySession[sessionID] == nil else { return }
@@ -162,10 +329,29 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
                     } catch {
                         // Record failed fingerprint in this drain so we never retry infinitely; manual retry stays open.
                         failedAttempts.insert(attemptKey)
+                        if self.generationsBySession[sessionID] == runID {
+                            self.failureMessageBySession[sessionID] = "生图模型为「\(sheet.name)」自动绘制定妆照失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
+                        }
                     }
                 }
             }
         }
+    }
+
+    func clearFailure(sessionID: UUID) {
+        failureMessageBySession.removeValue(forKey: sessionID)
+    }
+
+    func retryFailedPortraits(sessionID: UUID) {
+        failureMessageBySession.removeValue(forKey: sessionID)
+        guard let context = latestContextBySession[sessionID] else { return }
+        cancel(sessionID: sessionID)
+        enqueueAutoPortraits(
+            sessionID: sessionID,
+            protagonistName: context.protagonistName,
+            profile: context.profile,
+            worldGenre: context.worldGenre
+        )
     }
 
     func cancel(sessionID: UUID) {
@@ -791,6 +977,7 @@ struct StoryCharacterProfileSheet: View {
     @State private var feedbackMessage: String?
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var reloadLocalTask: Task<Void, Never>?
 
     private struct TraitRow: Identifiable, Equatable {
         let id: UUID
@@ -890,6 +1077,45 @@ struct StoryCharacterProfileSheet: View {
                         .padding(11)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(appearance.accentSoft.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else if let portraitFailure = autoPortraitCoordinator.failureMessageBySession[session.id] {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(portraitFailure)
+                                .font(.caption)
+                                .foregroundStyle(appearance.sealAccent)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button {
+                                StoryHaptics.selection()
+                                autoPortraitCoordinator.retryFailedPortraits(sessionID: session.id)
+                            } label: {
+                                Label("重试定妆照", systemImage: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(appearance.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.profile.retryAutoPortrait")
+                            Button {
+                                autoPortraitCoordinator.clearFailure(sessionID: session.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.secondary)
+                                    .frame(minWidth: 24, minHeight: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭定妆照失败提示")
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     if let feedbackMessage {
@@ -955,6 +1181,10 @@ struct StoryCharacterProfileSheet: View {
             }
             .onAppear {
                 reloadLocalState()
+            }
+            .onDisappear {
+                reloadLocalTask?.cancel()
+                reloadLocalTask = nil
             }
             .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
                 reloadLocalState()
@@ -1575,28 +1805,14 @@ struct StoryCharacterProfileSheet: View {
         height: CGFloat,
         onTapImage: ((UIImage) -> Void)? = nil
     ) -> some View {
-        let localImage: UIImage? = {
-            guard let path = imagePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !path.isEmpty else { return nil }
-            return UIImage(contentsOfFile: path)
-        }()
-        if let localImage {
-            Button {
-                StoryHaptics.selection()
-                onTapImage?(localImage)
-            } label: {
-                Image(uiImage: localImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: height, alignment: .top)
-                    .frame(height: height)
-                    .clipped()
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看「\(name)」全屏高清定妆照")
-        } else {
-            let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        let maxPixels = Int(max(height, 360) * UIScreen.main.scale)
+        StoryCachedLocalImageView(
+            path: imagePath,
+            maxPixelSize: maxPixels,
+            alignment: .top,
+            onTapImage: onTapImage
+        ) {
             ZStack {
                 LinearGradient(
                     colors: [
@@ -1613,31 +1829,22 @@ struct StoryCharacterProfileSheet: View {
                     .font(.system(size: 38, weight: .bold, design: .serif))
                     .foregroundStyle(tint)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
         }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipped()
+        .accessibilityLabel("查看「\(name)」全屏高清定妆照")
     }
 
     @ViewBuilder
     private func characterPortraitAvatar(name: String, imagePath: String?, size: CGFloat) -> some View {
-        let localImage: UIImage? = {
-            guard let path = imagePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !path.isEmpty else { return nil }
-            return UIImage(contentsOfFile: path)
-        }()
-        if let localImage {
-            Image(uiImage: localImage)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                        .strokeBorder(goldAccent.opacity(0.65), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-        } else {
-            let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        let maxPixels = Int(max(size, 64) * UIScreen.main.scale)
+        StoryCachedLocalImageView(
+            path: imagePath,
+            maxPixelSize: maxPixels,
+            alignment: .center
+        ) {
             ZStack {
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
                     .fill(
@@ -1651,13 +1858,14 @@ struct StoryCharacterProfileSheet: View {
                     .font(.system(size: size * 0.42, weight: .bold, design: .serif))
                     .foregroundStyle(goldAccent)
             }
-            .frame(width: size, height: size)
-            .overlay {
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .strokeBorder(goldAccent.opacity(0.55), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
             .accessibilityHidden(true)
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                .strokeBorder(goldAccent.opacity(0.6), lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1707,8 +1915,21 @@ struct StoryCharacterProfileSheet: View {
     }
 
     private func reloadLocalState() {
-        visualSheets = StoryCharacterVisualStore.load(sessionID: session.id)
-        savedTemplates = (try? StoryCharacterCardStore.load()) ?? []
+        let targetSessionID = session.id
+        reloadLocalTask?.cancel()
+        reloadLocalTask = Task {
+            let loaded: (sheets: [StoryCharacterVisualSheet], templates: [StoryCharacterCardTemplate]) = await Task.detached(priority: .userInitiated) {
+                let sheets = StoryCharacterVisualStore.load(sessionID: targetSessionID)
+                let templates = (try? StoryCharacterCardStore.load()) ?? []
+                return (sheets, templates)
+            }.value
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                visualSheets = loaded.sheets
+                savedTemplates = loaded.templates
+                reloadLocalTask = nil
+            }
+        }
     }
 
     private func buildDraftProfile() -> StoryCharacterProfile {
@@ -2088,6 +2309,7 @@ struct StoryCharacterVisualManagerSheet: View {
     var embedded: Bool = false
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var autoPortraitCoordinator = StoryCharacterAutoPortraitCoordinator.shared
     @State private var worldProfile: StoryWorldVisualProfile = StoryWorldVisualProfile()
     @State private var sheets: [StoryCharacterVisualSheet] = []
     @State private var editingSheet: StoryCharacterVisualSheet?
@@ -2154,6 +2376,50 @@ struct StoryCharacterVisualManagerSheet: View {
     private var visualManagerContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             worldAnchorCard
+
+            if let activeName = autoPortraitCoordinator.activeCharacterName,
+               autoPortraitCoordinator.activeSessionID == sessionID {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(appearance.accent)
+                        .scaleEffect(0.75)
+                    Text("正在自动绘制「\(activeName)」定妆照…")
+                        .font(.caption)
+                        .foregroundStyle(appearance.accent)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.accentSoft.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let autoFailure = autoPortraitCoordinator.failureMessageBySession[sessionID] {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text(autoFailure)
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        StoryHaptics.selection()
+                        autoPortraitCoordinator.retryFailedPortraits(sessionID: sessionID)
+                    } label: {
+                        Label("重试定妆照", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.visuals.retryAutoPortrait")
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
                     if let portraitErrorMessage {
                         Text(portraitErrorMessage)
@@ -2273,18 +2539,28 @@ struct StoryCharacterVisualManagerSheet: View {
 
             HStack(alignment: .top, spacing: 12) {
                 if let path = sheet.referenceImagePath,
-                   !path.isEmpty,
-                   let uiImage = UIImage(contentsOfFile: path) {
+                   !path.isEmpty {
+                    let thumbPixels = Int(68 * UIScreen.main.scale)
                     VStack(spacing: 4) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 68, height: 68)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
-                            }
+                        StoryCachedLocalImageView(
+                            path: path,
+                            maxPixelSize: thumbPixels,
+                            alignment: .center
+                        ) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(appearance.subtleSurface)
+                                .overlay {
+                                    Image(systemName: "photo")
+                                        .font(.caption)
+                                        .foregroundStyle(appearance.secondary.opacity(0.6))
+                                }
+                        }
+                        .frame(width: 68, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                        }
                         Text("定妆照")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary)
@@ -2604,14 +2880,23 @@ private struct StoryCharacterVisualEditorSheet: View {
                     editorField("人物补充备注与性格记忆", text: $notes, multiline: true)
 
                     if let path = referenceImagePath, !path.isEmpty {
+                        let thumbPixels = Int(48 * UIScreen.main.scale)
                         HStack(spacing: 10) {
-                            if let uiImage = UIImage(contentsOfFile: path) {
-                                Image(uiImage: uiImage)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 48, height: 48)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            StoryCachedLocalImageView(
+                                path: path,
+                                maxPixelSize: thumbPixels,
+                                alignment: .center
+                            ) {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(appearance.subtleSurface)
+                                    .overlay {
+                                        Image(systemName: "photo")
+                                            .font(.caption2)
+                                            .foregroundStyle(appearance.secondary.opacity(0.6))
+                                    }
                             }
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("已绑定定妆参考照")
                                     .font(.caption.weight(.semibold))
@@ -2928,12 +3213,14 @@ struct StoryActionTemplatesSheet: View {
 struct StoryContinuityAndSummarySection: View {
     let sessionID: UUID
     let latestStageSummary: String?
+    var stageSummaryErrorMessage: String? = nil
     let hasModelConfig: Bool
     let isRunningStageSummary: Bool
     let isOtherBusy: Bool
     let appearance: LibraryAppearance
     let onRunStageSummary: () -> Void
 
+    @ObservedObject private var auxiliaryNoticeCenter = StoryAuxiliaryModelNoticeCenter.shared
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var autoSummaryEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var autoSummaryInterval = StoryRecurringAnalysisSettings.defaultInterval
     @State private var facts: [StoryContinuityFact] = []
@@ -3239,6 +3526,47 @@ struct StoryContinuityAndSummarySection: View {
                 .buttonStyle(.plain)
                 .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
                 .accessibilityIdentifier("story.memory.runStageSummary")
+            }
+
+            let auxiliaryStageError: String? = {
+                if let failure = auxiliaryNoticeCenter.latestFailureBySession[sessionID],
+                   failure.kind == .stageSummary {
+                    let suffix = failure.modelName.map { "（\($0)）" } ?? ""
+                    return "摘要模型\(suffix)后台整理失败：\(failure.message)"
+                }
+                return nil
+            }()
+            if let summaryError = stageSummaryErrorMessage ?? auxiliaryStageError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text(summaryError)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        StoryHaptics.selection()
+                        StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: sessionID)
+                        onRunStageSummary()
+                    } label: {
+                        Label("重试摘要", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
+                    .accessibilityIdentifier("story.memory.retryStageSummary")
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.sealSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             Toggle(isOn: $autoSummaryEnabled) {

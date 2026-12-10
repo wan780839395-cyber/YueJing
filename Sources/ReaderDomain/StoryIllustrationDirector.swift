@@ -74,7 +74,8 @@ public enum StoryIllustrationDirector {
 
     static func plan(_ source: String, limit: Int) throws -> Plan? {
         guard source.utf8.count <= 128 * 1024 else { throw Failure.oversized }
-        let split = StoryThinkingExtractor.extract(from: source, allowUnclosed: true)
+        var visible: [NSRange] = []
+        let split = StoryThinkingExtractor.extract(from: source, allowUnclosed: true) { visible.append(NSRange($0, in: source)) }
         guard !split.isStreamingThinking, StoryInlineImageGuidance.shouldInject(enabled: true, definitions: [split.prose]) else { return nil }
         if split.prose.range(of: #"(?i)<img\b"#, options: .regularExpression) != nil,
            StoryFrontendBlockParser.split(split.prose).contains(where: { segment in
@@ -92,18 +93,21 @@ public enum StoryIllustrationDirector {
                 }
             }
         }
-        var cursor = 0, containers: [String] = []
-        for token in markup.matches(in: source, range: NSRange(location: 0, length: raw.length)) {
-            if containers.isEmpty { collect(NSRange(location: cursor, length: token.range.location - cursor)) }
-            cursor = NSMaxRange(token.range)
-            guard token.range(at: 3).location != NSNotFound else { continue }
-            let tag = raw.substring(with: token.range(at: 3)).lowercased()
-            if tag == "game" || voidTags.contains(tag) { continue }
-            if token.range(at: 2).length > 0 {
-                if containers.last == tag { containers.removeLast() }
-            } else if !raw.substring(with: token.range).hasSuffix("/>") { containers.append(tag) }
+        var containers: [String] = []
+        for span in visible {
+            var cursor = span.location
+            for token in markup.matches(in: source, range: span) {
+                if containers.isEmpty { collect(NSRange(location: cursor, length: token.range.location - cursor)) }
+                cursor = NSMaxRange(token.range)
+                guard token.range(at: 3).location != NSNotFound else { continue }
+                let tag = raw.substring(with: token.range(at: 3)).lowercased()
+                if tag == "game" || voidTags.contains(tag) { continue }
+                if token.range(at: 2).length > 0 {
+                    if containers.last == tag { containers.removeLast() }
+                } else if !raw.substring(with: token.range).hasSuffix("/>") { containers.append(tag) }
+            }
+            if containers.isEmpty { collect(NSRange(location: cursor, length: NSMaxRange(span) - cursor)) }
         }
-        if containers.isEmpty { collect(NSRange(location: cursor, length: raw.length - cursor)) }
         return paragraphs.isEmpty ? nil : .init(source: source, paragraphs: paragraphs, starts: starts, ends: ends, limit: limit)
     }
 

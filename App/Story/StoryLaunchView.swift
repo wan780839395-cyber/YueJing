@@ -2371,7 +2371,7 @@ struct StoryLaunchView: View {
                     ?? (try? StoryModelVault.load())
                 if let config {
                     let draft = try StoryWorldDeconstructor.prepareDraft(context: context, configuration: config)
-                    let result = try await StoryWorldDeconstructor.deconstruct(draft)
+                    let result = try await StoryWorldDeconstructor.deconstructForUI(draft)
                     guard !Task.isCancelled, selectedBookID == targetBookID else { return }
                     StoryWorldDeconstructionCache.save(result, bookID: targetBookID)
                     worldDeconstruction = result
@@ -2387,7 +2387,7 @@ struct StoryLaunchView: View {
                 return
             } catch {
                 guard !Task.isCancelled, selectedBookID == targetBookID else { return }
-                deconstructionError = "摘要模型拆书暂不可用，已使用本地基础世界情报。"
+                deconstructionError = "摘要模型拆书失败，已暂用本地基础情报：\(Self.safeStoryErrorMessage(error))"
                 if let context = try? await service.storyWorldDeconstructionContext(for: book),
                    !Task.isCancelled,
                    selectedBookID == targetBookID {
@@ -2447,7 +2447,7 @@ struct StoryLaunchView: View {
                     configuration: config,
                     foundation: true
                 )
-                let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
+                let generated = try await StoryImmersiveOpeningGenerator.generateQuestionsForUI(draft)
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
                 aiQuestions = generated
                 if aiAnswers.count < generated.count {
@@ -2468,7 +2468,7 @@ struct StoryLaunchView: View {
                 if aiAnswers.count < aiQuestions.count {
                     aiAnswers.append(contentsOf: Array(repeating: "", count: aiQuestions.count - aiAnswers.count))
                 }
-                questionStatusMessage = "模型提问暂时不可用，已切换为离线防剧透问题。"
+                questionStatusMessage = "提问模型暂时不可用，已切换为离线防剧透问题：\(Self.safeStoryErrorMessage(error))"
             }
         }
     }
@@ -3188,17 +3188,35 @@ private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
                 actionRow
 
                 if let errorMessage {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(appearance.sealAccent)
-                            .padding(.top, 1)
-                            .accessibilityHidden(true)
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(appearance.foreground)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(appearance.sealAccent)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(appearance.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        if hasConfiguredModel && !isGenerating && !isStartingStory {
+                            Button {
+                                StoryHaptics.selection()
+                                onGenerateOnline()
+                            } label: {
+                                Label("重试生成序幕", systemImage: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(appearance.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canGenerate)
+                            .accessibilityIdentifier("story.setup.opening.retry")
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)

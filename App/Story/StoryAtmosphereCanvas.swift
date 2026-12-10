@@ -71,21 +71,9 @@ struct StoryAtmosphereCanvas: View {
     }
 
     var body: some View {
-        Group {
-            if isPaused || reduceMotion {
-                staticBackdrop
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-                    animatedBackdrop(date: timeline.date)
-                }
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .onChange(of: pulseToken) { _ in
-            guard !isPaused, !reduceMotion else { return }
-            rippleStartDate = Date()
-        }
+        staticBackdrop
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private var staticBackdrop: some View {
@@ -321,7 +309,6 @@ struct StoryLivingSigilView: View {
                     )
                 )
                 .frame(width: size * 1.24, height: size * 1.24)
-                .scaleEffect(reduceMotion ? 1.0 : (isBreathing ? 1.08 : 0.94))
 
             Circle()
                 .strokeBorder(
@@ -329,7 +316,6 @@ struct StoryLivingSigilView: View {
                     style: StrokeStyle(lineWidth: 0.85, dash: [4, 4])
                 )
                 .frame(width: size * 1.06, height: size * 1.06)
-                .rotationEffect(.degrees(reduceMotion ? 0 : (isBreathing ? 45 : 0)))
 
             StorySoulSigilView(
                 roleKind: roleKind,
@@ -341,12 +327,6 @@ struct StoryLivingSigilView: View {
         }
         .frame(width: size * 1.24, height: size * 1.24)
         .accessibilityHidden(true)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 4.2).repeatForever(autoreverses: true)) {
-                isBreathing = true
-            }
-        }
         .onChange(of: roleKind) { _ in
             guard !reduceMotion else { return }
             withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
@@ -371,32 +351,9 @@ struct StoryShimmerBorder: View {
     @Environment(\.isReaderMounted) private var isReaderMounted
 
     var body: some View {
-        Group {
-            if reduceMotion || isReaderMounted {
-                staticStroke
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-                    let t: Double = timeline.date.timeIntervalSinceReferenceDate
-                    let angle: Angle = .degrees((t * 28.0).truncatingRemainder(dividingBy: 360.0))
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            AngularGradient(
-                                gradient: Gradient(colors: [
-                                    appearance.accent.opacity(0.18),
-                                    appearance.accent.opacity(0.72),
-                                    appearance.sealAccent.opacity(0.45),
-                                    appearance.accent.opacity(0.16)
-                                ]),
-                                center: .center,
-                                angle: angle
-                            ),
-                            lineWidth: 1.25
-                        )
-                }
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        staticStroke
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private var staticStroke: some View {

@@ -43,36 +43,33 @@ struct StoryCharacterBuildAndDeconstructionTests {
         )
         #expect(ledger.remainingPoints == 6)
 
-        let offer = StoryBuildRollEngine.rollTraits(excluding: [], negativeCount: 0, ledger: ledger)!
-        #expect(offer.candidates.count == 3 && Set(offer.candidates.map(\.id)).count == 3 && offer.chargedTickets == 2)
-
-        // Spending 2 tickets for a reroll keeps old tickets spent; removing rolled item never refunds tickets.
-        ledger = StoryCharacterBuildLedger.compute(
-            difficulty: .normal,
-            attributes: .balanced,
-            pickedTraits: [],
-            rolledTraits: [offer.candidates.first(where: { $0.tier != .flaw }) ?? offer.candidates[0]],
-            pickedKeepsakes: [],
-            rollTicketsSpent: 4
-        )
-        #expect(ledger.remainingPoints == 2)
-
         let flaws = StoryCharacterTraitCatalog.all.filter { $0.tier == .flaw }
-        let accept1 = StoryBuildRollEngine.acceptRolledTrait(flaws[0], difficulty: .normal, negativeCount: 0, chargedTickets: 2)
-        #expect(accept1.accepted && accept1.ticketRefund == 2 && accept1.misfortuneBonus == 1)
-        let accept3 = StoryBuildRollEngine.acceptRolledTrait(flaws[2], difficulty: .normal, negativeCount: 2, chargedTickets: 2)
-        #expect(!accept3.accepted && accept3.ticketRefund == 0 && accept3.misfortuneBonus == 0)
-
+        let perk = StoryCharacterTraitCatalog.all.first { $0.tier == .common }!
+        let offer = StoryBuildRollEngine.rollTraits(excluding: [], negativeCount: 0, ledger: ledger, catalog: [perk])!
+        #expect(offer.candidates == [perk] && offer.chargedTickets == 3)
+        #expect(StoryBuildRollEngine.rollTraits(excluding: [perk.id], negativeCount: 0, ledger: ledger, catalog: [perk]) == nil)
         let fullFlawOffer = StoryBuildRollEngine.rollTraits(excluding: [], negativeCount: 2, ledger: ledger)!
-        #expect(fullFlawOffer.candidates.allSatisfy { $0.tier != .flaw })
-
+        #expect(fullFlawOffer.candidates.count == 1 && fullFlawOffer.candidates[0].tier != .flaw)
         let keepsakeOffer = StoryBuildRollEngine.rollKeepsakes(excluding: [], ledger: ledger)!
-        #expect(keepsakeOffer.candidates.count == 3 && keepsakeOffer.chargedTickets == 2)
+        #expect(keepsakeOffer.candidates.count == 1 && keepsakeOffer.chargedTickets == 3)
+        let accept1 = StoryBuildRollEngine.acceptRolledTrait(flaws[0], difficulty: .normal, negativeCount: 0, chargedTickets: offer.chargedTickets)
+        #expect(accept1.accepted && accept1.ticketRefund == 3 && accept1.misfortuneBonus == 1)
+        let accept3 = StoryBuildRollEngine.acceptRolledTrait(flaws[2], difficulty: .normal, negativeCount: 2, chargedTickets: 3)
+        #expect(!accept3.accepted && accept3.ticketRefund == 0 && accept3.misfortuneBonus == 0)
+        ledger = .compute(difficulty: .normal, attributes: .balanced, pickedTraits: [], pickedKeepsakes: [], rollTicketsSpent: offer.chargedTickets + keepsakeOffer.chargedTickets)
+        #expect(ledger.remainingPoints == 0)
+        #expect(StoryBuildRollEngine.rollKeepsakes(excluding: [], ledger: ledger) == nil)
     }
 
     @Test func traitCatalogMeetsMinimumCountAndHasUniqueValidEntries() {
         let all = StoryCharacterTraitCatalog.all
-        #expect(all.count >= 72)
+        #expect(all.count >= 110)
+        let items = StoryCharacterKeepsake.builtInCatalog
+        #expect(items.count >= 30 && Set(items.map(\.id)).count == items.count)
+        for item in items {
+            let costs = item.tier == .common ? 1...2 : (item.tier == .treasured ? 3...4 : 5...7)
+            #expect(costs.contains(item.cost) && !item.name.isEmpty && !item.description.isEmpty && !item.promptRule.isEmpty)
+        }
         #expect(Set(all.map(\.id)).count == all.count)
         for trait in all {
             #expect(!trait.name.isEmpty && !trait.category.isEmpty && !trait.summary.isEmpty && !trait.promptRule.isEmpty)
@@ -238,5 +235,93 @@ extension StoryCharacterBuildAndDeconstructionTests {
         let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
         let draft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(session: session, configuration: config)
         #expect(draft.messages.contains { $0.content.contains("远峰访友") && $0.content.contains("不强行同地") })
+    }
+}
+
+extension StoryCharacterBuildAndDeconstructionTests {
+    @Test func seededSingleDrawUsesTierWeightsRatherThanCatalogSize() throws {
+        struct Seeded: RandomNumberGenerator {
+            var state: UInt64 = 1729
+            mutating func next() -> UInt64 {
+                state &+= 0x9e3779b97f4a7c15
+                var x = state
+                x = (x ^ (x >> 30)) &* 0xbf58476d1ce4e5b9
+                x = (x ^ (x >> 27)) &* 0x94d049bb133111eb
+                return x ^ (x >> 31)
+            }
+        }
+        var rng = Seeded()
+        let ledger = StoryCharacterBuildLedger.compute(difficulty: .unlimited, attributes: .balanced, pickedTraits: [], pickedKeepsakes: [])
+        // One card per tier: uniform-per-card sampling would fail these checks.
+        let traits = try StoryTraitTier.allCases.map { tier in try #require(StoryCharacterTraitCatalog.all.first { $0.tier == tier }) }
+        let items = try StoryKeepsakeTier.allCases.map { tier in try #require(StoryCharacterKeepsake.builtInCatalog.first { $0.tier == tier }) }
+        var counts: [StoryTraitTier: Int] = [:], itemCounts: [StoryKeepsakeTier: Int] = [:]
+        for _ in 0..<4000 {
+            let trait = try #require(StoryBuildRollEngine.rollTraits(excluding: [], negativeCount: 0, ledger: ledger, catalog: traits, using: &rng))
+            let item = try #require(StoryBuildRollEngine.rollKeepsakes(excluding: [], pool: items, ledger: ledger, using: &rng))
+            counts[trait.candidates[0].tier, default: 0] += 1
+            itemCounts[item.candidates[0].tier, default: 0] += 1
+        }
+        #expect((400...800).contains(counts[.flaw, default: 0]))
+        #expect((1750...2200).contains(counts[.common, default: 0]) && (50...170).contains(counts[.legendary, default: 0]))
+        #expect((2200...2700).contains(itemCounts[.common, default: 0]) && (210...430).contains(itemCounts[.relic, default: 0]))
+    }
+
+    @Test func directorSkipsMalformedTagsInsideReasoningWithoutMovingUTF16Anchors() throws {
+        let hidden = "<thinking>🧭 <think_nya> <game> <state> 前文。</thinking>"
+        let before = "前文。", scene = "灯下🌙，她举杯。", after = "\n远处钟响。"
+        let source = before + hidden + "<game>" + scene + after + "</game>"
+        let plan = try #require(try StoryIllustrationDirector.plan(source, limit: 1))
+        #expect(plan.paragraphs.map(\.text) == [before, scene, "远处钟响。"])
+        let illustrated = try plan.applying(#"[{"anchor":"她举杯","prompt":"Moonlit toast"}]"#)
+        #expect(illustrated.text == before + hidden + "<game>" + scene + "\n[img: Moonlit toast]\n" + after + "</game>")
+        #expect(try StoryIllustrationDirector.plan("<thinking>未收束 <game>", limit: 1) == nil)
+    }
+}
+
+extension StoryCharacterBuildAndDeconstructionTests {
+    @Test func recurringAnalysisFailureReportsAuxiliaryNoticeWithoutFailingTurn() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "R", premise: "")
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        var tavern = StoryTavernConfiguration(); tavern.plugins = [StoryRecurringTaskPlugin(every: 1, enabled: true)]
+        let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "Walk", configuration: config, tavern: tavern)
+        let turn = try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: { _, _ in throw StoryModelTransportError.http(429) }) { _, _ in "River scene." }
+        _ = await f.service.storySummaryDrafts(sessionID: session.id) // Join the actual post-commit worker.
+        let notice = await StoryAuxiliaryModelNoticeCenter.shared.latestFailureBySession[session.id]
+        #expect(notice?.kind == .stageSummary && notice?.message.contains("429") == true && notice?.taskID == nil)
+        #expect(try await f.store.storyTurns(sessionID: session.id) == [turn])
+        await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: session.id)
+    }
+
+    @Test func duePresetTaskFailureReportsAuxiliaryNoticeWithoutBlockingRemainingTasks() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let json = #"{"prompts":[{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}"#
+        var preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Fixture")
+        preset.scheduledTasks = ["first", "second"].map { name in
+            .init(id: name, name: name, commands: "", interval: 1, floorType: "all", triggerTiming: "after_ai", disabled: false, buttonActivated: false, autoEnabled: true, extractRegex: StoryPresetScheduledTask.defaultExtractRegex, scaffold: [.init(role: "system", text: name)])
+        }
+        _ = try await f.store.saveStoryPreset(preset)
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "R", premise: "")
+        let turn = try await f.store.playStoryTurn(sessionID: session.id, expectedCount: 0, action: "Walk")
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let suite = UUID().uuidString // No global custom tasks or master switch from the user's settings.
+        await f.store.runDuePresetTasks(session: session, presetID: preset.summary.id, turn: turn, defaultsSuiteName: suite) { task in
+            StoryModelTransport(configuration: config) { _, _ in
+                if task.id == "first" { throw NSError(domain: "private.fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "SECRET-URL-OR-BODY"]) }
+                return "[summary]Done[/summary]"
+            }
+        }
+        let notice = await StoryAuxiliaryModelNoticeCenter.shared.latestFailureBySession[session.id]
+        #expect(notice?.kind == .scheduledTask && notice?.taskID == "first" && notice?.modelName == "fixture")
+        #expect(notice?.message.contains("SECRET") == false)
+        #expect(try await f.service.exportStoryVariables(sessionID: session.id).values["second.summary"] == "Done")
+        #expect(try await f.store.storyTurns(sessionID: session.id) == [turn])
+        let retry = StoryModelTransport(configuration: config) { _, _ in "[summary]Retried[/summary]" }
+        _ = try await f.service.runStoryPresetScheduledTask(sessionID: session.id, taskID: "first", fallbackPresetID: preset.summary.id, transport: retry)
+        let cleared = await StoryAuxiliaryModelNoticeCenter.shared.latestFailureBySession[session.id]
+        #expect(cleared == nil)
     }
 }

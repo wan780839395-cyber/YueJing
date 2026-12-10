@@ -53,30 +53,18 @@ struct YueJingCelestialBackdrop: View {
     }
 
     var body: some View {
-        Group {
-            if prefersStaticBackdrop {
-                Canvas { context, size in
-                    drawBackdrop(in: context, size: size, time: 0, animated: false)
-                }
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-                    let t: Double = timeline.date.timeIntervalSinceReferenceDate
-                    Canvas { context, size in
-                        drawBackdrop(in: context, size: size, time: t, animated: true)
-                    }
-                }
-            }
+        Canvas { context, size in
+            drawBackdrop(in: context, size: size, time: 0, animated: false)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .animation(prefersStaticBackdrop ? nil : .easeInOut(duration: 0.55), value: activeSectionIndex)
     }
 
     private func drawBackdrop(in context: GraphicsContext, size: CGSize, time: Double, animated: Bool) {
         let isDark: Bool = appearance.isDarkSurface
         let sectionShift: Double = Double(activeSectionIndex) * 0.14
-        let waveX: CGFloat = animated ? CGFloat(sin(time * 0.24 + sectionShift) * 26.0) : 0
-        let waveY: CGFloat = animated ? CGFloat(cos(time * 0.19 + sectionShift) * 16.0) : 0
+        let waveX: CGFloat = 0
+        let waveY: CGFloat = 0
 
         // 1. Primary celestial aurora wash (top-trailing)
         let primaryCenter = CGPoint(

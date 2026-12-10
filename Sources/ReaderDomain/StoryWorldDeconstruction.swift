@@ -195,42 +195,47 @@ public enum StoryWorldDeconstructor {
         }
     }
 
-    static func deconstruct(_ draft: Draft, completion: StoryCompletion) async throws -> StoryWorldDeconstructionResult {
-        try Task.checkCancellation()
-        do {
-            let raw = try await completion(draft.configuration, draft.body)
-            try Task.checkCancellation()
-            var text = StoryThinkingExtractor.extract(from: raw).prose
-            if let fence = text.range(of: #"(?is)```(?:json)?\s*(\{.*?\})\s*```"#, options: .regularExpression) {
-                text = String(text[fence])
-            }
-            guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else {
-                return draft.fallback
-            }
-            var parsed = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(text[first...last].utf8))
-            if parsed.worldSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.worldSummary = draft.fallback.worldSummary }
-            if parsed.powerSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.powerSystem = draft.fallback.powerSystem }
-            if parsed.ageSuggestions.isEmpty { parsed.ageSuggestions = draft.fallback.ageSuggestions }
-            if parsed.races.isEmpty { parsed.races = draft.fallback.races }
-            if parsed.origins.isEmpty { parsed.origins = draft.fallback.origins }
-            parsed.keepsakes = parsed.keepsakes.prefix(8).enumerated().map { idx, item in
-                let range: ClosedRange<Int> = item.tier == .common ? 1...2 : (item.tier == .treasured ? 3...4 : 5...7)
-                let clamped = min(range.upperBound, max(range.lowerBound, item.cost))
-                let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_ks_\(idx)" : item.id
-                return .init(id: cleanID, name: item.name, tier: item.tier, cost: clamped, description: item.description, promptRule: item.promptRule)
-            }
-            var realmIDs = Set<String>()
-            parsed.realmOptions = Array(parsed.realmOptions.filter { item in
-                [0, 3, 8, 15].contains(item.cost) && !item.name.isEmpty && !item.id.isEmpty && realmIDs.insert(item.id).inserted
-            }.prefix(5))
-            if parsed.keepsakes.isEmpty { parsed.keepsakes = draft.fallback.keepsakes }
-            return parsed
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try Task.checkCancellation()
-            return draft.fallback
+    public static func deconstructForUI(_ draft: Draft) async throws -> StoryWorldDeconstructionResult {
+        try await deconstructStrict(draft) { config, body in
+            try await StoryModelTransport.complete(configuration: config, body: body) { _ in }
         }
+    }
+
+    static func deconstruct(_ draft: Draft, completion: StoryCompletion) async throws -> StoryWorldDeconstructionResult {
+        do { return try await deconstructStrict(draft, completion: completion) }
+        catch is CancellationError { throw CancellationError() }
+        catch { try Task.checkCancellation(); return draft.fallback }
+    }
+
+    private static func deconstructStrict(_ draft: Draft, completion: StoryCompletion) async throws -> StoryWorldDeconstructionResult {
+        try Task.checkCancellation()
+        let raw = try await completion(draft.configuration, draft.body)
+        try Task.checkCancellation()
+        var text = StoryThinkingExtractor.extract(from: raw).prose
+        if let fence = text.range(of: #"(?is)```(?:json)?\s*(\{.*?\})\s*```"#, options: .regularExpression) {
+            text = String(text[fence])
+        }
+        guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else {
+            throw StoryModelTransportError.malformed
+        }
+        var parsed = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(text[first...last].utf8))
+        if parsed.worldSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.worldSummary = draft.fallback.worldSummary }
+        if parsed.powerSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.powerSystem = draft.fallback.powerSystem }
+        if parsed.ageSuggestions.isEmpty { parsed.ageSuggestions = draft.fallback.ageSuggestions }
+        if parsed.races.isEmpty { parsed.races = draft.fallback.races }
+        if parsed.origins.isEmpty { parsed.origins = draft.fallback.origins }
+        parsed.keepsakes = parsed.keepsakes.prefix(8).enumerated().map { idx, item in
+            let range: ClosedRange<Int> = item.tier == .common ? 1...2 : (item.tier == .treasured ? 3...4 : 5...7)
+            let clamped = min(range.upperBound, max(range.lowerBound, item.cost))
+            let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_ks_\(idx)" : item.id
+            return .init(id: cleanID, name: item.name, tier: item.tier, cost: clamped, description: item.description, promptRule: item.promptRule)
+        }
+        var realmIDs = Set<String>()
+        parsed.realmOptions = Array(parsed.realmOptions.filter { item in
+            [0, 3, 8, 15].contains(item.cost) && !item.name.isEmpty && !item.id.isEmpty && realmIDs.insert(item.id).inserted
+        }.prefix(5))
+        if parsed.keepsakes.isEmpty { parsed.keepsakes = draft.fallback.keepsakes }
+        return parsed
     }
 }
 

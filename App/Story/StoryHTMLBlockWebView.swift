@@ -368,6 +368,9 @@ enum StoryHTMLDocumentBuilder {
             -webkit-text-size-adjust: 100%;
             overflow-wrap: break-word;
             word-break: break-word;
+            touch-action: pan-y;
+            overscroll-behavior-y: auto;
+            -webkit-overflow-scrolling: auto;
           }
           #__yj_root {
             width: 100%;
@@ -462,6 +465,7 @@ enum StoryHTMLDocumentBuilder {
       if (window.__yjHeightInstalled) return;
       window.__yjHeightInstalled = true;
       var scheduled = false;
+      var debounceTimer = null;
       var lastSent = -1;
       var ignoredTags = {
         SCRIPT: true, STYLE: true, LINK: true, META: true,
@@ -537,17 +541,28 @@ enum StoryHTMLDocumentBuilder {
         }
         if (isFinite(h) && h > 0) {
           var rounded = Math.ceil(h);
-          if (Math.abs(rounded - lastSent) >= 1) {
+          if (lastSent < 0 || Math.abs(rounded - lastSent) >= 2) {
             lastSent = rounded;
             try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
           }
         }
       }
-      function schedule() {
+      function scheduleImmediate() {
         if (!scheduled) {
           scheduled = true;
           requestAnimationFrame(measure);
         }
+      }
+      function schedule() {
+        if (lastSent < 0) {
+          scheduleImmediate();
+          return;
+        }
+        if (debounceTimer) return;
+        debounceTimer = setTimeout(function() {
+          debounceTimer = null;
+          scheduleImmediate();
+        }, 48);
       }
       window.__yjMeasureHeight = schedule;
       var ro = null;
@@ -593,7 +608,7 @@ enum StoryHTMLDocumentBuilder {
             }
             schedule();
           });
-          mo.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+          mo.observe(document.body, { childList: true, subtree: true, characterData: true });
         } catch (_) {}
       }
       window.addEventListener('message', function(ev) {
@@ -939,6 +954,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.bounces = false
         webView.scrollView.isScrollEnabled = false
+        webView.scrollView.panGestureRecognizer.isEnabled = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.showsHorizontalScrollIndicator = false
 
@@ -985,6 +1001,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
         private var lastLoadedHTML: String?
         private var lastTokens: StoryHTMLStyleTokens?
         private var lastBridgeEnabled: Bool?
+        private var hasInstalledScripts = false
         private(set) var latestMeasuredHeight: CGFloat = 0
         private var activeTasks: [UUID: Task<Void, Never>] = [:]
         private var isTornDown = false
@@ -1014,30 +1031,36 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
                     || lastBridgeEnabled != interactiveBridgeEnabled else {
                 return
             }
+            let needsScriptReload = !hasInstalledScripts
+                || lastBridgeEnabled != interactiveBridgeEnabled
+                || lastTokens?.isDark != tokens.isDark
             lastLoadedHTML = html
             lastTokens = tokens
             lastBridgeEnabled = interactiveBridgeEnabled
             latestMeasuredHeight = 0
 
-            let controller = webView.configuration.userContentController
-            controller.removeAllUserScripts()
-            controller.addUserScript(
-                WKUserScript(
-                    source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
-                        enabled: interactiveBridgeEnabled,
-                        isDark: tokens.isDark
-                    ),
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: true
+            if needsScriptReload {
+                let controller = webView.configuration.userContentController
+                controller.removeAllUserScripts()
+                controller.addUserScript(
+                    WKUserScript(
+                        source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
+                            enabled: interactiveBridgeEnabled,
+                            isDark: tokens.isDark
+                        ),
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: true
+                    )
                 )
-            )
-            controller.addUserScript(
-                WKUserScript(
-                    source: StoryHTMLDocumentBuilder.heightObserverUserScript,
-                    injectionTime: .atDocumentEnd,
-                    forMainFrameOnly: true
+                controller.addUserScript(
+                    WKUserScript(
+                        source: StoryHTMLDocumentBuilder.heightObserverUserScript,
+                        injectionTime: .atDocumentEnd,
+                        forMainFrameOnly: true
+                    )
                 )
-            )
+                hasInstalledScripts = true
+            }
 
             let wrapped = StoryHTMLDocumentBuilder.wrap(html: html, tokens: tokens)
             webView.loadHTMLString(wrapped, baseURL: nil)
@@ -1050,6 +1073,9 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
             }
             if webView.scrollView.bounces != needsInternalScroll {
                 webView.scrollView.bounces = needsInternalScroll
+            }
+            if webView.scrollView.panGestureRecognizer.isEnabled != needsInternalScroll {
+                webView.scrollView.panGestureRecognizer.isEnabled = needsInternalScroll
             }
         }
 
@@ -1212,25 +1238,82 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
 // MARK: - Public Inline Frontend Block Card
 
 /// Sandboxed inline HTML renderer card for XiaoBaiX frontend blocks & immersive templates.
+@MainActor
+private enum StoryHTMLHeightCache {
+    private struct Key: Hashable {
+        let html: String
+        let widthBucket: Int
+    }
+
+    private static let maxEntries = 256
+    private static var heights: [Key: CGFloat] = [:]
+    private static var order: [Key] = []
+
+    static var currentWidthBucket: Int {
+        Int((UIScreen.main.bounds.width / 16).rounded())
+    }
+
+    static func height(for html: String, widthBucket: Int = currentWidthBucket) -> CGFloat? {
+        heights[Key(html: html, widthBucket: widthBucket)]
+    }
+
+    static func store(_ height: CGFloat, for html: String, widthBucket: Int = currentWidthBucket) {
+        let key = Key(html: html, widthBucket: widthBucket)
+        if heights[key] == nil {
+            if order.count >= maxEntries, let oldest = order.first {
+                order.removeFirst()
+                heights.removeValue(forKey: oldest)
+            }
+            order.append(key)
+        }
+        heights[key] = height
+    }
+}
+
 /// Styled in the restrained 「浑仪书阁」 visual system with a one-tap 「渲染 / 源码」 toggle.
 @MainActor
 struct StoryHTMLBlockWebView: View {
     let html: String
     let style: StoryResolvedStyle
     let interactiveBridgeEnabled: Bool
-    var badgeTitle: String = "前端视图"
-    var badgeIcon: String = "rectangle.3.group"
-    var minHeight: CGFloat = 80
-    var maxHeight: CGFloat = 2400
-    var accessibilityID: String? = nil
+    let badgeTitle: String
+    let badgeIcon: String
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let accessibilityID: String?
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     @State private var showSource = false
-    @State private var measuredHeight: CGFloat = 112
-    @State private var hasMeasured = false
+    @State private var measuredHeight: CGFloat
+    @State private var hasMeasured: Bool
     @State private var didCopySource = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        html: String,
+        style: StoryResolvedStyle,
+        interactiveBridgeEnabled: Bool,
+        badgeTitle: String = "前端视图",
+        badgeIcon: String = "rectangle.3.group",
+        minHeight: CGFloat = 80,
+        maxHeight: CGFloat = 2400,
+        accessibilityID: String? = nil,
+        onBridgeCommand: @escaping @MainActor (StorySTscriptBridgeRequest) async -> String
+    ) {
+        self.html = html
+        self.style = style
+        self.interactiveBridgeEnabled = interactiveBridgeEnabled
+        self.badgeTitle = badgeTitle
+        self.badgeIcon = badgeIcon
+        self.minHeight = minHeight
+        self.maxHeight = maxHeight
+        self.accessibilityID = accessibilityID
+        self.onBridgeCommand = onBridgeCommand
+        let cached = StoryHTMLHeightCache.height(for: html)
+        _measuredHeight = State(initialValue: cached ?? 112)
+        _hasMeasured = State(initialValue: cached != nil)
+    }
 
     private var cardCornerRadius: CGFloat {
         max(12, style.cardCornerRadius - 4)
@@ -1270,6 +1353,15 @@ struct StoryHTMLBlockWebView: View {
             RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
                 .strokeBorder(style.edge.opacity(0.68), lineWidth: 0.75)
                 .allowsHitTesting(false)
+        }
+        .onChange(of: html) { newHTML in
+            if let cached = StoryHTMLHeightCache.height(for: newHTML) {
+                measuredHeight = cached
+                hasMeasured = true
+            } else {
+                measuredHeight = 112
+                hasMeasured = false
+            }
         }
         .onDisappear {
             copyResetTask?.cancel()
@@ -1377,15 +1469,12 @@ struct StoryHTMLBlockWebView: View {
                     minHeight: minHeight,
                     maxHeight: maxHeight,
                     onHeightChange: { newHeight in
-                        if reduceMotion || !hasMeasured {
-                            measuredHeight = newHeight
-                            hasMeasured = true
-                        } else {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                measuredHeight = newHeight
-                            }
-                            hasMeasured = true
+                        if hasMeasured && abs(measuredHeight - newHeight) < 2 {
+                            return
                         }
+                        measuredHeight = newHeight
+                        hasMeasured = true
+                        StoryHTMLHeightCache.store(newHeight, for: html)
                     },
                     onBridgeCommand: onBridgeCommand
                 )
@@ -1597,6 +1686,31 @@ struct StoryTurnNarrationContentView: View {
         }
     }
 
+    private static func extractInlineImagePrompts(fromHTML html: String) -> (cleanedHTML: String, prompts: [String]) {
+        let lower = html.lowercased()
+        guard lower.contains("[img:") || lower.contains("【img:") || lower.contains("[img：") || lower.contains("【img：") else {
+            return (html, [])
+        }
+        let parts = StoryImageTagParser.split(html)
+        var textChunks: [String] = []
+        var prompts: [String] = []
+        for part in parts {
+            switch part {
+            case .text(let chunk):
+                textChunks.append(chunk)
+            case .imagePrompt(let prompt):
+                let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    prompts.append(trimmed)
+                }
+            }
+        }
+        guard !prompts.isEmpty else {
+            return (html, [])
+        }
+        return (textChunks.joined(), prompts)
+    }
+
     @ViewBuilder
     private func segmentView(_ segment: StoryProseSegment, index: Int, renderHTMLPanels: Bool) -> some View {
         switch segment {
@@ -1609,15 +1723,35 @@ struct StoryTurnNarrationContentView: View {
             if Self.isBlankHTMLFragment(htmlFragment) {
                 EmptyView()
             } else if renderHTMLPanels {
-                StoryHTMLBlockWebView(
-                    html: htmlFragment,
-                    style: style,
-                    interactiveBridgeEnabled: interactiveBridgeEnabled,
-                    badgeTitle: "前端视图",
-                    badgeIcon: "rectangle.3.group",
-                    accessibilityID: "story.turn.html.\(turnSequence).\(index)",
-                    onBridgeCommand: onBridgeCommand
-                )
+                let extracted = Self.extractInlineImagePrompts(fromHTML: htmlFragment)
+                if extracted.prompts.isEmpty {
+                    StoryHTMLBlockWebView(
+                        html: htmlFragment,
+                        style: style,
+                        interactiveBridgeEnabled: interactiveBridgeEnabled,
+                        badgeTitle: "前端视图",
+                        badgeIcon: "rectangle.3.group",
+                        accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                        onBridgeCommand: onBridgeCommand
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !Self.isBlankHTMLFragment(extracted.cleanedHTML) {
+                            StoryHTMLBlockWebView(
+                                html: extracted.cleanedHTML,
+                                style: style,
+                                interactiveBridgeEnabled: interactiveBridgeEnabled,
+                                badgeTitle: "前端视图",
+                                badgeIcon: "rectangle.3.group",
+                                accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                                onBridgeCommand: onBridgeCommand
+                            )
+                        }
+                        ForEach(Array(extracted.prompts.enumerated()), id: \.offset) { _, prompt in
+                            StoryInlineImageCard(prompt: prompt, style: style)
+                        }
+                    }
+                }
             } else {
                 let trimmed = htmlFragment.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {

@@ -728,11 +728,5 @@ private struct EmptyStudyArtwork: View {
                 .offset(y: -25)
         }
         .accessibilityHidden(true)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 32).repeatForever(autoreverses: false)) {
-                spinning = true
-            }
-        }
     }
 }

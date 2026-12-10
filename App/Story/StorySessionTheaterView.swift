@@ -125,16 +125,21 @@ struct StorySessionTheaterView: View {
     var onResolvedRecipeChange: ((StoryVisualRecipe) -> Void)? = nil
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
-    @State private var currentAnchorID: String = "bottom"
+    @StateObject private var scrollAnchorHolder = StoryScrollAnchorHolder()
     @State private var hasRestoredInitialAnchor = false
     @State private var isLoadingTurns = false
     @State private var loadErrorMessage: String?
     @State private var submitBannerMessage: String?
+    @State private var submitBannerRetryTitle: String?
+    @State private var submitBannerRetryAction: (() -> Void)?
+    @State private var lastShownAuxiliaryFailureID: UUID?
+    @State private var auxiliaryTaskRetryTask: Task<Void, Never>?
     @State private var recoveredPartialProse: String? = nil
     @State private var toolCallingUnsupportedAlertMessage: String?
     @StateObject private var actionDraftHolder = StoryActionDraftHolder()
-    @State private var settingsBadgeSnapshot = StorySettingsBadgeSnapshot()
+    @StateObject private var settingsPresentationHolder = StorySettingsPresentationHolder()
     @State private var settingsBadgeTask: Task<Void, Never>?
+    @State private var deferredSheetTask: Task<Void, Never>?
     @State private var isOpeningExpanded = true
     @State private var isImmersiveReading = false
     @State private var isImmersiveChromeVisible = false
@@ -225,7 +230,6 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingBranchGraph = false
     @State private var isPresentingRecapSheet = false
     @State private var isPresentingImageGallery = false
-    @State private var isPresentingSettingsSheet = false
     @State private var isPresentingTavernWorkshop = false
     @State private var isPresentingConfigCenter = false
     @State private var isPresentingWorldBookManager = false
@@ -333,7 +337,6 @@ struct StorySessionTheaterView: View {
             || isPresentingBranchGraph
             || isPresentingRecapSheet
             || isPresentingImageGallery
-            || isPresentingSettingsSheet
             || isPresentingTavernWorkshop
             || isPresentingConfigCenter
             || isPresentingWorldBookManager
@@ -558,8 +561,8 @@ struct StorySessionTheaterView: View {
                         onOpenSettings: {
                             isActionFocused = false
                             StoryHaptics.selection()
-                            refreshSettingsBadgeSnapshot()
-                            isPresentingSettingsSheet = true
+                            refreshSettingsBadgeSnapshot(debounced: false)
+                            settingsPresentationHolder.store.isPresented = true
                         }
                     )
                     .padding(.horizontal, 12)
@@ -722,7 +725,7 @@ struct StorySessionTheaterView: View {
             .onChange(of: hasLoadedTurns) { loaded in
                 guard loaded, !hasRestoredInitialAnchor else { return }
                 if turns.isEmpty {
-                    currentAnchorID = "bottom"
+                    scrollAnchorHolder.store.setWithoutPersisting("bottom")
                     hasRestoredInitialAnchor = true
                     return
                 }
@@ -731,10 +734,10 @@ struct StorySessionTheaterView: View {
                     if let saved, saved != "bottom",
                        let targetUUID = UUID(uuidString: saved),
                        turns.contains(where: { $0.id == targetUUID }) {
-                        currentAnchorID = saved
+                        scrollAnchorHolder.store.setWithoutPersisting(saved)
                         proxy.scrollTo(targetUUID, anchor: .top)
                     } else {
-                        currentAnchorID = "bottom"
+                        scrollAnchorHolder.store.setWithoutPersisting("bottom")
                         proxy.scrollTo("story.theater.bottom", anchor: UnitPoint.bottom)
                     }
                     hasRestoredInitialAnchor = true
@@ -748,33 +751,15 @@ struct StorySessionTheaterView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if shouldShowJumpToBottomButton {
-                    Button {
-                        scrollToBottom(proxy: proxy)
-                        persistLastAnchor("bottom")
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.down")
-                                .font(.caption.weight(.semibold))
-                            Text("回到底部")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(style.accent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(style.surface.opacity(0.95), in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
-                        }
-                        .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("回到底部")
-                    .accessibilityIdentifier("story.theater.jumpToBottom")
-                    .padding(.trailing, LibraryAppearance.horizontalInset)
-                    .padding(.bottom, 12)
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity))
+                StoryJumpToBottomButton(
+                    anchorStore: scrollAnchorHolder.store,
+                    turnCount: turns.count,
+                    lastTwoTurnIDs: turns.suffix(2).map { $0.id.uuidString },
+                    style: style,
+                    reduceMotion: reduceMotion
+                ) {
+                    scrollToBottom(proxy: proxy)
+                    persistLastAnchor("bottom")
                 }
             }
         }
@@ -934,17 +919,14 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
-        .sheet(isPresented: $isPresentingSettingsSheet) {
-            StoryTheaterSettingsSheet(
+        .background {
+            StorySettingsSheetHost(
+                store: settingsPresentationHolder.store,
                 appearance: appearance,
                 style: resolvedStyle,
                 activePresetName: activePresetName,
                 modelName: modelConfig?.model,
-                imageModelName: settingsBadgeSnapshot.imageModelName,
                 pendingMemoryCount: pendingMemoryTurns.count,
-                recapEntryCount: settingsBadgeSnapshot.recapEntryCount,
-                generatedImageCount: settingsBadgeSnapshot.generatedImageCount,
-                characterVisualCount: settingsBadgeSnapshot.characterVisualCount,
                 profileTraitCount: effectiveSession.profile?.traits.count ?? 0,
                 hasCustomOpening: displayedCustomOpening != nil,
                 isImmersiveReading: isImmersiveReading,
@@ -952,102 +934,76 @@ struct StorySessionTheaterView: View {
                 canDelete: canDeleteInTheater && onRequestDelete != nil,
                 isBusyWithTurn: isBusyWithTurn,
                 onOpenConfigCenter: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingConfigCenter = true
                     }
                 },
                 onSelectPreset: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingPresetPicker = true
                     }
                 },
                 onOpenModelConfig: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingModelConfig = true
                     }
                 },
                 onOpenExtensionsHub: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingExtensionsHub = true
                     }
                 },
                 onOpenVisualStyle: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingStyleSheet = true
                     }
                 },
                 onRefreshTurns: {
-                    isPresentingSettingsSheet = false
+                    settingsPresentationHolder.store.isPresented = false
                     triggerLoadTurns()
                 },
                 onToggleImmersive: {
-                    isPresentingSettingsSheet = false
+                    settingsPresentationHolder.store.isPresented = false
                     toggleImmersiveReading()
                 },
                 onOpenMemory: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         openMemorySheet(highlighting: nil)
                     }
                 },
                 onOpenRecap: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingRecapSheet = true
                     }
                 },
                 onOpenBranchGraph: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingBranchGraph = true
                     }
                 },
                 onOpenImageGallery: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingImageGallery = true
                     }
                 },
                 onOpenOpeningEditor: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingOpeningEditor = true
                     }
                 },
                 onOpenCharacterProfile: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingCharacterProfile = true
                     }
                 },
                 onOpenCharacterVisuals: {
-                    isPresentingSettingsSheet = false
-                    Task { @MainActor in
-                        await Task.yield()
+                    presentSheetAfterSettingsDismiss {
                         isPresentingCharacterVisuals = true
                     }
                 },
                 onDeleteSession: onRequestDelete.map { handler in
                     {
-                        isPresentingSettingsSheet = false
-                        Task { @MainActor in
-                            await Task.yield()
+                        presentSheetAfterSettingsDismiss {
                             handler()
                         }
                     }
@@ -1155,8 +1111,12 @@ struct StorySessionTheaterView: View {
                     submitBannerMessage = "已将「@\(trimmed)」呼入本幕草稿，可继续补充行动后发送。"
                 },
                 onOpenVisuals: {
-                    Task { @MainActor in
-                        await Task.yield()
+                    let targetSessionID = session.id
+                    deferredSheetTask?.cancel()
+                    deferredSheetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 280_000_000)
+                        guard !Task.isCancelled, isViewActive, isRouteActive, session.id == targetSessionID else { return }
+                        deferredSheetTask = nil
                         isPresentingCharacterVisuals = true
                     }
                 }
@@ -1348,6 +1308,20 @@ struct StorySessionTheaterView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: StoryQuickActionSettings.didChangeNotification)) { _ in
             quickActions = StoryQuickActionSettings.loadAll()
+        }
+        .onChange(of: submitBannerMessage) { newValue in
+            if newValue == nil {
+                submitBannerRetryTitle = nil
+                submitBannerRetryAction = nil
+            }
+        }
+        .onReceive(StoryAuxiliaryModelNoticeCenter.shared.$latestFailureBySession) { failures in
+            guard isViewActive,
+                  isRouteActive,
+                  let failure = failures[session.id],
+                  lastShownAuxiliaryFailureID != failure.id else { return }
+            lastShownAuxiliaryFailureID = failure.id
+            presentAuxiliaryFailureBanner(failure)
         }
     }
 
@@ -2131,7 +2105,11 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
-                submitBannerMessage = "为此幕配图失败：\(error.localizedDescription)"
+                setSubmitBanner(
+                    "导演模型为此幕配图失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                    retryTitle: "重试配图",
+                    retryAction: { triggerManualIllustrate(turn) }
+                )
             }
         }
     }
@@ -2186,7 +2164,11 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
-                submitBannerMessage = "序幕配图失败：\(error.localizedDescription)"
+                setSubmitBanner(
+                    "导演模型为序幕配图失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                    retryTitle: "重试配图",
+                    retryAction: { triggerManualIllustrateOpening(openingText) }
+                )
             }
         }
     }
@@ -2236,7 +2218,11 @@ struct StorySessionTheaterView: View {
                 actionDraftHolder.store.text = originalAction
                 triggerPrepareRemoteGeneration(generationType: .regenerate)
             } catch {
-                submitBannerMessage = "重新生成失败：\(error.localizedDescription)"
+                setSubmitBanner(
+                    "主对话模型重新生成失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                    retryTitle: "重试",
+                    retryAction: { triggerSwipeRegenerate(turn) }
+                )
             }
         }
     }
@@ -2632,9 +2618,26 @@ struct StorySessionTheaterView: View {
                         .foregroundStyle(style.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    if let retryTitle = submitBannerRetryTitle, let retryAction = submitBannerRetryAction {
+                        Button {
+                            StoryHaptics.selection()
+                            clearSubmitBanner()
+                            retryAction()
+                        } label: {
+                            Label(retryTitle, systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(primaryButtonForeground)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(style.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(retryTitle)
+                        .accessibilityIdentifier("story.session.banner.retry")
+                    }
                     Button {
                         triggerLoadTurns()
-                        self.submitBannerMessage = nil
+                        clearSubmitBanner()
                     } label: {
                         Text("刷新")
                             .font(.caption2.weight(.semibold))
@@ -2648,7 +2651,7 @@ struct StorySessionTheaterView: View {
                     .accessibilityIdentifier("story.session.banner.refresh")
 
                     Button {
-                        self.submitBannerMessage = nil
+                        clearSubmitBanner()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
@@ -2957,16 +2960,8 @@ struct StorySessionTheaterView: View {
         "story.theater.lastAnchor.\(session.id.uuidString)"
     }
 
-    private var shouldShowJumpToBottomButton: Bool {
-        guard turns.count >= 3 else { return false }
-        if currentAnchorID == "bottom" { return false }
-        let lastTwoIDs = turns.suffix(2).map { $0.id.uuidString }
-        return !lastTwoIDs.contains(currentAnchorID)
-    }
-
     private func persistLastAnchor(_ anchor: String) {
-        currentAnchorID = anchor
-        UserDefaults.standard.set(anchor, forKey: lastAnchorDefaultsKey)
+        scrollAnchorHolder.store.updateAndPersist(anchor, defaultsKey: lastAnchorDefaultsKey)
     }
 
     private func loadSavedAnchor() -> String? {
@@ -2982,9 +2977,10 @@ struct StorySessionTheaterView: View {
         turns = []
         hasLoadedTurns = false
         hasRestoredInitialAnchor = false
-        currentAnchorID = "bottom"
+        scrollAnchorHolder.store.reset()
         loadErrorMessage = nil
-        submitBannerMessage = nil
+        clearSubmitBanner()
+        lastShownAuxiliaryFailureID = nil
         pendingMemoryTurns = []
         isPresentingPresetPicker = false
         isPresentingModelConfig = false
@@ -3007,7 +3003,8 @@ struct StorySessionTheaterView: View {
         restoreRecipeForCurrentSession()
         isImmersiveReading = false
         actionDraftHolder.store.text = ""
-        settingsBadgeSnapshot = StorySettingsBadgeSnapshot()
+        settingsPresentationHolder.store.isPresented = false
+        settingsPresentationHolder.store.badgeSnapshot = StorySettingsBadgeSnapshot()
         syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
         isStateAnchorExpanded = false
         isEditingStateAnchor = false
@@ -3064,6 +3061,11 @@ struct StorySessionTheaterView: View {
         quickActionVarTask = nil
         settingsBadgeTask?.cancel()
         settingsBadgeTask = nil
+        deferredSheetTask?.cancel()
+        deferredSheetTask = nil
+        auxiliaryTaskRetryTask?.cancel()
+        auxiliaryTaskRetryTask = nil
+        scrollAnchorHolder.store.cancelPendingPersist()
         tavernLoadTask?.cancel()
         tavernLoadTask = nil
         chatChangedHookID = UUID()
@@ -3096,11 +3098,27 @@ struct StorySessionTheaterView: View {
         clearBlockedSuggestion()
     }
 
-    private func refreshSettingsBadgeSnapshot() {
+    private func presentSheetAfterSettingsDismiss(_ action: @escaping @MainActor () -> Void) {
+        settingsPresentationHolder.store.isPresented = false
+        deferredSheetTask?.cancel()
+        let targetSessionID = session.id
+        deferredSheetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, isViewActive, isRouteActive, session.id == targetSessionID else { return }
+            deferredSheetTask = nil
+            action()
+        }
+    }
+
+    private func refreshSettingsBadgeSnapshot(debounced: Bool = true) {
         let targetSessionID = session.id
         let turnsSnapshot = turns
         settingsBadgeTask?.cancel()
         settingsBadgeTask = Task {
+            if debounced {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+            }
             let computed: (imageModelName: String?, recapCount: Int, visualCount: Int) = await Task.detached(priority: .utility) {
                 let imageModelName = (try? StoryImageModelVault.load())?.model
                 let recapCount = StoryTurnSummaryRecap.entries(from: turnsSnapshot).count
@@ -3115,8 +3133,8 @@ struct StorySessionTheaterView: View {
                     generatedImageCount: StoryGeneratedImageGalleryStore.shared.items(for: targetSessionID).count,
                     characterVisualCount: computed.visualCount
                 )
-                if settingsBadgeSnapshot != next {
-                    settingsBadgeSnapshot = next
+                if settingsPresentationHolder.store.badgeSnapshot != next {
+                    settingsPresentationHolder.store.badgeSnapshot = next
                 }
             }
         }
@@ -3528,7 +3546,89 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
-                memoryStatusMessage = "阶段摘要整理未完成：\(error.localizedDescription)"
+                let errMsg = "摘要模型阶段摘要未完成：\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
+                memoryStatusMessage = errMsg
+                setSubmitBanner(
+                    errMsg,
+                    retryTitle: "重试摘要",
+                    retryAction: { runManualStageSummary() }
+                )
+            }
+        }
+    }
+
+    private func setSubmitBanner(
+        _ message: String?,
+        retryTitle: String? = nil,
+        retryAction: (() -> Void)? = nil
+    ) {
+        submitBannerMessage = message
+        if message != nil, let retryTitle, let retryAction {
+            submitBannerRetryTitle = retryTitle
+            submitBannerRetryAction = retryAction
+        } else {
+            submitBannerRetryTitle = nil
+            submitBannerRetryAction = nil
+        }
+    }
+
+    private func clearSubmitBanner() {
+        submitBannerMessage = nil
+        submitBannerRetryTitle = nil
+        submitBannerRetryAction = nil
+    }
+
+    private func presentAuxiliaryFailureBanner(_ failure: StoryAuxiliaryModelFailure) {
+        let modelSuffix = failure.modelName.map { "（\($0)）" } ?? ""
+        switch failure.kind {
+        case .stageSummary:
+            let message = "摘要模型\(modelSuffix)后台整理失败：\(failure.message)"
+            memoryStatusMessage = message
+            setSubmitBanner(
+                message,
+                retryTitle: "重试摘要",
+                retryAction: {
+                    StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: session.id)
+                    runManualStageSummary()
+                }
+            )
+        case .scheduledTask:
+            let message = "辅助模型\(modelSuffix)周期任务「\(failure.taskName)」失败：\(failure.message)"
+            setSubmitBanner(
+                message,
+                retryTitle: "重试任务",
+                retryAction: {
+                    retryAuxiliaryScheduledTask(failure)
+                }
+            )
+        }
+    }
+
+    private func retryAuxiliaryScheduledTask(_ failure: StoryAuxiliaryModelFailure) {
+        guard isViewActive, isRouteActive, let service = model.service else { return }
+        let targetSessionID = session.id
+        auxiliaryTaskRetryTask?.cancel()
+        auxiliaryTaskRetryTask = Task { @MainActor in
+            defer { auxiliaryTaskRetryTask = nil }
+            do {
+                let updatedVariables = try await service.retryAuxiliaryScheduledTask(failure)
+                guard !Task.isCancelled, isViewActive, isRouteActive, session.id == targetSessionID else { return }
+                branchVariables = updatedVariables
+                StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: targetSessionID)
+                StoryHaptics.success()
+                setSubmitBanner("辅助周期任务「\(failure.taskName)」已重试完成。")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, isViewActive, isRouteActive, session.id == targetSessionID else { return }
+                let modelSuffix = failure.modelName.map { "（\($0)）" } ?? ""
+                setSubmitBanner(
+                    "辅助模型\(modelSuffix)周期任务「\(failure.taskName)」重试失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                    retryTitle: "重试任务",
+                    retryAction: {
+                        retryAuxiliaryScheduledTask(failure)
+                    }
+                )
             }
         }
     }
@@ -3871,7 +3971,13 @@ struct StorySessionTheaterView: View {
                                   isViewActive,
                                   isRouteActive,
                                   session.id == targetSessionID else { return }
-                            submitBannerMessage = "插图画面提炼未完成：\(error.localizedDescription)"
+                            setSubmitBanner(
+                                "导演模型插图画面提炼未完成：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                                retryTitle: "重试配图",
+                                retryAction: {
+                                    triggerManualIllustrate(latestTurn)
+                                }
+                            )
                         }
                     }
                 }
@@ -3908,7 +4014,13 @@ struct StorySessionTheaterView: View {
                 if Self.isToolCallingUnsupportedError(error) {
                     toolCallingUnsupportedAlertMessage = "当前模型渠道不支持工具调用，本次续写未保存。建议关闭工具模式，或前往模型配置更换支持工具调用的渠道后重试。"
                 }
-                submitBannerMessage = "模型生成中断或失败（未保存半回合，不自动重试）：\(error.localizedDescription)"
+                setSubmitBanner(
+                    "主对话模型生成中断或失败（未保存半回合，不自动重试）：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
+                    retryTitle: trimmedAction.isEmpty ? nil : "重试发送",
+                    retryAction: trimmedAction.isEmpty ? nil : {
+                        triggerPrepareRemoteGeneration(forcePreview: false)
+                    }
+                )
             }
         }
     }
@@ -3946,6 +4058,7 @@ struct StorySessionTheaterView: View {
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
                 triggerLoadTavernState()
+                refreshSettingsBadgeSnapshot(debounced: true)
                 triggerChatChangedHooksIfNeeded()
             } catch {
                 guard !Task.isCancelled,
@@ -6570,6 +6683,98 @@ private struct StoryTurnEditSheet: View {
     }
 }
 
+// MARK: - Isolated Scroll Anchor State (Prevents Full-Page Diff & Sync Disk Write During Scroll)
+
+@MainActor
+private final class StoryScrollAnchorStore: ObservableObject {
+    @Published private(set) var currentAnchorID: String = "bottom"
+    private var persistTask: Task<Void, Never>?
+
+    func setWithoutPersisting(_ anchor: String) {
+        if currentAnchorID != anchor {
+            currentAnchorID = anchor
+        }
+    }
+
+    func updateAndPersist(_ anchor: String, defaultsKey: String) {
+        if currentAnchorID != anchor {
+            currentAnchorID = anchor
+        }
+        persistTask?.cancel()
+        persistTask = Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                UserDefaults.standard.set(anchor, forKey: defaultsKey)
+            }.value
+        }
+    }
+
+    func cancelPendingPersist() {
+        persistTask?.cancel()
+        persistTask = nil
+    }
+
+    func reset() {
+        persistTask?.cancel()
+        persistTask = nil
+        if currentAnchorID != "bottom" {
+            currentAnchorID = "bottom"
+        }
+    }
+}
+
+/// Owns `StoryScrollAnchorStore` with zero `@Published` properties so scrolling through
+/// turns never triggers `StorySessionTheaterView.body` invalidation.
+@MainActor
+private final class StoryScrollAnchorHolder: ObservableObject {
+    let store = StoryScrollAnchorStore()
+}
+
+@MainActor
+private struct StoryJumpToBottomButton: View {
+    @ObservedObject var anchorStore: StoryScrollAnchorStore
+    let turnCount: Int
+    let lastTwoTurnIDs: [String]
+    let style: StoryResolvedStyle
+    let reduceMotion: Bool
+    let onTap: () -> Void
+
+    private var shouldShow: Bool {
+        guard turnCount >= 3 else { return false }
+        let anchor = anchorStore.currentAnchorID
+        if anchor == "bottom" { return false }
+        return !lastTwoTurnIDs.contains(anchor)
+    }
+
+    var body: some View {
+        if shouldShow {
+            Button(action: onTap) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down")
+                        .font(.caption.weight(.semibold))
+                    Text("回到底部")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(style.surface.opacity(0.95), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("回到底部")
+            .accessibilityIdentifier("story.theater.jumpToBottom")
+            .padding(.trailing, LibraryAppearance.horizontalInset)
+            .padding(.bottom, 12)
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity))
+        }
+    }
+}
+
 // MARK: - Isolated Action Draft State & Settings Badge Snapshot
 
 private struct StorySettingsBadgeSnapshot: Equatable {
@@ -6577,6 +6782,88 @@ private struct StorySettingsBadgeSnapshot: Equatable {
     var recapEntryCount: Int = 0
     var generatedImageCount: Int = 0
     var characterVisualCount: Int = 0
+}
+
+@MainActor
+private final class StorySettingsPresentationStore: ObservableObject {
+    @Published var isPresented: Bool = false
+    @Published var badgeSnapshot = StorySettingsBadgeSnapshot()
+}
+
+/// Owns `StorySettingsPresentationStore` without publishing changes to `StorySessionTheaterView`,
+/// so opening/closing the Settings sheet or updating badge counts never diffs the turns `LazyVStack` or `WKWebView`s.
+@MainActor
+private final class StorySettingsPresentationHolder: ObservableObject {
+    let store = StorySettingsPresentationStore()
+}
+
+@MainActor
+private struct StorySettingsSheetHost: View {
+    @ObservedObject var store: StorySettingsPresentationStore
+    let appearance: LibraryAppearance
+    let style: StoryResolvedStyle
+    let activePresetName: String?
+    let modelName: String?
+    let pendingMemoryCount: Int
+    let profileTraitCount: Int
+    let hasCustomOpening: Bool
+    let isImmersiveReading: Bool
+    @Binding var showThinkingChain: Bool
+    let canDelete: Bool
+    let isBusyWithTurn: Bool
+    let onOpenConfigCenter: () -> Void
+    let onSelectPreset: () -> Void
+    let onOpenModelConfig: () -> Void
+    let onOpenExtensionsHub: () -> Void
+    let onOpenVisualStyle: () -> Void
+    let onRefreshTurns: () -> Void
+    let onToggleImmersive: () -> Void
+    let onOpenMemory: () -> Void
+    let onOpenRecap: () -> Void
+    let onOpenBranchGraph: () -> Void
+    let onOpenImageGallery: () -> Void
+    let onOpenOpeningEditor: () -> Void
+    let onOpenCharacterProfile: () -> Void
+    let onOpenCharacterVisuals: () -> Void
+    let onDeleteSession: (() -> Void)?
+
+    var body: some View {
+        Color.clear
+            .sheet(isPresented: $store.isPresented) {
+                StoryTheaterSettingsSheet(
+                    appearance: appearance,
+                    style: style,
+                    activePresetName: activePresetName,
+                    modelName: modelName,
+                    imageModelName: store.badgeSnapshot.imageModelName,
+                    pendingMemoryCount: pendingMemoryCount,
+                    recapEntryCount: store.badgeSnapshot.recapEntryCount,
+                    generatedImageCount: store.badgeSnapshot.generatedImageCount,
+                    characterVisualCount: store.badgeSnapshot.characterVisualCount,
+                    profileTraitCount: profileTraitCount,
+                    hasCustomOpening: hasCustomOpening,
+                    isImmersiveReading: isImmersiveReading,
+                    showThinkingChain: $showThinkingChain,
+                    canDelete: canDelete,
+                    isBusyWithTurn: isBusyWithTurn,
+                    onOpenConfigCenter: onOpenConfigCenter,
+                    onSelectPreset: onSelectPreset,
+                    onOpenModelConfig: onOpenModelConfig,
+                    onOpenExtensionsHub: onOpenExtensionsHub,
+                    onOpenVisualStyle: onOpenVisualStyle,
+                    onRefreshTurns: onRefreshTurns,
+                    onToggleImmersive: onToggleImmersive,
+                    onOpenMemory: onOpenMemory,
+                    onOpenRecap: onOpenRecap,
+                    onOpenBranchGraph: onOpenBranchGraph,
+                    onOpenImageGallery: onOpenImageGallery,
+                    onOpenOpeningEditor: onOpenOpeningEditor,
+                    onOpenCharacterProfile: onOpenCharacterProfile,
+                    onOpenCharacterVisuals: onOpenCharacterVisuals,
+                    onDeleteSession: onDeleteSession
+                )
+            }
+    }
 }
 
 @MainActor
