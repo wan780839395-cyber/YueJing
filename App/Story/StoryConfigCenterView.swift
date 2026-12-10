@@ -731,7 +731,7 @@ struct StoryConfigCenterView: View {
         }
     }
 
-    private static func nonEmptyTrimmed(_ raw: String?) -> String? {
+    nonisolated private static func nonEmptyTrimmed(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
