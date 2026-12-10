@@ -235,7 +235,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         func filled(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard filled(name) else { return false }
         if isProtagonist {
-            let fields = profile.map { [$0.gender, $0.identity, $0.personality, $0.background] } ?? []
+            let fields = profile.map { [$0.gender, $0.age, $0.identity, $0.personality, $0.background] } ?? []
             return !combinedDescriptor.isEmpty || fields.filter(filled).count >= 2
         }
         return filled(appearanceTokens) || (filled(outfitTokens) && filled(roleTag))
@@ -245,6 +245,8 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         var fields = [name, appearanceTokens, outfitTokens, weaponAndPropsTokens, roleTag]
         if isProtagonist { fields += [profile?.gender ?? "", profile?.identity ?? "", profile?.personality ?? ""] }
         fields.append(stylePreset?.id ?? "default")
+        // Appended only when declared so existing portrait baselines remain valid.
+        if isProtagonist, let age = profile?.age.trimmingCharacters(in: .whitespacesAndNewlines), !age.isEmpty { fields.append(age) }
         var hash = SHA256()
         for field in fields {
             let text = field.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -723,14 +723,86 @@ enum StoryHTMLDocumentBuilder {
             MESSAGE_SENT: 'message_sent',
             CHAT_CHANGED: 'chat_changed'
           };
+
+          var virtualTextarea = null;
+          var virtualSendButton = null;
+          var lastSyncedInput = '';
+          function ensureVirtualTavernDOM() {
+            if (virtualTextarea && virtualSendButton) return;
+            try {
+              var protoDesc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype, 'value');
+              var ta = document.createElement('textarea');
+              ta.id = 'send_textarea';
+              ta.style.display = 'none';
+              ta.setAttribute('aria-hidden', 'true');
+              var syncInput = function(nextVal) {
+                var text = nextVal == null ? '' : String(nextVal);
+                if (text !== lastSyncedInput) {
+                  lastSyncedInput = text;
+                  invokeSTscript('/setinput ' + text);
+                }
+              };
+              if (protoDesc && protoDesc.get && protoDesc.set) {
+                Object.defineProperty(ta, 'value', {
+                  configurable: true,
+                  get: function() { return protoDesc.get.call(this); },
+                  set: function(v) {
+                    protoDesc.set.call(this, v == null ? '' : String(v));
+                    syncInput(v);
+                  }
+                });
+              }
+              ta.addEventListener('input', function() { syncInput(ta.value); });
+              ta.addEventListener('change', function() { syncInput(ta.value); });
+              virtualTextarea = ta;
+
+              var btn = document.createElement('button');
+              btn.id = 'send_but';
+              btn.type = 'button';
+              btn.style.display = 'none';
+              btn.setAttribute('aria-hidden', 'true');
+              btn.addEventListener('click', function() {
+                var val = (virtualTextarea && virtualTextarea.value ? String(virtualTextarea.value) : lastSyncedInput).trim();
+                if (val) {
+                  invokeSTscript('/send ' + val);
+                } else {
+                  invokeSTscript('/trigger');
+                }
+              });
+              virtualSendButton = btn;
+            } catch (_) {}
+          }
+          var origGetById = document.getElementById ? document.getElementById.bind(document) : null;
+          if (origGetById) {
+            document.getElementById = function(id) {
+              var found = origGetById(id);
+              if (found) return found;
+              if (id === 'send_textarea') { ensureVirtualTavernDOM(); return virtualTextarea; }
+              if (id === 'send_but') { ensureVirtualTavernDOM(); return virtualSendButton; }
+              return null;
+            };
+          }
+          if (typeof window.removeOwnIframe !== 'function') {
+            window.removeOwnIframe = function() {};
+          }
+
+          var stExtensionSettings = Object.create(null);
+          var saveSettingsNoop = function() {};
+          window.saveSettingsDebounced = window.saveSettingsDebounced || saveSettingsNoop;
           window.SillyTavern = window.SillyTavern || {
+            saveSettingsDebounced: saveSettingsNoop,
             getContext: function() {
               return {
-                extensionSettings: {},
+                extensionSettings: stExtensionSettings,
+                saveSettingsDebounced: saveSettingsNoop,
                 chat: [],
                 eventSource: { on: onEvent, emit: emitEvent },
                 event_types: stEventTypes,
-                executeSlashCommandsWithOptions: function(cmd) { return invokeSTscript(cmd); }
+                executeSlashCommandsWithOptions: function(cmd) { return invokeSTscript(cmd); },
+                generate: function() {
+                  var val = (virtualTextarea && virtualTextarea.value ? String(virtualTextarea.value) : lastSyncedInput).trim();
+                  return val ? invokeSTscript('/send ' + val) : invokeSTscript('/trigger');
+                }
               };
             }
           };
@@ -1409,6 +1481,52 @@ struct StoryTurnNarrationContentView: View {
         )
     }
 
+    private static func isBlankHTMLFragment(_ html: String) -> Bool {
+        var stripped = html
+        let stripPatterns = [
+            #"(?is)<!--.*?-->"#,
+            #"(?is)<script\b[^>]*>.*?</script>"#,
+            #"(?is)<style\b[^>]*>.*?</style>"#,
+            #"(?is)<template\b[^>]*>.*?</template>"#
+        ]
+        for pattern in stripPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+                stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
+            }
+        }
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        // If every remaining element is explicitly hidden and no visible text exists outside tags, treat as blank.
+        let lowered = trimmed.lowercased()
+        let hasMediaOrInteractive = lowered.contains("<img") || lowered.contains("<svg")
+            || lowered.contains("<canvas") || lowered.contains("<button")
+            || lowered.contains("<input") || lowered.contains("<table")
+        if hasMediaOrInteractive {
+            return false
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#) {
+            let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            let visibleText = tagRegex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if visibleText.isEmpty {
+                return true
+            }
+        }
+        if lowered.contains("display:none") || lowered.contains("display: none") || lowered.contains(" hidden") {
+            let withoutHiddenTags = trimmed.replacingOccurrences(
+                of: #"(?is)<([a-z0-9-]+)\b[^>]*(?:\bhidden\b|display\s*:\s*none)[^>]*>.*?</\1>"#,
+                with: "",
+                options: .regularExpression
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if withoutHiddenTags.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     @ViewBuilder
     private func segmentedContentBlock(renderHTMLPanels: Bool) -> some View {
         let segments = precomputedSegments ?? StoryFrontendBlockParser.split(renderedNarration)
@@ -1416,8 +1534,8 @@ struct StoryTurnNarrationContentView: View {
             switch segment {
             case .prose:
                 return false
-            case .html:
-                return renderHTMLPanels
+            case .html(let htmlFragment):
+                return renderHTMLPanels && !Self.isBlankHTMLFragment(htmlFragment)
             case .details, .comment:
                 return true
             }
@@ -1443,7 +1561,9 @@ struct StoryTurnNarrationContentView: View {
                 StoryFormattedProseView(text: trimmed, style: style)
             }
         case .html(let htmlFragment):
-            if renderHTMLPanels {
+            if Self.isBlankHTMLFragment(htmlFragment) {
+                EmptyView()
+            } else if renderHTMLPanels {
                 StoryHTMLBlockWebView(
                     html: htmlFragment,
                     style: style,
@@ -2946,14 +3066,22 @@ struct StoryInlineImageCard: View {
                 }
             }
             do {
-                let sceneContext = StoryCharacterVisualStore.resolveSceneVisualContext(
-                    for: effectivePrompt,
+                let refPaths = StoryIllustrationDirector.referencePaths(
+                    forPrompt: effectivePrompt,
                     sheets: visualSheets
                 )
+                var refData: [Data] = []
+                if StoryInlineImageGuidance.batchMode() == .sequential,
+                   let sid = sessionID,
+                   let prevItem = StoryGeneratedImageGalleryStore.shared.items(for: sid).first,
+                   prevItem.id != galleryItemID,
+                   let jpeg = prevItem.image.jpegData(compressionQuality: 0.78) {
+                    refData.append(jpeg)
+                }
                 let data = try await StoryImageGenerator.generate(
                     prompt: promptToUse,
-                    referenceImagePaths: sceneContext.referenceImagePaths,
-                    referenceImageData: [],
+                    referenceImagePaths: refPaths,
+                    referenceImageData: refData,
                     configuration: config
                 )
                 guard !Task.isCancelled, activeGenerateID == requestID else { return }
@@ -3432,9 +3560,15 @@ struct StoryInlineImageGuidanceSettingsCard: View {
     var accessibilityPrefix: String = "story.settings.inlineImageGuidance"
 
     @State private var selectedMode: StoryInlineImageGuidance.Mode = StoryInlineImageGuidance.mode()
+    @State private var selectedBatchMode: StoryIllustrationBatchMode = StoryInlineImageGuidance.batchMode()
     @State private var maxImagesPerTurn: Int = StoryInlineImageGuidance.count()
     @State private var customPromptText: String = StoryInlineImageGuidance.prompt()
+    @State private var autoIllustrate: Bool = StoryInlineImageGuidance.autoIllustrate()
+    @State private var sendReferenceImages: Bool = StoryInlineImageGuidance.sendReferenceImages()
+    @State private var includeSceneFacts: Bool = StoryInlineImageGuidance.includeSceneFacts()
     @State private var isPromptEditorExpanded = false
+    @State private var isPresentingStylePicker = false
+    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var directorFollowChat = false
 
     private var primaryButtonForeground: Color {
@@ -3507,19 +3641,19 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                 }
             }
 
-            if selectedMode == .directorAPI {
-                VStack(alignment: .leading, spacing: 6) {
+            if selectedMode != .off {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
-                        Text("每回合提炼画面张数")
+                        Text("每回合生图数量")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(appearance.foreground)
                         Spacer(minLength: 4)
-                        Text("最多 \(maxImagesPerTurn) 张 · 仅使用已配摘要/任务模型")
-                            .font(.caption2)
+                        Text("最多 \(maxImagesPerTurn) 张")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(appearance.secondary)
                     }
                     HStack(spacing: 6) {
-                        ForEach(1...3, id: \.self) { count in
+                        ForEach(1...4, id: \.self) { count in
                             let isSelected = maxImagesPerTurn == count
                             Button {
                                 StoryHaptics.selection()
@@ -3540,20 +3674,124 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                         }
                     }
 
-                    Toggle(isOn: $directorFollowChat) {
+                    HStack(spacing: 6) {
+                        Text("出图方式")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 4)
+                        Text(selectedBatchMode == .sequential ? "后图参考前图更连贯" : "独立并发更快")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(StoryIllustrationBatchMode.allCases, id: \.rawValue) { batch in
+                            let isSelected = selectedBatchMode == batch
+                            Button {
+                                StoryHaptics.selection()
+                                selectedBatchMode = batch
+                                StoryInlineImageGuidance.setBatchMode(batch)
+                            } label: {
+                                Text(batch == .concurrent ? "独立并发" : "独立顺序 · 参考前图")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
+                                    .frame(maxWidth: .infinity, minHeight: 30)
+                                    .background(
+                                        isSelected ? appearance.accent : appearance.subtleSurface,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("\(accessibilityPrefix).batch.\(batch.rawValue)")
+                        }
+                    }
+
+                    Toggle(isOn: $autoIllustrate) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("无摘要模型时允许跟随主对话模型")
+                            Text("回合后自动正文配图")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(appearance.foreground)
-                            Text("默认仅使用「摘要 / 任务模型」；开启后未配摘要模型时将复用主对话模型提炼插图。")
+                            Text("关闭后可随时在每幕底部手动点「为此幕配图」按需插入")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .tint(appearance.accent)
-                    .padding(.top, 4)
-                    .accessibilityIdentifier("\(accessibilityPrefix).directorFollowChat")
+                    .onChange(of: autoIllustrate) { newValue in
+                        StoryInlineImageGuidance.setAutoIllustrate(newValue)
+                    }
+                    .accessibilityIdentifier("\(accessibilityPrefix).autoIllustrate")
+
+                    Toggle(isOn: $sendReferenceImages) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("发送角色定妆照参考图")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Text("生图时自动附带画面中出现角色的定妆照，保持人物长相一致")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                        }
+                    }
+                    .tint(appearance.accent)
+                    .onChange(of: sendReferenceImages) { newValue in
+                        StoryInlineImageGuidance.setSendReferenceImages(newValue)
+                    }
+                    .accessibilityIdentifier("\(accessibilityPrefix).sendRefImages")
+
+                    Toggle(isOn: $includeSceneFacts) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("附带最近剧情画面事实")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Text("提炼锚点提示词时结合当前场景与状态，画面更贴合剧情")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                        }
+                    }
+                    .tint(appearance.accent)
+                    .onChange(of: includeSceneFacts) { newValue in
+                        StoryInlineImageGuidance.setIncludeSceneFacts(newValue)
+                    }
+                    .accessibilityIdentifier("\(accessibilityPrefix).includeFacts")
+
+                    if selectedMode == .directorAPI {
+                        Toggle(isOn: $directorFollowChat) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("无摘要模型时允许跟随主对话模型")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(appearance.foreground)
+                                Text("默认仅使用「摘要 / 任务模型」；开启后未配摘要模型时将复用主对话模型提炼插图。")
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("\(accessibilityPrefix).directorFollowChat")
+                    }
+
+                    Button {
+                        StoryHaptics.selection()
+                        isPresentingStylePicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "paintpalette")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .accessibilityHidden(true)
+                            Text("生图主画风：\(imageStyleStore.selectedPreset.name)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Spacer(minLength: 4)
+                            Text("切换")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(appearance.subtleSurface.opacity(0.72), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("\(accessibilityPrefix).stylePicker")
                 }
             }
 
@@ -3627,8 +3865,16 @@ struct StoryInlineImageGuidanceSettingsCard: View {
         }
         .onAppear {
             selectedMode = StoryInlineImageGuidance.mode()
+            selectedBatchMode = StoryInlineImageGuidance.batchMode()
             maxImagesPerTurn = StoryInlineImageGuidance.count()
             customPromptText = StoryInlineImageGuidance.prompt()
+            autoIllustrate = StoryInlineImageGuidance.autoIllustrate()
+            sendReferenceImages = StoryInlineImageGuidance.sendReferenceImages()
+            includeSceneFacts = StoryInlineImageGuidance.includeSceneFacts()
+            imageStyleStore.reload()
+        }
+        .sheet(isPresented: $isPresentingStylePicker) {
+            StoryImageStylePickerSheet(appearance: appearance)
         }
         .accessibilityIdentifier(accessibilityPrefix)
     }

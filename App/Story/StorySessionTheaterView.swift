@@ -200,6 +200,8 @@ struct StorySessionTheaterView: View {
     @State private var postReplyHookID = UUID()
     @State private var directorTask: Task<Void, Never>?
     @State private var directorRunID = UUID()
+    @State private var illustratingTurnID: UUID?
+    @State private var isIllustratingOpening = false
     @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
     @State private var quickActionVarTask: Task<Void, Never>?
     @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var xiaoBaiXBlockRenderEnabled = true
@@ -1615,6 +1617,10 @@ struct StorySessionTheaterView: View {
                     interactiveBridgeEnabled: xiaoBaiXInteractiveBridgeEnabled,
                     branchVariables: branchVariables,
                     canEdit: !isBusyWithTurn,
+                    isIllustrating: isIllustratingOpening,
+                    onIllustrate: {
+                        triggerManualIllustrateOpening(customOpening)
+                    },
                     onEdit: {
                         isActionFocused = false
                         StoryHaptics.selection()
@@ -1972,6 +1978,32 @@ struct StorySessionTheaterView: View {
 
             Spacer(minLength: 4)
 
+            Button {
+                triggerManualIllustrate(turn)
+            } label: {
+                HStack(spacing: 4) {
+                    if illustratingTurnID == turn.id {
+                        ProgressView()
+                            .tint(style.accent)
+                            .scaleEffect(0.65)
+                    } else {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(illustratingTurnID == turn.id ? "配图中…" : "为此幕配图")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .frame(minHeight: 28)
+                .background(style.accentSoft.opacity(0.75), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession || illustratingTurnID != nil)
+            .accessibilityIdentifier("story.turn.illustrate.\(turn.sequence)")
+
             if isLatest {
                 Button {
                     triggerSwipeRegenerate(turn)
@@ -2015,6 +2047,105 @@ struct StorySessionTheaterView: View {
             .accessibilityIdentifier("story.turn.edit.\(turn.sequence)")
         }
         .padding(.top, 4)
+    }
+
+    private func triggerManualIllustrate(_ turn: StoryTurn) {
+        guard !isBusyWithTurn, !isRegeneratingTurn, illustratingTurnID == nil,
+              let service = model.service else { return }
+        let currentSession = effectiveSession
+        let targetSessionID = session.id
+        let runID = UUID()
+        directorRunID = runID
+        illustratingTurnID = turn.id
+        submitBannerMessage = nil
+        directorTask?.cancel()
+        directorTask = Task { @MainActor in
+            defer {
+                if directorRunID == runID {
+                    illustratingTurnID = nil
+                    directorTask = nil
+                }
+            }
+            do {
+                let updated = try await StoryIllustrationDirector.runManual(
+                    session: currentSession,
+                    turn: turn,
+                    service: service
+                )
+                guard !Task.isCancelled,
+                      directorRunID == runID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == targetSessionID else { return }
+                applyHookUpdatedTurns([updated])
+                StoryHaptics.success()
+                submitBannerMessage = "已为第 \(turn.sequence) 幕在对应段落下方插入插图卡片。"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      directorRunID == runID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == targetSessionID else { return }
+                submitBannerMessage = "为此幕配图失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func triggerManualIllustrateOpening(_ openingText: String) {
+        guard !isBusyWithTurn, !isIllustratingOpening,
+              let service = model.service else { return }
+        let currentSession = effectiveSession
+        let targetSessionID = session.id
+        let runID = UUID()
+        directorRunID = runID
+        isIllustratingOpening = true
+        submitBannerMessage = nil
+        directorTask?.cancel()
+        directorTask = Task { @MainActor in
+            defer {
+                if directorRunID == runID {
+                    isIllustratingOpening = false
+                    directorTask = nil
+                }
+            }
+            do {
+                let result = try await StoryIllustrationDirector.runForProse(
+                    openingText,
+                    session: currentSession,
+                    service: service
+                )
+                guard !Task.isCancelled,
+                      directorRunID == runID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == targetSessionID else { return }
+                let updatedSession = try await service.updateStoryOpening(
+                    sessionID: targetSessionID,
+                    customOpening: result.text
+                )
+                guard !Task.isCancelled,
+                      directorRunID == runID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == targetSessionID else { return }
+                syncedSession = updatedSession
+                activeCustomOpening = Self.normalizedOptionalText(updatedSession.customOpening)
+                hasSyncedCustomOpening = true
+                StoryHaptics.success()
+                submitBannerMessage = "已为序幕在对应段落下方插入 \(result.prompts.count) 张插图卡片。"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      directorRunID == runID,
+                      isViewActive,
+                      isRouteActive,
+                      session.id == targetSessionID else { return }
+                submitBannerMessage = "序幕配图失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func saveEditedTurn(_ turn: StoryTurn, action: String, narration: String) async {
@@ -2291,18 +2422,30 @@ struct StorySessionTheaterView: View {
                 pipeline: displayRegexPipeline,
                 regexFingerprint: displayRegexFingerprint
             )
-            rawChoices = cached.smallBlock.choices.isEmpty
-                ? StoryActionSuggestions.choices(for: cached.thinkingSplit.prose, player: session.roleName)
-                : cached.smallBlock.choices
-            extractedTips = cached.smallBlock.tips
+            if xiaoBaiXBlockRenderEnabled
+                && StoryFrontendBlockParser.containsInteractiveOptions(cached.renderedNarration) {
+                rawChoices = []
+                extractedTips = nil
+            } else {
+                rawChoices = cached.smallBlock.choices.isEmpty
+                    ? StoryActionSuggestions.choices(for: cached.thinkingSplit.prose, player: session.roleName)
+                    : cached.smallBlock.choices
+                extractedTips = cached.smallBlock.tips
+            }
         } else if let customOpening = displayedCustomOpening {
             let split = StoryThinkingExtractor.extract(from: customOpening, allowUnclosed: false)
             let displayed = displayRegexPipeline.displayText(split.prose)
-            let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
-            rawChoices = smallBlock.choices.isEmpty
-                ? StoryActionSuggestions.openingChoices(for: effectiveSession)
-                : smallBlock.choices
-            extractedTips = smallBlock.tips
+            if xiaoBaiXBlockRenderEnabled
+                && StoryFrontendBlockParser.containsInteractiveOptions(displayed) {
+                rawChoices = []
+                extractedTips = nil
+            } else {
+                let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
+                rawChoices = smallBlock.choices.isEmpty
+                    ? StoryActionSuggestions.openingChoices(for: effectiveSession)
+                    : smallBlock.choices
+                extractedTips = smallBlock.tips
+            }
         } else {
             rawChoices = StoryActionSuggestions.openingChoices(for: effectiveSession)
             extractedTips = nil
@@ -2974,6 +3117,8 @@ struct StorySessionTheaterView: View {
         directorRunID = UUID()
         directorTask?.cancel()
         directorTask = nil
+        illustratingTurnID = nil
+        isIllustratingOpening = false
         StoryCharacterAutoPortraitCoordinator.shared.cancel(sessionID: session.id)
         pendingDraft = nil
         pendingMemoryDraft = nil
@@ -3696,7 +3841,8 @@ struct StorySessionTheaterView: View {
                     applyHookUpdatedTurns(updatedTurns)
                     triggerLoadTavernState()
                 }
-                if StoryInlineImageGuidance.mode() == .directorAPI {
+                if StoryInlineImageGuidance.mode() == .directorAPI,
+                   StoryInlineImageGuidance.autoIllustrate() {
                     let directorDraft = draft
                     let directorTurn = newTurn
                     let runID = UUID()
@@ -5097,6 +5243,8 @@ private struct StoryImmersiveOpeningCard: View {
     let interactiveBridgeEnabled: Bool
     let branchVariables: [String: String]
     let canEdit: Bool
+    var isIllustrating: Bool = false
+    var onIllustrate: (() -> Void)? = nil
     let onEdit: () -> Void
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
@@ -5129,6 +5277,35 @@ private struct StoryImmersiveOpeningCard: View {
                     .background(style.accentSoft, in: Capsule())
 
                 Spacer(minLength: 6)
+
+                if let onIllustrate {
+                    Button(action: onIllustrate) {
+                        HStack(spacing: 4) {
+                            if isIllustrating {
+                                ProgressView()
+                                    .tint(style.accent)
+                                    .scaleEffect(0.65)
+                            } else {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(isIllustrating ? "配图中…" : "为此幕配图")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(canEdit && !isIllustrating ? style.accent : style.secondary.opacity(0.45))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: 28)
+                        .background(
+                            canEdit && !isIllustrating ? style.accentSoft.opacity(0.75) : style.subtleSurface.opacity(0.5),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canEdit || isIllustrating)
+                    .accessibilityIdentifier("story.session.customOpening.illustrate")
+                }
 
                 Button(action: onEdit) {
                     HStack(spacing: 4) {
@@ -5741,7 +5918,7 @@ private struct StoryOpeningEditorSheet: View {
     }
 }
 
-// MARK: - Unified Story Settings Sheet
+// MARK: - Unified Hierarchical Story Settings Sheet
 
 @MainActor
 private struct StoryTheaterSettingsSheet: View {
@@ -5776,304 +5953,226 @@ private struct StoryTheaterSettingsSheet: View {
     let onOpenCharacterVisuals: () -> Void
     let onDeleteSession: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
-    @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
 
-    private var combinedModelDetail: String {
-        let chatText = modelName.map { "对话：\($0)" } ?? "对话：未配置"
-        let imgText = imageModelName.map { "生图：\($0)" } ?? "生图：可选"
-        return "\(chatText) · \(imgText)"
+    private var modelBadgeText: String {
+        if let modelName, !modelName.isEmpty {
+            return imageModelName != nil ? "\(modelName) · +生图" : modelName
+        }
+        return imageModelName != nil ? "主对话未配 · +生图" : "未配置"
+    }
+
+    private var illustrationBadgeText: String {
+        let modeText = autoGenerateImages ? "自动" : "手动"
+        return "\(modeText) · \(imageStyleStore.selectedPreset.name)"
+    }
+
+    private var readingBadgeText: String {
+        let density = StoryReadingDensity.resolved(from: readingDensityRaw).displayName
+        return isImmersiveReading ? "\(density) · 专注中" : density
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    sectionBlock(title: "本局创作与视觉") {
-                        settingsRow(
-                            icon: "wand.and.stars",
-                            title: "排版字体与视觉风格",
-                            detail: "字体字号 · 行距段距 · 色板氛围",
-                            disabled: false,
-                            action: onOpenVisualStyle
-                        )
-                        settingsRow(
-                            icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
-                            title: "本局记忆",
-                            detail: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看与整理",
-                            disabled: false,
-                            action: onOpenMemory
-                        )
-                        settingsRow(
-                            icon: "clock.arrow.circlepath",
-                            title: "剧情回顾（时间轴）",
-                            detail: recapEntryCount > 0 ? "已收录 \(recapEntryCount) 幕小总结" : "暂无回合小总结",
-                            disabled: false,
-                            action: onOpenRecap
-                        )
-                        settingsRow(
-                            icon: "arrow.triangle.branch",
-                            title: "分支图谱与回溯",
-                            detail: "查看分支或回溯分叉",
-                            disabled: isBusyWithTurn,
-                            action: onOpenBranchGraph
-                        )
-                        settingsRow(
-                            icon: "person.text.rectangle",
-                            title: "角色卡册与配角羁绊",
-                            detail: profileTraitCount > 0 ? "双面角色卡 · 配角羁绊（\(profileTraitCount) 项特征）" : "主角卡册 · 配角动态羁绊 · 模板库",
-                            disabled: false,
-                            action: onOpenCharacterProfile
-                        )
-                        settingsRow(
-                            icon: "person.2.crop.square.stack",
-                            title: "生图角色形象库",
-                            detail: characterVisualCount > 0 ? "已锁定 \(characterVisualCount) 位角色" : "统一主角与配角形象及武器",
-                            disabled: false,
-                            action: onOpenCharacterVisuals
-                        )
-                        settingsRow(
-                            icon: "photo.stack",
-                            title: "生图画廊",
-                            detail: generatedImageCount > 0 ? "已生成 \(generatedImageCount) 张" : "暂无插画",
-                            disabled: false,
-                            action: onOpenImageGallery
-                        )
-                        settingsRow(
-                            icon: "sparkles",
-                            title: hasCustomOpening ? "编辑沉浸开场白" : "编撰沉浸开场白",
-                            detail: hasCustomOpening ? "修改或重新生成" : "自定义序幕",
-                            disabled: isBusyWithTurn,
-                            action: onOpenOpeningEditor
-                        )
-                        HStack(spacing: 12) {
-                            Image(systemName: "brain.head.profile")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 24)
-                                .accessibilityHidden(true)
-                            Toggle(isOn: $showThinkingChain) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("显示思维链（CoT）")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text("默认折叠隐藏，开启后自动展开模型思考过程")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
+                    StoryConfigGroupCard(title: "1. 本局档案与画廊", appearance: appearance) {
+                        VStack(spacing: 0) {
+                            NavigationLink {
+                                sessionProgressSubpage
+                            } label: {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "book.pages",
+                                    title: "本局剧情与推进",
+                                    subtitle: "本局记忆 · 剧情回顾时间轴 · 分支图谱 · 沉浸开场白",
+                                    badgeText: pendingMemoryCount > 0
+                                        ? "\(pendingMemoryCount) 幕待补记"
+                                        : (recapEntryCount > 0 ? "\(recapEntryCount) 幕回顾" : "查看"),
+                                    isHighlighted: pendingMemoryCount > 0
+                                )
                             }
-                            .tint(appearance.accent)
-                            .accessibilityIdentifier("story.settings.showThinkingChain")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                        HStack(spacing: 12) {
-                            Image(systemName: "photo.artframe")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 24)
-                                .accessibilityHidden(true)
-                            Toggle(isOn: $autoGenerateImages) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("正文自动生图")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text("关闭后不自动触发网络绘图；本地画廊已缓存插画仍即时展示，未缓存可手动点击「生成画面」")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.settings.sessionProgress")
+
+                            StoryConfigRowDivider(appearance: appearance)
+
+                            NavigationLink {
+                                characterCardsSubpage
+                            } label: {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "person.text.rectangle",
+                                    title: "角色卡册与形象",
+                                    subtitle: "主角 3D 卡册 · 配角动态羁绊 · 生图角色形象库",
+                                    badgeText: characterVisualCount > 0 ? "\(characterVisualCount) 位形象" : "进入",
+                                    isHighlighted: characterVisualCount > 0 || profileTraitCount > 0
+                                )
                             }
-                            .tint(appearance.accent)
-                            .onChange(of: autoGenerateImages) { newValue in
-                                StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.settings.characterCards")
+
+                            StoryConfigRowDivider(appearance: appearance)
+
+                            // Must remain directly accessible at Level 1 for ReadingFlowUITests.
+                            Button(action: onOpenImageGallery) {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "photo.stack",
+                                    title: "生图画廊",
+                                    subtitle: "查看本局已生成与本地缓存的全部场景插画",
+                                    badgeText: generatedImageCount > 0 ? "\(generatedImageCount) 张" : "暂无",
+                                    isHighlighted: generatedImageCount > 0
+                                )
                             }
-                            .accessibilityIdentifier("story.settings.autoGenerateImages")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "text.alignleft")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                                    .frame(width: 24)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("阅读留白与行距")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text("调节正文左右边距、行距与段距，默认「舒适」更耐读")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            HStack(spacing: 6) {
-                                ForEach(StoryReadingDensity.allCases, id: \.rawValue) { density in
-                                    let selected = StoryReadingDensity.resolved(from: readingDensityRaw) == density
-                                    Button {
-                                        StoryHaptics.selection()
-                                        readingDensityRaw = density.rawValue
-                                    } label: {
-                                        Text(density == .comfortable ? "\(density.displayName)（默认）" : density.displayName)
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(selected ? (appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white) : appearance.foreground)
-                                            .frame(maxWidth: .infinity, minHeight: 32)
-                                            .background(
-                                                selected ? appearance.accent : appearance.subtleSurface,
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
-                                    .accessibilityIdentifier("story.settings.readingDensity.\(density.rawValue)")
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                        HStack(spacing: 12) {
-                            Image(systemName: "quote.bubble")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 24)
-                                .accessibilityHidden(true)
-                            Toggle(isOn: $dialogueLayeringEnabled) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("台词与旁白视觉分层")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text("引号台词保持清亮，旁白微柔降噪，长段落更易扫读")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .tint(appearance.accent)
-                            .accessibilityIdentifier("story.settings.dialogueLayering")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                        StoryInlineImageGuidanceSettingsCard(
-                            appearance: appearance,
-                            accessibilityPrefix: "story.settings.inlineImageGuidance"
-                        )
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                                .allowsHitTesting(false)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.settings.imageGallery")
                         }
                     }
 
-                    sectionBlock(title: "模型、预设与扩展") {
-                        settingsRow(
-                            icon: "key",
-                            title: "模型接口配置（对话 / 摘要 / 入戏问答 / 生图）",
-                            detail: combinedModelDetail,
-                            disabled: isBusyWithTurn,
-                            action: onOpenModelConfig
-                        )
-                        settingsRow(
-                            icon: "slider.horizontal.3",
-                            title: "切换全局预设",
-                            detail: activePresetName ?? "未绑定",
-                            disabled: isBusyWithTurn,
-                            action: onSelectPreset
-                        )
-                        settingsRow(
-                            icon: "sparkles.tv",
-                            title: "扩展与循环任务（预设任务 / 脚本）",
-                            detail: "预设任务 · 人物与随身 · 已导入脚本",
-                            disabled: isBusyWithTurn,
-                            action: onOpenExtensionsHub
-                        )
-                        settingsRow(
-                            icon: "gearshape",
-                            title: "故事配置中心（导入角色卡 / 工坊 / 世界书）",
-                            detail: "角色卡 · 内置酒馆工坊 · 世界书与正则",
-                            disabled: isBusyWithTurn,
-                            action: onOpenConfigCenter
-                        )
+                    StoryConfigGroupCard(title: "2. 阅读表现与配图", appearance: appearance) {
+                        VStack(spacing: 0) {
+                            NavigationLink {
+                                StoryReadingDisplaySubpage(
+                                    appearance: appearance,
+                                    onOpenVisualStyle: onOpenVisualStyle,
+                                    isImmersiveReading: isImmersiveReading,
+                                    onToggleImmersive: onToggleImmersive
+                                )
+                            } label: {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "textformat.size",
+                                    title: "阅读表现与排版",
+                                    subtitle: "字体风格 · 留白行距 · 台词分层 · 思维链 · 专注阅读",
+                                    badgeText: readingBadgeText,
+                                    isHighlighted: isImmersiveReading || showThinkingChain
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.settings.readingDisplay")
+
+                            StoryConfigRowDivider(appearance: appearance)
+
+                            NavigationLink {
+                                StoryIllustrationSettingsSubpage(appearance: appearance)
+                            } label: {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "sparkles.rectangle.stack",
+                                    title: "正文生图与导演规则",
+                                    subtitle: "主画风 · 自动生图 · 锚点配图 · 并发/顺序 · 参考图",
+                                    badgeText: illustrationBadgeText,
+                                    isHighlighted: autoGenerateImages
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.settings.illustrationRules")
+                        }
                     }
 
-                    sectionBlock(title: "其他操作") {
-                        settingsRow(
-                            icon: "arrow.clockwise",
-                            title: "刷新回合",
-                            detail: "同步本地最新存档",
-                            disabled: isBusyWithTurn,
-                            action: onRefreshTurns
-                        )
-                        settingsRow(
-                            icon: isImmersiveReading ? "rectangle.compress.vertical" : "text.book.closed",
-                            title: isImmersiveReading ? "退出专注阅读" : "专注阅读模式",
-                            detail: isImmersiveReading ? "恢复底部行动栏" : "收起外围控件",
-                            disabled: false,
-                            action: onToggleImmersive
-                        )
-                        if let onDeleteSession {
+                    StoryConfigGroupCard(title: "3. 模型、预设与扩展", appearance: appearance) {
+                        VStack(spacing: 0) {
+                            Button(action: onOpenModelConfig) {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "key",
+                                    title: "模型接口与多角色配置",
+                                    subtitle: "主对话 · 摘要/任务 · 入戏问答 · 生图接口及密钥",
+                                    badgeText: modelBadgeText,
+                                    isHighlighted: modelName != nil || imageModelName != nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusyWithTurn)
+                            .opacity(isBusyWithTurn ? 0.5 : 1)
+                            .accessibilityIdentifier("story.settings.modelConfig")
+
+                            StoryConfigRowDivider(appearance: appearance)
+
+                            Button(action: onSelectPreset) {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "slider.horizontal.3",
+                                    title: "全局叙事预设",
+                                    subtitle: "切换或管理当前生效的 SillyTavern 叙事预设",
+                                    badgeText: activePresetName ?? "未启用",
+                                    isHighlighted: activePresetName != nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusyWithTurn)
+                            .opacity(isBusyWithTurn ? 0.5 : 1)
+                            .accessibilityIdentifier("story.settings.preset")
+
+                            StoryConfigRowDivider(appearance: appearance)
+
+                            NavigationLink {
+                                extensionsAndWorkshopSubpage
+                            } label: {
+                                StoryConfigActionRow(
+                                    appearance: appearance,
+                                    icon: "puzzlepiece.extension",
+                                    title: "扩展与酒馆工坊",
+                                    subtitle: "循环任务 · 故事配置中心 · 世界书与正则工坊",
+                                    badgeText: "进入",
+                                    isHighlighted: false
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusyWithTurn)
+                            .opacity(isBusyWithTurn ? 0.5 : 1)
+                            .accessibilityIdentifier("story.settings.extensionsWorkshop")
+                        }
+                    }
+
+                    if let onDeleteSession {
+                        StoryConfigGroupCard(title: "4. 本局管理", appearance: appearance) {
                             Button(role: .destructive, action: onDeleteSession) {
-                                HStack(spacing: 10) {
+                                HStack(spacing: 12) {
                                     Image(systemName: "trash")
                                         .font(.subheadline.weight(.semibold))
-                                    Text("删除本局故事")
-                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(appearance.sealAccent)
+                                        .frame(width: 32, height: 32)
+                                        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("删除本局故事")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(appearance.sealAccent)
+                                        Text("仅删除本局存档与回合，不影响书架原书")
+                                            .font(.caption)
+                                            .foregroundStyle(appearance.secondary)
+                                    }
                                     Spacer(minLength: 0)
                                 }
-                                .foregroundStyle(appearance.sealAccent)
-                                .padding(14)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .disabled(!canDelete)
                             .opacity(canDelete ? 1 : 0.45)
+                            .accessibilityIdentifier("story.settings.deleteSession")
                         }
                     }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
-                .padding(.top, 12)
+                .padding(.top, 14)
                 .padding(.bottom, 28)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
+            .tint(appearance.accent)
             .navigationTitle("故事设置")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
@@ -6085,57 +6184,192 @@ private struct StoryTheaterSettingsSheet: View {
         .accessibilityIdentifier("story.settings.sheet")
     }
 
-    @ViewBuilder
-    private func sectionBlock<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(appearance.secondary)
-                .padding(.horizontal, 4)
-            content()
+    // MARK: - Level-2 Subpages
+
+    private var sessionProgressSubpage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                StoryConfigGroupCard(title: "剧情记录与分支", appearance: appearance) {
+                    VStack(spacing: 0) {
+                        Button(action: onOpenMemory) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: pendingMemoryCount > 0 ? "exclamationmark.bubble" : "bookmark",
+                                title: "本局记忆",
+                                subtitle: "查看已保存记忆条目或手动补记遗漏幕次",
+                                badgeText: pendingMemoryCount > 0 ? "\(pendingMemoryCount) 幕待补记" : "查看",
+                                isHighlighted: pendingMemoryCount > 0
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        Button(action: onOpenRecap) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "clock.arrow.circlepath",
+                                title: "剧情回顾（时间轴）",
+                                subtitle: "按幕次浏览每回合 <summary> 剧情小总结",
+                                badgeText: recapEntryCount > 0 ? "\(recapEntryCount) 幕" : "暂无",
+                                isHighlighted: recapEntryCount > 0
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        Button(action: onOpenBranchGraph) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "arrow.triangle.branch",
+                                title: "分支图谱与回溯",
+                                subtitle: "查看故事分支结构或从历史幕次另走一路",
+                                badgeText: "打开",
+                                isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .opacity(isBusyWithTurn ? 0.5 : 1)
+                    }
+                }
+
+                StoryConfigGroupCard(title: "开场白与同步", appearance: appearance) {
+                    VStack(spacing: 0) {
+                        Button(action: onOpenOpeningEditor) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "sparkles",
+                                title: hasCustomOpening ? "编辑沉浸开场白" : "编撰沉浸开场白",
+                                subtitle: hasCustomOpening ? "修改、润色或重新生成当前序幕" : "为本局自定义沉浸开篇序幕",
+                                badgeText: hasCustomOpening ? "已编撰" : "去编撰",
+                                isHighlighted: hasCustomOpening
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .opacity(isBusyWithTurn ? 0.5 : 1)
+
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        Button(action: onRefreshTurns) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "arrow.clockwise",
+                                title: "刷新回合",
+                                subtitle: "重新从本地存储同步本局最新存档",
+                                badgeText: "同步",
+                                isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .opacity(isBusyWithTurn ? 0.5 : 1)
+                    }
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(appearance.page.ignoresSafeArea())
+        .foregroundStyle(appearance.foreground)
+        .navigationTitle("本局剧情与推进")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func settingsRow(
-        icon: String,
-        title: String,
-        detail: String,
-        disabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .frame(width: 24)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 6)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.secondary.opacity(0.6))
-                    .accessibilityHidden(true)
+    private var characterCardsSubpage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                StoryConfigGroupCard(title: "角色卡与动态形象", appearance: appearance) {
+                    VStack(spacing: 0) {
+                        Button(action: onOpenCharacterProfile) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "person.text.rectangle",
+                                title: "角色卡册与配角羁绊",
+                                subtitle: "3D 实体主角卡（六维雷达图）· 配角动态羁绊 · 模板库",
+                                badgeText: profileTraitCount > 0 ? "\(profileTraitCount) 项特征" : "打开",
+                                isHighlighted: profileTraitCount > 0
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        Button(action: onOpenCharacterVisuals) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "person.2.crop.square.stack",
+                                title: "生图角色形象库",
+                                subtitle: "统一主角与配角外貌、服装、武器锚点与定妆照",
+                                badgeText: characterVisualCount > 0 ? "已锁 \(characterVisualCount) 位" : "管理",
+                                isHighlighted: characterVisualCount > 0
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
         }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.5 : 1)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(appearance.page.ignoresSafeArea())
+        .foregroundStyle(appearance.foreground)
+        .navigationTitle("角色卡册与形象")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var extensionsAndWorkshopSubpage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                StoryConfigGroupCard(title: "扩展脚本与酒馆配置", appearance: appearance) {
+                    VStack(spacing: 0) {
+                        Button(action: onOpenExtensionsHub) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "sparkles.tv",
+                                title: "扩展与循环任务",
+                                subtitle: "预设周期任务 · 人物与随身状态 · 已导入扩展脚本",
+                                badgeText: "进入",
+                                isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .opacity(isBusyWithTurn ? 0.5 : 1)
+
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        Button(action: onOpenConfigCenter) {
+                            StoryConfigActionRow(
+                                appearance: appearance,
+                                icon: "gearshape",
+                                title: "故事配置中心",
+                                subtitle: "导入角色卡 / 独立世界书 · 酒馆工坊（世界书与正则）",
+                                badgeText: "进入",
+                                isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .opacity(isBusyWithTurn ? 0.5 : 1)
+                    }
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(appearance.page.ignoresSafeArea())
+        .foregroundStyle(appearance.foreground)
+        .navigationTitle("扩展与酒馆工坊")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

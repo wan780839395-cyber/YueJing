@@ -253,7 +253,8 @@ public enum StoryImageGenerator {
         add("Recognizable appearance", sheet.appearanceTokens); add("Outfit and silhouette", sheet.outfitTokens)
         add("Signature weapon or prop", sheet.weaponAndPropsTokens); add("Role", sheet.roleTag)
         if sheet.isProtagonist, let profile {
-            add("Character identity and address", profile.gender); add("Occupation and background", [profile.identity, profile.background].filter { !$0.isEmpty }.joined(separator: "; "))
+            add("Gender", profile.gender); add("Age", profile.age)
+            add("Occupation and background", [profile.identity, profile.background].filter { !$0.isEmpty }.joined(separator: "; "))
             add("Expression and bearing", profile.personality)
             for (name, value) in profile.traits.sorted(by: { $0.key < $1.key }) { add(name, value) }
         } else {

@@ -3,13 +3,14 @@ import Foundation
 /// A reusable player-authored template, not a copy of a branch, imported card, or relationship history.
 public struct StoryCharacterCardTemplate: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
-    public var name: String, gender: String, identity: String, personality: String, background: String, entryHook: String
+    public var name: String, gender: String, age: String, identity: String, personality: String, background: String, entryHook: String
+    public var attributes: StoryCharacterAttributes?
     public var traits: [String: String], appearanceAnchor: String
     public private(set) var updatedAt: Date
 
     public init(name: String, profile: StoryCharacterProfile, visualSheet: StoryCharacterVisualSheet? = nil) {
         id = UUID(); updatedAt = Date(); self.name = name
-        gender = profile.gender; identity = profile.identity; personality = profile.personality
+        gender = profile.gender; age = profile.age; attributes = profile.attributes; identity = profile.identity; personality = profile.personality
         background = profile.background; entryHook = profile.entryHook; traits = profile.traits
         if let visualSheet, visualSheet.isProtagonist { appearanceAnchor = visualSheet.appearanceAnchor }
         else { appearanceAnchor = "" }
@@ -17,10 +18,21 @@ public struct StoryCharacterCardTemplate: Identifiable, Codable, Equatable, Send
 
     public func applying(to profile: StoryCharacterProfile) -> StoryCharacterProfile {
         var updated = profile
-        updated.gender = gender; updated.identity = identity; updated.personality = personality
+        updated.gender = gender; updated.age = age; updated.attributes = attributes; updated.identity = identity; updated.personality = personality
         updated.background = background; updated.entryHook = entryHook; updated.traits = traits
         updated.qaRecords = [] // Superseded answers should not contradict the selected template.
         return updated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id); name = try c.decode(String.self, forKey: .name)
+        gender = try c.decode(String.self, forKey: .gender); age = try c.decodeIfPresent(String.self, forKey: .age) ?? ""
+        attributes = try c.decodeIfPresent(StoryCharacterAttributes.self, forKey: .attributes)
+        identity = try c.decode(String.self, forKey: .identity); personality = try c.decode(String.self, forKey: .personality)
+        background = try c.decode(String.self, forKey: .background); entryHook = try c.decode(String.self, forKey: .entryHook)
+        traits = try c.decode([String: String].self, forKey: .traits); appearanceAnchor = try c.decode(String.self, forKey: .appearanceAnchor)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 
     fileprivate mutating func markSaved() { updatedAt = Date() }

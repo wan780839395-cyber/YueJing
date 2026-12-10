@@ -15,6 +15,9 @@ struct StoryConfigCenterView: View {
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @AppStorage(StoryCustomScheduledTaskStore.masterEnabledKey) private var scheduledTasksEnabled = true
+    @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
+    @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
+    @AppStorage("story.showThinkingChain") private var showThinkingChain = false
     @State private var textModelName: String?
     @State private var summaryModelName: String?
     @State private var onboardingModelName: String?
@@ -25,7 +28,6 @@ struct StoryConfigCenterView: View {
 
     @State private var isPresentingModelConfig = false
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
-    @State private var isPresentingImageStylePicker = false
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
     @State private var presetRefreshTask: Task<Void, Never>?
@@ -81,7 +83,6 @@ struct StoryConfigCenterView: View {
                     modelGroupSection
                     presetGroupSection
                     tavernAndExtensionGroupSection
-                    tavernImportGroupSection
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 14)
@@ -114,9 +115,6 @@ struct StoryConfigCenterView: View {
                 onModelConfigUpdated?(updated)
                 refreshLocalSummaries()
             }
-        }
-        .sheet(isPresented: $isPresentingImageStylePicker) {
-            StoryImageStylePickerSheet(appearance: appearance)
         }
         .sheet(isPresented: $isPresentingPresetWorkshop, onDismiss: {
             refreshActivePresetSummary()
@@ -195,8 +193,9 @@ struct StoryConfigCenterView: View {
 
     private var modelGroupSection: some View {
         let activeStyle = imageStyleStore.selectedPreset
+        let illustrationBadge = "\(autoGenerateImages ? "自动" : "手动") · \(activeStyle.name)"
         return StoryConfigGroupCard(
-            title: "1. 文本与生图模型",
+            title: "1. 模型与生图规则",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -215,20 +214,18 @@ struct StoryConfigCenterView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.model")
 
-                Divider()
-                    .overlay(appearance.edge.opacity(0.55))
-                    .padding(.leading, 56)
+                StoryConfigRowDivider(appearance: appearance)
 
-                Button {
-                    isPresentingImageStylePicker = true
+                NavigationLink {
+                    StoryIllustrationSettingsSubpage(appearance: appearance)
                 } label: {
                     StoryConfigActionRow(
                         appearance: appearance,
-                        icon: "paintpalette",
-                        title: "默认生图画风",
-                        subtitle: activeStyle.subtitle.isEmpty ? "管理内置 9 套与自定义生图画风提示词" : activeStyle.subtitle,
-                        badgeText: activeStyle.name,
-                        isHighlighted: activeStyle.id != "default"
+                        icon: "sparkles.rectangle.stack",
+                        title: "正文生图与导演规则",
+                        subtitle: "默认主画风 · 自动生图 · 锚点配图 · 并发/顺序 · 参考图",
+                        badgeText: illustrationBadge,
+                        isHighlighted: autoGenerateImages || activeStyle.id != "default"
                     )
                 }
                 .buttonStyle(.plain)
@@ -238,32 +235,52 @@ struct StoryConfigCenterView: View {
     }
 
     private var presetGroupSection: some View {
-        StoryConfigGroupCard(
-            title: "2. 叙事预设（默认启用）",
+        let densityName = StoryReadingDensity.resolved(from: readingDensityRaw).displayName
+        return StoryConfigGroupCard(
+            title: "2. 叙事预设与阅读表现",
             appearance: appearance
         ) {
-            Button {
-                isPresentingPresetWorkshop = true
-            } label: {
-                StoryConfigActionRow(
-                    appearance: appearance,
-                    icon: "slider.horizontal.3",
-                    title: "全局叙事预设",
-                    subtitle: "导入或保存预设后自动默认启用，对所有故事生效",
-                    badgeText: presetSummaryText,
-                    isHighlighted: activePresetName != nil
-                )
+            VStack(spacing: 0) {
+                Button {
+                    isPresentingPresetWorkshop = true
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "slider.horizontal.3",
+                        title: "全局叙事预设",
+                        subtitle: "导入或保存预设后自动默认启用，对所有故事生效",
+                        badgeText: presetSummaryText,
+                        isHighlighted: activePresetName != nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(model.service == nil)
+                .opacity(model.service == nil ? 0.55 : 1)
+                .accessibilityIdentifier("story.config.presets")
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                NavigationLink {
+                    StoryReadingDisplaySubpage(appearance: appearance)
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "textformat.size",
+                        title: "阅读表现与排版",
+                        subtitle: "默认留白行距 · 台词与旁白分层 · 思维链显示偏好",
+                        badgeText: showThinkingChain ? "\(densityName) · CoT开" : densityName,
+                        isHighlighted: showThinkingChain
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.config.readingDisplay")
             }
-            .buttonStyle(.plain)
-            .disabled(model.service == nil)
-            .opacity(model.service == nil ? 0.55 : 1)
-            .accessibilityIdentifier("story.config.presets")
         }
     }
 
     private var tavernAndExtensionGroupSection: some View {
         StoryConfigGroupCard(
-            title: "3. 扩展与酒馆工坊",
+            title: "3. 扩展、工坊与导入",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -286,9 +303,7 @@ struct StoryConfigCenterView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.extensions")
 
-                Divider()
-                    .overlay(appearance.edge.opacity(0.55))
-                    .padding(.leading, 56)
+                StoryConfigRowDivider(appearance: appearance)
 
                 Button {
                     isPresentingTavernWorkshop = true
@@ -306,13 +321,50 @@ struct StoryConfigCenterView: View {
                 .disabled(model.service == nil)
                 .opacity(model.service == nil ? 0.55 : 1)
                 .accessibilityIdentifier("story.config.tavern")
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                NavigationLink {
+                    tavernImportSubpage
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: "person.text.rectangle",
+                        title: "角色卡与世界书导入",
+                        subtitle: "一键导入 PNG / JSON 角色卡或独立世界书并快速开局",
+                        badgeText: importedCard != nil ? "已导入" : "进入",
+                        isHighlighted: importedCard != nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.config.importSubpage")
             }
         }
     }
 
+    private var tavernImportSubpage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                tavernImportGroupSection
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(appearance.page.ignoresSafeArea())
+        .foregroundStyle(appearance.foreground)
+        .tint(appearance.accent)
+        .navigationTitle("角色卡与世界书导入")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(appearance.page, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+    }
+
     private var tavernImportGroupSection: some View {
         StoryConfigGroupCard(
-            title: "4. 角色卡与世界书一键导入",
+            title: "选择导入文件",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -805,171 +857,6 @@ private struct StoryConfigReadinessHeroCard: View {
                 )
                 .allowsHitTesting(false)
         }
-    }
-}
-
-
-private struct StoryConfigGroupCard<Content: View>: View {
-    let title: String
-    let appearance: LibraryAppearance
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(appearance.accent)
-                    .frame(width: 3, height: 14)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(LibraryAppearance.sectionTitleFont)
-                    .foregroundStyle(appearance.foreground)
-                    .accessibilityAddTraits(.isHeader)
-            }
-
-            content()
-                .background(
-                    appearance.surface,
-                    in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.78), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-                .shadow(color: appearance.cardShadow.opacity(0.65), radius: 5, x: 0, y: 2)
-        }
-    }
-}
-
-private struct StoryConfigActionRow: View {
-    let appearance: LibraryAppearance
-    let icon: String
-    let title: String
-    let subtitle: String
-    let badgeText: String
-    let isHighlighted: Bool
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(appearance.accent)
-                .frame(width: 32, height: 32)
-                .background(
-                    appearance.accentSoft,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 8)
-
-            Text(badgeText)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
-                    in: Capsule()
-                )
-
-            Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(appearance.secondary.opacity(0.6))
-                .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-}
-
-private struct StoryConfigImportBanner: View {
-    let appearance: LibraryAppearance
-    let message: String
-    let isError: Bool
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isError ? appearance.sealAccent : appearance.accent)
-                .padding(.top, 2)
-                .accessibilityHidden(true)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(isError ? appearance.sealAccent : appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(isError ? appearance.sealSoft.opacity(0.55) : appearance.accentSoft.opacity(0.45))
-    }
-}
-
-private struct StoryConfigCardQuickStartBar: View {
-    let appearance: LibraryAppearance
-    let cardName: String
-    let hasFirstMessage: Bool
-    let isStarting: Bool
-    let onStart: () -> Void
-
-    private var displayName: String {
-        let trimmed = cardName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "当前角色卡" : trimmed
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("直接用「\(displayName)」开局")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Text(hasFirstMessage ? "将带入角色卡首条开场白（first_mes）" : "将按角色卡设定创建新故事")
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
-            }
-            Spacer(minLength: 8)
-            Button(action: onStart) {
-                HStack(spacing: 5) {
-                    if isStarting {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                    }
-                    Text(isStarting ? "建局中…" : "用此角色卡直接开局")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(appearance.accent, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isStarting)
-            .accessibilityIdentifier("story.config.quickStartFromCard")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(appearance.subtleSurface.opacity(0.65))
     }
 }
 

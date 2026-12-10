@@ -55,6 +55,8 @@ struct StorySceneMemory: Sendable {
     }
 }
 
+public enum StoryIllustrationBatchMode: String, CaseIterable, Sendable { case concurrent, sequential }
+
 public enum StoryInlineImageGuidance {
     public static let enabledKey = "story.inlineImageGuidance.enabled"
     public enum Mode: String, CaseIterable, Sendable { case off, inline, directorAPI }
@@ -68,8 +70,22 @@ public enum StoryInlineImageGuidance {
         let custom = defaults.string(forKey: promptKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return custom.isEmpty ? instruction : custom
     }
-    public static func count(defaults: UserDefaults = .standard) -> Int { min(3, max(1, defaults.integer(forKey: countKey))) }
-    public static let instruction = "文中插图：在值得描绘的段落后单独写 [img: 英文画面描述]，写出人物、动作与构图；没有合适的画面可省略。"
+    public static func count(defaults: UserDefaults = .standard) -> Int { min(4, max(1, defaults.integer(forKey: countKey))) }
+
+    public static let batchModeKey = "story.illustration.batchMode", sendReferenceImagesKey = "story.illustration.sendReferences"
+    public static let includeSceneFactsKey = "story.illustration.includeSceneFacts", autoIllustrateKey = "story.illustration.auto"
+    public static func batchMode(defaults: UserDefaults = .standard) -> StoryIllustrationBatchMode {
+        defaults.string(forKey: batchModeKey).flatMap(StoryIllustrationBatchMode.init) ?? .concurrent
+    }
+    public static func setBatchMode(_ mode: StoryIllustrationBatchMode, defaults: UserDefaults = .standard) { defaults.set(mode.rawValue, forKey: batchModeKey) }
+    private static func flag(_ key: String, _ defaults: UserDefaults) -> Bool { defaults.object(forKey: key) as? Bool ?? true }
+    public static func sendReferenceImages(defaults: UserDefaults = .standard) -> Bool { flag(sendReferenceImagesKey, defaults) }
+    public static func setSendReferenceImages(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: sendReferenceImagesKey) }
+    public static func includeSceneFacts(defaults: UserDefaults = .standard) -> Bool { flag(includeSceneFactsKey, defaults) }
+    public static func setIncludeSceneFacts(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: includeSceneFactsKey) }
+    public static func autoIllustrate(defaults: UserDefaults = .standard) -> Bool { flag(autoIllustrateKey, defaults) }
+    public static func setAutoIllustrate(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: autoIllustrateKey) }
+    public static let instruction = "文中插图：每次回复都要在最有画面感的段落之后另起一行，写出一张独立单图的 [img: 英文画面描述]。描述要交代人物站位与视线、手部动作、服饰配饰层次、光线与镜头；一张图只表现一个瞬间，不写分格、拼图或文字。"
     static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
         enabled && !definitions.contains { text in
             text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil

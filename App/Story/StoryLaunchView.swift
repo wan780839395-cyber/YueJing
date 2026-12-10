@@ -51,6 +51,8 @@ struct StoryLaunchView: View {
     @State private var roleKind: StoryRoleKind = .canon
     @State private var roleName: String = ""
     @State private var profileGender: String = ""
+    @State private var profileAge: String = ""
+    @State private var profileAttributes: StoryCharacterAttributes = .balanced
     @State private var profileIdentity: String = ""
     @State private var profilePersonality: String = ""
     @State private var profileBackground: String = ""
@@ -114,6 +116,10 @@ struct StoryLaunchView: View {
         profileGender.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var trimmedAge: String {
+        profileAge.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var trimmedIdentity: String {
         profileIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -141,12 +147,16 @@ struct StoryLaunchView: View {
     private var composedProfile: StoryCharacterProfile? {
         let profile = StoryCharacterProfile(
             gender: trimmedGender,
+            age: trimmedAge,
+            attributes: profileAttributes,
             identity: trimmedIdentity,
             personality: trimmedPersonality,
             background: trimmedBackground,
             entryHook: trimmedEntryHook
         )
         let hasAnyField = !profile.gender.isEmpty
+            || !profile.age.isEmpty
+            || profileAttributes.enabled
             || !profile.identity.isEmpty
             || !profile.personality.isEmpty
             || !profile.background.isEmpty
@@ -156,7 +166,8 @@ struct StoryLaunchView: View {
 
     private var composedPremiseSummary: String {
         var parts: [String] = []
-        if !trimmedGender.isEmpty { parts.append("性别与称谓：\(trimmedGender)") }
+        if !trimmedGender.isEmpty { parts.append("性别：\(trimmedGender)") }
+        if !trimmedAge.isEmpty { parts.append("年龄：\(trimmedAge)") }
         if !trimmedIdentity.isEmpty { parts.append("身份：\(trimmedIdentity)") }
         if !trimmedPersonality.isEmpty { parts.append("性格：\(trimmedPersonality)") }
         if !trimmedBackground.isEmpty { parts.append("来历：\(trimmedBackground)") }
@@ -166,7 +177,7 @@ struct StoryLaunchView: View {
     }
 
     private var filledProfileFieldCount: Int {
-        [trimmedGender, trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
+        [trimmedGender, trimmedAge, trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
             .filter { !$0.isEmpty }
             .count
     }
@@ -1436,18 +1447,37 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("性别与称谓（选填，如：女 / 姑娘、男 / 少侠）")
+                    Text("性别（选填）")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
 
-                    TextField("", text: $profileGender)
+                    HStack(spacing: 8) {
+                        ForEach(["男", "女", "不限"], id: \.self) { option in
+                            let selected = trimmedGender == option
+                            Button {
+                                StoryHaptics.selection()
+                                profileGender = selected ? "" : option
+                            } label: {
+                                Text(option)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    TextField("自定义性别（选填）", text: $profileGender)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(false)
                         .submitLabel(.done)
                         .onSubmit { focusedField = nil }
                         .disabled(isStartingStory || isGeneratingOpening)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 11)
+                        .padding(.vertical, 10)
                         .frame(minHeight: LibraryAppearance.minimumControlHeight)
                         .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay {
@@ -1457,6 +1487,55 @@ struct StoryLaunchView: View {
                         }
                         .accessibilityIdentifier("story.setup.roleGender")
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("年龄（选填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(["少年", "青年", "中年", "神秘莫测"], id: \.self) { option in
+                                let selected = trimmedAge == option
+                                Button {
+                                    StoryHaptics.selection()
+                                    profileAge = selected ? "" : option
+                                } label: {
+                                    Text(option)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    TextField("如：18岁、二十出头、不详", text: $profileAge)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(false)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                        .disabled(isStartingStory || isGeneratingOpening)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("story.setup.roleAge")
+                }
+
+                StoryCharacterAttributesAllocatorView(
+                    attributes: $profileAttributes,
+                    appearance: appearance,
+                    compact: true
+                )
 
             }
             .padding(16)
@@ -1744,6 +1823,8 @@ struct StoryLaunchView: View {
         roleKind = .canon
         roleName = ""
         profileGender = ""
+        profileAge = ""
+        profileAttributes = .balanced
         profileIdentity = ""
         profilePersonality = ""
         profileBackground = ""
@@ -1784,6 +1865,10 @@ struct StoryLaunchView: View {
             roleName = template.name
         }
         profileGender = template.gender
+        profileAge = template.age
+        if let templateAttrs = template.attributes {
+            profileAttributes = templateAttrs
+        }
         profileIdentity = template.identity
         profilePersonality = template.personality
         profileBackground = template.background
@@ -1792,29 +1877,23 @@ struct StoryLaunchView: View {
     }
 
     private func syncQuestionnaireAnswersToProfile() {
+        var personalityNotes: [String] = []
         for (idx, rawAnswer) in aiAnswers.enumerated() {
             let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !answer.isEmpty else { continue }
             let dim = aiQuestions.indices.contains(idx)
                 ? (aiQuestions[idx].dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
                 : ""
-            if dim.contains("性别") || dim.contains("称谓") {
-                profileGender = answer
-            } else if dim.contains("身份") || dim.contains("来历") {
+            if dim.contains("身份") || dim.contains("来历") {
                 profileIdentity = answer
-            } else if dim.contains("性格") || dim.contains("腔调") {
-                profilePersonality = answer
-            } else if dim.contains("契机") || dim.contains("入场") {
+            } else if dim.contains("契机") || dim.contains("入场") || dim.contains("底线") || dim.contains("执念") {
                 profileEntryHook = answer
-            } else if dim.isEmpty {
-                switch idx {
-                case 0: profileGender = answer
-                case 1: profileIdentity = answer
-                case 2: profilePersonality = answer
-                case 3: profileEntryHook = answer
-                default: break
-                }
+            } else {
+                personalityNotes.append(dim.isEmpty ? answer : "\(dim)：\(answer)")
             }
+        }
+        if !personalityNotes.isEmpty {
+            profilePersonality = personalityNotes.joined(separator: "；")
         }
     }
 

@@ -105,7 +105,7 @@ extension StoryPresetPresentationTests {
         defaults.set("directorAPI", forKey: StoryInlineImageGuidance.modeKey)
         defaults.set(7, forKey: StoryInlineImageGuidance.countKey)
         defaults.set("Ink wash", forKey: StoryInlineImageGuidance.promptKey)
-        #expect(StoryInlineImageGuidance.mode(defaults: defaults) == .directorAPI && StoryInlineImageGuidance.count(defaults: defaults) == 3)
+        #expect(StoryInlineImageGuidance.mode(defaults: defaults) == .directorAPI && StoryInlineImageGuidance.count(defaults: defaults) == 4)
         #expect(StoryInlineImageGuidance.prompt(defaults: defaults) == "Ink wash")
         defaults.removeObject(forKey: StoryInlineImageGuidance.promptKey)
         #expect(StoryInlineImageGuidance.prompt(defaults: defaults) == StoryInlineImageGuidance.instruction)
@@ -182,9 +182,9 @@ extension StoryPresetPresentationTests {
 extension StoryPresetPresentationTests {
     @Test func legacyGenderDefaultsEmptyAndDeclaredAddressIsFirst() throws {
         let old = try JSONDecoder().decode(StoryCharacterProfile.self, from: Data(#"{"identity":"Courier"}"#.utf8))
-        #expect(old.gender.isEmpty && !old.formattedAnchorText.contains("性别与称谓："))
-        var declared = old; declared.gender = "她 / 船长"
-        #expect(declared.formattedAnchorText.hasPrefix("性别与称谓：她 / 船长\n"))
+        #expect(old.gender.isEmpty && old.age.isEmpty && !old.formattedAnchorText.contains("性别："))
+        var declared = old; declared.gender = "女"; declared.age = "二十二岁"
+        #expect(declared.formattedAnchorText.hasPrefix("性别：女\n年龄：二十二岁\n"))
         #expect(try JSONDecoder().decode(StoryCharacterProfile.self, from: JSONEncoder().encode(declared)) == declared)
     }
 
@@ -208,8 +208,8 @@ extension StoryPresetPresentationTests {
     @Test func foundationQuestionsLeadWithAddressAndFallBackByDimension() async throws {
         typealias G = StoryImmersiveOpeningGenerator
         let questions = G.foundationOfflineQuestions(for: .urbanModern, roleKind: .original, roleName: "林")
-        #expect(questions.compactMap(\.dimension) == ["性别与称谓", "身份与来历", "性格底色与说话腔调", "眼下入场契机"])
-        #expect(Array(questions[0].suggestions.prefix(3)) == ["男，用‘他’", "女，用‘她’", "按开篇称谓"])
+        #expect(questions.compactMap(\.dimension) == ["利益与暗中试探", "陌生人求助与牵连", "顺逆之间的言行反差", "底线与长期执念"])
+        #expect(questions.allSatisfy { (3...4).contains($0.suggestions.count) })
         let fixture = try EPUBLibraryFixture(); defer { fixture.remove() }
         let book = try await fixture.install(fixture.archive()).book
         let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "local")
@@ -279,5 +279,89 @@ extension StoryPresetPresentationTests {
         #expect(pending(StoryImageStylePreset.builtInPresets[1]) == [sheet.id])
         sheet.outfitTokens = "new blue coat"; Store.upsert(sheet, sessionID: session, defaults: defaults)
         #expect(pending() == [sheet.id])
+    }
+}
+
+extension StoryPresetPresentationTests {
+    @Test func sixAttributesEnforceBudgetAndTranslateExtremeScores() throws {
+        var attrs = StoryCharacterAttributes.balanced
+        #expect(attrs.totalAllocated == 30 && attrs.remainingPoints == 0 && attrs.isBalanced)
+        for (_, preset) in StoryCharacterAttributes.presets { #expect(preset.isBalanced) }
+        #expect(StoryCharacterAttributes.random().isBalanced)
+        #expect(attrs.adjusted(.grace, by: 1) == attrs)
+        #expect([1, 4, 5, 6, 8].map { StoryCharacterAttributeKey.grace.tierLabel(for: $0) } == ["短板", "略弱", "寻常", "擅长", "卓绝"])
+        #expect(attrs.narrativeAnchorLines == ["全项 5/10·寻常：按普通人水准随剧情常理发展，不加额外光环也不无故短板。"])
+        let mid = attrs.adjusted(.grace, by: 2).adjusted(.martial, by: 1)
+            .adjusted(.eloquence, by: -1).adjusted(.resolve, by: -1).adjusted(.fortune, by: -1)
+        let midLines = mid.narrativeAnchorLines.joined(separator: "\n")
+        #expect(mid.isBalanced && midLines.contains("擅长") && midLines.contains("略弱") && midLines.contains("其余寻常项") && midLines.contains("相对倾向：相比「口才」，更习惯倚重「风骨」"))
+        attrs = attrs.adjusted(.martial, by: -3).adjusted(.wit, by: 3)
+        #expect(attrs[.martial] == 2 && attrs[.wit] == 8 && attrs.isBalanced)
+        #expect(attrs.narrativeAnchorLines.count == 4)
+        var profile = StoryCharacterProfile(gender: "女", age: "十八岁", attributes: attrs, identity: "剑修")
+        #expect(profile.formattedAnchorText.contains("六维属性（总点数 30）") && profile.formattedAnchorText.contains("心智 8/10·卓绝"))
+        profile.attributes?.enabled = false
+        #expect(!profile.formattedAnchorText.contains("六维属性"))
+        let sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
+        #expect(sheet.hasPortraitBasics(profile: .init(gender: "女", age: "十八岁")))
+        #expect(sheet.majorPortraitFingerprint(profile: .init(age: "十八岁")) != sheet.majorPortraitFingerprint(profile: .init(age: "三十岁")))
+        let template = StoryCharacterCardTemplate(name: "林", profile: profile, visualSheet: sheet)
+        let restored = try JSONDecoder().decode(StoryCharacterCardTemplate.self, from: JSONEncoder().encode(template))
+        #expect(restored.age == "十八岁" && restored.attributes == attrs)
+    }
+
+    @Test func situationQuestionsAndAdvisorStripThinkingAndReferenceAttributes() async throws {
+        typealias G = StoryImmersiveOpeningGenerator
+        let fixture = try EPUBLibraryFixture(); defer { fixture.remove() }
+        let book = try await fixture.install(fixture.archive()).book
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "local")
+        let draft = try G.prepareQuestionsDraft(book: book, excerpt: "渡口起雾。", chapterTitles: [], roleKind: .original, roleName: "林", configuration: config, foundation: true, traitSummary: "心智8、身手2")
+        let body = String(decoding: draft.messages.map(\.content).joined(separator: "\n").utf8, as: UTF8.self)
+        #expect(body.contains("心智8、身手2"))
+        let custom = [
+            G.Question(question: "试探如何应对？", placeholder: "写做法", suggestions: ["A", "B", "C"], dimension: "试探"),
+            G.Question(question: "求助如何回应？", placeholder: "写态度", suggestions: ["D", "E", "F"], dimension: "求助"),
+            G.Question(question: "底线是什么？", placeholder: "写底线", suggestions: ["G", "H", "I"], dimension: "底线")
+        ]
+        let parsed = try await G.generateQuestions(draft) { _, _ in
+            String(decoding: try JSONEncoder().encode(custom), as: UTF8.self)
+        }
+        #expect(parsed.map(\.dimension) == ["试探", "求助", "底线"])
+        let advisorDraft = try G.prepareAdvisorDraft(excerpt: "渡口起雾。", dimension: "利益与暗中试探", style: "外表随和", configuration: config, traitSummary: "口才8")
+        let suggestion = try await G.generateAdvisorSuggestion(advisorDraft) { _, _ in
+            "<thinking>内部思考</thinking>\n```json\n{\"answer\":\"先笑纳，再反客为主。\",\"alternatives\":[\"装作不懂。\",\"顺势打听来意。\"]}\n```"
+        }
+        #expect(suggestion.answer == "先笑纳，再反客为主。" && suggestion.alternatives.count == 2)
+    }
+
+    @Test func anchorIllustrationDirectorRoutesByAnchorAndRespectsToggles() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(StoryInlineImageGuidance.batchMode(defaults: defaults) == .concurrent)
+        #expect(StoryInlineImageGuidance.sendReferenceImages(defaults: defaults) && StoryInlineImageGuidance.includeSceneFacts(defaults: defaults) && StoryInlineImageGuidance.autoIllustrate(defaults: defaults))
+        StoryInlineImageGuidance.setBatchMode(.sequential, defaults: defaults)
+        StoryInlineImageGuidance.setSendReferenceImages(false, defaults: defaults)
+        #expect(StoryInlineImageGuidance.batchMode(defaults: defaults) == .sequential)
+        let sheets = [StoryCharacterVisualSheet(name: "林", isProtagonist: true, referenceImagePath: "/tmp/lin.png")]
+        #expect(StoryIllustrationDirector.referencePaths(forPrompt: "林在灯下看信", sheets: sheets, defaults: defaults).isEmpty)
+        StoryInlineImageGuidance.setSendReferenceImages(true, defaults: defaults)
+        #expect(StoryIllustrationDirector.referencePaths(forPrompt: "林在灯下看信", sheets: sheets, defaults: defaults) == ["/tmp/lin.png"])
+        let prose = "第一段雨落青石。\n\n第二段林执灯回望长街。"
+        let plan = try #require(try StoryIllustrationDirector.plan(prose, limit: 2))
+        let result = try plan.applying("<think>思考</think>\n```json\n[{\"anchor\":\"执灯回望 长街\",\"prompt\":\"A traveler holding a lantern on a wet stone street, cinematic rim light\"}]\n```")
+        #expect(result.text.contains("第二段林执灯回望长街。\n[img: A traveler holding a lantern on a wet stone street, cinematic rim light]"))
+        #expect(result.prompts == ["A traveler holding a lantern on a wet stone street, cinematic rim light"])
+        #expect(StoryImageStylePreset.builtInPresets.contains { $0.id == "nextgen-3d-cg" })
+    }
+
+    @Test func htmlFenceWithInnerBackticksAndInlineTagsParseAndDetectInteractiveOptions() {
+        let html = "<!DOCTYPE html><html><body><script>const x = `\n```\n`;</script><template><options><option>Ignore</option></options></template><div class=\"oracle-panel\">Pick</div></body></html>"
+        let fenced = "<game>正文</game>```html\n" + html + "\n```"
+        let segments = StoryFrontendBlockParser.split(fenced)
+        #expect(segments == [.prose("正文"), .html(html + "\n")])
+        #expect(StoryFrontendBlockParser.containsInteractiveOptions(fenced))
+        #expect(!StoryFrontendBlockParser.containsInteractiveOptions("普通正文<div>无选项</div>"))
+        let inlineScript = "前文><script>void 0</script>后文"
+        #expect(StoryFrontendBlockParser.split(inlineScript) == [.prose("前文>"), .html("<script>void 0</script>"), .prose("后文")])
     }
 }

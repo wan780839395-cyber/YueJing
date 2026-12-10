@@ -155,6 +155,12 @@ enum StoryImageStyleVisualMeta {
                 startColor: Color(red: 0.82, green: 0.48, blue: 0.32),
                 endColor: Color(red: 0.42, green: 0.58, blue: 0.52)
             )
+        case "nextgen-3d-cg":
+            return Swatch(
+                icon: "cube.transparent",
+                startColor: Color(red: 0.24, green: 0.46, blue: 0.72),
+                endColor: Color(red: 0.88, green: 0.68, blue: 0.38)
+            )
         default:
             return Swatch(
                 icon: "paintpalette",

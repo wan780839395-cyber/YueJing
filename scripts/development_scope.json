@@ -33,19 +33,19 @@
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "bindingRulesFollowLegacyRulesAndTrimOnlySubstitutions"
+      "name": "sixAttributesEnforceBudgetAndTranslateExtremeScores"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "builtInGuidanceYieldsToActiveDefinitionsInDraft"
+      "name": "situationQuestionsAndAdvisorStripThinkingAndReferenceAttributes"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "bareSummaryAndRichOptionsDoNotLoseUnparsedContent"
+      "name": "anchorIllustrationDirectorRoutesByAnchorAndRespectsToggles"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "illustrationModesPriorityAndSourceAnchors"
+      "name": "htmlFenceWithInnerBackticksAndInlineTagsParseAndDetectInteractiveOptions"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",

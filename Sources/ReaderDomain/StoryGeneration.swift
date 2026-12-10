@@ -238,7 +238,7 @@ enum StoryGenerationBuilder {
                 premise: session.premise
             )
             let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
-            let format = "本回合最多 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 内，也在对应段落之后另起一行写 [img: 英文画面描述]，不要集中在末尾。"
+            let format = "本回合写入 1 到 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 等容器内，也要在对应段落之后另起一行写 [img: 英文画面描述]，逐张落在各自画面的段落后，不要集中放在末尾或省略。"
             guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,

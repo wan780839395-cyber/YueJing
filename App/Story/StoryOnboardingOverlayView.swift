@@ -840,11 +840,15 @@ struct StoryOnboardingOverlayView: View {
                 advisorTask = nil
             }
             do {
+                let traitSummary = (appliedTemplateProfile ?? session.profile)?.attributes?.enabled == true
+                    ? ((appliedTemplateProfile ?? session.profile)?.attributes?.narrativeAnchorLines.joined(separator: "；") ?? "")
+                    : ""
                 let draft = try StoryImmersiveOpeningGenerator.prepareAdvisorDraft(
                     excerpt: excerpt,
                     dimension: dimension,
                     style: vibe,
-                    configuration: config
+                    configuration: config,
+                    traitSummary: traitSummary
                 )
                 let result = try await StoryImmersiveOpeningGenerator.generateAdvisorSuggestion(draft)
                 guard !Task.isCancelled else { return }
@@ -898,6 +902,9 @@ struct StoryOnboardingOverlayView: View {
                 guard !Task.isCancelled else { return }
                 loadedExcerpt = digest.excerpt
                 let genreFallback = defaultAdaptiveQuestions(excerpt: digest.excerpt, chapterTitles: digest.chapterTitles)
+                let traitSummary = (appliedTemplateProfile ?? session.profile)?.attributes?.enabled == true
+                    ? ((appliedTemplateProfile ?? session.profile)?.attributes?.narrativeAnchorLines.joined(separator: "；") ?? "")
+                    : ""
                 let draft = try StoryImmersiveOpeningGenerator.prepareQuestionsDraft(
                     book: book,
                     excerpt: digest.excerpt,
@@ -905,7 +912,8 @@ struct StoryOnboardingOverlayView: View {
                     roleKind: session.roleKind,
                     roleName: session.roleName,
                     configuration: config,
-                    foundation: true
+                    foundation: true,
+                    traitSummary: traitSummary
                 )
                 let generated = try await StoryImmersiveOpeningGenerator.generateQuestions(draft)
                 guard !Task.isCancelled else { return }
@@ -926,6 +934,7 @@ struct StoryOnboardingOverlayView: View {
         var profile = appliedTemplateProfile ?? session.profile ?? StoryCharacterProfile()
         var traits = profile.traits
         var records: [StoryCharacterQA] = []
+        var personalityParts: [String] = []
         for (q, rawAnswer) in zip(questions, answers) {
             let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !answer.isEmpty else { continue }
@@ -933,16 +942,17 @@ struct StoryOnboardingOverlayView: View {
             if !dim.isEmpty {
                 traits[dim] = answer
             }
-            if dim.contains("性别") || dim.contains("称谓") {
-                profile.gender = answer
-            } else if dim.contains("身份") || dim.contains("来历") {
+            if dim.contains("身份") || dim.contains("来历") {
                 profile.identity = answer
-            } else if dim.contains("性格") || dim.contains("腔调") {
-                profile.personality = answer
-            } else if dim.contains("契机") || dim.contains("入场") {
+            } else if dim.contains("契机") || dim.contains("入场") || dim.contains("底线") || dim.contains("执念") {
                 profile.entryHook = answer
+            } else {
+                personalityParts.append(dim.isEmpty ? answer : "\(dim)：\(answer)")
             }
             records.append(StoryCharacterQA(dimension: dim, question: q.question, answer: answer))
+        }
+        if !personalityParts.isEmpty {
+            profile.personality = personalityParts.joined(separator: "；")
         }
         guard !records.isEmpty || !traits.isEmpty || appliedTemplateProfile != nil else { return session.profile }
         if profile.worldGenre.isEmpty && inferredGenre != .general {

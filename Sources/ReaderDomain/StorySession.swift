@@ -20,6 +20,8 @@ public struct StoryCardFields: Codable, Equatable, Sendable {
 
 public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var gender: String = ""
+    public var age: String = ""
+    public var attributes: StoryCharacterAttributes? = nil
     public var identity: String, personality: String, background: String, entryHook: String
 
     public var worldGenre: String = ""
@@ -27,10 +29,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var qaRecords: [StoryCharacterQA] = []
     public var tavernCard: StoryCardFields?
 
-    public init(gender: String = "", identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
+    public init(gender: String = "", age: String = "", attributes: StoryCharacterAttributes? = nil, identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
                 worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = [],
                 tavernCard: StoryCardFields? = nil) {
-        self.gender = gender
+        self.gender = gender; self.age = age; self.attributes = attributes
         self.tavernCard = tavernCard
         self.worldGenre = worldGenre; self.traits = traits; self.qaRecords = qaRecords
         self.identity = identity; self.personality = personality
@@ -40,6 +42,8 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         gender = try fields.decodeIfPresent(String.self, forKey: .gender) ?? ""
+        age = try fields.decodeIfPresent(String.self, forKey: .age) ?? ""
+        attributes = try fields.decodeIfPresent(StoryCharacterAttributes.self, forKey: .attributes)
         identity = try fields.decodeIfPresent(String.self, forKey: .identity) ?? ""
         personality = try fields.decodeIfPresent(String.self, forKey: .personality) ?? ""
         background = try fields.decodeIfPresent(String.self, forKey: .background) ?? ""
@@ -61,10 +65,17 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         for qa in qaRecords where !qa.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("\(qa.dimension)｜问：\(qa.question)\n答：\(qa.answer)")
         }
-        let address = gender.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lines.isEmpty || !address.isEmpty else { return "" }
-        let first = address.isEmpty ? [] : ["性别与称谓：" + address]
-        return (first + ["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
+        func clean(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var head: [String] = []
+        if !clean(gender).isEmpty { head.append("性别：" + clean(gender)) }
+        if !clean(age).isEmpty { head.append("年龄：" + clean(age)) }
+        if let attributes, attributes.enabled {
+            head.append("六维属性（总点数 \(StoryCharacterAttributes.totalBudget)）：" + attributes.summaryLine)
+            let lines = attributes.narrativeAnchorLines
+            if !lines.isEmpty { head.append("属性只作剧情软约束，不是判定骰；演绎时参考：\n" + lines.map { "- " + $0 }.joined(separator: "\n")) }
+        }
+        guard !lines.isEmpty || !head.isEmpty else { return "" }
+        return (head + ["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
     }
 }
 

@@ -7,32 +7,68 @@ public enum StoryProseSegment: Equatable, Sendable {
 /// Classification only: an HTML segment is untrusted content, not permission to execute it.
 public enum StoryFrontendBlockParser {
     // These spans are opaque to native prose and choice extraction. The earliest opener owns its contents.
-    private static let boundary = try! NSRegularExpression(pattern: #"(?ims)(?:^\h*|(?<=>)|(?=`{3,}html\b))(`{3,})([^`\r\n]*)\r?\n(.*?)(?:^\h*\1\h*(?=\r?$)|\z)|(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>.*?(?:</html\s*>|\z)|<template\b[^>]*>"#)
+    private static let opener = try! NSRegularExpression(pattern: #"(?im)(?:^\h*|(?<=>)|(?=`{3,}html\b))(`{3,})([^`\r\n]*)\r?\n|(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>|<template\b[^>]*>"#)
+    private static let htmlTag = try! NSRegularExpression(pattern: #"(?i)<(/?)html\b[^>]*>"#)
     private static let templateTag = try! NSRegularExpression(pattern: #"(?i)<(/?)template\b[^>]*>"#)
+    private static let interactiveOptionHint = try! NSRegularExpression(pattern: #"(?i)<(?:options|choices)\b|oracle-panel|option-region"#)
+
+    private static func matchingEnd(of tagRegex: NSRegularExpression, in text: String, from start: Int) -> Int {
+        let length = (text as NSString).length
+        var cursor = start, depth = 1
+        while depth > 0 {
+            guard let token = tagRegex.firstMatch(in: text, range: NSRange(location: cursor, length: length - cursor)) else { return length }
+            depth += token.range(at: 1).length == 0 ? 1 : -1
+            cursor = NSMaxRange(token.range)
+        }
+        return cursor
+    }
+
     static func opaqueBlocks(in text: String) -> [(range: NSRange, body: NSRange, language: String?)] {
         let source = text as NSString
         var blocks: [(NSRange, NSRange, String?)] = [], cursor = 0
-        while let m = boundary.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: cursor, length: source.length-cursor)) {
-            cursor = NSMaxRange(m.range)
+        while let m = opener.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: cursor, length: source.length - cursor)) {
             if m.range(at: 1).location != NSNotFound {
-                blocks.append((m.range, m.range(at: 3), source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()))
-            } else {
-                if source.substring(with: m.range).lowercased().hasPrefix("<template") {
-                    var depth = 1
-                    while depth > 0 {
-                        guard let token = templateTag.firstMatch(in: text, range: NSRange(location: cursor, length: source.length-cursor)) else { cursor = source.length; break }
-                        depth += token.range(at: 1).length == 0 ? 1 : -1
-                        cursor = NSMaxRange(token.range)
-                    }
+                let fence = NSRegularExpression.escapedPattern(for: source.substring(with: m.range(at: 1)))
+                let lang = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()
+                let bodyStart = NSMaxRange(m.range)
+                var fenceSearchStart = bodyStart
+                if lang == "html" || source.substring(from: bodyStart).range(of: #"(?is)\A\s*(?:<!doctype\b|<html\b)"#, options: .regularExpression) != nil,
+                   let closeHTML = htmlTag.firstMatch(in: text, range: NSRange(location: bodyStart, length: source.length - bodyStart)) {
+                    let afterTag = NSMaxRange(closeHTML.range)
+                    fenceSearchStart = closeHTML.range(at: 1).length == 0
+                        ? matchingEnd(of: htmlTag, in: text, from: afterTag)
+                        : afterTag
                 }
-                let range = NSRange(location: m.range.location, length: cursor-m.range.location)
+                let closeFence = try! NSRegularExpression(pattern: "(?m)^\\h*\(fence)\\h*(?=\\r?$)")
+                if let endMatch = closeFence.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: fenceSearchStart, length: source.length - fenceSearchStart)) {
+                    cursor = NSMaxRange(endMatch.range)
+                    blocks.append((NSRange(location: m.range.location, length: cursor - m.range.location),
+                                   NSRange(location: bodyStart, length: endMatch.range.location - bodyStart), lang))
+                } else {
+                    cursor = source.length
+                    blocks.append((NSRange(location: m.range.location, length: cursor - m.range.location),
+                                   NSRange(location: bodyStart, length: cursor - bodyStart), lang))
+                }
+            } else {
+                let tokenText = source.substring(with: m.range).lowercased()
+                let regex = tokenText.hasPrefix("<template") ? templateTag : htmlTag
+                cursor = matchingEnd(of: regex, in: text, from: NSMaxRange(m.range))
+                let range = NSRange(location: m.range.location, length: cursor - m.range.location)
                 blocks.append((range, range, nil))
             }
         }
         return blocks
     }
-    private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|details\b)"#
-    private static let start = try! NSRegularExpression(pattern: #"(?im)^[ \t]*(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section)\b[^>]*>|<(details|comment|summary|background)\b[^>]*>"#)
+
+    public static func containsInteractiveOptions(_ renderedText: String) -> Bool {
+        split(renderedText).contains { segment in
+            guard case let .html(fragment) = segment else { return false }
+            return interactiveOptionHint.firstMatch(in: fragment, range: NSRange(fragment.startIndex..., in: fragment)) != nil
+        }
+    }
+
+    private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|main\b|header\b|footer\b|details\b)"#
+    private static let start = try! NSRegularExpression(pattern: #"(?i)(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section|main|header|footer)\b[^>]*>|<(details|comment|summary|background)\b[^>]*>"#)
 
     private static let summary = try! NSRegularExpression(pattern: #"(?is)^\s*<summary\b[^>]*>(.*?)</summary\s*>"#)
     private static let strayClose = try! NSRegularExpression(pattern: #"(?i)</(?:comment|details)\s*>|</?game\s*>"#)
