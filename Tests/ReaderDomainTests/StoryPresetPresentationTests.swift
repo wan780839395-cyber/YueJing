@@ -113,8 +113,8 @@ extension StoryPresetPresentationTests {
         let plan = try #require(try StoryIllustrationDirector.plan(source, limit: 2))
         #expect(plan.paragraphs.map(\.text) == ["First 🌙", "Second."])
         let edited = try plan.applying(#"[{"paragraph":2,"prompt":"Night sky"},{"paragraph":1,"prompt":"Moonlight"}]"#)
-        #expect(edited.contains("First 🌙\n[img: Moonlight]") && edited.contains("Second.\n[img: Night sky]"))
-        #expect(edited.hasPrefix("<think>private</think>") && edited.hasSuffix("<summary>Memo</summary>"))
+        #expect(edited.text.contains("First 🌙\n[img: Moonlight]") && edited.text.contains("Second.\n[img: Night sky]"))
+        #expect(edited.text.hasPrefix("<think>private</think>") && edited.text.hasSuffix("<summary>Memo</summary>"))
         #expect(throws: StoryIllustrationDirector.Failure.self) { try plan.applying(#"[{"paragraph":3,"prompt":"Oops"}]"#) }
         for existing in ["<img src='example'>", "[IMG: existing]"] {
             #expect(try StoryIllustrationDirector.plan(existing, limit: 1) == nil)
@@ -303,7 +303,8 @@ extension StoryPresetPresentationTests {
         profile.attributes?.enabled = false
         #expect(!profile.formattedAnchorText.contains("六维属性"))
         let sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
-        #expect(sheet.hasPortraitBasics(profile: .init(gender: "女", age: "十八岁")))
+        let heroProfile = StoryCharacterProfile(gender: "女", age: "十八岁")
+        #expect(sheet.hasPortraitBasics(profile: heroProfile))
         #expect(sheet.majorPortraitFingerprint(profile: .init(age: "十八岁")) != sheet.majorPortraitFingerprint(profile: .init(age: "三十岁")))
         let template = StoryCharacterCardTemplate(name: "林", profile: profile, visualSheet: sheet)
         let restored = try JSONDecoder().decode(StoryCharacterCardTemplate.self, from: JSONEncoder().encode(template))

@@ -183,6 +183,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
 
 // MARK: - 0.5. 6-Dimension Fixed 30-Point Attributes Allocator & 3D Collectible Card
 
+@MainActor
 private func storyAttributeTierColor(for score: Int, appearance: LibraryAppearance, goldAccent: Color) -> Color {
     switch score {
     case ...2:
