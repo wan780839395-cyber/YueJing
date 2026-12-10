@@ -612,7 +612,7 @@ extension LibraryService {
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             var modelName: String?
             do {
-                let summaryConfig = try StoryModelVault.loadSummaryConfiguration() ?? config
+                let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
                 modelName = summaryConfig.model
                 return try await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
                                                          customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
