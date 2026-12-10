@@ -19,19 +19,30 @@ struct StoryViewableIllustration: View {
         .accessibilityLabel("查看大图")
         .accessibilityIdentifier(openAccessibilityID)
         .fullScreenCover(isPresented: $presenting) {
-            ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
-                IllustrationZoomView(image: image)
-                Button { presenting = false } label: {
-                    Image(systemName: "xmark").font(.headline)
-                        .frame(width: 44, height: 44)
-                        .foregroundStyle(.white).background(.black.opacity(0.65), in: Circle())
-                }
-                .padding(12).accessibilityLabel("关闭大图")
-                .accessibilityIdentifier("story.illustration.close")
-            }
-            .accessibilityAction(.escape) { presenting = false }
+            StoryFullScreenImageViewer(image: image, onDismiss: { presenting = false })
         }
+    }
+}
+
+/// Reusable full-screen pinch-to-zoom viewer for any decoded `UIImage` (scene illustrations, 3D character portraits).
+@MainActor
+struct StoryFullScreenImageViewer: View {
+    let image: UIImage
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            IllustrationZoomView(image: image)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").font(.headline)
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(.white).background(.black.opacity(0.65), in: Circle())
+            }
+            .padding(12).accessibilityLabel("关闭大图")
+            .accessibilityIdentifier("story.illustration.close")
+        }
+        .accessibilityAction(.escape, onDismiss)
     }
 }
 

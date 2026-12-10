@@ -208,6 +208,16 @@ struct StoryCharacterAttributesAllocatorView: View {
     @Binding var attributes: StoryCharacterAttributes
     let appearance: LibraryAppearance
     var compact: Bool = false
+    /// When provided (e.g. from `StoryCharacterBuildLedger.remainingPoints`), caps `+` increments and guides random rolls.
+    /// `nil` means unlimited (`.unlimited` difficulty) when `useExternalBudget` is true; when `useExternalBudget` is false, falls back to `StoryCharacterAttributes.totalBudget`.
+    var useExternalBudget: Bool = false
+    var budgetRemaining: Int? = nil
+    var budgetHint: String? = nil
+    var defaultResetAttributes: StoryCharacterAttributes = .balanced
+
+    private var effectiveRemaining: Int? {
+        useExternalBudget ? budgetRemaining : attributes.remainingPoints
+    }
 
     private var goldAccent: Color {
         appearance.isDarkSurface
@@ -219,7 +229,7 @@ struct StoryCharacterAttributesAllocatorView: View {
         VStack(alignment: .leading, spacing: compact ? 10 : 12) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("六维固定点数（总计 \(StoryCharacterAttributes.totalBudget) 点）")
+                    Text(budgetHint ?? "六维固定点数（总计 \(StoryCharacterAttributes.totalBudget) 点）")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                     Text("有舍有得：高分决定剧情优势，低分成为真实弱点")
@@ -236,25 +246,28 @@ struct StoryCharacterAttributesAllocatorView: View {
 
             if attributes.enabled {
                 HStack(spacing: 8) {
-                    Text("已配 \(attributes.totalAllocated)/\(StoryCharacterAttributes.totalBudget)")
+                    Text("属性已用 \(attributes.totalAllocated) 点")
                         .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(attributes.remainingPoints == 0 ? goldAccent : appearance.accent)
+                        .foregroundStyle(goldAccent)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(
-                            (attributes.remainingPoints == 0 ? goldAccent.opacity(0.16) : appearance.accentSoft),
-                            in: Capsule()
-                        )
+                        .background(goldAccent.opacity(0.16), in: Capsule())
 
-                    Text("剩余 \(attributes.remainingPoints) 点")
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(attributes.remainingPoints > 0 ? appearance.accent : appearance.secondary)
+                    if let rem = effectiveRemaining {
+                        Text("可用 \(rem) 点")
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(rem > 0 ? appearance.accent : appearance.secondary)
+                    } else {
+                        Text("∞ 无限点数")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(goldAccent)
+                    }
 
                     Spacer(minLength: 4)
 
                     Button {
                         StoryHaptics.selection()
-                        attributes = .balanced
+                        attributes = defaultResetAttributes
                     } label: {
                         Text("均衡")
                             .font(.caption2.weight(.semibold))
@@ -268,7 +281,17 @@ struct StoryCharacterAttributesAllocatorView: View {
 
                     Button {
                         StoryHaptics.selection()
-                        attributes = StoryCharacterAttributes.random()
+                        let targetBudget: Int
+                        if useExternalBudget {
+                            if let rem = budgetRemaining {
+                                targetBudget = max(6, min(60, attributes.totalAllocated + rem))
+                            } else {
+                                targetBudget = 42
+                            }
+                        } else {
+                            targetBudget = StoryCharacterAttributes.totalBudget
+                        }
+                        attributes = StoryCharacterAttributes.random(totalBudget: targetBudget)
                     } label: {
                         Text("🎲 摇点")
                             .font(.caption2.weight(.semibold))
@@ -285,6 +308,10 @@ struct StoryCharacterAttributesAllocatorView: View {
                     HStack(spacing: 6) {
                         ForEach(StoryCharacterAttributes.presets, id: \.name) { preset in
                             let isCurrent = attributes == preset.attributes
+                            let canAffordPreset: Bool = {
+                                guard useExternalBudget, let rem = budgetRemaining else { return true }
+                                return preset.attributes.totalAllocated <= attributes.totalAllocated + rem
+                            }()
                             Button {
                                 StoryHaptics.selection()
                                 attributes = preset.attributes
@@ -300,6 +327,8 @@ struct StoryCharacterAttributesAllocatorView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .disabled(!canAffordPreset)
+                            .opacity(canAffordPreset ? 1 : 0.45)
                         }
                     }
                 }
@@ -327,7 +356,7 @@ struct StoryCharacterAttributesAllocatorView: View {
         let tierTint = storyAttributeTierColor(for: score, appearance: appearance, goldAccent: goldAccent)
         let tierText = key.tierLabel(for: score)
         let canDec = score > StoryCharacterAttributes.minScore
-        let canInc = score < StoryCharacterAttributes.maxScore && attributes.remainingPoints > 0
+        let canInc = score < StoryCharacterAttributes.maxScore && (effectiveRemaining.map { $0 > 0 } ?? true)
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
@@ -353,7 +382,9 @@ struct StoryCharacterAttributesAllocatorView: View {
                 HStack(spacing: 6) {
                     Button {
                         StoryHaptics.selection()
-                        attributes = attributes.adjusted(key, by: -1)
+                        attributes = useExternalBudget
+                            ? attributes.adjusted(key, by: -1, budgetRemaining: budgetRemaining)
+                            : attributes.adjusted(key, by: -1)
                     } label: {
                         Image(systemName: "minus")
                             .font(.system(size: 10, weight: .bold))
@@ -372,7 +403,9 @@ struct StoryCharacterAttributesAllocatorView: View {
 
                     Button {
                         StoryHaptics.selection()
-                        attributes = attributes.adjusted(key, by: 1)
+                        attributes = useExternalBudget
+                            ? attributes.adjusted(key, by: 1, budgetRemaining: budgetRemaining)
+                            : attributes.adjusted(key, by: 1)
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .bold))
@@ -754,6 +787,7 @@ struct StoryCharacterProfileSheet: View {
     @State private var expandedBondIDs: Set<UUID> = []
     @State private var isPresentingTemplatePicker = false
     @State private var generatingPortraitID: UUID?
+    @State private var fullscreenPortraitImage: UIImage?
     @State private var feedbackMessage: String?
     @State private var isSaving = false
     @State private var errorMessage: String?
@@ -925,11 +959,29 @@ struct StoryCharacterProfileSheet: View {
             .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
                 reloadLocalState()
             }
+            .fullScreenCover(isPresented: Binding(
+                get: { fullscreenPortraitImage != nil },
+                set: { if !$0 { fullscreenPortraitImage = nil } }
+            )) {
+                if let img = fullscreenPortraitImage {
+                    StoryFullScreenImageViewer(image: img, onDismiss: { fullscreenPortraitImage = nil })
+                }
+            }
         }
         .accessibilityIdentifier("story.profile.sheet")
     }
 
     // MARK: - Protagonist 3D Collectible Card
+
+    private func traitTierColor(_ tier: StoryTraitTier) -> Color {
+        switch tier {
+        case .flaw: return Color(red: 0.86, green: 0.34, blue: 0.34)
+        case .common: return appearance.secondary
+        case .fine: return Color(red: 0.28, green: 0.58, blue: 0.88)
+        case .rare: return Color(red: 0.64, green: 0.38, blue: 0.86)
+        case .legendary: return goldAccent
+        }
+    }
 
     private var protagonistCardSection: some View {
         let summaryLine = [personality, identity, entryHook]
@@ -938,6 +990,8 @@ struct StoryCharacterProfileSheet: View {
         let genderTrimmed = gender.trimmingCharacters(in: .whitespacesAndNewlines)
         let ageTrimmed = age.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayedTraits = Array(traitItems.prefix(4))
+        let allEquippedTraits = (session.profile?.pickedTraits ?? []) + (session.profile?.rolledTraits ?? [])
+        let allKeepsakes = (session.profile?.pickedKeepsakes ?? []) + (session.profile?.rolledKeepsakes ?? [])
 
         return StoryCollectible3DCard(
             isFlipped: $isProtagonistFlipped,
@@ -950,12 +1004,15 @@ struct StoryCharacterProfileSheet: View {
                         name: session.roleName,
                         imagePath: protagonistVisualSheet?.referenceImagePath,
                         tint: goldAccent,
-                        height: 220
+                        height: 320,
+                        onTapImage: { img in
+                            fullscreenPortraitImage = img
+                        }
                     )
 
                     LinearGradient(
-                        colors: [Color.clear, Color.black.opacity(0.68)],
-                        startPoint: .center,
+                        colors: [Color.clear, Color.black.opacity(0.62)],
+                        startPoint: UnitPoint(x: 0.5, y: 0.65),
                         endPoint: .bottom
                     )
                     .allowsHitTesting(false)
@@ -1002,6 +1059,7 @@ struct StoryCharacterProfileSheet: View {
                         Spacer(minLength: 4)
                     }
                     .padding(14)
+                    .allowsHitTesting(false)
                 }
                 .overlay(alignment: .topTrailing) {
                     Button {
@@ -1068,16 +1126,17 @@ struct StoryCharacterProfileSheet: View {
 
                         Spacer(minLength: 4)
 
-                        Text("拖动可 3D 旋转 · 双击翻面")
+                        Text("点立绘看大图 · 拖动 3D 旋转")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary.opacity(0.85))
                     }
                 }
                 .padding(14)
             }
+            .frame(maxWidth: .infinity, minHeight: 448, alignment: .topLeading)
             .background(cardBackdropGradient)
         } back: {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text("\(session.roleName) · 背面档案")
                         .font(.system(.headline, design: .serif).weight(.bold))
@@ -1097,25 +1156,77 @@ struct StoryCharacterProfileSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                if attributes.enabled {
-                    StoryAttributeRadarView(
-                        attributes: attributes,
-                        appearance: appearance,
-                        goldAccent: goldAccent
-                    )
-                }
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if attributes.enabled {
+                            StoryAttributeRadarView(
+                                attributes: attributes,
+                                appearance: appearance,
+                                goldAccent: goldAccent
+                            )
+                        }
 
-                VStack(alignment: .leading, spacing: 7) {
-                    dossierDetailRow(label: "性别", value: gender)
-                    dossierDetailRow(label: "年龄", value: age)
-                    dossierDetailRow(label: "身份与立场", value: identity)
-                    dossierDetailRow(label: "性格与腔调", value: personality)
-                    dossierDetailRow(label: "出身来历", value: background)
-                    dossierDetailRow(label: "入场契机", value: entryHook)
-                    if let anchor = protagonistVisualSheet?.appearanceAnchor.trimmingCharacters(in: .whitespacesAndNewlines), !anchor.isEmpty {
-                        dossierDetailRow(label: "外貌锚点", value: anchor)
+                        if !allEquippedTraits.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("已装备特质（\(allEquippedTraits.count)）")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(goldAccent)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(allEquippedTraits) { trait in
+                                            let tint = traitTierColor(trait.tier)
+                                            Text("\(trait.tier.title)·\(trait.name)")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(tint)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(tint.opacity(0.15), in: Capsule())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !allKeepsakes.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("开局随身物（\(allKeepsakes.count)）")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(goldAccent)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(allKeepsakes) { item in
+                                            Text("\(item.tier.title)·\(item.name)")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(appearance.foreground)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(appearance.subtleSurface, in: Capsule())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let compass = session.profile?.personalityCompass, !compass.anchorLines.isEmpty {
+                            dossierDetailRow(label: "双极性情罗盘", value: compass.anchorLines.joined(separator: "\n"))
+                        }
+
+                        VStack(alignment: .leading, spacing: 7) {
+                            dossierDetailRow(label: "性别", value: gender)
+                            dossierDetailRow(label: "年龄", value: age)
+                            dossierDetailRow(label: "种族", value: session.profile?.race ?? "")
+                            dossierDetailRow(label: "出身", value: session.profile?.origin ?? "")
+                            dossierDetailRow(label: "身份与立场", value: identity)
+                            dossierDetailRow(label: "性格与腔调", value: personality)
+                            dossierDetailRow(label: "出身来历", value: background)
+                            dossierDetailRow(label: "入场契机", value: entryHook)
+                            if let anchor = protagonistVisualSheet?.appearanceAnchor.trimmingCharacters(in: .whitespacesAndNewlines), !anchor.isEmpty {
+                                dossierDetailRow(label: "外貌锚点", value: anchor)
+                            }
+                        }
                     }
                 }
+                .frame(maxHeight: 332)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1183,7 +1294,7 @@ struct StoryCharacterProfileSheet: View {
                 }
             }
             .padding(16)
-            .frame(maxWidth: .infinity, minHeight: 330, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 448, alignment: .topLeading)
             .background(cardBackdropGradient)
         }
         .accessibilityIdentifier("story.profile.protagonistCard")
@@ -1291,12 +1402,15 @@ struct StoryCharacterProfileSheet: View {
                         name: sheet.name,
                         imagePath: sheet.referenceImagePath,
                         tint: tierTint,
-                        height: 175
+                        height: 290,
+                        onTapImage: { img in
+                            fullscreenPortraitImage = img
+                        }
                     )
 
                     LinearGradient(
-                        colors: [Color.clear, Color.black.opacity(0.65)],
-                        startPoint: .center,
+                        colors: [Color.clear, Color.black.opacity(0.62)],
+                        startPoint: UnitPoint(x: 0.5, y: 0.65),
                         endPoint: .bottom
                     )
                     .allowsHitTesting(false)
@@ -1322,6 +1436,7 @@ struct StoryCharacterProfileSheet: View {
                         }
                     }
                     .padding(12)
+                    .allowsHitTesting(false)
                 }
                 .overlay(alignment: .topTrailing) {
                     Button {
@@ -1365,13 +1480,14 @@ struct StoryCharacterProfileSheet: View {
                         }
 
                         Spacer(minLength: 4)
-                        Text("拖动旋转 · 双击翻面")
+                        Text("点立绘看大图 · 拖动旋转")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary.opacity(0.85))
                     }
                 }
                 .padding(12)
             }
+            .frame(maxWidth: .infinity, minHeight: 400, alignment: .topLeading)
             .background(cardBackdropGradient)
         } back: {
             VStack(alignment: .leading, spacing: 10) {
@@ -1394,17 +1510,20 @@ struct StoryCharacterProfileSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    if !impression.isEmpty {
-                        dossierDetailRow(label: "最新印象", value: impression)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !impression.isEmpty {
+                            dossierDetailRow(label: "最新印象", value: impression)
+                        }
+                        if !reason.isEmpty {
+                            dossierDetailRow(label: "羁绊变动原因", value: reason)
+                        }
+                        dossierDetailRow(label: "外貌锚点", value: sheet.appearanceTokens)
+                        dossierDetailRow(label: "常驻装束", value: sheet.outfitTokens)
+                        dossierDetailRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
                     }
-                    if !reason.isEmpty {
-                        dossierDetailRow(label: "羁绊变动原因", value: reason)
-                    }
-                    dossierDetailRow(label: "外貌锚点", value: sheet.appearanceTokens)
-                    dossierDetailRow(label: "常驻装束", value: sheet.outfitTokens)
-                    dossierDetailRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
                 }
+                .frame(maxHeight: 292)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1437,25 +1556,39 @@ struct StoryCharacterProfileSheet: View {
                 }
             }
             .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 260, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 400, alignment: .topLeading)
             .background(cardBackdropGradient)
         }
     }
 
     @ViewBuilder
-    private func cardPortraitBanner(name: String, imagePath: String?, tint: Color, height: CGFloat) -> some View {
+    private func cardPortraitBanner(
+        name: String,
+        imagePath: String?,
+        tint: Color,
+        height: CGFloat,
+        onTapImage: ((UIImage) -> Void)? = nil
+    ) -> some View {
         let localImage: UIImage? = {
             guard let path = imagePath?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !path.isEmpty else { return nil }
             return UIImage(contentsOfFile: path)
         }()
         if let localImage {
-            Image(uiImage: localImage)
-                .resizable()
-                .scaledToFill()
-                .frame(maxWidth: .infinity)
-                .frame(height: height)
-                .clipped()
+            Button {
+                StoryHaptics.selection()
+                onTapImage?(localImage)
+            } label: {
+                Image(uiImage: localImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: height, alignment: .top)
+                    .frame(height: height)
+                    .clipped()
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看「\(name)」全屏高清定妆照")
         } else {
             let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
             ZStack {

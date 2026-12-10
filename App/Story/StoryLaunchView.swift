@@ -52,7 +52,24 @@ struct StoryLaunchView: View {
     @State private var roleName: String = ""
     @State private var profileGender: String = ""
     @State private var profileAge: String = ""
-    @State private var profileAttributes: StoryCharacterAttributes = .balanced
+    @State private var profileRace: String = ""
+    @State private var profileOrigin: String = ""
+    @State private var profileAppearanceNote: String = ""
+    @State private var profileInitialRelationship: String = ""
+    @State private var profileDifficulty: StoryCharacterDifficulty = .normal
+    @State private var profileAttributes: StoryCharacterAttributes = StoryCharacterDifficulty.normal.defaultAttributes
+    @State private var pickedTraits: [StoryCharacterTrait] = []
+    @State private var rolledTraits: [StoryCharacterTrait] = []
+    @State private var pickedKeepsakes: [StoryCharacterKeepsake] = []
+    @State private var rolledKeepsakes: [StoryCharacterKeepsake] = []
+    @State private var rollTicketsSpent: Int = 0
+    @State private var misfortuneCompensation: Int = 0
+    @State private var personalityCompass: StoryPersonalityCompass = StoryPersonalityCompass()
+    @State private var openingCompanion: StoryOpeningCompanion = StoryOpeningCompanion()
+    @State private var worldDeconstruction: StoryWorldDeconstructionResult? = nil
+    @State private var isDeconstructingWorld = false
+    @State private var deconstructionError: String? = nil
+    @State private var deconstructionTask: Task<Void, Never>? = nil
     @State private var profileIdentity: String = ""
     @State private var profilePersonality: String = ""
     @State private var profileBackground: String = ""
@@ -144,6 +161,19 @@ struct StoryLaunchView: View {
         customOpeningText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var currentBuildLedger: StoryCharacterBuildLedger {
+        StoryCharacterBuildLedger.compute(
+            difficulty: profileDifficulty,
+            attributes: profileAttributes,
+            pickedTraits: pickedTraits,
+            rolledTraits: rolledTraits,
+            pickedKeepsakes: pickedKeepsakes,
+            rolledKeepsakes: rolledKeepsakes,
+            rollTicketsSpent: rollTicketsSpent,
+            misfortuneCompensation: misfortuneCompensation
+        )
+    }
+
     private var composedProfile: StoryCharacterProfile? {
         let profile = StoryCharacterProfile(
             gender: trimmedGender,
@@ -152,16 +182,23 @@ struct StoryLaunchView: View {
             identity: trimmedIdentity,
             personality: trimmedPersonality,
             background: trimmedBackground,
-            entryHook: trimmedEntryHook
+            entryHook: trimmedEntryHook,
+            worldGenre: worldDeconstruction?.worldGenre.rawValue ?? "",
+            race: profileRace.trimmingCharacters(in: .whitespacesAndNewlines),
+            origin: profileOrigin.trimmingCharacters(in: .whitespacesAndNewlines),
+            appearanceNote: profileAppearanceNote.trimmingCharacters(in: .whitespacesAndNewlines),
+            initialRelationship: profileInitialRelationship.trimmingCharacters(in: .whitespacesAndNewlines),
+            difficulty: profileDifficulty,
+            pickedTraits: pickedTraits,
+            rolledTraits: rolledTraits,
+            pickedKeepsakes: pickedKeepsakes,
+            rolledKeepsakes: rolledKeepsakes,
+            rollTicketsSpent: rollTicketsSpent,
+            misfortuneCompensation: misfortuneCompensation,
+            personalityCompass: personalityCompass,
+            companion: openingCompanion.enabled ? openingCompanion : nil
         )
-        let hasAnyField = !profile.gender.isEmpty
-            || !profile.age.isEmpty
-            || profileAttributes.enabled
-            || !profile.identity.isEmpty
-            || !profile.personality.isEmpty
-            || !profile.background.isEmpty
-            || !profile.entryHook.isEmpty
-        return hasAnyField ? profile : nil
+        return profile
     }
 
     private var composedPremiseSummary: String {
@@ -1039,20 +1076,65 @@ struct StoryLaunchView: View {
     // MARK: - Setup View
 
     private var setupContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                bookSelectionSection
-                roleSetupSection
-                if let startErrorMessage {
-                    startErrorCard(message: startErrorMessage)
-                }
-                startActionSection
-            }
+        VStack(spacing: 0) {
+            StoryBuildLedgerPillBar(
+                ledger: currentBuildLedger,
+                appearance: appearance
+            )
             .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    bookSelectionSection
+                    if selectedBook != nil {
+                        StoryWorldIntelCard(
+                            result: worldDeconstruction,
+                            isLoading: isDeconstructingWorld,
+                            errorMessage: deconstructionError,
+                            appearance: appearance,
+                            onDeconstruct: { triggerWorldDeconstruction() }
+                        )
+                    }
+                    roleSetupSection
+                    StoryCharacterTraitsBuildPanel(
+                        difficulty: profileDifficulty,
+                        ledger: currentBuildLedger,
+                        pickedTraits: $pickedTraits,
+                        rolledTraits: $rolledTraits,
+                        rollTicketsSpent: $rollTicketsSpent,
+                        misfortuneCompensation: $misfortuneCompensation,
+                        appearance: appearance
+                    )
+                    StoryCharacterKeepsakesBuildPanel(
+                        difficulty: profileDifficulty,
+                        ledger: currentBuildLedger,
+                        recommendedKeepsakes: worldDeconstruction?.keepsakes ?? [],
+                        pickedKeepsakes: $pickedKeepsakes,
+                        rolledKeepsakes: $rolledKeepsakes,
+                        rollTicketsSpent: $rollTicketsSpent,
+                        appearance: appearance
+                    )
+                    StoryOpeningCompanionCard(
+                        companion: $openingCompanion,
+                        appearance: appearance
+                    )
+                    StoryPersonalityCompassCard(
+                        compass: $personalityCompass,
+                        appearance: appearance
+                    )
+                    if let startErrorMessage {
+                        startErrorCard(message: startErrorMessage)
+                    }
+                    startActionSection
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.top, 8)
+                .padding(.bottom, 32)
+            }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
     }
 
     private var nextToQuestionnaireButton: some View {
@@ -1447,27 +1529,86 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("开局难度（决定总点数预算）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    HStack(spacing: 6) {
+                        ForEach(StoryCharacterDifficulty.allCases, id: \.rawValue) { diff in
+                            let selected = profileDifficulty == diff
+                            Button {
+                                StoryHaptics.selection()
+                                profileDifficulty = diff
+                                profileAttributes = diff.defaultAttributes
+                                if diff == .unlimited {
+                                    rollTicketsSpent = 0
+                                    misfortuneCompensation = 0
+                                }
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(diff.title)
+                                        .font(.caption.weight(.bold))
+                                    Text(diff.pointBudget.map { "\($0)点" } ?? "∞")
+                                        .font(.caption2.monospacedDigit())
+                                }
+                                .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(selected ? appearance.accent : appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.setup.difficulty.\(diff.rawValue)")
+                        }
+                    }
+                }
+
+                if roleKind == .canon, let roles = worldDeconstruction?.canonRoles, !roles.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("拆书推荐原著角色（点选填入）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(roles, id: \.self) { canonName in
+                                    Button {
+                                        StoryHaptics.selection()
+                                        roleName = canonName
+                                    } label: {
+                                        Text(canonName)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(trimmedRoleName == canonName ? primaryButtonForeground : appearance.accent)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 6)
+                                            .background(trimmedRoleName == canonName ? appearance.accent : appearance.accentSoft, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
                     Text("性别（选填）")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
 
-                    HStack(spacing: 8) {
-                        ForEach(["男", "女", "不限"], id: \.self) { option in
-                            let selected = trimmedGender == option
-                            Button {
-                                StoryHaptics.selection()
-                                profileGender = selected ? "" : option
-                            } label: {
-                                Text(option)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(["男", "女", "双性", "不限", "其他"], id: \.self) { option in
+                                let selected = trimmedGender == option
+                                Button {
+                                    StoryHaptics.selection()
+                                    profileGender = selected ? "" : option
+                                } label: {
+                                    Text(option)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
-                        Spacer(minLength: 0)
                     }
 
                     TextField("自定义性别（选填）", text: $profileGender)
@@ -1493,9 +1634,12 @@ struct StoryLaunchView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
 
+                    let ageChips = (worldDeconstruction?.ageSuggestions.isEmpty == false)
+                        ? (worldDeconstruction?.ageSuggestions ?? [])
+                        : ["少年", "青年", "中年", "神秘莫测"]
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(["少年", "青年", "中年", "神秘莫测"], id: \.self) { option in
+                            ForEach(ageChips, id: \.self) { option in
                                 let selected = trimmedAge == option
                                 Button {
                                     StoryHaptics.selection()
@@ -1531,10 +1675,119 @@ struct StoryLaunchView: View {
                         .accessibilityIdentifier("story.setup.roleAge")
                 }
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("种族 / 血脉（选填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    if let races = worldDeconstruction?.races, !races.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(races, id: \.self) { race in
+                                    let selected = profileRace == race
+                                    Button {
+                                        StoryHaptics.selection()
+                                        profileRace = selected ? "" : race
+                                    } label: {
+                                        Text(race)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 5)
+                                            .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    TextField("如：人族、半妖血脉、精灵、自然人…", text: $profileRace)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("开局出身 / 职业（选填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    if let origins = worldDeconstruction?.origins, !origins.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(origins, id: \.self) { origin in
+                                    let selected = profileOrigin == origin
+                                    Button {
+                                        StoryHaptics.selection()
+                                        profileOrigin = selected ? "" : origin
+                                    } label: {
+                                        Text(origin)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 5)
+                                            .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    TextField("如：边城散修、落魄世家子弟、自由调查员…", text: $profileOrigin)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("外貌初印象（选填）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    TextField("如：黑发冷眼、玄色劲装、腰悬旧玉…", text: $profileAppearanceNote)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("可选初见关系（不填则按原著自然展开）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(["陌生偶遇", "同门故旧", "欢喜冤家", "临时债主", "潜在宿敌"], id: \.self) { rel in
+                                let selected = profileInitialRelationship == rel
+                                Button {
+                                    StoryHaptics.selection()
+                                    profileInitialRelationship = selected ? "" : rel
+                                } label: {
+                                    Text(rel)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    TextField("自定义初见关系（选填）", text: $profileInitialRelationship)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 StoryCharacterAttributesAllocatorView(
                     attributes: $profileAttributes,
                     appearance: appearance,
-                    compact: true
+                    compact: true,
+                    useExternalBudget: true,
+                    budgetRemaining: currentBuildLedger.remainingPoints,
+                    budgetHint: "六维属性（共享 \(profileDifficulty.title) 难度总预算）",
+                    defaultResetAttributes: profileDifficulty.defaultAttributes
                 )
 
             }
@@ -1824,7 +2077,24 @@ struct StoryLaunchView: View {
         roleName = ""
         profileGender = ""
         profileAge = ""
-        profileAttributes = .balanced
+        profileRace = ""
+        profileOrigin = ""
+        profileAppearanceNote = ""
+        profileInitialRelationship = ""
+        profileDifficulty = .normal
+        profileAttributes = StoryCharacterDifficulty.normal.defaultAttributes
+        pickedTraits = []
+        rolledTraits = []
+        pickedKeepsakes = []
+        rolledKeepsakes = []
+        rollTicketsSpent = 0
+        misfortuneCompensation = 0
+        personalityCompass = StoryPersonalityCompass()
+        openingCompanion = StoryOpeningCompanion()
+        worldDeconstruction = nil
+        deconstructionError = nil
+        deconstructionTask?.cancel()
+        deconstructionTask = nil
         profileIdentity = ""
         profilePersonality = ""
         profileBackground = ""
@@ -1894,6 +2164,43 @@ struct StoryLaunchView: View {
         }
         if !personalityNotes.isEmpty {
             profilePersonality = personalityNotes.joined(separator: "；")
+        }
+    }
+
+    private func triggerWorldDeconstruction() {
+        guard let service = model.service, let book = selectedBook else { return }
+        deconstructionTask?.cancel()
+        isDeconstructingWorld = true
+        deconstructionError = nil
+        deconstructionTask = Task { @MainActor in
+            defer {
+                isDeconstructingWorld = false
+                deconstructionTask = nil
+            }
+            do {
+                let context = try await service.storyWorldDeconstructionContext(for: book)
+                guard !Task.isCancelled else { return }
+                let config = (try? StoryModelVault.loadOnboardingConfiguration())
+                    ?? (try? StoryModelVault.loadSummaryConfiguration())
+                    ?? (try? StoryModelVault.load())
+                if let config {
+                    let draft = try StoryWorldDeconstructor.prepareDraft(context: context, configuration: config)
+                    let result = try await StoryWorldDeconstructor.deconstruct(draft)
+                    guard !Task.isCancelled else { return }
+                    worldDeconstruction = result
+                } else {
+                    worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
+                }
+                StoryHaptics.success()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                deconstructionError = "模型拆书暂不可用，已使用本地基础世界情报。"
+                if let context = try? await service.storyWorldDeconstructionContext(for: book) {
+                    worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
+                }
+            }
         }
     }
 

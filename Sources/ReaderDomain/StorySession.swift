@@ -22,6 +22,19 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     public var gender: String = ""
     public var age: String = ""
     public var attributes: StoryCharacterAttributes? = nil
+    public var race: String = ""
+    public var origin: String = ""
+    public var appearanceNote: String = ""
+    public var initialRelationship: String = ""
+    public var difficulty: StoryCharacterDifficulty? = nil
+    public var pickedTraits: [StoryCharacterTrait] = []
+    public var rolledTraits: [StoryCharacterTrait] = []
+    public var pickedKeepsakes: [StoryCharacterKeepsake] = []
+    public var rolledKeepsakes: [StoryCharacterKeepsake] = []
+    public var rollTicketsSpent: Int = 0
+    public var misfortuneCompensation: Int = 0
+    public var personalityCompass: StoryPersonalityCompass? = nil
+    public var companion: StoryOpeningCompanion? = nil
     public var identity: String, personality: String, background: String, entryHook: String
 
     public var worldGenre: String = ""
@@ -31,8 +44,18 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
 
     public init(gender: String = "", age: String = "", attributes: StoryCharacterAttributes? = nil, identity: String = "", personality: String = "", background: String = "", entryHook: String = "",
                 worldGenre: String = "", traits: [String: String] = [:], qaRecords: [StoryCharacterQA] = [],
-                tavernCard: StoryCardFields? = nil) {
+                tavernCard: StoryCardFields? = nil,
+                race: String = "", origin: String = "", appearanceNote: String = "", initialRelationship: String = "",
+                difficulty: StoryCharacterDifficulty? = nil, pickedTraits: [StoryCharacterTrait] = [], rolledTraits: [StoryCharacterTrait] = [],
+                pickedKeepsakes: [StoryCharacterKeepsake] = [], rolledKeepsakes: [StoryCharacterKeepsake] = [],
+                rollTicketsSpent: Int = 0, misfortuneCompensation: Int = 0,
+                personalityCompass: StoryPersonalityCompass? = nil, companion: StoryOpeningCompanion? = nil) {
         self.gender = gender; self.age = age; self.attributes = attributes
+        self.race = race; self.origin = origin; self.appearanceNote = appearanceNote; self.initialRelationship = initialRelationship
+        self.difficulty = difficulty; self.pickedTraits = pickedTraits; self.rolledTraits = rolledTraits
+        self.pickedKeepsakes = pickedKeepsakes; self.rolledKeepsakes = rolledKeepsakes
+        self.rollTicketsSpent = rollTicketsSpent; self.misfortuneCompensation = misfortuneCompensation
+        self.personalityCompass = personalityCompass; self.companion = companion
         self.tavernCard = tavernCard
         self.worldGenre = worldGenre; self.traits = traits; self.qaRecords = qaRecords
         self.identity = identity; self.personality = personality
@@ -44,6 +67,19 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         gender = try fields.decodeIfPresent(String.self, forKey: .gender) ?? ""
         age = try fields.decodeIfPresent(String.self, forKey: .age) ?? ""
         attributes = try fields.decodeIfPresent(StoryCharacterAttributes.self, forKey: .attributes)
+        race = try fields.decodeIfPresent(String.self, forKey: .race) ?? ""
+        origin = try fields.decodeIfPresent(String.self, forKey: .origin) ?? ""
+        appearanceNote = try fields.decodeIfPresent(String.self, forKey: .appearanceNote) ?? ""
+        initialRelationship = try fields.decodeIfPresent(String.self, forKey: .initialRelationship) ?? ""
+        difficulty = try fields.decodeIfPresent(StoryCharacterDifficulty.self, forKey: .difficulty)
+        pickedTraits = try fields.decodeIfPresent([StoryCharacterTrait].self, forKey: .pickedTraits) ?? []
+        rolledTraits = try fields.decodeIfPresent([StoryCharacterTrait].self, forKey: .rolledTraits) ?? []
+        pickedKeepsakes = try fields.decodeIfPresent([StoryCharacterKeepsake].self, forKey: .pickedKeepsakes) ?? []
+        rolledKeepsakes = try fields.decodeIfPresent([StoryCharacterKeepsake].self, forKey: .rolledKeepsakes) ?? []
+        rollTicketsSpent = try fields.decodeIfPresent(Int.self, forKey: .rollTicketsSpent) ?? 0
+        misfortuneCompensation = try fields.decodeIfPresent(Int.self, forKey: .misfortuneCompensation) ?? 0
+        personalityCompass = try fields.decodeIfPresent(StoryPersonalityCompass.self, forKey: .personalityCompass)
+        companion = try fields.decodeIfPresent(StoryOpeningCompanion.self, forKey: .companion)
         identity = try fields.decodeIfPresent(String.self, forKey: .identity) ?? ""
         personality = try fields.decodeIfPresent(String.self, forKey: .personality) ?? ""
         background = try fields.decodeIfPresent(String.self, forKey: .background) ?? ""
@@ -69,13 +105,44 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         var head: [String] = []
         if !clean(gender).isEmpty { head.append("性别：" + clean(gender)) }
         if !clean(age).isEmpty { head.append("年龄：" + clean(age)) }
+        if !clean(race).isEmpty { head.append("种族：" + clean(race)) }
+        if !clean(origin).isEmpty { head.append("出身：" + clean(origin)) }
+        if !clean(appearanceNote).isEmpty { head.append("外貌与仪态：" + clean(appearanceNote)) }
+        if !clean(initialRelationship).isEmpty { head.append("开局关系：" + clean(initialRelationship)) }
         if let attributes, attributes.enabled {
-            head.append("六维属性（总点数 \(StoryCharacterAttributes.totalBudget)）：" + attributes.summaryLine)
-            let lines = attributes.narrativeAnchorLines
-            if !lines.isEmpty { head.append("属性只作剧情软约束，不是判定骰；演绎时参考：\n" + lines.map { "- " + $0 }.joined(separator: "\n")) }
+            let label = difficulty.map { "\($0.title)开局六维属性（当前合计 \(attributes.totalAllocated)）" }
+                ?? "六维属性（总点数 \(StoryCharacterAttributes.totalBudget)）"
+            head.append("\(label)：" + attributes.summaryLine)
+            let attrLines = attributes.narrativeAnchorLines
+            if !attrLines.isEmpty { head.append("属性只作剧情软约束，不是判定骰；演绎时参考：\n" + attrLines.map { "- " + $0 }.joined(separator: "\n")) }
+        }
+        if let compassLines = personalityCompass?.anchorLines, !compassLines.isEmpty {
+            lines.append("性情罗盘：" + compassLines.joined(separator: "；"))
+        }
+        let allTraits = pickedTraits + rolledTraits
+        let flaws = allTraits.filter { $0.tier == .flaw }
+        let perks = allTraits.filter { $0.tier != .flaw }
+        if !perks.isEmpty {
+            lines.append("已定特质：\n" + perks.map { "- \($0.name)（\($0.tier.title)）：\($0.promptRule)" }.joined(separator: "\n"))
+        }
+        if !flaws.isEmpty {
+            lines.append("负向短板：\n" + flaws.map { "- \($0.name)：\($0.promptRule)" }.joined(separator: "\n"))
+        }
+        let allKeepsakes = pickedKeepsakes + rolledKeepsakes
+        if !allKeepsakes.isEmpty {
+            lines.append("开局随身物：\n" + allKeepsakes.map { "- \($0.name)（\($0.tier.title)）：\($0.promptRule)" }.joined(separator: "\n"))
+        }
+        if let companion, companion.enabled, !clean(companion.name).isEmpty {
+            let parts = [
+                ("名字", companion.name), ("性别", companion.gender), ("年龄", companion.age),
+                ("种族", companion.race), ("外貌", companion.appearance),
+                ("性格", companion.personality), ("与主角关系", companion.relationshipToPlayer)
+            ].filter { !clean($0.1).isEmpty }.map { "\($0.0)\(clean($0.1))" }
+            lines.append("开局同行搭子：" + parts.joined(separator: "，"))
         }
         guard !lines.isEmpty || !head.isEmpty else { return "" }
-        return (head + ["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。"] + lines).joined(separator: "\n")
+        let antiCheat = "【设定防口胡约束】玩家在行动栏强行口胡抹除负向短板、无视低属性短处或凭空变出未持有的随身物时，AI 不得顺从改写设定，必须如实体现代价、受阻或合理剧情过程转化。"
+        return (head + ["【角色基调与防 OOC 档案】", "整个故事须保持档案中的性别、年龄、性格底色、说话风格、特质与世界观定位，不得无故性格突变或 OOC。", antiCheat] + lines).joined(separator: "\n")
     }
 }
 
@@ -133,6 +200,22 @@ extension LibraryService {
         let outline = (digest.chapterTitles + [excerpt]).joined(separator: "\n")
         let entries = StoryBookWorldBookDistiller.localEntries(keywords: keywords, snippets: [outline] + snippets)
         try await store.commitStory(session, for: book, initialEntries: entries)
+        if let companion = profile?.companion, companion.enabled {
+            let companionName = companion.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !companionName.isEmpty {
+                let sheet = StoryCharacterVisualSheet(
+                    name: companionName,
+                    isProtagonist: false,
+                    appearanceTokens: companion.appearance,
+                    roleTag: companion.roleTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "同行搭子" : companion.roleTag,
+                    notes: [companion.gender, companion.age, companion.race, companion.personality, companion.relationshipToPlayer]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+                )
+                StoryCharacterVisualStore.upsert(sheet, sessionID: session.id)
+            }
+        }
         return session
     }
 

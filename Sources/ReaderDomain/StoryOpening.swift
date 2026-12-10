@@ -435,7 +435,7 @@ public enum StoryImmersiveOpeningGenerator {
         let genre = inferWorldGenre(bookTitle: book.title, excerpt: digest.excerpt, chapterTitles: digest.chapterTitles)
         let questions = foundation ? foundationOfflineQuestions(for: genre, roleKind: roleKind, roleName: roleName) : adaptiveOfflineQuestions(for: genre, roleKind: roleKind, roleName: roleName)
         let dimensions = questions.compactMap(\.dimension).joined(separator: "、")
-        let foundationRule = foundation ? "提出 4 道结合开篇场景与题材的情境事件处事题：利益与暗中试探、陌生人求助与牵连、顺逆之间的言行反差、底线与长期执念。选项是可直接扮演的具体做法，不要问性别、称谓、属性分数或让玩家打分；不设开局基调或难度。" : ""
+        let foundationRule = foundation ? "提出 4 道结合开篇场景与题材的情境事件处事题，聚焦人物说话腔调、偏心双标反差与贴合拆书场景的戏码应答（参考维度：利益与暗中试探、陌生人求助与牵连、顺逆之间的言行反差、底线与长期执念）。若已有种族、出身、性情罗盘或搭子摘要，自然融入场景问法。选项是可直接扮演的具体做法，不要问性别、称谓、属性分数或让玩家打分；不设开局基调或难度。" : ""
         let instruction = """
             【按世界观定制的防 OOC 角色问答要求】本地题材判断：\(genre.rawValue)。根据开篇提出恰好 4 个此刻能回答的问题。
             \(roleKind == .canon ? "请玩家确认原著角色此刻的状态、性格与说话风格，防止 OOC。" : "帮助玩家塑造贴合原著世界观的新角色。")

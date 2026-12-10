@@ -77,6 +77,14 @@ public struct StoryCharacterAttributes: Codable, Equatable, Sendable {
         scores = Dictionary(uniqueKeysWithValues: zip(StoryCharacterAttributeKey.allCases, values).map { ($0.rawValue, $1) })
     }
 
+    init(uniform value: Int) {
+        self.init(Array(repeating: value, count: StoryCharacterAttributeKey.allCases.count))
+    }
+
+    init(scores values: [Int]) {
+        self.init(values)
+    }
+
     public static var balanced: Self { .init() }
 
     public static let presets: [(name: String, attributes: StoryCharacterAttributes)] = [
@@ -87,9 +95,11 @@ public struct StoryCharacterAttributes: Codable, Equatable, Sendable {
         ("红尘游侠", .init([5, 7, 4, 5, 3, 6]))
     ]
 
-    public static func random<G: RandomNumberGenerator>(using generator: inout G) -> Self {
-        var values = Array(repeating: minScore, count: StoryCharacterAttributeKey.allCases.count)
-        var remaining = totalBudget - values.reduce(0, +)
+    public static func random<G: RandomNumberGenerator>(totalBudget: Int = totalBudget, using generator: inout G) -> Self {
+        let keysCount = StoryCharacterAttributeKey.allCases.count
+        let clamped = min(keysCount * maxScore, max(keysCount * minScore, totalBudget))
+        var values = Array(repeating: minScore, count: keysCount)
+        var remaining = clamped - values.reduce(0, +)
         while remaining > 0 {
             let index = Int.random(in: values.indices, using: &generator)
             if values[index] < maxScore { values[index] += 1; remaining -= 1 }
@@ -97,9 +107,9 @@ public struct StoryCharacterAttributes: Codable, Equatable, Sendable {
         return .init(values)
     }
 
-    public static func random() -> Self {
+    public static func random(totalBudget: Int = totalBudget) -> Self {
         var generator = SystemRandomNumberGenerator()
-        return random(using: &generator)
+        return random(totalBudget: totalBudget, using: &generator)
     }
 
     public subscript(key: StoryCharacterAttributeKey) -> Int {
@@ -113,13 +123,20 @@ public struct StoryCharacterAttributes: Codable, Equatable, Sendable {
         remainingPoints == 0 && StoryCharacterAttributeKey.allCases.allSatisfy { (Self.minScore...Self.maxScore).contains(self[$0]) }
     }
 
-    /// An increase needs unspent points; either direction must stay inside the score range.
-    public func adjusted(_ key: StoryCharacterAttributeKey, by delta: Int) -> Self {
+    /// An increase needs unspent points from `budgetRemaining` (nil = unlimited); either direction must stay inside 1...10.
+    public func adjusted(_ key: StoryCharacterAttributeKey, by delta: Int, budgetRemaining: Int?) -> Self {
         let next = self[key] + delta
-        guard (Self.minScore...Self.maxScore).contains(next), delta <= remainingPoints else { return self }
+        guard (Self.minScore...Self.maxScore).contains(next) else { return self }
+        if delta > 0, let budgetRemaining {
+            guard delta <= budgetRemaining else { return self }
+        }
         var copy = self
         copy[key] = next
         return copy
+    }
+
+    public func adjusted(_ key: StoryCharacterAttributeKey, by delta: Int) -> Self {
+        adjusted(key, by: delta, budgetRemaining: remainingPoints)
     }
 
     public var narrativeAnchorLines: [String] {

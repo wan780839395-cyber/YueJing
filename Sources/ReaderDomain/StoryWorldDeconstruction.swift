@@ -1,0 +1,279 @@
+import CryptoKit
+import Foundation
+import TXTCore
+
+public struct StoryWorldDeconstructionContext: Equatable, Sendable {
+    public let bookTitle: String
+    public let chapterTitles: [String]
+    public let openingProse: String
+    public let worldSnippets: [String]
+    public let worldGenre: StoryWorldGenre
+
+    public init(
+        bookTitle: String,
+        chapterTitles: [String],
+        openingProse: String,
+        worldSnippets: [String],
+        worldGenre: StoryWorldGenre
+    ) {
+        self.bookTitle = bookTitle
+        self.chapterTitles = Array(chapterTitles.prefix(28))
+        self.openingProse = openingProse
+        self.worldSnippets = worldSnippets
+        self.worldGenre = worldGenre
+    }
+}
+
+public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
+    public var worldGenre: StoryWorldGenre
+    public var worldSummary: String
+    public var powerSystem: String
+    public var ageSuggestions: [String]
+    public var races: [String]
+    public var origins: [String]
+    public var canonRoles: [String]
+    public var keepsakes: [StoryCharacterKeepsake]
+
+    public init(
+        worldGenre: StoryWorldGenre,
+        worldSummary: String,
+        powerSystem: String,
+        ageSuggestions: [String],
+        races: [String],
+        origins: [String],
+        canonRoles: [String],
+        keepsakes: [StoryCharacterKeepsake]
+    ) {
+        self.worldGenre = worldGenre
+        self.worldSummary = worldSummary
+        self.powerSystem = powerSystem
+        self.ageSuggestions = ageSuggestions
+        self.races = races
+        self.origins = origins
+        self.canonRoles = canonRoles
+        self.keepsakes = keepsakes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawGenre = try c.decodeIfPresent(String.self, forKey: .worldGenre) ?? ""
+        worldGenre = StoryWorldGenre.fromLabel(rawGenre) ?? .general
+        worldSummary = try c.decodeIfPresent(String.self, forKey: .worldSummary) ?? ""
+        powerSystem = try c.decodeIfPresent(String.self, forKey: .powerSystem) ?? ""
+        ageSuggestions = try c.decodeIfPresent([String].self, forKey: .ageSuggestions) ?? []
+        races = try c.decodeIfPresent([String].self, forKey: .races) ?? []
+        origins = try c.decodeIfPresent([String].self, forKey: .origins) ?? []
+        canonRoles = try c.decodeIfPresent([String].self, forKey: .canonRoles) ?? []
+        keepsakes = try c.decodeIfPresent([StoryCharacterKeepsake].self, forKey: .keepsakes) ?? []
+    }
+}
+
+public enum StoryWorldDeconstructor {
+    public static let keywords = ["种族", "血脉", "灵根", "境界", "职业", "途径", "序列", "宗门", "学院", "势力", "出身", "等级", "异能", "魔法"]
+
+    public struct Draft: Sendable {
+        public let messages: [StoryModelMessage]
+        public let configuration: StoryModelConfiguration
+        let body: Data
+        let fallback: StoryWorldDeconstructionResult
+    }
+
+    public static func offlineFallback(for context: StoryWorldDeconstructionContext) -> StoryWorldDeconstructionResult {
+        let genre = context.worldGenre
+        let ages = ["少年（十五至十八）", "青年（二十出头）", "壮年（三十上下）", "谜团重重（外貌难辨）"]
+        let summary: String
+        let power: String
+        let races: [String]
+        let origins: [String]
+        switch genre {
+        case .xianxia:
+            summary = "灵气与宗门规矩并存的修行天地，凡俗与修士界壁垒分明。"
+            power = "练气、筑基、金丹、元婴等境界递进，灵根资质与宗门功法决定起点。"
+            races = ["人族", "半妖血脉", "灵族遗孤", "古族旁支"]
+            origins = ["边城散修", "小宗门外门弟子", "落魄世家子弟", "药铺学徒"]
+        case .wuxiaHistorical:
+            summary = "门派林立、朝堂与江湖暗流交错的旧日山河。"
+            power = "内功心法、外家拳脚与兵刃轻功，讲求火候、门第与实战经验。"
+            races = ["中原汉人", "塞外游牧部族", "南疆苗裔"]
+            origins = ["镖局少镖头", "小门派记名弟子", "流落市井的旧勋之后", "茶寮说书人"]
+        case .urbanModern:
+            summary = "秩序井然却暗藏人情利益纠葛的当代都市。"
+            power = "行业资历、人脉关系网、专业技能与现实资源。"
+            races = ["普通现代人"]
+            origins = ["刚入行的新人", "自由职业者", "老城区小店继承人", "深夜值班从业者"]
+        case .westernFantasy:
+            summary = "剑与魔法、王国与古老契约交织的奇幻大陆。"
+            power = "魔力亲和、斗气骑士阶位与学院派法术体系。"
+            races = ["人类", "半精灵", "矮人", "魔裔"]
+            origins = ["落魄贵族旁支", "魔法学院旁听生", "边境巡林客", "商队护卫"]
+        case .scifiCyber:
+            summary = "高墙企业、义体改造与轨道城邦割据的近未来世界。"
+            power = "神经接口算力、义体改装等级、黑客权限与武装执照。"
+            races = ["自然人", "轻度义体改造者", "合成人", "星港混血后裔"]
+            origins = ["下城区维修技师", "离职安保顾问", "地下情报掮客", "走私飞船副手"]
+        case .mysterySuspense:
+            summary = "表面平静、内里遍布隐秘证词与时间线谜团的现实舞台。"
+            power = "现场观察力、物证常识、心理博弈与社会调查渠道。"
+            races = ["普通人"]
+            origins = ["目击证人", "档案室管理员", "私家调查员", "被牵连的街坊"]
+        case .general:
+            summary = "围绕开篇风物展开的未知舞台，人物立场与因果正待揭晓。"
+            power = "各凭手艺、胆识与人脉周旋立身。"
+            races = ["普通人", "外来异客"]
+            origins = ["初来此地的旅人", "本地普通居民", "受托办事的使者"]
+        }
+        return .init(
+            worldGenre: genre,
+            worldSummary: summary,
+            powerSystem: power,
+            ageSuggestions: ages,
+            races: races,
+            origins: origins,
+            canonRoles: [],
+            keepsakes: Array(StoryCharacterKeepsake.builtInCatalog.prefix(6))
+        )
+    }
+
+    public static func prepareDraft(context: StoryWorldDeconstructionContext, configuration: StoryModelConfiguration) throws -> Draft {
+        let fallback = offlineFallback(for: context)
+        let instruction = """
+            你负责为交互式小说做开局三层立体拆书，帮玩家搭建开局前的人设选项。
+            规则：
+            1. 严格禁止剧透后续主线反转、幕后黑手或结局。
+            2. 若前文与设定碎片未交代全，可结合自身对已知公开作品设定的知识库，在不剧透主线的前提下补全常见种族、出身、力量体系与开篇期即可登场的原著角色。
+            3. 若外部记忆与本次提供的本地书正文或设定碎片冲突，严格以本地书原文为准！
+            4. 输出严格 JSON 对象（不要 Markdown 额外废话），包含字段：
+               - worldGenre: 选自 [xianxia, wuxiaHistorical, urbanModern, westernFantasy, scifiCyber, mysterySuspense, general]
+               - worldSummary: 2~3 句开篇世界观氛围概括
+               - powerSystem: 1~2 句力量或社会能力体系概括
+               - ageSuggestions: 3~5 个贴合该作品的年龄段选项
+               - races: 2~6 个可选种族/血脉（现代都市写 ["普通现代人"] 即可）
+               - origins: 4~6 个贴合开篇的出身背景
+               - canonRoles: 0~5 个开篇阶段可代入的原著角色名（没有可为空数组）
+               - keepsakes: 4~6 个贴合本书体系的开局随身物，每项含 id, name, tier (common|treasured|relic), cost (凡物1~2、秘宝3~4、异宝5~7), description, promptRule。
+            """
+        let payload: [String: Any] = [
+            "bookTitle": context.bookTitle,
+            "localGenre": context.worldGenre.rawValue,
+            "chapterTitles": context.chapterTitles,
+            "openingProse": context.openingProse,
+            "worldSnippets": context.worldSnippets
+        ]
+        let userContent = String(decoding: try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
+        let messages = [StoryModelMessage(role: "system", content: instruction), .init(role: "user", content: userContent)]
+        let body = try JSONSerialization.data(withJSONObject: [
+            "model": configuration.model,
+            "stream": false,
+            "messages": messages.map { ["role": $0.role, "content": $0.content] }
+        ])
+        guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        return .init(messages: messages, configuration: configuration, body: body, fallback: fallback)
+    }
+
+    public static func deconstruct(_ draft: Draft) async throws -> StoryWorldDeconstructionResult {
+        try await deconstruct(draft) { config, body in
+            try await StoryModelTransport.complete(configuration: config, body: body) { _ in }
+        }
+    }
+
+    static func deconstruct(_ draft: Draft, completion: StoryCompletion) async throws -> StoryWorldDeconstructionResult {
+        try Task.checkCancellation()
+        do {
+            let raw = try await completion(draft.configuration, draft.body)
+            try Task.checkCancellation()
+            var text = StoryThinkingExtractor.extract(from: raw).prose
+            if let fence = text.range(of: #"(?is)```(?:json)?\s*(\{.*?\})\s*```"#, options: .regularExpression) {
+                text = String(text[fence])
+            }
+            guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else {
+                return draft.fallback
+            }
+            var parsed = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(text[first...last].utf8))
+            if parsed.worldSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.worldSummary = draft.fallback.worldSummary }
+            if parsed.powerSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.powerSystem = draft.fallback.powerSystem }
+            if parsed.ageSuggestions.isEmpty { parsed.ageSuggestions = draft.fallback.ageSuggestions }
+            if parsed.races.isEmpty { parsed.races = draft.fallback.races }
+            if parsed.origins.isEmpty { parsed.origins = draft.fallback.origins }
+            parsed.keepsakes = parsed.keepsakes.prefix(8).enumerated().map { idx, item in
+                let range: ClosedRange<Int> = item.tier == .common ? 1...2 : (item.tier == .treasured ? 3...4 : 5...7)
+                let clamped = min(range.upperBound, max(range.lowerBound, item.cost))
+                let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_ks_\(idx)" : item.id
+                return .init(id: cleanID, name: item.name, tier: item.tier, cost: clamped, description: item.description, promptRule: item.promptRule)
+            }
+            if parsed.keepsakes.isEmpty { parsed.keepsakes = draft.fallback.keepsakes }
+            return parsed
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return draft.fallback
+        }
+    }
+}
+
+extension LibraryService {
+    /// Three-layer deconstruction input: up to 28 chapter titles, up to ~18KB opening prose, and world-setting snippets.
+    public func storyWorldDeconstructionContext(for requested: LibraryBook) async throws -> StoryWorldDeconstructionContext {
+        try Task.checkCancellation()
+        guard let book = try await store.book(id: requested.id), book.versionID == requested.versionID,
+              book.format == requested.format, book.addedAt == requested.addedAt else { throw LibraryError.missingBook }
+        let titles: [String]
+        let prose: String
+        let byteCap = 18 * 1024
+        switch book.format {
+        case .epub:
+            let url = try await store.epubFileURL(bookID: book.id)
+            guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
+            let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
+            guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
+            titles = Array(snapshot.package.navigation.map(\.title).filter { !$0.isEmpty }.prefix(28))
+            var collected = ""
+            for path in snapshot.package.spine.prefix(8) {
+                try Task.checkCancellation()
+                for node in (try snapshot.package.nodes(at: path) ?? []) {
+                    let part = node.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !part.isEmpty, part != "图片页", part != "空白页" else { continue }
+                    if collected.utf8.count + part.utf8.count > byteCap { break }
+                    if !collected.isEmpty { collected.append("\n") }
+                    collected += part
+                }
+                if collected.utf8.count >= byteCap { break }
+            }
+            prose = collected.isEmpty ? try StoryOpeningText.from(package: snapshot.package) : collected
+        case .txt:
+            guard let encoding = book.encoding else { throw LibraryError.invalidEncoding }
+            let url = try await store.fileURL(bookID: book.id)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let prefix = try file.read(upToCount: 64 * 1024) ?? Data()
+            let decoder = TXTProcessor()
+            var decodedText = ""
+            let trimLimit = book.byteCount > prefix.count ? 3 : 0
+            for trim in 0...trimLimit {
+                if let doc = try? await decoder.decode(Data(prefix.dropLast(trim)), using: encoding) {
+                    decodedText = doc.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            guard !decodedText.isEmpty else { throw StoryLaunchError.missingOpening }
+            prose = String(decodedText.prefix(6000))
+            if book.byteCount > prefix.count {
+                do {
+                    let index = try await openDerivedBook(id: book.id, budget: ReaderStoragePolicy.budget(), rebuildIfNeeded: true)
+                    do {
+                        titles = try await index.chapters(start: 0, limit: 28).compactMap(\.title)
+                        await index.close()
+                    } catch { await index.close(); throw error }
+                } catch DerivedStorageError.budgetExceeded {
+                    titles = []
+                }
+            } else {
+                let doc = try await decoder.decode(prefix, using: encoding)
+                titles = Array((try await decoder.chapters(in: doc)).compactMap(\.title).prefix(28))
+            }
+        }
+        let snippets = try await localBookSnippets(for: StoryWorldDeconstructor.keywords, book: book, maxSnippets: 18)
+        let genre = StoryImmersiveOpeningGenerator.inferWorldGenre(bookTitle: book.title, excerpt: prose, chapterTitles: titles)
+        return .init(bookTitle: book.title, chapterTitles: titles, openingProse: prose, worldSnippets: snippets, worldGenre: genre)
+    }
+}
