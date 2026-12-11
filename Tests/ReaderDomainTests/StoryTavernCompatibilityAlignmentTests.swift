@@ -976,7 +976,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         var profile = StoryCharacterProfile()
         profile.tavernCard = card
         let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "剑宗", roleKind: .original,
-                                   roleName: "阿明", premise: "弟子", opening: "山门", presetID: nil, profile: profile, createdAt: Date())
+                                   roleName: "阿明", premise: "弟子", opening: "山门", presetID: nil, createdAt: Date(), profile: profile)
         let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
         let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset, action: "行礼", configuration: config)
         #expect(draft.initialToolState.variables["realm"] == "筑基")

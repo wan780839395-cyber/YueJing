@@ -4158,7 +4158,7 @@ struct StoryPresetScheduledTasksSheet: View {
                     Text("+ 新建任务")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(appearance.primaryButtonForeground)
+                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
