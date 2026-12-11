@@ -265,8 +265,7 @@ enum StoryGenerationBuilder {
             guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let idleDurationText: String = {
-            guard let lastDate = turns.last?.createdAt else { return "" }
-            let seconds = max(0, Int(Date().timeIntervalSince(lastDate)))
+            let seconds = max(0, Int(Date().timeIntervalSince(session.createdAt)))
             if seconds < 60 { return "\(seconds)s" }
             if seconds < 3600 { return "\(seconds / 60)m" }
             if seconds < 86400 { return "\(seconds / 3600)h" }
