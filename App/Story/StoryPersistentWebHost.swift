@@ -1257,33 +1257,30 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
         let config = ctx.configuration
         let approval = ctx.requireDirectApproval
-        let task = Task { [weak self] in
+        let dispatchHeaders: @MainActor @Sendable (Int, String) -> Void = { [weak self] status, contentType in
+            self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType)
+        }
+        let dispatchChunk: @MainActor @Sendable (String) -> Void = { [weak self] b64 in
+            self?.sendJSStreamChunk(reqID: reqID, base64Chunk: b64)
+        }
+        let task = Task { @MainActor [weak self] in
             do {
                 try await StoryModelTransport.streamRawExchange(
                     configuration: config,
                     body: reconciled.mergedBody,
                     requireDirectApproval: approval,
                     onHeaders: { status, contentType in
-                        await MainActor.run { [weak self] in
-                            self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType)
-                        }
+                        await dispatchHeaders(status, contentType)
                     },
                     onChunk: { chunkData in
-                        let b64 = chunkData.base64EncodedString()
-                        await MainActor.run { [weak self] in
-                            self?.sendJSStreamChunk(reqID: reqID, base64Chunk: b64)
-                        }
+                        await dispatchChunk(chunkData.base64EncodedString())
                     }
                 )
-                await MainActor.run { [weak self] in
-                    self?.upstreamTasks.removeValue(forKey: reqID)
-                    self?.sendJSStreamEnd(reqID: reqID)
-                }
+                self?.upstreamTasks.removeValue(forKey: reqID)
+                self?.sendJSStreamEnd(reqID: reqID)
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.upstreamTasks.removeValue(forKey: reqID)
-                    self?.sendJSStreamError(reqID: reqID, message: error.localizedDescription)
-                }
+                self?.upstreamTasks.removeValue(forKey: reqID)
+                self?.sendJSStreamError(reqID: reqID, message: error.localizedDescription)
             }
         }
         upstreamTasks[reqID] = task
@@ -1308,7 +1305,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let headers = (dict["headers"] as? [String: String]) ?? [:]
         let bodyString = dict["body"] as? String
 
-        let task = Task { [weak self] in
+        let task = Task { @MainActor [weak self] in
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = nil
             config.urlCredentialStorage = nil
@@ -1343,15 +1340,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     }
                 }
                 let b64 = data.prefix(8 * 1024 * 1024).base64EncodedString()
-                await MainActor.run { [weak self] in
-                    self?.upstreamTasks.removeValue(forKey: reqID)
-                    self?.sendJSExternalResponse(reqID: reqID, status: status, headers: respHeaders, bodyBase64: b64)
-                }
+                self?.upstreamTasks.removeValue(forKey: reqID)
+                self?.sendJSExternalResponse(reqID: reqID, status: status, headers: respHeaders, bodyBase64: b64)
             } catch {
-                await MainActor.run { [weak self] in
-                    self?.upstreamTasks.removeValue(forKey: reqID)
-                    self?.sendJSExternalError(reqID: reqID, message: error.localizedDescription)
-                }
+                self?.upstreamTasks.removeValue(forKey: reqID)
+                self?.sendJSExternalError(reqID: reqID, message: error.localizedDescription)
             }
         }
         upstreamTasks[reqID] = task
