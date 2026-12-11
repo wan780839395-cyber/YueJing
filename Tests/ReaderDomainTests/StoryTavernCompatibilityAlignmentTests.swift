@@ -1017,7 +1017,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(t1.narration == "看见新词。")
 
         // Atomic regenerate keeps original turn intact if not committed; commits cleanly when runConfirmedStoryGeneration finishes.
-        let d2 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "重看", configuration: config, tavern: tavern, replacingLatestTurnID: t1.id)
+        let d2 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "重看", configuration: config, tavern: tavern, replacingLatestTurnID: t1.id)
         #expect((try await f.store.storyTurns(sessionID: session.id)).first?.id == t1.id)
         let t2 = try await f.service.runConfirmedStoryGeneration(d2) { _, _ in "改为他处旧词。" }
         let after = try await f.store.storyTurns(sessionID: session.id)

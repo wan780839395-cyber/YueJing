@@ -379,7 +379,7 @@ struct StoryPersistentWebHostInteractiveSheet: View {
             .onDisappear {
                 StoryPersistentWebHostPool.shared.existingHost(for: sessionID)?.reclaimToBackgroundIfNeeded()
             }
-            .sheet(item: Binding(
+            .sheet(item: Binding<StoryHostPopupRequest?>(
                 get: {
                     guard let p = popupCenter.activePopup,
                           p.sessionID == sessionID,
