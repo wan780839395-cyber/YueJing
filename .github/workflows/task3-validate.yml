@@ -1616,6 +1616,7 @@ jobs:
                   json.dump(data, receipt, indent=2)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               out.write('\n## Development only — no IPA or release qualification\n```json\n'+json.dumps(data, indent=2)+'\n```\n')
+          print(json.dumps(data, indent=2))
           PY
       - name: Preserve development raw evidence and preparation failures
         if: ${{ always() && needs.admission.outputs.delivery_mode == 'legacy' }}

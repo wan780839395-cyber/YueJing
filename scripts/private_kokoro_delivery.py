@@ -24,7 +24,7 @@ def policy(version, build, scope):
         batch = dispatch_batch(scope)
         if (version, build) != (batch.version, batch.build):
             raise ValueError('Device registry and checked-out product disagree')
-    if (version, build) in (PRIVATE, ('0.2.39', '41'), ('0.2.40', '42'), ('0.2.41', '43'), ('0.2.42', '44'), ('0.2.43', '45'), ('0.2.44', '46'), ('0.2.45', '47'), ('0.2.46', '48'), ('0.2.47', '49'), ('0.2.48', '50'), ('0.2.49', '51'), ('0.2.50', '52'), ('0.2.51', '53'), ('0.2.52', '54'), ('0.2.53', '55'), ('0.2.54', '56'), ('0.2.55', '57'), ('0.2.56', '58')) and scope in ('development-targeted', 'device-active'):
+    if (version, build) in (PRIVATE, ('0.2.39', '41'), ('0.2.40', '42'), ('0.2.41', '43'), ('0.2.42', '44'), ('0.2.43', '45'), ('0.2.44', '46'), ('0.2.45', '47'), ('0.2.46', '48'), ('0.2.47', '49'), ('0.2.48', '50'), ('0.2.49', '51'), ('0.2.50', '52'), ('0.2.51', '53'), ('0.2.52', '54'), ('0.2.53', '55'), ('0.2.54', '56'), ('0.2.55', '57'), ('0.2.56', '58'), ('0.3.0', '59')) and scope in ('development-targeted', 'device-active'):
         return 'cms40'
     if tuple(map(int, version.split('.'))) < (0, 2, 38) and int(build) < 40:
         return 'legacy'
