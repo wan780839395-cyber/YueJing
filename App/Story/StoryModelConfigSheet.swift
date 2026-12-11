@@ -4389,10 +4389,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
                         do {
                             try StoryModelVault.updateSummaryDirectSend(true)
                             draftBinding(\.directStorySend).wrappedValue = true
-                            if var updated = existingConfig {
-                                updated.directStorySend = true
-                                existingConfig = updated
-                            }
+                            existingConfig = try StoryModelVault.loadSummaryConfiguration()
                             feedbackMessage = (false, "已开启摘要与周期任务直接发送授权。")
                             onChanged()
                         } catch {

@@ -1121,7 +1121,7 @@ enum StoryHTMLDocumentBuilder {
 // MARK: - Live LRU WKWebView Reuse Pool & Host Container
 
 @MainActor
-private final class StoryWKHostContainerView: UIView {
+final class StoryWKHostContainerView: UIView {
     weak var attachedWebView: WKWebView?
 
     override init(frame: CGRect) {

@@ -2551,7 +2551,7 @@ struct StoryLaunchView: View {
         let detail = composedPremiseSummary
         var profile = composedProfile
         if let polishedDossier, !polishedDossier.isEmpty {
-            profile.polishedDossier = polishedDossier
+            profile?.polishedDossier = polishedDossier
         }
         let openingOverride: String? = trimmedCustomOpening.isEmpty ? nil : trimmedCustomOpening
         let kind = roleKind
