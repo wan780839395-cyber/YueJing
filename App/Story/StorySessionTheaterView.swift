@@ -223,6 +223,7 @@ struct StorySessionTheaterView: View {
     @State private var directorRunID = UUID()
     @State private var illustratingTurnID: UUID?
     @State private var isIllustratingOpening = false
+    @State private var autoIllustratedOpeningSignatures: Set<String> = []
     @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
     @State private var quickActionVarTask: Task<Void, Never>?
     @AppStorage(StoryXiaoBaiXRuntimeSettings.variablePanelEnabledKey) private var xiaoBaiXVariablePanelEnabled = true
@@ -619,6 +620,9 @@ struct StorySessionTheaterView: View {
                         }
                         refreshActionSuggestions()
                         StoryHaptics.success()
+                        if let opening = Self.normalizedOptionalText(updatedSession.customOpening) {
+                            triggerAutoIllustrateOpeningIfNeeded(opening)
+                        }
                     },
                     onSkip: {
                         if reduceMotion {
@@ -729,7 +733,7 @@ struct StorySessionTheaterView: View {
                 let toggleChrome = {
                     if isImmersiveReading {
                         isImmersiveChromeVisible.toggle()
-                    } else if !isChromeForcedVisible {
+                    } else if !turns.isEmpty && !isChromeForcedVisible {
                         isChromeVisible.toggle()
                     }
                 }
@@ -2320,7 +2324,30 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func triggerAutoIllustrateOpeningIfNeeded(_ openingText: String) {
+        guard isViewActive,
+              isRouteActive,
+              hasLoadedTurns,
+              turns.isEmpty,
+              !isBusyWithTurn,
+              !isIllustratingOpening,
+              StoryInlineImageGuidance.mode() == .directorAPI,
+              StoryInlineImageGuidance.autoIllustrate(),
+              (try? StoryImageModelVault.load()) != nil,
+              StoryIllustrationDirector.hasConfiguredModel(),
+              StoryIllustrationDirector.canIllustrateProse(openingText) else {
+            return
+        }
+        let signature = "\(session.id.uuidString):\(openingText.count):\(openingText.prefix(64)):\(openingText.suffix(64))"
+        guard autoIllustratedOpeningSignatures.insert(signature).inserted else { return }
+        runOpeningIllustration(openingText, automatic: true)
+    }
+
     private func triggerManualIllustrateOpening(_ openingText: String) {
+        runOpeningIllustration(openingText, automatic: false)
+    }
+
+    private func runOpeningIllustration(_ openingText: String, automatic: Bool) {
         guard !isBusyWithTurn, !isIllustratingOpening,
               let service = model.service else { return }
         let currentSession = effectiveSession
@@ -2328,10 +2355,12 @@ struct StorySessionTheaterView: View {
         let runID = UUID()
         directorRunID = runID
         isIllustratingOpening = true
-        submitBannerMessage = nil
+        if !automatic {
+            submitBannerMessage = nil
+        }
         directorTask?.cancel()
         directorTask = Task { @MainActor in
-            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.director.opening")
+            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: automatic ? "story.director.opening.auto" : "story.director.opening")
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if directorRunID == runID {
@@ -2349,6 +2378,9 @@ struct StorySessionTheaterView: View {
                       directorRunID == runID,
                       isViewActive,
                       isRouteActive,
+                      !isPreparingDraft,
+                      !isGeneratingRemote,
+                      turns.isEmpty,
                       session.id == targetSessionID else { return }
                 let updatedSession = try await service.updateStoryOpening(
                     sessionID: targetSessionID,
@@ -2362,8 +2394,10 @@ struct StorySessionTheaterView: View {
                 syncedSession = updatedSession
                 activeCustomOpening = Self.normalizedOptionalText(updatedSession.customOpening)
                 hasSyncedCustomOpening = true
-                StoryHaptics.success()
-                submitBannerMessage = "已为序幕在对应段落下方插入 \(result.prompts.count) 张插图卡片。"
+                if !automatic {
+                    StoryHaptics.success()
+                    submitBannerMessage = "已为序幕在对应段落下方插入 \(result.prompts.count) 张插图卡片。"
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -4014,6 +4048,12 @@ struct StorySessionTheaterView: View {
         submitBannerMessage = nil
         clearBlockedSuggestion()
         isActionFocused = false
+        if isIllustratingOpening {
+            directorRunID = UUID()
+            directorTask?.cancel()
+            directorTask = nil
+            isIllustratingOpening = false
+        }
         prepareTask?.cancel()
 
         prepareTask = Task { @MainActor in
@@ -4513,6 +4553,9 @@ struct StorySessionTheaterView: View {
                 triggerLoadTavernState()
                 refreshSettingsBadgeSnapshot(debounced: true)
                 triggerChatChangedHooksIfNeeded()
+                if turns.isEmpty, let customOpening = displayedCustomOpening {
+                    triggerAutoIllustrateOpeningIfNeeded(customOpening)
+                }
             } catch {
                 guard !Task.isCancelled,
                       loadGeneration == generation,

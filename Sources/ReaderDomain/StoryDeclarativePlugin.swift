@@ -105,18 +105,28 @@ struct StoryDeclarativePlugin: StoryPlugin {
         guard bindings.isEmpty else { throw StoryGenerationError.unsupported }
     }
 
+    static func shouldSkipJSCoreForBrowserFetch(_ scriptSource: String) -> Bool {
+        scriptSource.utf8.count > 512 * 1024 && StoryTavernPluginMapper.requiresBrowserNetworkHook(scriptSource)
+    }
+
+    static func shouldRecordJSCoreFetchSkipLog(scriptSource: String, defaults: UserDefaults = .standard) -> Bool {
+        shouldSkipJSCoreForBrowserFetch(scriptSource) && !StoryPluginBridgeSettings.isVirtualFetchBridgeActive(defaults: defaults)
+    }
+
     func beforePromptBuild(_ context: inout StoryPluginContext) {
         guard let scriptSource else { return }
-        if scriptSource.utf8.count > 512 * 1024 && StoryTavernPluginMapper.requiresBrowserNetworkHook(scriptSource) {
-            StoryPluginExecutionLogCenter.recordDetached(.init(
-                sessionID: context.sessionID,
-                pluginID: pluginID,
-                pluginName: pluginName,
-                phase: .preGeneration,
-                engine: .jsCore,
-                status: .partialNetworkOnly,
-                detailSummary: "该插件包含浏览器 fetch/DOM 拦截且脚本较大，原生沙箱已跳过并交由 ST-Host WebView；改写 HTTP 请求体模块不拦截原生 Swift 请求。"
-            ))
+        if Self.shouldSkipJSCoreForBrowserFetch(scriptSource) {
+            if Self.shouldRecordJSCoreFetchSkipLog(scriptSource: scriptSource) {
+                StoryPluginExecutionLogCenter.recordDetached(.init(
+                    sessionID: context.sessionID,
+                    pluginID: pluginID,
+                    pluginName: pluginName,
+                    phase: .preGeneration,
+                    engine: .jsCore,
+                    status: .partialNetworkOnly,
+                    detailSummary: "虚拟 fetch 网络桥当前已暂停或被绕过，原生沙箱已跳过脚本 fetch 拦截。"
+                ))
+            }
             return
         }
         let start = ProcessInfo.processInfo.systemUptime

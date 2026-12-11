@@ -39,6 +39,9 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
             default: return generation.localizedDescription
             }
         }
+        if let connection = error as? StoryModelConnectionError {
+            return connection.localizedDescription
+        }
         if error is URLError { return "无法连接模型服务。" }
         if error is DecodingError { return "回复格式不符合要求。" }
         return "任务未完成，请检查配置或稍后重试。"

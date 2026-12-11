@@ -2549,12 +2549,13 @@ struct StoryPluginListView: View {
         tier: StoryPluginCompatibilityTier,
         summary: String
     ) {
+        let virtualBridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
         let status: StoryPluginExecutionEntry.Status = {
             switch tier {
             case .nativeDeclarative, .scriptHostCompatible:
                 return .effective
             case .partialWithBrowserNetworkHook:
-                return .partialNetworkOnly
+                return virtualBridgeActive ? .effective : .partialNetworkOnly
             case .browserHostOnly:
                 return .noOp
             }
@@ -2617,10 +2618,11 @@ struct StoryPluginListView: View {
                         StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
                     }
                     let tier = meta.compatibilityTier ?? .browserHostOnly
+                    let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
                     recordImportCheckLog(
                         spec: mapping.spec,
                         tier: tier,
-                        summary: "\(tier.badgeTitle)：\(tier.detailNote)"
+                        summary: "\(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))：\(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))"
                     )
                     validMappings.append(mapping)
                 }
@@ -2673,7 +2675,12 @@ struct StoryPluginListView: View {
                         countSummary = "\(validMappings.count) 个脚本项"
                     }
                     if hasBrowserFetchHook {
-                        let stateHint = hasAnyEnabled ? "已导入并启用（脚本面板与变量/事件钩子可运行），但请求体/流式 fetch 拦截对原生模型连接不生效。" : "已默认停用。"
+                        let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+                        let stateHint = hasAnyEnabled
+                            ? (bridgeActive
+                                ? "已导入并启用（脚本面板、事件钩子与 fetch 拦截将接入常驻 ST-Host 虚拟网络桥）。"
+                                : "已导入并启用（脚本面板与变量/事件钩子可运行）；当前虚拟网络桥已暂停，未开启时不会拦截原生请求。")
+                            : "已默认停用。"
                         importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。\(stateHint)"
                     } else if !uniqueUnmapped.isEmpty {
                         let hostList = formattedDiagnosticList(uniqueUnmapped, limit: 6)
@@ -2738,11 +2745,18 @@ struct StoryPluginListView: View {
                 pluginMetadataMap[spec.id] = meta
                 StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
                 let tier = meta.compatibilityTier ?? .browserHostOnly
-                recordImportCheckLog(spec: spec, tier: tier, summary: "\(tier.badgeTitle)：\(tier.detailNote)")
+                let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+                recordImportCheckLog(
+                    spec: spec,
+                    tier: tier,
+                    summary: "\(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))：\(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))"
+                )
                 importErrorMessage = nil
                 if tier == .partialWithBrowserNetworkHook {
-                    importFeedbackIsNotice = true
-                    importFeedbackMessage = "已保存「\(spec.name)」（\(tier.badgeTitle)）。脚本已落盘保存（不受 UserDefaults 4 MiB 限制）；面板与事件钩子可运行，但浏览器 fetch/XHR 请求拦截不作用于原生模型直连。"
+                    importFeedbackIsNotice = !bridgeActive
+                    importFeedbackMessage = bridgeActive
+                        ? "已保存「\(spec.name)」（\(tier.resolvedBadgeTitle(virtualBridgeActive: true))）。脚本已落盘保存（不受 UserDefaults 4 MiB 限制），发包时将由常驻 ST-Host 虚拟网络桥自动接入。"
+                        : "已保存「\(spec.name)」（\(tier.badgeTitle)）。脚本已落盘保存（不受 UserDefaults 4 MiB 限制）；面板与事件钩子可运行，虚拟网络桥当前未开启。"
                 } else if spec.rules.isEmpty && spec.tools.isEmpty {
                     importFeedbackIsNotice = true
                     if !mapping.unmappedFeatures.isEmpty {
@@ -2786,7 +2800,8 @@ struct StoryPluginListView: View {
                 scriptButtons: result.scriptButtons,
                 info: result.info
             )
-            recordImportCheckLog(spec: spec, tier: tier, summary: "URL 多项导入 · \(tier.badgeTitle)")
+            let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+            recordImportCheckLog(spec: spec, tier: tier, summary: "URL 多项导入 · \(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))")
         }
         StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
         importErrorMessage = nil
@@ -2808,7 +2823,12 @@ struct StoryPluginListView: View {
         pluginMetadataMap[spec.id] = meta
         StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
         let tier = meta.compatibilityTier ?? .browserHostOnly
-        recordImportCheckLog(spec: spec, tier: tier, summary: "URL 导入 · \(tier.badgeTitle)：\(tier.detailNote)")
+        let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+        recordImportCheckLog(
+            spec: spec,
+            tier: tier,
+            summary: "URL 导入 · \(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))：\(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))"
+        )
         importErrorMessage = nil
 
         let normalizedVersion: String? = {
@@ -2843,9 +2863,12 @@ struct StoryPluginListView: View {
         }
 
         if tier == .partialWithBrowserNetworkHook {
+            let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
             let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
-            importFeedbackIsNotice = true
-            importFeedbackMessage = "已安装「\(spec.name)」\(versionTag)（\(tier.badgeTitle)）。脚本面板与事件钩子可运行，但浏览器 fetch 请求拦截不会作用于原生模型直连。"
+            importFeedbackIsNotice = !bridgeActive
+            importFeedbackMessage = bridgeActive
+                ? "已安装「\(spec.name)」\(versionTag)（\(tier.resolvedBadgeTitle(virtualBridgeActive: true))）。脚本面板、事件钩子与 fetch 拦截已接入常驻 ST-Host 虚拟网络桥。"
+                : "已安装「\(spec.name)」\(versionTag)（\(tier.badgeTitle)）。脚本面板与事件钩子可运行，虚拟网络桥当前未开启。"
             StoryHaptics.success()
             return
         }
@@ -4741,6 +4764,7 @@ struct StoryPluginCompatibilityBadgePill: View {
     let appearance: LibraryAppearance
 
     var body: some View {
+        let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
         let colors: (fg: Color, bg: Color) = {
             switch tier {
             case .nativeDeclarative:
@@ -4748,12 +4772,14 @@ struct StoryPluginCompatibilityBadgePill: View {
             case .scriptHostCompatible:
                 return (appearance.accent, appearance.accent.opacity(0.12))
             case .partialWithBrowserNetworkHook:
-                return (appearance.sealAccent, appearance.sealSoft)
+                return bridgeActive
+                    ? (appearance.accent, appearance.accent.opacity(0.12))
+                    : (appearance.sealAccent, appearance.sealSoft)
             case .browserHostOnly:
                 return (appearance.secondary, appearance.subtleSurface)
             }
         }()
-        return Text(tier.badgeTitle)
+        return Text(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))
             .font(.caption2.weight(.semibold))
             .foregroundStyle(colors.fg)
             .lineLimit(1)

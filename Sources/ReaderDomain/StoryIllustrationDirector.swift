@@ -197,6 +197,16 @@ public enum StoryIllustrationDirector {
         return try await service.editStoryTurn(sessionID: session.id, turnID: turn.id, action: nil, narration: result.text, expected: turn)
     }
 
+    /// Returns true when prose contains at least one candidate paragraph and no existing inline illustration.
+    public static func canIllustrateProse(_ prose: String) -> Bool {
+        (try? plan(prose, limit: 1)) != nil
+    }
+
+    /// Returns whether an illustration director model (dedicated, summary, or follow-chat) is currently available.
+    public static func hasConfiguredModel() -> Bool {
+        (try? resolveModel()) != nil
+    }
+
     /// Returns new text for prose that is not a saved turn (for example the prologue); the caller persists it.
     public static func runForProse(_ prose: String, session: StorySession, service: LibraryService) async throws -> Result {
         let configuration = try resolveModel()

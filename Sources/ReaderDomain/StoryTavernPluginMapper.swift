@@ -45,6 +45,20 @@ public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
             return "未提取到可直接运行的原生规则、工具或脚本事件。"
         }
     }
+
+    public func resolvedBadgeTitle(virtualBridgeActive: Bool = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()) -> String {
+        if self == .partialWithBrowserNetworkHook && virtualBridgeActive {
+            return "含 fetch 拦截 · 虚拟桥接"
+        }
+        return badgeTitle
+    }
+
+    public func resolvedDetailNote(virtualBridgeActive: Bool = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()) -> String {
+        if self == .partialWithBrowserNetworkHook && virtualBridgeActive {
+            return "面板按钮、事件钩子与 window.fetch / XHR 请求拦截将由常驻 ST-Host 虚拟网络桥自动接管，无需跳过。"
+        }
+        return detailNote
+    }
 }
 
 /// Static import preview, not a JS host. Unmapped features are reported alongside usable mappings.

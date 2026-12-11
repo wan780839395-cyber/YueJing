@@ -493,6 +493,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let requireDirectApproval: Bool
         var disablesNativeToolLoop = false
         var conflictNotice: String?
+        var lastUpstreamError: Error?
     }
 
     let sessionID: UUID
@@ -502,6 +503,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private weak var backgroundContainer: UIView?
     private var loadedFingerprint: String?
+    private var inFlightBootTask: Task<Void, Never>?
     private var bootContinuation: CheckedContinuation<Void, Never>?
     private var pendingHookContinuation: CheckedContinuation<Void, Never>?
     private var isPageLoaded = false
@@ -551,6 +553,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     func teardown() {
         for (_, task) in upstreamTasks { task.cancel() }
         upstreamTasks.removeAll()
+        inFlightBootTask?.cancel()
+        inFlightBootTask = nil
         for (_, turn) in activeVirtualTurns {
             turn.continuation.resume(returning: nil)
         }
@@ -667,8 +671,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         )
 
         if loadedFingerprint != fingerprint || !isPageLoaded {
-            self.externalAllowedOnBoot = allowExt
-            await reloadHostHTML(
+            await ensureBooted(
+                fingerprint: fingerprint,
                 session: session,
                 preset: basePreset,
                 hookTasks: hookTasks,
@@ -678,7 +682,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 modelName: modelName,
                 allowExternalNet: allowExt
             )
-            loadedFingerprint = fingerprint
         }
 
         let timedOut = await dispatchPhaseEvent(
@@ -790,8 +793,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         self.activePreset = preset ?? Self.emptyPresetPlaceholder()
         self.hasRealPreset = (preset != nil)
         self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
-        self.externalAllowedOnBoot = allowExt
-        await reloadHostHTML(
+        await ensureBooted(
+            fingerprint: fp,
             session: session,
             preset: self.activePreset ?? Self.emptyPresetPlaceholder(),
             hookTasks: hookTasks,
@@ -801,7 +804,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             modelName: (try? StoryModelVault.load())?.model,
             allowExternalNet: allowExt
         )
-        loadedFingerprint = fp
     }
 
     func ensureBootstrappedForInteractiveSheet(service: LibraryService) async {
@@ -829,8 +831,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             self.activePreset = preset ?? Self.emptyPresetPlaceholder()
             self.hasRealPreset = (preset != nil)
             self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
-            self.externalAllowedOnBoot = allowExt
-            await reloadHostHTML(
+            await ensureBooted(
+                fingerprint: fp,
                 session: session,
                 preset: self.activePreset ?? Self.emptyPresetPlaceholder(),
                 hookTasks: hookTasks,
@@ -840,7 +842,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 modelName: (try? StoryModelVault.load())?.model,
                 allowExternalNet: allowExt
             )
-            loadedFingerprint = fp
         }
     }
 
@@ -928,6 +929,43 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
+    private func ensureBooted(
+        fingerprint: String,
+        session: StorySession,
+        preset: StoryPresetVersion,
+        hookTasks: [StoryPresetScheduledTask],
+        plugins: [PluginInput],
+        turns: [StoryTurn],
+        variables: [String: String],
+        modelName: String?,
+        allowExternalNet: Bool
+    ) async {
+        while let running = inFlightBootTask {
+            await running.value
+        }
+        guard loadedFingerprint != fingerprint || !isPageLoaded else { return }
+        self.externalAllowedOnBoot = allowExternalNet
+        let bootTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reloadHostHTML(
+                session: session,
+                preset: preset,
+                hookTasks: hookTasks,
+                plugins: plugins,
+                turns: turns,
+                variables: variables,
+                modelName: modelName,
+                allowExternalNet: allowExternalNet
+            )
+            self.loadedFingerprint = fingerprint
+        }
+        inFlightBootTask = bootTask
+        await bootTask.value
+        if inFlightBootTask == bootTask {
+            inFlightBootTask = nil
+        }
+    }
+
     private func reloadHostHTML(
         session: StorySession,
         preset: StoryPresetVersion,
@@ -950,6 +988,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             allowExternalNet: allowExternalNet
         )
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            self.bootContinuation?.resume()
             self.bootContinuation = cont
             self.webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
             Task { @MainActor [weak self] in
@@ -1324,6 +1363,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 self?.sendJSStreamEnd(reqID: reqID)
             } catch {
                 self?.upstreamTasks.removeValue(forKey: reqID)
+                self?.activeVirtualRequestContext?.lastUpstreamError = error
                 self?.sendJSStreamError(reqID: reqID, message: error.localizedDescription)
             }
         }
@@ -1492,6 +1532,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         guard let turnReqID = dict["turnReqId"] as? String,
               let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
         let message = (dict["message"] as? String) ?? "虚拟 fetch 执行异常"
+        let upstreamError = activeVirtualRequestContext?.lastUpstreamError
         StoryPluginExecutionLogCenter.shared.record(.init(
             sessionID: sessionID,
             pluginID: "virtual-fetch-bridge",
@@ -1501,7 +1542,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             status: .failed,
             detailSummary: message
         ))
-        entry.continuation.resume(throwing: StoryModelTransportError.network)
+        entry.continuation.resume(throwing: upstreamError ?? StoryModelTransportError.network)
     }
 
     // MARK: - JS Callback Helpers

@@ -5182,9 +5182,10 @@ struct StoryExtensionsAndStateHubSheet: View {
             }
 
             if let tier, tier == .partialWithBrowserNetworkHook {
-                Text(tier.detailNote)
+                let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+                Text(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))
                     .font(.caption2)
-                    .foregroundStyle(appearance.sealAccent)
+                    .foregroundStyle(bridgeActive ? appearance.accent : appearance.sealAccent)
                     .lineLimit(2)
             }
 

@@ -316,7 +316,7 @@ public struct StoryModelTransport: Sendable {
         let firstOutput = StoryFirstOutput()
         do {
             try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {
-                try await withThrowingTaskGroup(of: Void.self) { group in
+                try await withThrowingTaskGroup(of: Bool.self) { group in
                     defer { group.cancelAll() }
                     let (doneSignal, signalCont) = AsyncStream<Void>.makeStream()
                     defer { signalCont.finish() }
@@ -326,10 +326,12 @@ public struct StoryModelTransport: Sendable {
                             try await Task.sleep(for: .seconds(terminalGraceSeconds))
                             throw VirtualTerminalGraceDone()
                         }
+                        return false
                     }
                     group.addTask {
                         try await Task.sleep(for: .seconds(request.timeoutInterval))
                         if firstOutput.pending { throw URLError(.timedOut) }
+                        return false
                     }
                     group.addTask {
                         let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
@@ -377,9 +379,10 @@ public struct StoryModelTransport: Sendable {
                                 await onChunk(buffer)
                             }
                         } onCancel: { task.cancel() }
+                        return true
                     }
 
-                    while try await group.next() != nil {
+                    for try await completed in group where completed {
                         group.cancelAll()
                         return
                     }

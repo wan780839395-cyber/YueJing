@@ -1115,6 +1115,21 @@ struct StoryTavernCompatibilityAlignmentTests {
         }
         #expect(completedRounds == ["<section>上半段"])
         #expect(combined == "<section>上半段下半段</section>")
+
+        // Timeout errors must surface clear timeout wording, and large fetch-hook scripts must not
+        // emit false "skip fetch" notices when the ST-Host virtual fetch bridge is active.
+        #expect(StoryAuxiliaryModelFailure.safeMessage(for: StoryModelConnectionError.timeout).contains("超时"))
+        #expect(StoryIllustrationDirector.canIllustrateProse("一段没有插图的序幕正文。"))
+        #expect(!StoryIllustrationDirector.canIllustrateProse("已有\n[img: existing illustration]"))
+        let bigFetchScript = "window.fetch = function(){}; " + String(repeating: "a", count: 520 * 1024)
+        let suiteName = "BridgeLogCheck-\(UUID().uuidString)"
+        let bridgeDefaults = UserDefaults(suiteName: suiteName)!
+        defer { bridgeDefaults.removePersistentDomain(forName: suiteName) }
+        #expect(StoryDeclarativePlugin.shouldSkipJSCoreForBrowserFetch(bigFetchScript))
+        #expect(!StoryDeclarativePlugin.shouldRecordJSCoreFetchSkipLog(scriptSource: bigFetchScript, defaults: bridgeDefaults))
+        StoryPluginBridgeSettings.setBypassActive(true, defaults: bridgeDefaults)
+        #expect(StoryDeclarativePlugin.shouldRecordJSCoreFetchSkipLog(scriptSource: bigFetchScript, defaults: bridgeDefaults))
+        #expect(StoryPluginCompatibilityTier.partialWithBrowserNetworkHook.resolvedBadgeTitle(virtualBridgeActive: true).contains("虚拟"))
     }
 
 }

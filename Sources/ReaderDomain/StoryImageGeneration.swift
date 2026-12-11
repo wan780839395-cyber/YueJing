@@ -470,13 +470,17 @@ public enum StoryImageGenerator {
     }
 
     private static func networkFetch(_ request: URLRequest, classifyMismatch: Bool) async throws -> Data {
+        var netRequest = request
+        // Give real image endpoints up to 300s per request inside the 600s operation deadline so slower
+        // models (e.g. gpt-image) do not drop at 120s while the backend is still finishing the image.
+        netRequest.timeoutInterval = max(300, request.timeoutInterval)
         do {
             return try await StoryModelSessionPolicy.withDeadline(seconds: 600) {
-                let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: netRequest)
                 let task = bytes.task
                 defer { task.cancel() }
                 return try await withTaskCancellationHandler {
-                    try await readImage(bytes, response: response, probeEndpoint: classifyMismatch ? request.url : nil)
+                    try await readImage(bytes, response: response, probeEndpoint: classifyMismatch ? netRequest.url : nil)
                 } onCancel: { task.cancel() }
             }
         } catch let error as StoryModelTransportError { throw error }
