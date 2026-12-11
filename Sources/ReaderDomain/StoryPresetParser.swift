@@ -375,7 +375,7 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let identifier: String
     public let name: String
     public let role: String
-    public let enabled: Bool
+    public var enabled: Bool
     public let content: String
     public let isHistory: Bool
     public let injectionPosition: Int
