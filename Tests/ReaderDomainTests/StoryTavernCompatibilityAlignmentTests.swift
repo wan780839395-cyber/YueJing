@@ -1096,6 +1096,25 @@ struct StoryTavernCompatibilityAlignmentTests {
             .setPresetEntryEnabled(identifier: "main", enabled: false),
             .genRaw("续写")
         ])
+
+        // Multi-round tool calling must preserve text emitted before tool calls instead of dropping Round 0 prose.
+        let tool = StoryBoundTool(name: "ping") { _ in "ok" }
+        let basePayload = try JSONSerialization.data(withJSONObject: ["model": "m", "messages": [["role": "user", "content": "hi"]]])
+        var roundIndex = 0
+        var completedRounds: [String] = []
+        let combined = try await StoryModelTransport.conversation(
+            body: basePayload,
+            tools: [tool],
+            onRoundComplete: { completedRounds.append($0) }
+        ) { _ in
+            defer { roundIndex += 1 }
+            if roundIndex == 0 {
+                return StoryModelReply(text: "<section>上半段", calls: [StoryToolCall(id: "c1", name: "ping", arguments: "{}")])
+            }
+            return StoryModelReply(text: "下半段</section>", calls: [])
+        }
+        #expect(completedRounds == ["<section>上半段"])
+        #expect(combined == "<section>上半段下半段</section>")
     }
 
 }

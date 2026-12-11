@@ -279,6 +279,11 @@ final class StoryPersistentWebHostPool {
         existingHost(for: sessionID)?.emitCustomEvent(eventName: eventName, payloadJSON: payloadJSON)
     }
 
+    func prewarmIfNeeded(session: StorySession, presetID: String?, service: LibraryService) async {
+        let host = self.host(for: session.id)
+        await host.prewarmIfNeeded(session: session, presetID: presetID, service: service)
+    }
+
     private func executeVirtualGeneration(
         sessionID: UUID,
         configuration: StoryModelConfiguration,
@@ -758,6 +763,45 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
 
         return (hasRealPreset ? finalPreset : preset, persistedUpdatedTurns)
+    }
+
+    func prewarmIfNeeded(session: StorySession, presetID: String?, service: LibraryService) async {
+        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
+        var preset: StoryPresetVersion?
+        if let presetID {
+            preset = try? await service.store.storyPreset(id: presetID)
+        }
+        let hookTasks: [StoryPresetScheduledTask] = masterEnabled ? (preset?.scheduledTasks ?? []).filter {
+            $0.autoEnabled && !$0.disabled && !$0.buttonActivated && $0.scaffold.isEmpty
+                && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
+        } : []
+        let plugins = Self.enabledPluginInputs(session: session)
+        guard !hookTasks.isEmpty || !plugins.isEmpty else { return }
+        for plugin in plugins { schemeHandler.register(pluginID: plugin.id) }
+        let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
+        let fp = Self.makeFingerprint(presetID: preset?.summary.id, hookTasks: hookTasks, plugins: plugins, allowExternalNet: allowExt)
+        guard loadedFingerprint != fp || !isPageLoaded else { return }
+
+        let turns = (try? await service.store.storyTurns(sessionID: session.id)) ?? []
+        let vars = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        self.activeService = service
+        self.activeVariables = vars
+        self.allPresetsPayloadJSON = await Self.serializeAllPresetsJSON(service: service)
+        self.activePreset = preset ?? Self.emptyPresetPlaceholder()
+        self.hasRealPreset = (preset != nil)
+        self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
+        self.externalAllowedOnBoot = allowExt
+        await reloadHostHTML(
+            session: session,
+            preset: self.activePreset ?? Self.emptyPresetPlaceholder(),
+            hookTasks: hookTasks,
+            plugins: plugins,
+            turns: turns,
+            variables: vars,
+            modelName: (try? StoryModelVault.load())?.model,
+            allowExternalNet: allowExt
+        )
+        loadedFingerprint = fp
     }
 
     func ensureBootstrappedForInteractiveSheet(service: LibraryService) async {

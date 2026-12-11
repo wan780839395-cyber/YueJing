@@ -163,6 +163,10 @@ struct StoryConfigCardQuickStartBar: View {
         return trimmed.isEmpty ? "当前角色卡" : trimmed
     }
 
+    private var primaryButtonForeground: Color {
+        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
@@ -179,7 +183,7 @@ struct StoryConfigCardQuickStartBar: View {
                     if isStarting {
                         ProgressView()
                             .controlSize(.mini)
-                            .tint(appearance.primaryButtonForeground)
+                            .tint(primaryButtonForeground)
                     } else {
                         Image(systemName: "sparkles")
                             .font(.caption2.weight(.semibold))
@@ -188,7 +192,7 @@ struct StoryConfigCardQuickStartBar: View {
                     Text(isStarting ? "建局中…" : "用此角色卡直接开局")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(appearance.primaryButtonForeground)
+                .foregroundStyle(primaryButtonForeground)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(appearance.accent, in: Capsule())

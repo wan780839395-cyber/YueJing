@@ -1373,6 +1373,17 @@ struct StorySessionTheaterView: View {
             refreshActivePresetName()
             refreshStateAnchorAndShifts()
             triggerLoadTurns()
+            if let service = model.service {
+                let targetSession = effectiveSession
+                let targetPresetID = effectiveActivePresetID
+                Task { @MainActor in
+                    await StoryPersistentWebHostPool.shared.prewarmIfNeeded(
+                        session: targetSession,
+                        presetID: targetPresetID,
+                        service: service
+                    )
+                }
+            }
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
             refreshSettingsBadgeSnapshot()
         }

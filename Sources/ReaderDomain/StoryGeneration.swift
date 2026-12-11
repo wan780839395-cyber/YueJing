@@ -753,13 +753,17 @@ extension LibraryService {
                         calls: mappedCalls,
                         tools: tools
                     )
-                    return try await StoryModelTransport.complete(
+                    let virtualPrefix = virtualResult.text
+                    let tail = try await StoryModelTransport.complete(
                         configuration: config,
                         body: nextBody,
                         requireDirectApproval: requireDirectApproval,
                         tools: tools,
-                        onPartial: forwardPartial
+                        onPartial: { roundPartial in
+                            await forwardPartial(virtualPrefix + roundPartial)
+                        }
                     )
+                    return virtualPrefix + tail
                 }
             }
             return try await StoryModelTransport.complete(

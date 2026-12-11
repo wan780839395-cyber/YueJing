@@ -162,6 +162,20 @@ enum StoryModelConnectionError: LocalizedError, Equatable {
     }
 }
 
+private final class StoryToolRoundAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var prefix = ""
+
+    func combined(with currentRoundText: String) -> String {
+        lock.withLock { prefix + currentRoundText }
+    }
+
+    func appendCompletedRound(_ text: String) {
+        guard !text.isEmpty else { return }
+        lock.withLock { prefix += text }
+    }
+}
+
 public struct StoryModelTransport: Sendable {
     public typealias Fetch = @Sendable (StoryModelConfiguration, Data) async throws -> String
     let configuration: StoryModelConfiguration
@@ -209,21 +223,39 @@ public struct StoryModelTransport: Sendable {
 
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
                          tools: [StoryBoundTool], onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
-        try await conversation(body: body, tools: tools) { next in
+        let accumulator = StoryToolRoundAccumulator()
+        return try await conversation(
+            body: body,
+            tools: tools,
+            onRoundComplete: { roundText in
+                accumulator.appendCompletedRound(roundText)
+            }
+        ) { next in
             try await exchange(configuration: configuration, body: next, requireDirectApproval: requireDirectApproval,
-                               allowsTools: !tools.isEmpty, onPartial: onPartial)
+                               allowsTools: !tools.isEmpty) { roundPartial in
+                await onPartial(accumulator.combined(with: roundPartial))
+            }
         }
     }
 
     /// The initial frozen request is sent unchanged. Each continuation re-enters the same vault-bound transport.
     static func conversation(body: Data, tools: [StoryBoundTool],
                              send: (Data) async throws -> StoryModelReply) async throws -> String {
+        try await conversation(body: body, tools: tools, onRoundComplete: { _ in }, send: send)
+    }
+
+    static func conversation(body: Data, tools: [StoryBoundTool],
+                             onRoundComplete: (String) -> Void,
+                             send: (Data) async throws -> StoryModelReply) async throws -> String {
         var next = body
+        var accumulatedText = ""
         for round in 0...4 {
             try Task.checkCancellation()
             let reply = try await send(next)
             try Task.checkCancellation()
-            if reply.calls.isEmpty { return reply.text }
+            accumulatedText += reply.text
+            if reply.calls.isEmpty { return accumulatedText }
+            onRoundComplete(reply.text)
             guard round < 4 else { throw StoryModelTransportError.toolRoundLimit }
             next = try await appendToolRoundMessages(body: next, replyText: reply.text, calls: reply.calls, tools: tools)
         }
