@@ -1892,7 +1892,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]]) {
         guard hasRealPreset, var version = activePreset else { return }
-        let (reconciled, changed) = StoryTaskJSWebViewRepresentable.Coordinator.reconcilePresetEntries(
+        let (reconciled, changed) = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
             existing: version.entries,
             order: order,
             prompts: prompts

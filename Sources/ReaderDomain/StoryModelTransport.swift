@@ -165,7 +165,7 @@ enum StoryModelConnectionError: LocalizedError, Equatable {
 public struct StoryModelTransport: Sendable {
     public typealias Fetch = @Sendable (StoryModelConfiguration, Data) async throws -> String
     let configuration: StoryModelConfiguration
-    let fetch: Fetch
+    public let fetch: Fetch
 
     public init(configuration: StoryModelConfiguration, fetch: @escaping Fetch) {
         self.configuration = configuration
@@ -192,8 +192,23 @@ public struct StoryModelTransport: Sendable {
     }
 
     /// Re-read authorization for the frozen preview, never from the draft itself.
+    public static func complete(
+        configuration: StoryModelConfiguration,
+        body: Data,
+        requireDirectApproval: Bool = false,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try await complete(
+            configuration: configuration,
+            body: body,
+            requireDirectApproval: requireDirectApproval,
+            tools: [],
+            onPartial: onPartial
+        )
+    }
+
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
-                         tools: [StoryBoundTool] = [], onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
+                         tools: [StoryBoundTool], onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
         try await conversation(body: body, tools: tools) { next in
             try await exchange(configuration: configuration, body: next, requireDirectApproval: requireDirectApproval,
                                allowsTools: !tools.isEmpty, onPartial: onPartial)
