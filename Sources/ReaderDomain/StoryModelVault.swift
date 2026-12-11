@@ -81,6 +81,18 @@ public struct StoryModelConfiguration: Equatable, Sendable {
     internal var assignedProfileID: UUID?
     internal var featureBinding: (slot: StoryFeatureModelSlot, id: UUID)?
 
+    public init(
+        endpoint: URL,
+        model: String,
+        directStorySend: Bool = false,
+        runtime: StoryModelRuntimeSettings = .default
+    ) {
+        self.endpoint = endpoint
+        self.model = model
+        self.directStorySend = directStorySend
+        self.runtime = runtime
+    }
+
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.endpoint.absoluteString.utf8.elementsEqual(rhs.endpoint.absoluteString.utf8)
             && lhs.model.utf8.elementsEqual(rhs.model.utf8)
