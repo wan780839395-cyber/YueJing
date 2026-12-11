@@ -152,7 +152,12 @@ public enum StoryWorldDeconstructor {
         )
     }
 
-    public static func prepareDraft(context: StoryWorldDeconstructionContext, configuration: StoryModelConfiguration) throws -> Draft {
+    public static func prepareDraft(context: StoryWorldDeconstructionContext, configuration defaultConfiguration: StoryModelConfiguration) throws -> Draft {
+        let configuration: StoryModelConfiguration = try {
+            guard StoryFeatureModelRouting.profileID(for: .deconstruction) != nil else { return defaultConfiguration }
+            guard let selected = StoryModelVault.resolveFeatureConfiguration(for: .deconstruction) else { throw StoryModelVaultError.configurationChanged }
+            return selected
+        }()
         let fallback = offlineFallback(for: context)
         let instruction = """
             你负责为交互式小说做开局三层立体拆书，帮玩家搭建开局前的人设选项。

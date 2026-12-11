@@ -11,19 +11,6 @@ struct StoryLaunchView: View {
         case setup
         case session(StorySession)
     }
-    private enum SetupStep: Int, CaseIterable {
-        case bookAndRole = 0
-        case questionnaire = 1
-        case opening = 2
-
-        var title: String {
-            switch self {
-            case .bookAndRole: return "选书与角色"
-            case .questionnaire: return "角色提问"
-            case .opening: return "专属开场"
-            }
-        }
-    }
 
     private enum FocusField: Hashable {
         case roleName
@@ -84,15 +71,8 @@ struct StoryLaunchView: View {
     @State private var isPresentingCardTemplatePicker = false
     @State private var premise: String = ""
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
-    @State private var setupStep: SetupStep = .bookAndRole
-    @State private var aiQuestions: [StoryImmersiveOpeningGenerator.Question] = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(for: .general, roleKind: .canon, roleName: "")
-    @State private var aiAnswers: [String] = Array(repeating: "", count: 4)
-    @State private var currentQuestionIndex: Int = 0
-    @State private var isGeneratingQuestions = false
-    @State private var questionStatusMessage: String?
-    @State private var activeQuestionsRequestID: UUID?
-    @State private var questionsTask: Task<Void, Never>?
     @State private var customOpeningText: String = ""
+    @State private var polishedDossier: String? = nil
     @State private var isGeneratingOpening = false
     @State private var openingGenerationError: String?
     @State private var openingStatusMessage: String?
@@ -100,7 +80,6 @@ struct StoryLaunchView: View {
     @State private var openingTask: Task<Void, Never>?
     @State private var modelConfig: StoryModelConfiguration?
     @State private var summaryModelName: String?
-    @State private var onboardingModelName: String?
     @State private var imageModelName: String?
     @State private var isPresentingConfigCenter = false
     @State private var isPresentingModelConfig = false
@@ -559,8 +538,6 @@ struct StoryLaunchView: View {
         modelConfig = try? StoryModelVault.load()
         summaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
         if summaryModelName?.isEmpty == true { summaryModelName = nil }
-        onboardingModelName = (try? StoryModelVault.loadOnboardingConfiguration())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if onboardingModelName?.isEmpty == true { onboardingModelName = nil }
         imageModelName = (try? StoryImageModelVault.load())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
         if imageModelName?.isEmpty == true { imageModelName = nil }
     }
@@ -613,11 +590,6 @@ struct StoryLaunchView: View {
                                 title: "摘要",
                                 value: summaryModelName ?? "跟主对话",
                                 isReady: summaryModelName != nil
-                            )
-                            hubStatusPill(
-                                title: "问答",
-                                value: onboardingModelName ?? (summaryModelName != nil ? "跟摘要" : "跟主对话"),
-                                isReady: onboardingModelName != nil
                             )
                             hubStatusPill(
                                 title: "生图",
@@ -1228,7 +1200,7 @@ struct StoryLaunchView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .storyKeyboardDismissible()
     }
 
     private var wizardPage2Content: some View {
@@ -1267,7 +1239,7 @@ struct StoryLaunchView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .storyKeyboardDismissible()
     }
 
     private var wizardPage3Content: some View {
@@ -1303,7 +1275,7 @@ struct StoryLaunchView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .storyKeyboardDismissible()
     }
 
     private var wizardPage4Content: some View {
@@ -1389,59 +1361,9 @@ struct StoryLaunchView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .storyKeyboardDismissible()
     }
 
-    private var nextToQuestionnaireButton: some View {
-        let canProceed = selectedBook != nil && !trimmedRoleName.isEmpty && !isStartingStory
-        return Button {
-            focusedField = nil
-            StoryHaptics.selection()
-            transitionToSetupStep(.questionnaire)
-            beginGenerateRoleQuestions()
-        } label: {
-            HStack(spacing: 8) {
-                Text("下一步：AI 角色提问引导")
-                    .font(.subheadline.weight(.semibold))
-                Image(systemName: "arrow.right")
-                    .font(.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            .frame(maxWidth: .infinity, minHeight: 50)
-        }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: primaryButtonForeground,
-            surface: appearance.accent,
-            cornerRadius: 18
-        ))
-        .disabled(!canProceed)
-        .opacity(canProceed ? 1 : 0.45)
-        .accessibilityIdentifier("story.setup.nextToQuestionnaire")
-    }
-
-    private var backToQuestionnaireButton: some View {
-        Button {
-            focusedField = nil
-            transitionToSetupStep(.questionnaire)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.left")
-                    .font(.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-                Text("返回修改角色提问回答")
-                    .font(.footnote.weight(.medium))
-            }
-            .frame(maxWidth: .infinity, minHeight: 40)
-        }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: appearance.secondary,
-            surface: appearance.subtleSurface.opacity(0.75),
-            border: appearance.edge.opacity(0.65),
-            cornerRadius: 14
-        ))
-        .disabled(isStartingStory || isGeneratingOpening)
-        .accessibilityIdentifier("story.setup.backToQuestionnaire")
-    }
 
     private var bookSelectionSection: some View {
         let titleCounts = Dictionary(grouping: model.books, by: \.title).mapValues(\.count)
@@ -2262,15 +2184,6 @@ struct StoryLaunchView: View {
         profileBackground = ""
         profileEntryHook = ""
         premise = ""
-        setupStep = .bookAndRole
-        aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(for: .general, roleKind: .canon, roleName: "")
-        aiAnswers = Array(repeating: "", count: 4)
-        currentQuestionIndex = 0
-        isGeneratingQuestions = false
-        questionStatusMessage = nil
-        questionsTask?.cancel()
-        questionsTask = nil
-        activeQuestionsRequestID = nil
         customOpeningText = ""
         openingGenerationError = nil
         openingStatusMessage = nil
@@ -2281,17 +2194,6 @@ struct StoryLaunchView: View {
         route = .setup
         if selectedBook != nil {
             triggerWorldDeconstruction(forceRefresh: false)
-        }
-    }
-
-    private func transitionToSetupStep(_ step: SetupStep) {
-        focusedField = nil
-        if reduceMotion {
-            setupStep = step
-        } else {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                setupStep = step
-            }
         }
     }
 
@@ -2309,27 +2211,6 @@ struct StoryLaunchView: View {
         profileBackground = template.background
         profileEntryHook = template.entryHook
         StoryHaptics.success()
-    }
-
-    private func syncQuestionnaireAnswersToProfile() {
-        var personalityNotes: [String] = []
-        for (idx, rawAnswer) in aiAnswers.enumerated() {
-            let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !answer.isEmpty else { continue }
-            let dim = aiQuestions.indices.contains(idx)
-                ? (aiQuestions[idx].dimension?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-                : ""
-            if dim.contains("身份") || dim.contains("来历") {
-                profileIdentity = answer
-            } else if dim.contains("契机") || dim.contains("入场") || dim.contains("底线") || dim.contains("执念") {
-                profileEntryHook = answer
-            } else {
-                personalityNotes.append(dim.isEmpty ? answer : "\(dim)：\(answer)")
-            }
-        }
-        if !personalityNotes.isEmpty {
-            profilePersonality = personalityNotes.joined(separator: "；")
-        }
     }
 
     private func triggerWorldDeconstruction(forceRefresh: Bool = false) {
@@ -2367,15 +2248,32 @@ struct StoryLaunchView: View {
             do {
                 let context = try await service.storyWorldDeconstructionContext(for: book)
                 guard !Task.isCancelled, selectedBookID == targetBookID else { return }
-                let config = (try? StoryModelVault.loadSummaryConfiguration())
-                    ?? (try? StoryModelVault.load())
+                let config = StoryModelVault.resolveFeatureConfiguration(
+                    for: .deconstruction,
+                    fallback: (try? StoryModelVault.loadSummaryConfiguration()) ?? (try? StoryModelVault.load())
+                )
                 if let config {
                     let draft = try StoryWorldDeconstructor.prepareDraft(context: context, configuration: config)
-                    let result = try await StoryWorldDeconstructor.deconstructForUI(draft)
-                    guard !Task.isCancelled, selectedBookID == targetBookID else { return }
-                    StoryWorldDeconstructionCache.save(result, bookID: targetBookID)
-                    worldDeconstruction = result
-                    deconstructedBookID = targetBookID
+                    let lease = StoryActiveRequestLifecycle.shared.begin(reason: "后台拆书")
+                    let deconstructStart = ProcessInfo.processInfo.systemUptime
+                    defer { StoryActiveRequestLifecycle.shared.end(lease) }
+                    do {
+                        let result = try await StoryWorldDeconstructor.deconstructForUI(draft)
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - deconstructStart) * 1000)
+                        StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .deconstruction, durationMs: durationMs)
+                        guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                        StoryWorldDeconstructionCache.save(result, bookID: targetBookID)
+                        worldDeconstruction = result
+                        deconstructedBookID = targetBookID
+                    } catch is CancellationError {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - deconstructStart) * 1000)
+                        StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .deconstruction, durationMs: durationMs)
+                        throw CancellationError()
+                    } catch {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - deconstructStart) * 1000)
+                        StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .deconstruction, error: error, durationMs: durationMs)
+                        throw error
+                    }
                 } else {
                     worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
                     deconstructedBookID = targetBookID
@@ -2394,81 +2292,6 @@ struct StoryLaunchView: View {
                     worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
                     deconstructedBookID = targetBookID
                 }
-            }
-        }
-    }
-
-    private func beginGenerateRoleQuestions() {
-        guard let service = model.service, let book = selectedBook else { return }
-        let name = trimmedRoleName
-        let kind = roleKind
-        guard !name.isEmpty else { return }
-
-        let latestConfig = (try? StoryModelVault.loadOnboardingConfiguration())
-            ?? (try? StoryModelVault.loadSummaryConfiguration())
-            ?? (try? StoryModelVault.load())
-        modelConfig = (try? StoryModelVault.load()) ?? latestConfig
-        currentQuestionIndex = 0
-
-        guard let config = latestConfig else {
-            aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(
-                for: .general,
-                roleKind: kind,
-                roleName: name
-            )
-            aiAnswers = Array(repeating: "", count: max(4, aiQuestions.count))
-            questionStatusMessage = "未配置模型，已启用离线防剧透提问；可直接点选灵感标签或手写回答。"
-            return
-        }
-
-        let reqID = UUID()
-        activeQuestionsRequestID = reqID
-        questionsTask?.cancel()
-        isGeneratingQuestions = true
-        questionStatusMessage = "正在根据《\(book.title)》开篇实时生成防剧透问题…"
-
-        questionsTask = Task { @MainActor in
-            defer {
-                if activeQuestionsRequestID == reqID {
-                    isGeneratingQuestions = false
-                    activeQuestionsRequestID = nil
-                    questionsTask = nil
-                }
-            }
-            do {
-                let digest = try await service.storyBookContextDigest(for: book)
-                guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
-                let draft = try StoryImmersiveOpeningGenerator.prepareQuestionsDraft(
-                    book: book,
-                    excerpt: digest.excerpt,
-                    chapterTitles: digest.chapterTitles,
-                    roleKind: kind,
-                    roleName: name,
-                    configuration: config,
-                    foundation: true
-                )
-                let generated = try await StoryImmersiveOpeningGenerator.generateQuestionsForUI(draft)
-                guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
-                aiQuestions = generated
-                if aiAnswers.count < generated.count {
-                    aiAnswers.append(contentsOf: Array(repeating: "", count: generated.count - aiAnswers.count))
-                }
-                currentQuestionIndex = 0
-                questionStatusMessage = "已根据开篇生成 \(generated.count) 个防剧透问题，逐题回答后将为你编撰专属开场白。"
-                StoryHaptics.success()
-            } catch is CancellationError {
-                return
-            } catch {
-                guard isRouteActive, isViewActive, !Task.isCancelled, activeQuestionsRequestID == reqID else { return }
-                aiQuestions = StoryImmersiveOpeningGenerator.foundationOfflineQuestions(
-                    for: .general,
-                    roleKind: kind,
-                    roleName: name
-                )
-                if aiAnswers.count < aiQuestions.count {
-                    aiAnswers.append(contentsOf: Array(repeating: "", count: aiQuestions.count - aiAnswers.count))
-                }
-                questionStatusMessage = "提问模型暂时不可用，已切换为离线防剧透问题：\(Self.safeStoryErrorMessage(error))"
             }
         }
     }
@@ -2652,18 +2475,41 @@ struct StoryLaunchView: View {
                         preset: presetVersion
                     )
                     customOpeningText = ""
-                    let generated = try await StoryImmersiveOpeningGenerator.generateOpening(draft) { partial in
-                        await MainActor.run {
-                            guard isRouteActive, isViewActive, activeOpeningRequestID == requestID else { return }
-                            let cleaned = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !cleaned.isEmpty {
-                                customOpeningText = partial
+                    polishedDossier = nil
+                    let lease = StoryActiveRequestLifecycle.shared.begin(reason: "编撰序幕")
+                    let openingStart = ProcessInfo.processInfo.systemUptime
+                    defer { StoryActiveRequestLifecycle.shared.end(lease) }
+                    let openingResult: (opening: String, polishedDossier: String?)
+                    do {
+                        openingResult = try await StoryImmersiveOpeningGenerator.generateOpeningWithDossier(draft) { partial in
+                            await MainActor.run {
+                                guard isRouteActive, isViewActive, activeOpeningRequestID == requestID else { return }
+                                let cleaned = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if cleaned.isEmpty {
+                                    openingStatusMessage = "正在为你打磨人物小传与造型细节…"
+                                } else {
+                                    customOpeningText = partial
+                                    openingStatusMessage = "正在实时编撰专属序幕…"
+                                }
                             }
                         }
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - openingStart) * 1000)
+                        StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .opening, durationMs: durationMs)
+                    } catch is CancellationError {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - openingStart) * 1000)
+                        StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .opening, durationMs: durationMs)
+                        throw CancellationError()
+                    } catch {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - openingStart) * 1000)
+                        StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .opening, error: error, durationMs: durationMs)
+                        throw error
                     }
                     guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
-                    customOpeningText = generated
-                    openingStatusMessage = "已由模型生成专属序幕，可直接微调或进入剧场。"
+                    customOpeningText = openingResult.opening
+                    polishedDossier = openingResult.polishedDossier
+                    openingStatusMessage = openingResult.polishedDossier != nil
+                        ? "已完成人物小传润色与专属序幕，可直接微调或进入剧场。"
+                        : "已由模型生成专属序幕，可直接微调或进入剧场。"
                     StoryHaptics.success()
                 } else {
                     let composed = StoryImmersiveOpeningGenerator.composeOfflineOpening(
@@ -2703,7 +2549,10 @@ struct StoryLaunchView: View {
         activeDeconstructionBookID = nil
         let name = trimmedRoleName
         let detail = composedPremiseSummary
-        let profile = composedProfile
+        var profile = composedProfile
+        if let polishedDossier, !polishedDossier.isEmpty {
+            profile.polishedDossier = polishedDossier
+        }
         let openingOverride: String? = trimmedCustomOpening.isEmpty ? nil : trimmedCustomOpening
         let kind = roleKind
         let trimmedGlobalPresetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2889,242 +2738,6 @@ struct StoryLaunchView: View {
             return description
         }
         return "操作未完成：\(LibraryViewModel.safeImportFailureSummary(error))"
-    }
-}
-
-// MARK: - Guided Role Prompts Subview
-
-@MainActor
-private struct StoryRoleGuidedPromptsCard<FocusValue: Hashable>: View {
-    let appearance: LibraryAppearance
-    let roleKind: StoryRoleKind
-    let isDisabled: Bool
-    @Binding var identity: String
-    @Binding var personality: String
-    @Binding var background: String
-    @Binding var entryHook: String
-    @Binding var premise: String
-    var focusedField: FocusState<FocusValue?>.Binding
-    let identityFocus: FocusValue
-    let personalityFocus: FocusValue
-    let backgroundFocus: FocusValue
-    let entryHookFocus: FocusValue
-    let premiseFocus: FocusValue
-
-    @State private var isPremiseNoteExpanded = false
-
-    private var identityChips: [String] {
-        roleKind == .canon
-            ? ["身处风波中心的原著人物", "尚未展露锋芒的早年时期", "背负旧约的同行者", "被卷入变局的局中人"]
-            : ["恰巧路过的书肆/驿站旅人", "门派或城中的无名小卒", "受托送信的旧识后辈", "隐姓埋名的旁观者"]
-    }
-
-    private var personalityChips: [String] {
-        ["克制冷静，言简意赅", "温和机敏，善察人心", "外冷内热，重诺守信", "带点疏离与幽默感"]
-    }
-
-    private var backgroundChips: [String] {
-        ["怀揣一封未曾拆封的旧信", "为寻失踪故人踏入此地", "出身微寒却熟稔市井门道", "携一件与原著呼应的旧物"]
-    }
-
-    private var entryHookChips: [String] {
-        ["在原著开篇雨夜/黄昏顺势现身", "递出一份关键线索引发对话", "从旁目睹变故后悄然插手", "带着疑问敲响故事第一扇门"]
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("沉浸式角色提问（选填，点灵感标签即可填入）")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            promptField(
-                index: "一",
-                title: "身份定位",
-                question: "你在原著世界里是什么身份／处境？",
-                placeholder: roleKind == .canon ? "例如：尚在蛰伏期的原著角色，正面临首场变故" : "例如：暂居城西书肆的抄书客，偶得一页残卷",
-                chips: identityChips,
-                text: $identity,
-                focusValue: identityFocus,
-                identifier: "story.setup.profile.identity"
-            )
-
-            promptField(
-                index: "二",
-                title: "性格底色",
-                question: "遇事风格与说话气质",
-                placeholder: "例如：沉静寡言，观察细致，不轻易表露情绪",
-                chips: personalityChips,
-                text: $personality,
-                focusValue: personalityFocus,
-                identifier: "story.setup.profile.personality"
-            )
-
-            promptField(
-                index: "三",
-                title: "来历背景",
-                question: "过往经历、牵挂或随身执念",
-                placeholder: "例如：受故人之托保管一枚玉牌，一直在打听下落",
-                chips: backgroundChips,
-                text: $background,
-                focusValue: backgroundFocus,
-                identifier: "story.setup.profile.background"
-            )
-
-            promptField(
-                index: "四",
-                title: "入场切入方式",
-                question: "希望从开篇哪一刻、以什么方式介入？",
-                placeholder: "例如：在原著开篇众人议事之际推门递上急信",
-                chips: entryHookChips,
-                text: $entryHook,
-                focusValue: entryHookFocus,
-                identifier: "story.setup.profile.entryHook"
-            )
-
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    isPremiseNoteExpanded.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("补充切入说明（可选）")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(appearance.secondary)
-                        Spacer(minLength: 8)
-                        Image(systemName: isPremiseNoteExpanded || !premise.isEmpty ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.secondary.opacity(0.75))
-                    }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.setup.premise.toggle")
-
-                if isPremiseNoteExpanded || !premise.isEmpty {
-                    TextField("", text: $premise, axis: .vertical)
-                    .lineLimit(2...4)
-                    .focused(focusedField, equals: premiseFocus)
-                    .disabled(isDisabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 68, alignment: .topLeading)
-                    .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
-                            .allowsHitTesting(false)
-                    }
-                    .accessibilityIdentifier("story.setup.premise")
-                }
-            }
-        }
-    }
-
-    private func promptField(
-        index: String,
-        title: String,
-        question: String,
-        placeholder: String,
-        chips: [String],
-        text: Binding<String>,
-        focusValue: FocusValue,
-        identifier: String
-    ) -> some View {
-        let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(index)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(appearance.accent)
-                    .frame(width: 18, height: 18)
-                    .background(appearance.accentSoft, in: Circle())
-                    .accessibilityHidden(true)
-
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-
-                Spacer(minLength: 8)
-
-                if !trimmed.isEmpty && !isDisabled {
-                    Button("清空") {
-                        text.wrappedValue = ""
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(appearance.secondary)
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Text(question)
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(chips, id: \.self) { chip in
-                        let isSelected = trimmed == chip
-                        Button {
-                            text.wrappedValue = chip
-                            StoryHaptics.selection()
-                        } label: {
-                            Text(chip)
-                                .font(.caption2.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? appearance.accent : appearance.foreground.opacity(0.84))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    isSelected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.72),
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            isSelected ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.65),
-                                            lineWidth: 0.6
-                                        )
-                                        .allowsHitTesting(false)
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isDisabled)
-                    }
-                }
-                .padding(.vertical, 1)
-            }
-
-            TextField("", text: text, axis: .vertical)
-                .font(.footnote)
-                .lineLimit(2...4)
-                .focused(focusedField, equals: focusValue)
-                .disabled(isDisabled)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .frame(minHeight: 54, alignment: .topLeading)
-                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.85), lineWidth: 0.85)
-                        .allowsHitTesting(false)
-                }
-                .accessibilityIdentifier(identifier)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.subtleSurface.opacity(0.32), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.48), lineWidth: 0.6)
-                .allowsHitTesting(false)
-        }
     }
 }
 
@@ -3378,316 +2991,5 @@ private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
         ))
         .disabled(hasConfiguredModel ? !canGenerate : isStartingStory)
         .accessibilityIdentifier(hasConfiguredModel ? "story.setup.opening.offline" : "story.setup.opening.configModel")
-    }
-}
-
-// MARK: - Setup Step Progress Bar
-
-@MainActor
-private struct StorySetupStepProgressBar: View {
-    let currentStep: Int
-    let stepTitles: [String]
-    let canJumpToQuestionnaire: Bool
-    let canJumpToOpening: Bool
-    let appearance: LibraryAppearance
-    let onSelectStep: (Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(Array(stepTitles.enumerated()), id: \.offset) { idx, title in
-                    let isCurrent = idx == currentStep
-                    let isCompleted = idx < currentStep
-                    let isEnabled = idx == 0 || (idx == 1 && canJumpToQuestionnaire) || (idx == 2 && canJumpToOpening)
-                    Button {
-                        if isEnabled {
-                            onSelectStep(idx)
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("\(idx + 1)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isCurrent || isCompleted ? (appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white) : appearance.secondary)
-                                .frame(width: 18, height: 18)
-                                .background(
-                                    isCurrent ? appearance.accent : (isCompleted ? appearance.accent.opacity(0.65) : appearance.subtleSurface),
-                                    in: Circle()
-                                )
-                            Text(title)
-                                .font(.caption.weight(isCurrent ? .semibold : .medium))
-                                .foregroundStyle(isCurrent ? appearance.foreground : appearance.secondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            isCurrent ? appearance.accentSoft : appearance.surface.opacity(0.75),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(isCurrent ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.6), lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!isEnabled)
-                    .opacity(isEnabled ? 1 : 0.5)
-                }
-            }
-
-            GeometryReader { geo in
-                let fraction = CGFloat(currentStep + 1) / CGFloat(max(1, stepTitles.count))
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(appearance.subtleSurface)
-                    Capsule()
-                        .fill(appearance.accent)
-                        .frame(width: max(16, geo.size.width * fraction))
-                }
-            }
-            .frame(height: 3)
-            .accessibilityHidden(true)
-        }
-        .accessibilityIdentifier("story.setup.stepProgress")
-    }
-}
-
-// MARK: - Independent AI Guided Questionnaire Step View
-
-@MainActor
-private struct StoryGuidedQuestionnaireStepView: View {
-    let bookTitle: String
-    let roleName: String
-    let questions: [StoryImmersiveOpeningGenerator.Question]
-    @Binding var answers: [String]
-    @Binding var currentIndex: Int
-    let isGeneratingQuestions: Bool
-    let statusMessage: String?
-    let hasConfiguredModel: Bool
-    let appearance: LibraryAppearance
-    let reduceMotion: Bool
-    let onRegenerateQuestions: () -> Void
-    let onBackToBookAndRole: () -> Void
-    let onFinishQuestionnaire: () -> Void
-
-    private var safeIndex: Int {
-        guard !questions.isEmpty else { return 0 }
-        return min(max(0, currentIndex), questions.count - 1)
-    }
-
-    private var activeQuestion: StoryImmersiveOpeningGenerator.Question? {
-        guard questions.indices.contains(safeIndex) else { return nil }
-        return questions[safeIndex]
-    }
-
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            headerRow
-
-            if isGeneratingQuestions {
-                loadingCard
-            } else if let question = activeQuestion {
-                questionCard(question: question, index: safeIndex)
-            }
-
-            navigationRow
-        }
-        .accessibilityIdentifier("story.setup.questionnaire.step")
-    }
-
-    private var headerRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Label("AI 角色提问引导", systemImage: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(appearance.accentSoft, in: Capsule())
-                Spacer(minLength: 4)
-                if !questions.isEmpty {
-                    Text("第 \(safeIndex + 1) / \(questions.count) 题")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(appearance.secondary)
-                }
-            }
-            Text("《\(bookTitle)》· \(roleName)")
-                .font(.system(.headline, design: .serif).weight(.semibold))
-                .foregroundStyle(appearance.foreground)
-            if let statusMessage {
-                Text(statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var loadingCard: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .tint(appearance.accent)
-            Text("正在结合原著开篇生成防剧透角色问题…")
-                .font(.subheadline)
-                .foregroundStyle(appearance.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(.vertical, 36)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func questionCard(question: StoryImmersiveOpeningGenerator.Question, index: Int) -> some View {
-        let answerBinding = Binding<String>(
-            get: { answers.indices.contains(index) ? answers[index] : "" },
-            set: { newValue in
-                while answers.count <= index {
-                    answers.append("")
-                }
-                answers[index] = newValue
-            }
-        )
-        return VStack(alignment: .leading, spacing: 14) {
-            Text(question.question)
-                .font(.system(.title3, design: .serif).weight(.semibold))
-                .foregroundStyle(appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !question.suggestions.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("快捷灵感（点选填入）")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(appearance.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(question.suggestions, id: \.self) { chip in
-                                let isSelected = answerBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == chip
-                                Button {
-                                    StoryHaptics.selection()
-                                    answerBinding.wrappedValue = chip
-                                } label: {
-                                    Text(chip)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(isSelected ? primaryButtonForeground : appearance.accent)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(isSelected ? appearance.accent : appearance.accentSoft, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            }
-
-            TextField("", text: answerBinding, axis: .vertical)
-                .lineLimit(3...6)
-                .font(.subheadline)
-                .padding(12)
-                .background(appearance.subtleSurface.opacity(0.8), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-
-            if hasConfiguredModel {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
-                        StoryHaptics.selection()
-                        onRegenerateQuestions()
-                    } label: {
-                        Label("重新生成问题", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(appearance.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.accent.opacity(0.32), lineWidth: 0.8)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: appearance.cardShadow, radius: 6, x: 0, y: 2)
-    }
-
-    private var navigationRow: some View {
-        let isLastQuestion = safeIndex >= max(0, questions.count - 1)
-        return HStack(spacing: 12) {
-            Button {
-                StoryHaptics.selection()
-                if safeIndex > 0 {
-                    if reduceMotion {
-                        currentIndex = safeIndex - 1
-                    } else {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                            currentIndex = safeIndex - 1
-                        }
-                    }
-                } else {
-                    onBackToBookAndRole()
-                }
-            } label: {
-                Text(safeIndex > 0 ? "上一题" : "返回选书")
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: .infinity, minHeight: 46)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: appearance.secondary,
-                surface: appearance.subtleSurface.opacity(0.8),
-                border: appearance.edge.opacity(0.7),
-                cornerRadius: 16
-            ))
-            .disabled(isGeneratingQuestions)
-
-            Button {
-                StoryHaptics.selection()
-                if isLastQuestion {
-                    onFinishQuestionnaire()
-                } else {
-                    if reduceMotion {
-                        currentIndex = safeIndex + 1
-                    } else {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                            currentIndex = safeIndex + 1
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(isLastQuestion ? "生成专属开场白" : "下一题")
-                        .font(.subheadline.weight(.semibold))
-                    Image(systemName: isLastQuestion ? "sparkles" : "arrow.right")
-                        .font(.caption.weight(.semibold))
-                        .accessibilityHidden(true)
-                }
-                .frame(maxWidth: .infinity, minHeight: 46)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: appearance.accent,
-                cornerRadius: 16
-            ))
-            .disabled(isGeneratingQuestions)
-            .accessibilityIdentifier(isLastQuestion ? "story.setup.questionnaire.finish" : "story.setup.questionnaire.next")
-        }
     }
 }

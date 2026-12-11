@@ -78,12 +78,15 @@ public struct StoryModelConfiguration: Equatable, Sendable {
     // Disambiguates credentials when another role uses the same endpoint and model.
     internal enum CredentialScope: Sendable { case chat, summary, onboarding, directorSummary, directorChat }
     internal var credentialScope: CredentialScope = .chat
+    internal var assignedProfileID: UUID?
+    internal var featureBinding: (slot: StoryFeatureModelSlot, id: UUID)?
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.endpoint.absoluteString.utf8.elementsEqual(rhs.endpoint.absoluteString.utf8)
             && lhs.model.utf8.elementsEqual(rhs.model.utf8)
             && lhs.directStorySend == rhs.directStorySend
             && lhs.runtime == rhs.runtime
+            && lhs.featureBinding?.id == rhs.featureBinding?.id && lhs.featureBinding?.slot == rhs.featureBinding?.slot
     }
 }
 
@@ -100,6 +103,11 @@ enum StoryModelVaultError: LocalizedError {
         case .configurationChanged: return "模型配置已删除或发生变化，请重新预览后发送。"
         }
     }
+}
+
+public extension Notification.Name {
+    static let storyModelConfigurationDidChange = Notification.Name("YueJing.StoryModelConfigurationDidChange")
+    static let storyTavernSettingsDidChange = Notification.Name("YueJing.StoryTavernSettingsDidChange")
 }
 
 public enum StoryModelVault {
@@ -271,27 +279,43 @@ public enum StoryModelVault {
         return data
     }
 
-    private final class ConfigCache: @unchecked Sendable {
-        var chat: StoryModelConfiguration??
-        var summary: StoryModelConfiguration??
-        var onboarding: StoryModelConfiguration??
+    // A nil slot is a cache miss; an empty snapshot is a confirmed missing record.
+    struct Metadata: Sendable {
+        let configuration: StoryModelConfiguration?
+        let hasKey: Bool
+        init(_ record: Record?, scope: StoryModelConfiguration.CredentialScope) throws {
+            configuration = try record?.validated(scope: scope)
+            hasKey = record?.apiKey.isEmpty == false
+        }
+        func hasKey(for endpoint: String) -> Bool {
+            hasKey && configuration.map { StoryImageModelVault.sameOrigin($0.endpoint.absoluteString, endpoint) } == true
+        }
+    }
+    // Each instance belongs to one vault and is always accessed inside that vault's cacheLock.
+    final class ConfigCache: @unchecked Sendable {
+        var chat: Metadata?, summary: Metadata?, onboarding: Metadata?
+        func value(_ slot: ReferenceWritableKeyPath<ConfigCache, Metadata?>, _ scope: StoryModelConfiguration.CredentialScope, read: () throws -> Record?) throws -> Metadata {
+            if let existing = self[keyPath: slot] { return existing }
+            let result = try Metadata(read(), scope: scope)
+            self[keyPath: slot] = result
+            return result
+        }
     }
     private static let cacheLock = NSLock()
     private static let configCache = ConfigCache()
-
-    // Serialize misses with successful Keychain mutations. Only validated metadata escapes the loader.
-    private static func cachedConfiguration(_ slot: ReferenceWritableKeyPath<ConfigCache, StoryModelConfiguration??>, read: () throws -> StoryModelConfiguration?) rethrows -> StoryModelConfiguration? {
-        try cacheLock.withLock {
-            if let cached = configCache[keyPath: slot] { return cached }
-            let value = try read()
-            configCache[keyPath: slot] = .some(value)
-            return value
-        }
+    static func notifyConfigurationChange() {
+        Task { @MainActor in NotificationCenter.default.post(name: .storyModelConfigurationDidChange, object: nil) }
     }
-
-    public static func load() throws -> StoryModelConfiguration? {
-        try cachedConfiguration(\.chat) { try read()?.validated(scope: .chat) }
+    private static func chatMetadata() throws -> Metadata {
+        try cacheLock.withLock { try configCache.value(\.chat, .chat, read: read) }
     }
+    private static func summaryMetadata() throws -> Metadata {
+        try cacheLock.withLock { try configCache.value(\.summary, .summary) { try readProfiles().activeSummary?.textRecord } }
+    }
+    private static func onboardingMetadata() throws -> Metadata {
+        try cacheLock.withLock { try configCache.value(\.onboarding, .onboarding) { try readProfiles().activeOnboarding?.textRecord } }
+    }
+    public static func load() throws -> StoryModelConfiguration? { try chatMetadata().configuration }
 
     static func credential(for expected: StoryModelConfiguration, record: Record?, requireDirectApproval: Bool = false) throws -> String {
         guard let record else { throw StoryModelVaultError.configurationChanged }
@@ -310,11 +334,11 @@ public enum StoryModelVault {
     }
 
     public static func hasSavedKey() -> Bool {
-        (try? read()?.apiKey.isEmpty) == false
+        (try? chatMetadata().hasKey) == true
     }
 
     public static func hasSavedKey(sameOriginAs endpoint: String) -> Bool {
-        hasSavedKey(sameOriginAs: endpoint, readRecord: read)
+        (try? chatMetadata().hasKey(for: endpoint)) == true
     }
 
     static func hasSavedKey(sameOriginAs endpoint: String, readRecord: () throws -> Record?) -> Bool {
@@ -373,12 +397,30 @@ public enum StoryModelVault {
         return record
     }
 
+    /// Apply only runtime changes against the same saved configuration. Never move or replace credentials.
+    public static func updateRuntime(_ runtime: StoryModelRuntimeSettings, directStorySend: Bool,
+                                     expected: StoryModelConfiguration) throws -> StoryModelConfiguration {
+        let updated = try cacheLock.withLock {
+            guard var record = try read(), try record.validated() == expected else { throw StoryModelVaultError.configurationChanged }
+            record.runtime = runtime; record.directStorySend = directStorySend
+            let metadata = try Metadata(record, scope: .chat)
+            try writeData(JSONEncoder().encode(record), identity: identity)
+            configCache.chat = metadata
+            var result = expected
+            result.runtime = runtime; result.directStorySend = directStorySend
+            return result
+        }
+        notifyConfigurationChange()
+        return updated
+    }
+
     private static func write(_ record: Record) throws {
         guard let data = try? JSONEncoder().encode(record) else { throw StoryModelVaultError.unavailable }
         try cacheLock.withLock {
             try writeData(data, identity: identity)
             configCache.chat = nil
         }
+        notifyConfigurationChange()
     }
 
     private static func writeData(_ data: Data, identity: [String: Any]) throws {
@@ -398,8 +440,9 @@ public enum StoryModelVault {
         try cacheLock.withLock {
             let status = SecItemDelete(identity as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
-            configCache.chat = .some(nil)
+            configCache.chat = nil
         }
+        notifyConfigurationChange()
     }
 }
 
@@ -408,11 +451,12 @@ extension StoryModelVault {
         let metadata: StoryModelProfile
         let apiKey: String
         let approvedLANEndpoint: String?
+        var directStorySend: Bool? = nil
         var runtime: StoryModelRuntimeSettings? = nil
 
         var textRecord: Record {
             Record(endpoint: metadata.endpoint, model: metadata.model, apiKey: apiKey,
-                   approvedLANEndpoint: approvedLANEndpoint, runtime: runtime ?? .default)
+                   approvedLANEndpoint: approvedLANEndpoint, directStorySend: directStorySend, runtime: runtime ?? .default)
         }
     }
 
@@ -455,6 +499,7 @@ extension StoryModelVault {
             configCache.summary = nil
             configCache.onboarding = nil
         }
+        notifyConfigurationChange()
     }
 
     public static func listProfiles() throws -> [StoryModelProfile] {
@@ -464,7 +509,7 @@ extension StoryModelVault {
     @discardableResult
     public static func saveProfile(id: UUID = UUID(), name: String, role: StoryModelProfileRole, endpoint: String,
                                    model: String, apiKey: String, approvedLANEndpoint: String? = nil, size: String? = nil,
-                                   preserveSavedKeyIfEmpty: Bool = false, runtime: StoryModelRuntimeSettings? = nil) throws -> StoryModelProfile {
+                                   preserveSavedKeyIfEmpty: Bool = false, runtime: StoryModelRuntimeSettings? = nil, directStorySend: Bool = false) throws -> StoryModelProfile {
         profilesLock.lock(); defer { profilesLock.unlock() }
         var profiles = try readProfiles()
         var key = apiKey
@@ -495,7 +540,7 @@ extension StoryModelVault {
         if !key.isEmpty { try validateKey(key) }
         let metadata = StoryModelProfile(id: id, name: name, role: role, endpoint: url.absoluteString, model: model, size: size)
         let entry = SavedProfile(metadata: metadata, apiKey: key, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil,
-                                 runtime: runtime)
+                                 directStorySend: role != .image && directStorySend, runtime: runtime)
         if let index = profiles.entries.firstIndex(where: { $0.metadata.id == id }) {
             profiles.entries[index] = entry
         } else {
@@ -532,28 +577,43 @@ extension StoryModelVault {
         try writeProfiles(profiles)
     }
 
+    public static func resolveFeatureConfiguration(for slot: StoryFeatureModelSlot, fallback: StoryModelConfiguration? = nil) -> StoryModelConfiguration? {
+        if let id = StoryFeatureModelRouting.profileID(for: slot) {
+            guard var chosen = try? loadConfiguration(forProfileID: id) else { return nil }
+            chosen.featureBinding = (slot, id)
+            return chosen
+        }
+        if var summary = try? loadSummaryConfiguration() {
+            summary.credentialScope = .directorSummary // Only the active summary credential, not a matching chat profile.
+            return summary
+        }
+        return fallback
+    }
+
     public static func loadConfiguration(forProfileID id: UUID) throws -> StoryModelConfiguration? {
         let saved = try readProfiles().entries.first {
             $0.metadata.id == id && ($0.metadata.role == .chat || $0.metadata.role == .summary)
         }
         guard let saved else { return nil }
-        return try saved.textRecord.validated(scope: saved.metadata.role == .summary ? .summary : .chat)
+        var config = try saved.textRecord.validated(scope: saved.metadata.role == .summary ? .summary : .chat)
+        config.assignedProfileID = id
+        return config
     }
 
     public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {
-        try cachedConfiguration(\.summary) { try readProfiles().activeSummary?.textRecord.validated(scope: .summary) }
+        try summaryMetadata().configuration
     }
 
     public static func hasSavedSummaryKey() -> Bool {
-        (try? readProfiles().activeSummary?.apiKey.isEmpty) == false
+        (try? summaryMetadata().hasKey) == true
     }
 
     public static func hasSavedSummaryKey(sameOriginAs endpoint: String) -> Bool {
-        hasSavedKey(sameOriginAs: endpoint) { try readProfiles().activeSummary?.textRecord }
+        (try? summaryMetadata().hasKey(for: endpoint)) == true
     }
 
     public static func loadOnboardingConfiguration() throws -> StoryModelConfiguration? {
-        try cachedConfiguration(\.onboarding) { try loadOnboardingConfiguration(storage: keychainProfiles) }
+        try onboardingMetadata().configuration
     }
 
     static func loadOnboardingConfiguration(storage: ProfileStorage) throws -> StoryModelConfiguration? {
@@ -561,11 +621,11 @@ extension StoryModelVault {
     }
 
     public static func hasSavedOnboardingKey() -> Bool {
-        (try? readProfiles().activeOnboarding?.apiKey.isEmpty) == false
+        (try? onboardingMetadata().hasKey) == true
     }
 
     public static func hasSavedOnboardingKey(sameOriginAs endpoint: String) -> Bool {
-        hasSavedKey(sameOriginAs: endpoint) { try readProfiles().activeOnboarding?.textRecord }
+        (try? onboardingMetadata().hasKey(for: endpoint)) == true
     }
 
     static func onboardingKey(sameOriginAs endpoint: String, reuseSummaryKey: Bool = false, reuseChatKey: Bool = false,
@@ -600,20 +660,20 @@ extension StoryModelVault {
     @discardableResult
     public static func saveSummaryConfiguration(endpoint: String, model: String, apiKey: String, keepExistingKey: Bool = false,
                                                 reuseChatKey: Bool = false, approvedLANEndpoint: String? = nil,
-                                                runtime: StoryModelRuntimeSettings = .default, name: String? = nil) throws -> StoryModelConfiguration {
+                                                runtime: StoryModelRuntimeSettings = .default, name: String? = nil, directStorySend: Bool = false) throws -> StoryModelConfiguration {
         try saveSummaryConfiguration(endpoint: endpoint, model: model, apiKey: apiKey, keepExistingKey: keepExistingKey,
                                      reuseChatKey: reuseChatKey, approvedLANEndpoint: approvedLANEndpoint, runtime: runtime,
-                                     name: name, storage: keychainProfiles, readChat: read)
+                                     name: name, directStorySend: directStorySend, storage: keychainProfiles, readChat: read)
     }
 
     @discardableResult
     static func saveSummaryConfiguration(endpoint: String, model: String, apiKey: String, keepExistingKey: Bool = false,
                                          reuseChatKey: Bool = false, approvedLANEndpoint: String? = nil,
-                                         runtime: StoryModelRuntimeSettings = .default, name: String? = nil,
+                                         runtime: StoryModelRuntimeSettings = .default, name: String? = nil, directStorySend: Bool = false,
                                          storage: ProfileStorage, readChat: () throws -> Record?) throws -> StoryModelConfiguration {
         try saveTextConfiguration(slot: \.activeSummary, endpoint: endpoint, model: model, apiKey: apiKey,
                                   keepExistingKey: keepExistingKey, reuseSummaryKey: false, reuseChatKey: reuseChatKey,
-                                  approvedLANEndpoint: approvedLANEndpoint, runtime: runtime, name: name, storage: storage, readChat: readChat)
+                                  approvedLANEndpoint: approvedLANEndpoint, runtime: runtime, name: name, directStorySend: directStorySend, storage: storage, readChat: readChat)
     }
 
     @discardableResult
@@ -637,7 +697,7 @@ extension StoryModelVault {
 
     private static func saveTextConfiguration(slot: WritableKeyPath<Profiles, SavedProfile?>, endpoint: String, model: String,
                                               apiKey: String, keepExistingKey: Bool, reuseSummaryKey: Bool, reuseChatKey: Bool,
-                                              approvedLANEndpoint: String?, runtime: StoryModelRuntimeSettings, name: String?,
+                                              approvedLANEndpoint: String?, runtime: StoryModelRuntimeSettings, name: String?, directStorySend: Bool = false,
                                               storage: ProfileStorage, readChat: () throws -> Record?) throws -> StoryModelConfiguration {
         profilesLock.lock(); defer { profilesLock.unlock() }
         var profiles = try readProfiles(storage)
@@ -654,11 +714,27 @@ extension StoryModelVault {
         let metadata = StoryModelProfile(id: previous?.metadata.id ?? UUID(), name: name ?? previous?.metadata.name ?? model,
                                          role: .summary, endpoint: url.absoluteString, model: model, size: nil)
         let saved = SavedProfile(metadata: metadata, apiKey: key, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil,
-                                 runtime: runtime)
+                                 directStorySend: directStorySend, runtime: runtime)
         let configuration = try saved.textRecord.validated(scope: slot == \Profiles.activeOnboarding ? .onboarding : .summary)
         profiles[keyPath: slot] = saved
         try writeProfiles(profiles, to: storage)
         return configuration
+    }
+
+    public static func updateSummaryDirectSend(_ enabled: Bool) throws {
+        profilesLock.lock(); defer { profilesLock.unlock() }
+        var profiles = try readProfiles()
+        guard profiles.activeSummary != nil else { throw StoryModelVaultError.configurationChanged }
+        profiles.activeSummary?.directStorySend = enabled
+        try writeProfiles(profiles)
+    }
+
+    public static func updateProfileDirectSend(_ enabled: Bool, profileID: UUID) throws {
+        profilesLock.lock(); defer { profilesLock.unlock() }
+        var profiles = try readProfiles()
+        guard let index = profiles.entries.firstIndex(where: { $0.metadata.id == profileID && $0.metadata.role != .image }) else { throw StoryModelVaultError.configurationChanged }
+        profiles.entries[index].directStorySend = enabled
+        try writeProfiles(profiles)
     }
 
     public static func clearSummaryConfiguration() throws {
@@ -689,12 +765,18 @@ extension StoryModelVault {
         try readRecord(matching: expected, storage: keychainProfiles, readChat: read)
     }
 
-    static func readRecord(matching expected: StoryModelConfiguration, storage: ProfileStorage,
+    static func readRecord(matching expected: StoryModelConfiguration, storage: ProfileStorage, defaults: UserDefaults = .standard,
                            readChat: () throws -> Record?) throws -> Record? {
         func matches(_ record: Record) -> Bool {
             guard let validated = try? record.validated() else { return false }
             return expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8)
                 && expected.model.utf8.elementsEqual(validated.model.utf8)
+        }
+        if let binding = expected.featureBinding, StoryFeatureModelRouting.profileID(for: binding.slot, defaults: defaults) != binding.id { return nil }
+        if let id = expected.featureBinding?.id ?? expected.assignedProfileID {
+            guard let saved = try readProfiles(storage).entries.first(where: { $0.metadata.id == id && $0.metadata.role != .image }),
+                  matches(saved.textRecord) else { return nil }
+            return saved.textRecord
         }
         let profiles: Profiles
         switch expected.credentialScope {

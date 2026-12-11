@@ -296,6 +296,25 @@ extension StoryCharacterBuildAndDeconstructionTests {
     }
 
     @Test func duePresetTaskFailureReportsAuxiliaryNoticeWithoutBlockingRemainingTasks() async throws {
+        try await MainActor.run {
+            let id = UUID(), notices = StoryAuxiliaryModelNoticeCenter()
+            let sensitive = "https://secret.invalid/book/private-path"
+            let error = NSError(domain: sensitive, code: 1, userInfo: [NSLocalizedDescriptionKey: sensitive])
+            let first = StoryAuxiliaryModelFailure(kind: .chat, sessionID: id, taskName: sensitive, modelName: sensitive, error: error)
+            let second = StoryAuxiliaryModelFailure(kind: .script, sessionID: id, taskName: sensitive, modelName: nil, error: error)
+            notices.report(first); notices.report(second)
+            #expect(notices.queuedFailures(for: id).map(\.id) == [first.id, second.id])
+            notices.dismissFailure(id: second.id, sessionID: id)
+            #expect(notices.latestFailureBySession[id]?.id == first.id)
+            let suite = UUID().uuidString, defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let log = StoryRequestLogCenter(defaults: defaults)
+            log.recordFailure(sessionID: id, role: .script, error: error)
+            let stored = try #require(defaults.data(forKey: "story.requestLog.v1"))
+            #expect(!String(decoding: stored, as: UTF8.self).contains("secret.invalid"))
+            #expect(StoryRequestLogCenter(defaults: defaults).entries == log.entries)
+            log.clear(sessionID: id); #expect(log.entries.isEmpty)
+        }
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
         let json = #"{"prompts":[{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}"#

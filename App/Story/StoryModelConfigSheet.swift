@@ -13,6 +13,7 @@ final class StoryModelRoleDraftStore: ObservableObject {
         var preserveKeyAcrossOriginChange = false
         var reuseSummaryKey = false
         var reuseChatKey = false
+        var directStorySend = false
     }
 
     struct ImageDraft {
@@ -26,7 +27,6 @@ final class StoryModelRoleDraftStore: ObservableObject {
     }
 
     @Published var summary = AuxiliaryDraft()
-    @Published var onboarding = AuxiliaryDraft()
     @Published var image = ImageDraft()
 }
 
@@ -41,7 +41,6 @@ struct StoryModelConfigSheet: View {
     private enum RoleTab: String, CaseIterable, Identifiable {
         case chat = "主对话"
         case summary = "摘要/任务"
-        case onboarding = "入戏问答"
         case image = "生图模型"
 
         var id: String { rawValue }
@@ -51,8 +50,8 @@ struct StoryModelConfigSheet: View {
     @StateObject private var roleDrafts = StoryModelRoleDraftStore()
     @State private var hasSavedChatKey = false
     @State private var preserveKeyAcrossOriginChange = false
+    @State private var roleRefreshID = UUID()
     @State private var summaryModelName: String?
-    @State private var onboardingModelName: String?
     @State private var imageModelName: String?
     @State private var existingConfig: StoryModelConfiguration?
     @State private var endpointText: String = ""
@@ -203,8 +202,8 @@ struct StoryModelConfigSheet: View {
     }
 
     private var isSameOriginAsSavedChat: Bool {
-        guard let normalized = normalizedEndpoint else { return false }
-        return StoryModelVault.hasSavedKey(sameOriginAs: normalized)
+        guard hasSavedChatKey, let saved = existingConfig, let normalized = normalizedEndpoint else { return false }
+        return StoryImageModelVault.sameOrigin(saved.endpoint.absoluteString, normalized)
     }
 
     private var needsOriginKeyDecision: Bool {
@@ -286,9 +285,9 @@ struct StoryModelConfigSheet: View {
 
         let errorMessage: String?
         if firstTokenInvalid {
-            errorMessage = "首字 / 请求超时需为不小于 5 的数字（秒），留空默认 60 秒。"
+            errorMessage = "首字 / 请求超时需为不小于 5 的数字（秒），留空默认 120 秒。"
         } else if totalInvalid {
-            errorMessage = "总响应超时需为不小于 10 的数字（秒），留空默认 180 秒。"
+            errorMessage = "总响应超时需为不小于 10 的数字（秒），留空默认 300 秒。"
         } else if contextParsed.isInvalid {
             errorMessage = "上下文历史幕数留空表示全部，填写时需为正整数。"
         } else if tempParsed.isInvalid {
@@ -366,16 +365,6 @@ struct StoryModelConfigSheet: View {
                             hasSavedChatKey: hasSavedChatKey,
                             onChanged: { refreshRoleSummaries() }
                         )
-                    case .onboarding:
-                        StoryOnboardingModelConfigTab(
-                            appearance: appearance,
-                            draftStore: roleDrafts,
-                            summaryEndpoint: (try? StoryModelVault.loadSummaryConfiguration())?.endpoint.absoluteString,
-                            hasSavedSummaryKey: StoryModelVault.hasSavedSummaryKey(),
-                            chatEndpoint: existingConfig?.endpoint.absoluteString,
-                            hasSavedChatKey: hasSavedChatKey,
-                            onChanged: { refreshRoleSummaries() }
-                        )
                     case .image:
                         StoryImageModelConfigCard(
                             appearance: appearance,
@@ -399,7 +388,7 @@ struct StoryModelConfigSheet: View {
             .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
+                    Button("完成") { finishConfiguration() }
                         .font(AppVisualStyle.actionFont)
                         .foregroundStyle(appearance.accent)
                         .accessibilityIdentifier("story.model.close")
@@ -424,9 +413,9 @@ struct StoryModelConfigSheet: View {
         } message: {
             Text("将清除接口、模型、密钥及已保存授权，不影响已有故事记录。")
         }
-        .onAppear {
+        .task {
             isViewActive = true
-            loadCurrentConfiguration()
+            await loadCurrentConfiguration()
         }
         .onDisappear {
             isViewActive = false
@@ -501,12 +490,6 @@ struct StoryModelConfigSheet: View {
                         isConfigured: summaryModelName != nil,
                         isSelected: selectedTab == .summary
                     ) { selectedTab = .summary }
-                    roleStatusPill(
-                        title: "入戏问答",
-                        detail: onboardingModelName ?? (summaryModelName != nil ? "跟摘要" : "跟主对话"),
-                        isConfigured: onboardingModelName != nil,
-                        isSelected: selectedTab == .onboarding
-                    ) { selectedTab = .onboarding }
                     roleStatusPill(
                         title: "生图",
                         detail: imageModelName ?? "未配置",
@@ -591,9 +574,10 @@ struct StoryModelConfigSheet: View {
                     roleDrafts.image.isHydrated = false
                 }
                 refreshRoleSummaries()
-                feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/提问模型" : "生图模型"))配置档。")
+                feedbackMessage = (false, "已切换\(activatedRole == .chat ? "对话主模型" : (activatedRole == .summary ? "摘要/任务模型" : "生图模型"))配置档。")
             }
         )
+        StoryFeatureModelRoutingCard(appearance: appearance)
         if let feedbackMessage {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -624,9 +608,14 @@ struct StoryModelConfigSheet: View {
     }
 
     private func refreshRoleSummaries() {
-        summaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model
-        onboardingModelName = (try? StoryModelVault.loadOnboardingConfiguration())?.model
-        imageModelName = (try? StoryImageModelVault.load())?.model
+        let id = UUID(); roleRefreshID = id
+        Task { @MainActor in
+            let (summary, image) = await Task.detached(priority: .userInitiated) {
+                (try? StoryModelVault.loadSummaryConfiguration(), (try? StoryImageModelVault.load())?.model)
+            }.value
+            guard isViewActive, roleRefreshID == id else { return }
+            summaryModelName = summary?.model; imageModelName = image
+        }
     }
 
     private func activeConfigCard(_ config: StoryModelConfiguration) -> some View {
@@ -1053,9 +1042,12 @@ struct StoryModelConfigSheet: View {
             .allowsHitTesting(false)
     }
 
-    private func loadCurrentConfiguration() {
+    private func loadCurrentConfiguration() async {
         do {
-            let loaded = try StoryModelVault.load()
+            let (loaded, hasKey) = try await Task.detached(priority: .userInitiated) {
+                (try StoryModelVault.load(), StoryModelVault.hasSavedKey())
+            }.value
+            guard !Task.isCancelled else { return }
             existingConfig = loaded
             if let loaded {
                 let savedURL = loaded.endpoint.absoluteString
@@ -1070,7 +1062,7 @@ struct StoryModelConfigSheet: View {
                 applyRuntimeSettings(.default)
             }
             apiKeyText = ""
-            hasSavedChatKey = StoryModelVault.hasSavedKey()
+            hasSavedChatKey = hasKey
             preserveKeyAcrossOriginChange = false
             refreshRoleSummaries()
         } catch {
@@ -1220,7 +1212,7 @@ struct StoryModelConfigSheet: View {
             HStack(alignment: .top, spacing: 10) {
                 runtimeNumberField(
                     title: "首字 / 请求超时（秒）",
-                    placeholder: "默认 60",
+                    placeholder: "默认 120",
                     text: $firstTokenTimeoutText,
                     field: .firstTokenTimeout,
                     keyboard: .decimalPad,
@@ -1229,7 +1221,7 @@ struct StoryModelConfigSheet: View {
                 )
                 runtimeNumberField(
                     title: "总响应超时（秒）",
-                    placeholder: "默认 180",
+                    placeholder: "默认 300",
                     text: $totalTimeoutText,
                     field: .totalTimeout,
                     keyboard: .decimalPad,
@@ -1240,7 +1232,7 @@ struct StoryModelConfigSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 runtimeNumberField(
                     title: "首字 / 请求超时（秒）",
-                    placeholder: "默认 60",
+                    placeholder: "默认 120",
                     text: $firstTokenTimeoutText,
                     field: .firstTokenTimeout,
                     keyboard: .decimalPad,
@@ -1249,7 +1241,7 @@ struct StoryModelConfigSheet: View {
                 )
                 runtimeNumberField(
                     title: "总响应超时（秒）",
-                    placeholder: "默认 180",
+                    placeholder: "默认 300",
                     text: $totalTimeoutText,
                     field: .totalTimeout,
                     keyboard: .decimalPad,
@@ -1681,6 +1673,9 @@ struct StoryModelConfigSheet: View {
         healthReport = nil
 
         healthCheckTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "模型自检")
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer {
                 if activeHealthCheckID == requestID {
                     isCheckingHealth = false
@@ -1695,6 +1690,8 @@ struct StoryModelConfigSheet: View {
                     apiKey: requestedKey,
                     approvedLANEndpoint: requestedApproved
                 )
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
                 guard !Task.isCancelled,
                       activeHealthCheckID == requestID,
                       isViewActive,
@@ -1710,8 +1707,12 @@ struct StoryModelConfigSheet: View {
                     highlightHTTPApprovalCard = false
                 }
             } catch is CancellationError {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .catalog, durationMs: durationMs)
                 return
             } catch {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
                 guard !Task.isCancelled,
                       activeHealthCheckID == requestID,
                       isViewActive else {
@@ -1798,6 +1799,9 @@ struct StoryModelConfigSheet: View {
         fetchTask?.cancel()
 
         fetchTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "查询模型列表")
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer {
                 if activeFetchID == requestID {
                     isFetchingModels = false
@@ -1811,6 +1815,8 @@ struct StoryModelConfigSheet: View {
                     apiKey: requestedKey,
                     approvedLANEndpoint: requestedApprovedHTTP
                 )
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
@@ -1826,8 +1832,12 @@ struct StoryModelConfigSheet: View {
                     catalogFeedback = (false, "已获取 \(models.count) 个模型，选择后需点击保存。")
                 }
             } catch is CancellationError {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .catalog, durationMs: durationMs)
                 return
             } catch {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
@@ -1839,6 +1849,25 @@ struct StoryModelConfigSheet: View {
                 catalogFeedback = (true, Self.formatCatalogFailure(error, isHTTP: isHTTP))
             }
         }
+    }
+
+    private func finishConfiguration() {
+        if let saved = existingConfig, matchesSavedEndpointExactly, trimmedModel == saved.model, trimmedKey.isEmpty {
+            guard let runtime = parsedRuntimeInput.settings else {
+                feedbackMessage = (true, parsedRuntimeInput.errorMessage ?? "请检查运行参数。")
+                return
+            }
+            if runtime != saved.runtime || directStorySendEnabled != saved.directStorySend {
+                do {
+                    let updated = try StoryModelVault.updateRuntime(runtime, directStorySend: directStorySendEnabled, expected: saved)
+                    existingConfig = updated; onSaved(updated)
+                } catch {
+                    feedbackMessage = (true, "保存运行参数失败：\(error.localizedDescription)")
+                    return
+                }
+            }
+        }
+        dismiss()
     }
 
     private func saveConfiguration() {
@@ -3172,6 +3201,8 @@ struct StoryImageModelConfigCard: View {
         healthReport = nil
 
         healthCheckTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "模型自检")
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer {
                 if activeHealthCheckID == requestID {
                     isCheckingHealth = false
@@ -3433,6 +3464,8 @@ struct StoryImageModelConfigCard: View {
         fetchTask?.cancel()
 
         fetchTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "查询模型列表")
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer {
                 if activeFetchID == requestID {
                     isFetchingModels = false
@@ -3479,6 +3512,147 @@ struct StoryImageModelConfigCard: View {
 // MARK: - Multi-Model Profile Switcher Card
 
 @MainActor
+private struct StoryFeatureModelRoutingCard: View {
+    let appearance: LibraryAppearance
+    @State private var profiles: [StoryModelProfile] = []
+    @State private var selectedProfileIDs: [StoryFeatureModelSlot: UUID?] = [:]
+    @State private var directSendBySlot: [StoryFeatureModelSlot: Bool] = [:]
+    @State private var routingErrorMessage: String?
+
+    private var textProfiles: [StoryModelProfile] {
+        profiles.filter { $0.role != .image }
+    }
+
+    private func slotTitle(_ slot: StoryFeatureModelSlot) -> String {
+        switch slot {
+        case .deconstruction: return "原著拆书"
+        case .illustrationDirector: return "正文画面导演"
+        case .fateDiceJudge: return "命运骰子裁判"
+        case .stageSummary: return "阶段摘要"
+        }
+    }
+
+    private func reloadRoutingState() {
+        profiles = (try? StoryModelVault.listProfiles()) ?? []
+        var idMap: [StoryFeatureModelSlot: UUID?] = [:]
+        var directMap: [StoryFeatureModelSlot: Bool] = [:]
+        for slot in StoryFeatureModelSlot.allCases {
+            let pid = StoryFeatureModelRouting.profileID(for: slot)
+            idMap[slot] = pid
+            if pid != nil {
+                directMap[slot] = StoryModelVault.resolveFeatureConfiguration(for: slot, fallback: nil)?.directStorySend ?? false
+            }
+        }
+        selectedProfileIDs = idMap
+        directSendBySlot = directMap
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("功能模型分流")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+            Text("为特定功能指定已保存的文本配置档；选择「跟随默认」时将沿用上方默认配置。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ForEach(StoryFeatureModelSlot.allCases, id: \.self) { slot in
+                let boundID = selectedProfileIDs[slot] ?? nil
+                let boundProfile = boundID.flatMap { id in textProfiles.first(where: { $0.id == id }) }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(slotTitle(slot))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 8)
+                        Picker(
+                            slotTitle(slot),
+                            selection: Binding<UUID?>(
+                                get: { selectedProfileIDs[slot] ?? nil },
+                                set: { newID in
+                                    selectedProfileIDs[slot] = newID
+                                    StoryFeatureModelRouting.setProfileID(newID, for: slot)
+                                    routingErrorMessage = nil
+                                    reloadRoutingState()
+                                    StoryHaptics.selection()
+                                }
+                            )
+                        ) {
+                            Text("跟随默认").tag(UUID?.none)
+                            ForEach(textProfiles) { profile in
+                                Text("\(profile.name) · \(profile.model)").tag(Optional(profile.id))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("story.model.featureRouting.\(slot.rawValue)")
+                    }
+
+                    if let boundProfile {
+                        let isApproved = directSendBySlot[slot] ?? false
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(boundProfile.model) · \(boundProfile.endpoint)")
+                                    .font(.caption2)
+                                    .foregroundStyle(appearance.secondary)
+                                    .lineLimit(1)
+                                Text(isApproved ? "已授权后台/分流直发" : "未授权后台/分流直发（可能被拦截）")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(isApproved ? appearance.accent : appearance.sealAccent)
+                            }
+                            Spacer(minLength: 4)
+                            Button(isApproved ? "撤销直发" : "授权直发") {
+                                do {
+                                    try StoryModelVault.updateProfileDirectSend(!isApproved, profileID: boundProfile.id)
+                                    routingErrorMessage = nil
+                                    reloadRoutingState()
+                                    StoryHaptics.selection()
+                                } catch {
+                                    routingErrorMessage = "更新配置档授权失败：\(error.localizedDescription)"
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isApproved ? appearance.secondary : appearance.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background((isApproved ? appearance.subtleSurface : appearance.accentSoft), in: Capsule())
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.model.featureRouting.directSend.\(slot.rawValue)")
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            if let routingErrorMessage {
+                Text(routingErrorMessage)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onAppear {
+            reloadRoutingState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in
+            reloadRoutingState()
+        }
+    }
+}
+
+@MainActor
 private struct StoryModelProfileSwitcherCard: View {
     let appearance: LibraryAppearance
     let currentEndpoint: String
@@ -3491,6 +3665,7 @@ private struct StoryModelProfileSwitcherCard: View {
     @State private var activeSummaryModel: String?
     @State private var newProfileName: String = ""
     @State private var selectedSaveRole: StoryModelProfileRole = .chat
+    @State private var saveProfileDirectSend = false
     @State private var isShowingSaveRow = false
     @State private var statusMessage: String?
 
@@ -3518,7 +3693,7 @@ private struct StoryModelProfileSwitcherCard: View {
             }
 
             if let activeSummaryModel, !activeSummaryModel.isEmpty {
-                Text("当前摘要/提问模型：\(activeSummaryModel)")
+                Text("当前摘要/任务模型：\(activeSummaryModel)")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
             }
@@ -3537,7 +3712,7 @@ private struct StoryModelProfileSwitcherCard: View {
                     HStack(spacing: 8) {
                         Picker("用途", selection: $selectedSaveRole) {
                             Text("对话主模型").tag(StoryModelProfileRole.chat)
-                            Text("摘要/提问模型").tag(StoryModelProfileRole.summary)
+                            Text("摘要/任务模型").tag(StoryModelProfileRole.summary)
                         }
                         .pickerStyle(.segmented)
 
@@ -3552,13 +3727,30 @@ private struct StoryModelProfileSwitcherCard: View {
                         .buttonStyle(.plain)
                         .disabled(currentEndpoint.isEmpty || currentModel.isEmpty)
                     }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(isOn: $saveProfileDirectSend) {
+                            Text("允许作为后台任务/分流直发档")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.foreground)
+                        }
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("story.model.profiles.saveDirectSend")
+
+                        Text("目标：\(currentEndpoint.isEmpty ? "当前地址" : currentEndpoint)（\(currentModel.isEmpty ? "当前模型" : currentModel)）。开启后若将该档用于后台摘要、周期任务或功能分流，可无需逐次确认直接发送，可能产生费用。")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .padding(10)
                 .background(appearance.page.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if profiles.isEmpty {
-                Text("尚未保存多模型预设档。填写下方接口后可点击「存为新档」，快速切换对话主模型与摘要/提问模型。")
+                Text("尚未保存多模型预设档。填写下方接口后可点击「存为新档」，快速切换对话主模型与摘要/任务模型。")
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3586,8 +3778,21 @@ private struct StoryModelProfileSwitcherCard: View {
                 .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .onAppear {
-            reloadProfiles()
+        .onChange(of: currentEndpoint) { _ in
+            if saveProfileDirectSend {
+                saveProfileDirectSend = false
+            }
+        }
+        .onChange(of: currentModel) { _ in
+            if saveProfileDirectSend {
+                saveProfileDirectSend = false
+            }
+        }
+        .task {
+            let (saved, summary) = await Task.detached(priority: .userInitiated) {
+                ((try? StoryModelVault.listProfiles()) ?? [], (try? StoryModelVault.loadSummaryConfiguration())?.model)
+            }.value
+            guard !Task.isCancelled else { return }; profiles = saved; activeSummaryModel = summary
         }
         .accessibilityIdentifier("story.model.profiles.card")
     }
@@ -3663,8 +3868,10 @@ private struct StoryModelProfileSwitcherCard: View {
                 apiKey: currentAPIKey,
                 approvedLANEndpoint: approvedHTTPEndpoint,
                 preserveSavedKeyIfEmpty: true,
-                runtime: selectedSaveRole == .chat ? currentRuntime : nil
+                runtime: selectedSaveRole == .chat ? currentRuntime : nil,
+                directStorySend: saveProfileDirectSend
             )
+            saveProfileDirectSend = false
             statusMessage = nil
             reloadProfiles()
         } catch {
@@ -3828,7 +4035,7 @@ private struct StoryEndpointHealthReportCard: View {
     }
 }
 
-// MARK: - Summary & Onboarding Role Config Tabs
+// MARK: - Summary Role Config Tab
 
 @MainActor
 private struct StorySummaryModelConfigTab: View {
@@ -3853,39 +4060,13 @@ private struct StorySummaryModelConfigTab: View {
 }
 
 @MainActor
-private struct StoryOnboardingModelConfigTab: View {
-    let appearance: LibraryAppearance
-    @ObservedObject var draftStore: StoryModelRoleDraftStore
-    let summaryEndpoint: String?
-    let hasSavedSummaryKey: Bool
-    let chatEndpoint: String?
-    let hasSavedChatKey: Bool
-    let onChanged: () -> Void
-
-    var body: some View {
-        StoryAuxiliaryRoleModelTab(
-            role: .onboarding,
-            appearance: appearance,
-            draftStore: draftStore,
-            summaryEndpoint: summaryEndpoint,
-            hasSavedSummaryKey: hasSavedSummaryKey,
-            chatEndpoint: chatEndpoint,
-            hasSavedChatKey: hasSavedChatKey,
-            onChanged: onChanged
-        )
-    }
-}
-
-@MainActor
 private struct StoryAuxiliaryRoleModelTab: View {
     enum Role {
         case summary
-        case onboarding
 
         var title: String {
             switch self {
             case .summary: return "摘要/任务模型"
-            case .onboarding: return "入戏问答模型"
             }
         }
 
@@ -3893,22 +4074,18 @@ private struct StoryAuxiliaryRoleModelTab: View {
             switch self {
             case .summary:
                 return "用于章节摘要、阶段记忆整理与后台循环任务，建议配置响应快、费用低的轻量模型；未配置时默认跟随「主对话模型」。"
-            case .onboarding:
-                return "专门用于新开局时的「入戏问答」防剧透提问生成，建议使用轻量快速模型；未单独配置时将按「摘要模型 → 主对话模型」顺序回退。"
             }
         }
 
         var resetButtonTitle: String {
             switch self {
             case .summary: return "恢复跟随主模型"
-            case .onboarding: return "恢复自动回退"
             }
         }
 
         var accessibilityPrefix: String {
             switch self {
             case .summary: return "story.summaryModel"
-            case .onboarding: return "story.onboardingModel"
             }
         }
     }
@@ -3924,6 +4101,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
 
     @State private var existingConfig: StoryModelConfiguration?
     @State private var programmaticEndpointSnapshot: String?
+    @State private var programmaticModelSnapshot: String?
     @State private var hasSavedOwnKey = false
     @State private var fetchedModels: [String] = []
     @State private var modelFilterText: String = ""
@@ -3946,13 +4124,11 @@ private struct StoryAuxiliaryRoleModelTab: View {
         get {
             switch role {
             case .summary: return draftStore.summary
-            case .onboarding: return draftStore.onboarding
             }
         }
         nonmutating set {
             switch role {
             case .summary: draftStore.summary = newValue
-            case .onboarding: draftStore.onboarding = newValue
             }
         }
     }
@@ -4041,13 +4217,8 @@ private struct StoryAuxiliaryRoleModelTab: View {
     }
 
     private var isSameOriginAsSavedOwn: Bool {
-        guard let normalized = normalizedEndpoint else { return false }
-        switch role {
-        case .summary:
-            return StoryModelVault.hasSavedSummaryKey(sameOriginAs: normalized)
-        case .onboarding:
-            return StoryModelVault.hasSavedOnboardingKey(sameOriginAs: normalized)
-        }
+        guard hasSavedOwnKey, let saved = existingConfig, let normalized = normalizedEndpoint else { return false }
+        return StoryImageModelVault.sameOrigin(saved.endpoint.absoluteString, normalized)
     }
 
     private var needsOriginKeyDecision: Bool {
@@ -4123,8 +4294,8 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 }
             }
         }
-        .onAppear {
-            loadCurrent()
+        .task {
+            await loadCurrent()
         }
         .onDisappear {
             fetchTask?.cancel()
@@ -4140,9 +4311,18 @@ private struct StoryAuxiliaryRoleModelTab: View {
             preserveKeyAcrossOriginChange = false
             reuseChatKey = false
             reuseSummaryKey = false
+            draftBinding(\.directStorySend).wrappedValue = false
             fetchedModels = []
             catalogFeedback = nil
             healthReport = nil
+        }
+        .onChange(of: modelText) { newValue in
+            if programmaticModelSnapshot == newValue {
+                programmaticModelSnapshot = nil
+                return
+            }
+            programmaticModelSnapshot = nil
+            draftBinding(\.directStorySend).wrappedValue = false
         }
         .confirmationDialog(
             "\(role.resetButtonTitle)？",
@@ -4193,6 +4373,44 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .lineLimit(2)
+            if let config = existingConfig, !config.directStorySend {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text("后台摘要与周期任务尚未开启直接发送授权，回合结束后将无法自动运行。")
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("立即开启") {
+                        do {
+                            try StoryModelVault.updateSummaryDirectSend(true)
+                            draftBinding(\.directStorySend).wrappedValue = true
+                            if var updated = existingConfig {
+                                updated.directStorySend = true
+                                existingConfig = updated
+                            }
+                            feedbackMessage = (false, "已开启摘要与周期任务直接发送授权。")
+                            onChanged()
+                        } catch {
+                            feedbackMessage = (true, "开启失败：\(error.localizedDescription)")
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(appearance.accentSoft, in: Capsule())
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.summaryModel.enableDirectSendNow")
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.sealSoft.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4204,12 +4422,33 @@ private struct StoryAuxiliaryRoleModelTab: View {
         }
     }
 
+    private var directSendSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: draftBinding(\.directStorySend)) {
+                Text("允许摘要与周期任务在回合后直接发送")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+            }
+            .tint(appearance.accent)
+            .accessibilityIdentifier("story.summaryModel.directSend")
+
+            Text("开启后，每当本幕结束自动生成阶段摘要、防吃书事实与周期任务时，将向 \(trimmedEndpoint.isEmpty ? "当前地址" : trimmedEndpoint)（\(trimmedModel.isEmpty ? "当前模型" : trimmedModel)）发送近期剧情与设定摘要，无需逐次确认，可能产生费用。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     private var formCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             quickSyncRow
             endpointSection
             modelSection
             apiKeySection
+            directSendSection
             healthCheckSection
         }
         .padding(16)
@@ -4224,7 +4463,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
 
     @ViewBuilder
     private var quickSyncRow: some View {
-        let hasSummary = role == .onboarding && summaryEndpoint != nil
+        let hasSummary = false
         let hasChat = chatEndpoint != nil
         if hasSummary || hasChat {
             HStack(spacing: 8) {
@@ -4472,11 +4711,6 @@ private struct StoryAuxiliaryRoleModelTab: View {
             }
 
             if trimmedKey.isEmpty {
-                if role == .onboarding && hasSavedSummaryKey {
-                    Toggle("沿用摘要模型密钥", isOn: draftBinding(\.reuseSummaryKey))
-                        .font(.caption.weight(.medium))
-                        .tint(appearance.accent)
-                }
                 if hasSavedChatKey {
                     Toggle("沿用主模型密钥", isOn: draftBinding(\.reuseChatKey))
                         .font(.caption.weight(.medium))
@@ -4542,26 +4776,31 @@ private struct StoryAuxiliaryRoleModelTab: View {
         }
     }
 
-    private func loadCurrent() {
-        let loaded: StoryModelConfiguration?
-        switch role {
-        case .summary:
-            loaded = try? StoryModelVault.loadSummaryConfiguration()
-            hasSavedOwnKey = StoryModelVault.hasSavedSummaryKey()
-        case .onboarding:
-            loaded = try? StoryModelVault.loadOnboardingConfiguration()
-            hasSavedOwnKey = StoryModelVault.hasSavedOnboardingKey()
+    private func setModelProgrammatically(_ value: String) {
+        if modelText != value {
+            programmaticModelSnapshot = value
+            modelText = value
         }
+    }
+
+    private func loadCurrent() async {
+        let (loaded, hasKey) = await Task.detached(priority: .userInitiated) {
+            ((try? StoryModelVault.loadSummaryConfiguration()), StoryModelVault.hasSavedSummaryKey())
+        }.value
+        guard !Task.isCancelled else { return }
+        hasSavedOwnKey = hasKey
         existingConfig = loaded
         guard !draft.isHydrated else { return }
         draft.isHydrated = true
         if let loaded {
             let url = loaded.endpoint.absoluteString
             setEndpointProgrammatically(url)
-            modelText = loaded.model
+            setModelProgrammatically(loaded.model)
             approvedHTTPEndpoint = URL(string: url)?.scheme?.lowercased() == "http" ? url : nil
+            draftBinding(\.directStorySend).wrappedValue = loaded.directStorySend
         } else {
             approvedHTTPEndpoint = nil
+            draftBinding(\.directStorySend).wrappedValue = false
         }
         apiKeyText = ""
         preserveKeyAcrossOriginChange = false
@@ -4571,29 +4810,37 @@ private struct StoryAuxiliaryRoleModelTab: View {
         guard let target = normalizedEndpoint else { return }
         let key = trimmedKey
         let approved = currentApprovedHTTP
-        let reuseSummary = role == .onboarding ? reuseSummaryKey : false
         let reuseChat = reuseChatKey
         fetchTask?.cancel()
         isFetchingModels = true
         catalogFeedback = nil
         fetchTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "查询模型列表")
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer { isFetchingModels = false }
             do {
                 let models = try await StoryModelCatalog.fetch(
                     endpoint: target,
                     apiKey: key,
                     approvedLANEndpoint: approved,
-                    preferSummaryVaultKey: role == .summary,
-                    preferOnboardingVaultKey: role == .onboarding,
-                    reuseSummaryKey: reuseSummary,
+                    preferSummaryVaultKey: true,
+                    preferOnboardingVaultKey: false,
+                    reuseSummaryKey: false,
                     reuseChatKey: reuseChat
                 )
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
                 guard !Task.isCancelled else { return }
                 fetchedModels = models
                 catalogFeedback = (false, models.isEmpty ? "接口返回空模型列表。" : "已获取 \(models.count) 个模型，点选后请保存。")
             } catch is CancellationError {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .catalog, durationMs: durationMs)
                 return
             } catch {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
                 catalogFeedback = (true, "获取模型列表失败：\(error.localizedDescription)")
             }
         }
@@ -4605,39 +4852,34 @@ private struct StoryAuxiliaryRoleModelTab: View {
         let model = trimmedModel
         let key = trimmedKey
         let approved = currentApprovedHTTP
-        let reuseSummary = role == .onboarding ? reuseSummaryKey : false
         let reuseChat = reuseChatKey
         healthTask?.cancel()
         isCheckingHealth = true
         healthReport = nil
         healthTask = Task { @MainActor in
+            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "模型自检")
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            defer { StoryActiveRequestLifecycle.shared.end(lease) }
             defer { isCheckingHealth = false }
             do {
-                let report: StoryEndpointHealthReport
-                switch role {
-                case .summary:
-                    report = try await StoryModelHealthChecker.checkSummary(
-                        endpoint: target,
-                        model: model,
-                        apiKey: key,
-                        approvedLANEndpoint: approved,
-                        reuseChatKey: reuseChat
-                    )
-                case .onboarding:
-                    report = try await StoryModelHealthChecker.checkOnboarding(
-                        endpoint: target,
-                        model: model,
-                        apiKey: key,
-                        approvedLANEndpoint: approved,
-                        reuseSummaryKey: reuseSummary,
-                        reuseChatKey: reuseChat
-                    )
-                }
+                let report = try await StoryModelHealthChecker.checkSummary(
+                    endpoint: target,
+                    model: model,
+                    apiKey: key,
+                    approvedLANEndpoint: approved,
+                    reuseChatKey: reuseChat
+                )
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
                 guard !Task.isCancelled else { return }
                 healthReport = report
             } catch is CancellationError {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .catalog, durationMs: durationMs)
                 return
             } catch {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
                 feedbackMessage = (true, "接口自检失败：\(error.localizedDescription)")
             }
         }
@@ -4649,37 +4891,25 @@ private struct StoryAuxiliaryRoleModelTab: View {
             feedbackMessage = (true, "接口地址已更换：请开启「更换地址后仍保留原密钥」、开启沿用开关，或填写新密钥。")
             return
         }
-        let wantsReuseOtherRoleKey = trimmedKey.isEmpty && (reuseChatKey || (role == .onboarding && reuseSummaryKey))
+        let wantsReuseOtherRoleKey = trimmedKey.isEmpty && reuseChatKey
         let canKeepSavedKey = trimmedKey.isEmpty && hasSavedOwnKey && (isSameOriginAsSavedOwn || preserveKeyAcrossOriginChange)
         let keepExisting = !wantsReuseOtherRoleKey && canKeepSavedKey
         do {
-            let saved: StoryModelConfiguration
-            switch role {
-            case .summary:
-                saved = try StoryModelVault.saveSummaryConfiguration(
-                    endpoint: target,
-                    model: trimmedModel,
-                    apiKey: trimmedKey,
-                    keepExistingKey: keepExisting,
-                    reuseChatKey: trimmedKey.isEmpty && !keepExisting && reuseChatKey,
-                    approvedLANEndpoint: currentApprovedHTTP
-                )
-                hasSavedOwnKey = StoryModelVault.hasSavedSummaryKey()
-            case .onboarding:
-                saved = try StoryModelVault.saveOnboardingConfiguration(
-                    endpoint: target,
-                    model: trimmedModel,
-                    apiKey: trimmedKey,
-                    keepExistingKey: keepExisting,
-                    reuseChatKey: trimmedKey.isEmpty && !keepExisting && reuseChatKey,
-                    reuseSummaryKey: trimmedKey.isEmpty && !keepExisting && reuseSummaryKey,
-                    approvedLANEndpoint: currentApprovedHTTP
-                )
-                hasSavedOwnKey = StoryModelVault.hasSavedOnboardingKey()
-            }
+            let runtime = try StoryModelVault.load()?.runtime ?? .default
+            let saved = try StoryModelVault.saveSummaryConfiguration(
+                endpoint: target,
+                model: trimmedModel,
+                apiKey: trimmedKey,
+                keepExistingKey: keepExisting,
+                reuseChatKey: trimmedKey.isEmpty && !keepExisting && reuseChatKey,
+                approvedLANEndpoint: currentApprovedHTTP,
+                runtime: runtime,
+                directStorySend: draft.directStorySend
+            )
+            hasSavedOwnKey = StoryModelVault.hasSavedSummaryKey()
             existingConfig = saved
             setEndpointProgrammatically(saved.endpoint.absoluteString)
-            modelText = saved.model
+            setModelProgrammatically(saved.model)
             apiKeyText = ""
             preserveKeyAcrossOriginChange = false
             reuseChatKey = false
@@ -4693,21 +4923,17 @@ private struct StoryAuxiliaryRoleModelTab: View {
 
     private func clearConfiguration() {
         do {
-            switch role {
-            case .summary:
-                try StoryModelVault.clearSummaryConfiguration()
-            case .onboarding:
-                try StoryModelVault.clearOnboardingConfiguration()
-            }
+            try StoryModelVault.clearSummaryConfiguration()
             existingConfig = nil
             setEndpointProgrammatically("")
-            modelText = ""
+            setModelProgrammatically("")
             apiKeyText = ""
             approvedHTTPEndpoint = nil
             hasSavedOwnKey = false
             preserveKeyAcrossOriginChange = false
             reuseSummaryKey = false
             reuseChatKey = false
+            draftBinding(\.directStorySend).wrappedValue = false
             fetchedModels = []
             healthReport = nil
             feedbackMessage = (false, "已\(role.resetButtonTitle)。")

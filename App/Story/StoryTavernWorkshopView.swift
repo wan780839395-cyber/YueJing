@@ -209,6 +209,9 @@ enum StoryDeclarativePluginSettings {
     static func saveAll(_ specs: [StoryDeclarativePluginSpec], defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(specs) else { return }
         defaults.set(data, forKey: storageKey)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+        }
     }
 
     static func loadSuiteMap(defaults: UserDefaults = .standard) -> [String: String] {
@@ -266,7 +269,10 @@ enum StoryQuickActionSettings {
     static func saveAll(_ actions: [StoryQuickAction], defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(actions) else { return }
         defaults.set(data, forKey: storageKey)
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: didChangeNotification, object: nil)
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+        }
     }
 }
 
@@ -326,9 +332,16 @@ struct StoryTavernWorkshopView: View {
 
     @State private var activeTab: SectionTab = .worldBook
     @State private var worldBookEntries: [StoryWorldBookRecord] = []
-    @State private var worldBookGroupMap: [String: String] = StoryWorldBookGroupSettings.loadMap()
+    @State private var worldBookGroupMap: [String: String] = [:]
     @State private var regexRules: [StoryRegexRecord] = []
-    @State private var quickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
+    @State private var quickActions: [StoryQuickAction] = []
+    @State private var installedPluginCount: Int = 0
+    @State private var enabledPluginCount: Int = 0
+    @State private var localDefaultsTask: Task<Void, Never>?
+
+    private enum WorkshopRoute: Hashable {
+        case plugins
+    }
     @State private var isLoading = false
     @State private var isImportingWorldBook = false
     @State private var togglingWorldBookGroup: String?
@@ -408,6 +421,7 @@ struct StoryTavernWorkshopView: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("内置酒馆")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)
@@ -421,6 +435,16 @@ struct StoryTavernWorkshopView: View {
                     .font(AppVisualStyle.actionFont)
                     .foregroundStyle(appearance.accent)
                     .accessibilityIdentifier("story.tavern.close")
+                }
+            }
+            .navigationDestination(for: WorkshopRoute.self) { destination in
+                switch destination {
+                case .plugins:
+                    StoryPluginListView(
+                        model: model,
+                        appearance: appearance,
+                        sessionID: sessionID
+                    )
                 }
             }
         }
@@ -454,11 +478,31 @@ struct StoryTavernWorkshopView: View {
             )
         }
         .onAppear {
-            worldBookGroupMap = StoryWorldBookGroupSettings.loadMap()
-            quickActions = StoryQuickActionSettings.loadAll()
+            localDefaultsTask?.cancel()
+            localDefaultsTask = Task {
+                let loaded: (groups: [String: String], actions: [StoryQuickAction], totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
+                    let plugins = StoryDeclarativePluginSettings.loadAll()
+                    return (
+                        StoryWorldBookGroupSettings.loadMap(),
+                        StoryQuickActionSettings.loadAll(),
+                        plugins.count,
+                        plugins.filter(\.enabled).count
+                    )
+                }.value
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    worldBookGroupMap = loaded.groups
+                    quickActions = loaded.actions
+                    installedPluginCount = loaded.totalPlugins
+                    enabledPluginCount = loaded.enabledPlugins
+                    localDefaultsTask = nil
+                }
+            }
             triggerReload()
         }
         .onDisappear {
+            localDefaultsTask?.cancel()
+            localDefaultsTask = nil
             guard !pickerHandoff.isPresenting else { return }
             loadTask?.cancel()
             loadTask = nil
@@ -535,26 +579,18 @@ struct StoryTavernWorkshopView: View {
     }
 
     private var activePluginCount: Int {
-        StoryDeclarativePluginSettings.enabledPlugins().count
+        enabledPluginCount
     }
 
     private var pluginsActiveSummary: String? {
-        let allPlugins = StoryDeclarativePluginSettings.loadAll()
-        guard !allPlugins.isEmpty else {
+        guard installedPluginCount > 0 else {
             return "通过 URL 或文件导入兼容扩展"
         }
-        let enabledCount = allPlugins.filter(\.enabled).count
-        return "已装 \(allPlugins.count) 个 · 启用 \(enabledCount) 个"
+        return "已装 \(installedPluginCount) 个 · 启用 \(enabledPluginCount) 个"
     }
 
     private var pluginsEntryCard: some View {
-        NavigationLink {
-            StoryPluginListView(
-                model: model,
-                appearance: appearance,
-                sessionID: sessionID
-            )
-        } label: {
+        NavigationLink(value: WorkshopRoute.plugins) {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "puzzlepiece.extension")
                     .font(.subheadline.weight(.medium))
@@ -658,7 +694,7 @@ struct StoryTavernWorkshopView: View {
                     detail: "可手动添加常驻/关键词设定，或导入 SillyTavern 世界书 .json 文件。"
                 )
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(worldBookEntries) { entry in
                         worldBookRow(entry)
                     }
@@ -943,7 +979,7 @@ struct StoryTavernWorkshopView: View {
                     detail: "用于清洗历史提示词或改写展示文本。"
                 )
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(regexRules) { rule in
                         regexRow(rule)
                     }
@@ -1052,7 +1088,7 @@ struct StoryTavernWorkshopView: View {
                     detail: "配置常用行动草稿或分支变量预设，或导入 SillyTavern Quick Replies .json 文件，在剧场输入栏上方一键填入（绝不自动发送）。"
                 )
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(quickActions) { action in
                         quickActionRow(action)
                     }
@@ -1325,6 +1361,7 @@ struct StoryTavernWorkshopView: View {
         do {
             try await service.saveStoryWorldBookEntry(record)
             worldBookEntries = try await service.storyWorldBookEntries(sessionID: sessionID)
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
             errorMessage = nil
         } catch {
             errorMessage = "更新条目状态失败：\(error.localizedDescription)"
@@ -1412,6 +1449,7 @@ struct StoryTavernWorkshopView: View {
         do {
             try await service.saveStoryRegexRule(record)
             regexRules = try await service.storyRegexRules(sessionID: sessionID)
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
             errorMessage = nil
         } catch {
             errorMessage = "更新正则状态失败：\(error.localizedDescription)"
@@ -1423,6 +1461,7 @@ struct StoryTavernWorkshopView: View {
         do {
             try await service.deleteStoryRegexRule(id: id)
             regexRules = try await service.storyRegexRules(sessionID: sessionID)
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
             feedbackMessage = "已删除正则规则。"
             errorMessage = nil
         } catch {
@@ -1662,9 +1701,14 @@ struct StoryPluginListView: View {
         case error
     }
 
-    @State private var importedPlugins: [StoryDeclarativePluginSpec] = StoryDeclarativePluginSettings.loadAll()
-    @State private var pluginSuiteMap: [String: String] = StoryDeclarativePluginSettings.loadSuiteMap()
-    @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = StoryDeclarativePluginSettings.loadMetadataMap()
+    @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
+    @State private var pluginSuiteMap: [String: String] = [:]
+    @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
+    @State private var pluginLoadTask: Task<Void, Never>?
+
+    private enum PluginListRoute: Hashable {
+        case xiaoBaiXSettings
+    }
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
     @State private var isPresentingUniversalHost = false
@@ -1722,6 +1766,7 @@ struct StoryPluginListView: View {
         .background(appearance.page.ignoresSafeArea())
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
+        .storyKeyboardDismissible()
         .navigationTitle("插件与扩展")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(appearance.page, for: .navigationBar)
@@ -1729,9 +1774,41 @@ struct StoryPluginListView: View {
         .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
         .accessibilityIdentifier("story.tavern.plugins.list")
         .onAppear {
-            importedPlugins = StoryDeclarativePluginSettings.loadAll()
-            pluginSuiteMap = StoryDeclarativePluginSettings.loadSuiteMap()
-            pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
+            pluginLoadTask?.cancel()
+            pluginLoadTask = Task {
+                let loaded: (
+                    plugins: [StoryDeclarativePluginSpec],
+                    suites: [String: String],
+                    meta: [String: StoryDeclarativePluginSettings.PluginImportMetadata]
+                ) = await Task.detached(priority: .userInitiated) {
+                    (
+                        StoryDeclarativePluginSettings.loadAll(),
+                        StoryDeclarativePluginSettings.loadSuiteMap(),
+                        StoryDeclarativePluginSettings.loadMetadataMap()
+                    )
+                }.value
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    importedPlugins = loaded.plugins
+                    pluginSuiteMap = loaded.suites
+                    pluginMetadataMap = loaded.meta
+                    pluginLoadTask = nil
+                }
+            }
+        }
+        .onDisappear {
+            pluginLoadTask?.cancel()
+            pluginLoadTask = nil
+        }
+        .navigationDestination(for: PluginListRoute.self) { destination in
+            switch destination {
+            case .xiaoBaiXSettings:
+                StoryXiaoBaiXSettingsView(
+                    model: model,
+                    appearance: appearance,
+                    sessionID: sessionID
+                )
+            }
         }
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
@@ -1813,7 +1890,7 @@ struct StoryPluginListView: View {
         VStack(alignment: .leading, spacing: 8) {
             sectionHeader("第三方插件规则")
 
-            VStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 installFromURLButton
                 universalExtensionsHostButton
                 ViewThatFits(in: .horizontal) {
@@ -2000,13 +2077,7 @@ struct StoryPluginListView: View {
         let isXiaoBaiXSuite = matchedSuite == StoryXiaoBaiXRuntimeSettings.suiteDisplayName
         return HStack(alignment: .center, spacing: 12) {
             if isXiaoBaiXSuite {
-                NavigationLink {
-                    StoryXiaoBaiXSettingsView(
-                        model: model,
-                        appearance: appearance,
-                        sessionID: sessionID
-                    )
-                } label: {
+                NavigationLink(value: PluginListRoute.xiaoBaiXSettings) {
                     importedPluginRowIdentity(
                         plugin: plugin,
                         matchedSuite: matchedSuite,
@@ -2406,6 +2477,14 @@ struct StoryPluginListView: View {
                     importErrorMessage = "仅支持 UTF-8 编码的插件脚本文件。"
                     return
                 }
+                let lowerHead = String(text.prefix(200_000)).lowercased()
+                if lowerHead.contains("\"prompt_order\"") && lowerHead.contains("\"prompts\"") {
+                    importFeedbackMessage = nil
+                    importFeedbackIsNotice = false
+                    importErrorMessage = "这看起来是完整的酒馆预设 JSON（含 prompts / prompt_order），不是插件脚本。请返回「叙事预设」页面导入，导入后其中的正则、周期任务与脚本会一并识别。"
+                    return
+                }
+                let isBrowserStreamPatch = lowerHead.contains("twintail")
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 let spec = mapping.spec
                 upsertImportedPlugin(spec)
@@ -2417,7 +2496,10 @@ struct StoryPluginListView: View {
                 )
                 StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
                 importErrorMessage = nil
-                if spec.rules.isEmpty && spec.tools.isEmpty {
+                if isBrowserStreamPatch {
+                    importFeedbackIsNotice = true
+                    importFeedbackMessage = "已保存「\(spec.name)」。这是浏览器端的流式防截断补丁，阅境已原生内置流式保活与防截断，无需启用它；保留仅供对照。"
+                } else if spec.rules.isEmpty && spec.tools.isEmpty {
                     importFeedbackIsNotice = true
                     if !mapping.unmappedFeatures.isEmpty {
                         let hostList = formattedDiagnosticList(mapping.unmappedFeatures, limit: 6)
@@ -2761,6 +2843,7 @@ struct StoryXiaoBaiXSettingsView: View {
         .background(appearance.page.ignoresSafeArea())
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
+        .storyKeyboardDismissible()
         .navigationTitle(StoryXiaoBaiXRuntimeSettings.suiteDisplayName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(appearance.page, for: .navigationBar)
@@ -2818,12 +2901,20 @@ struct StoryXiaoBaiXSettingsView: View {
             )
         }
         .task {
-            importedPlugins = StoryDeclarativePluginSettings.loadAll()
-            pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
-            activeSummaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model
-            savedTextProfileCount = ((try? StoryModelVault.listProfiles()) ?? []).filter {
-                $0.role == .chat || $0.role == .summary
-            }.count
+            let localSnapshot = await Task.detached(priority: .userInitiated) {
+                let plugins = StoryDeclarativePluginSettings.loadAll()
+                let metadata = StoryDeclarativePluginSettings.loadMetadataMap()
+                let summaryModel = (try? StoryModelVault.loadSummaryConfiguration())?.model
+                let textProfiles = ((try? StoryModelVault.listProfiles()) ?? []).filter {
+                    $0.role == .chat || $0.role == .summary
+                }.count
+                return (plugins, metadata, summaryModel, textProfiles)
+            }.value
+            guard !Task.isCancelled else { return }
+            importedPlugins = localSnapshot.0
+            pluginMetadataMap = localSnapshot.1
+            activeSummaryModelName = localSnapshot.2
+            savedTextProfileCount = localSnapshot.3
             if let service = model.service {
                 regexRules = (try? await service.storyRegexRules(sessionID: sessionID)) ?? []
                 if let sessionID,
@@ -3623,133 +3714,6 @@ private struct StoryXiaoBaiXToolModeSectionCard: View {
     }
 }
 
-// MARK: - Vector Memory Settings View (Level 3)
-
-@MainActor
-struct StoryVectorMemorySettingsView: View {
-    let appearance: LibraryAppearance
-
-    @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
-    @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                vectorMemoryCard
-            }
-            .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(appearance.page.ignoresSafeArea())
-        .foregroundStyle(appearance.foreground)
-        .tint(appearance.accent)
-        .navigationTitle("向量记忆增强")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(appearance.page, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
-        .accessibilityIdentifier("story.tavern.plugins.vectorMemory.settings")
-    }
-
-    private var vectorMemoryCard: some View {
-        let selectedTopK = StoryVectorMemorySettings.normalizedTopK(vectorMemoryTopK)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用向量记忆")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("仅在当前分支内按语义召回历史幕次")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
-                }
-
-                Spacer(minLength: 8)
-
-                Toggle("", isOn: $vectorMemoryEnabled)
-                    .labelsHidden()
-                    .tint(appearance.accent)
-                    .accessibilityLabel("启用向量记忆")
-                    .accessibilityIdentifier("story.tavern.vectorMemory.toggle")
-            }
-
-            Rectangle()
-                .fill(appearance.edge.opacity(0.4))
-                .frame(height: 0.5)
-
-            HStack(alignment: .center, spacing: 8) {
-                Text("召回条数")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(appearance.secondary)
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 6) {
-                    ForEach(StoryVectorMemorySettings.topKOptions, id: \.self) { count in
-                        let isSelected = selectedTopK == count
-                        Button {
-                            if reduceMotion {
-                                vectorMemoryTopK = count
-                            } else {
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    vectorMemoryTopK = count
-                                }
-                            }
-                        } label: {
-                            Text("\(count) 条")
-                                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
-                                .foregroundStyle(
-                                    isSelected
-                                        ? (vectorMemoryEnabled ? primaryButtonForeground : appearance.foreground)
-                                        : appearance.secondary
-                                )
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 30)
-                                .background(
-                                    isSelected
-                                        ? (vectorMemoryEnabled ? appearance.accent : appearance.subtleSurface)
-                                        : appearance.subtleSurface.opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(
-                                            isSelected && !vectorMemoryEnabled
-                                                ? appearance.edge.opacity(0.8)
-                                                : Color.clear,
-                                            lineWidth: 0.5
-                                        )
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!vectorMemoryEnabled)
-                        .opacity(vectorMemoryEnabled ? 1 : 0.5)
-                        .accessibilityIdentifier("story.tavern.vectorMemory.topK.\(count)")
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.55)) }
-        .accessibilityIdentifier("story.tavern.vectorMemory.card")
-    }
-
-    private func cardBorder(_ color: Color) -> some View {
-        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-            .strokeBorder(color, lineWidth: 0.5)
-    }
-}
-
 // MARK: - WorldBook Editor Sheet
 
 @MainActor
@@ -3814,6 +3778,7 @@ private struct StoryWorldBookEditorSheet: View {
                     }
                 }
             }
+            .storyKeyboardDismissible()
             .navigationTitle("新增世界书条目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3925,6 +3890,7 @@ private struct StoryRegexEditorSheet: View {
                     }
                 }
             }
+            .storyKeyboardDismissible()
             .navigationTitle("新增正则规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -4068,6 +4034,7 @@ private struct StoryQuickActionEditorSheet: View {
                     Text("留空则仅填入草稿；配置后点击时会同步写入当前分支变量。")
                 }
             }
+            .storyKeyboardDismissible()
             .navigationTitle("新增快捷动作")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -4296,6 +4263,7 @@ private struct StoryRemotePluginInstallSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("通过 URL 安装扩展")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)

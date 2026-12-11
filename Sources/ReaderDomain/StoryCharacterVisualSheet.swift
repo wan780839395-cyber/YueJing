@@ -636,7 +636,7 @@ public enum StoryCharacterVisualStore {
             if !parts.isEmpty {
                 let descriptor = parts.joined(separator: ", ")
                 let suffix = yieldedToScene ? " (keep recognizable face; follow scene outfit/props)" : ""
-                blocks.append("\(sheet.name) consistent design (\(descriptor))\(suffix)")
+                blocks.append("\(sheet.name) (\(descriptor))\(suffix)")
             }
         }
 
@@ -834,8 +834,12 @@ extension StoryCharacterVisualStore {
 
     public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet]) -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
         let matched = matchedSheets(for: prompt, in: sheets)
+        let ranked = matched.enumerated().map { index, sheet in
+            let position = sheet.matchTerms.compactMap { prompt.range(of: $0, options: .caseInsensitive)?.lowerBound }.min() ?? prompt.endIndex
+            return (index, position, sheet.referenceImagePath)
+        }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
         var seen = Set<String>()
-        let paths = matched.compactMap(\.referenceImagePath).filter { !$0.isEmpty && seen.insert($0).inserted }
+        let paths = Array(ranked.compactMap { $0.2 }.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(2))
         return (applyConsistencyDetailed(to: prompt, sheets: matched), paths, matched)
     }
 

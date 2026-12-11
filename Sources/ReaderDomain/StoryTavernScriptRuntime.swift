@@ -37,6 +37,9 @@ public struct StoryTavernScriptResult: Equatable, Sendable {
 public enum StoryTavernScriptRuntime {
     public struct HostContext: Sendable {
         public var sessionID: UUID?
+        /// Explicit host capability: nil means no cross-session variable access.
+        public var globalVariables: [String: String]?
+        public var onSetGlobalVariable: (@Sendable (String, String?) -> Void)?
         public var generateRaw: (@Sendable (_ prompt: String, _ systemPrompt: String?) async throws -> String)?
         public var onUpsertWorldbookEntry: (@Sendable (_ title: String, _ content: String, _ keywords: [String]) -> Void)?
         public var onSetPresetEntryEnabled: (@Sendable (_ identifier: String, _ enabled: Bool) -> Void)?
@@ -130,6 +133,7 @@ public enum StoryTavernScriptRuntime {
 
         // Mutable branch-local state collected during this single isolated run.
         var currentVars = variables
+        var globals = host.globalVariables ?? [:]
         var removedKeys = Set<String>()
         var injectedMap: [String: StoryHostPromptInjection] = [:]
         var removedPromptIDs = Set<String>()
@@ -240,6 +244,19 @@ public enum StoryTavernScriptRuntime {
             }
             removedKeys.formUnion(oldKeys.subtracting(next.keys))
             currentVars = next
+        }
+
+        if host.globalVariables != nil {
+            let snapshot: @convention(block) () -> [String: String] = { globals }
+            context.setObject(snapshot, forKeyedSubscript: "__yj_globals" as NSString)
+            if let publish = host.onSetGlobalVariable {
+                let update: @convention(block) (String, JSValue) -> Void = { key, value in
+                    let text = value.isNull || value.isUndefined ? nil : value.toString()
+                    globals[key] = text
+                    mutations.append { publish(key, text) }
+                }
+                context.setObject(update, forKeyedSubscript: "__yj_setGlobal" as NSString)
+            }
         }
 
         // 3. Prompt injection bridges
@@ -354,7 +371,34 @@ public enum StoryTavernScriptRuntime {
                 if (typeof identifier !== 'string' || typeof enabled !== 'boolean') throw new TypeError('Expected identifier and boolean');
                 __yj_toggle(identifier, enabled);
             },
-            getVariables: getVariables,
+            getVariables: function(opts) {
+                const type = typeof opts === 'string' ? opts : (opts && opts.type) || 'chat';
+                if (type === 'global') return typeof __yj_globals === 'function' ? __yj_globals() : {};
+                return type === 'chat' ? getVariables() : {};
+            },
+            getGlobalVar: function(key) { return this.getVariables('global')[key]; },
+            setGlobalVar: function(key, value) {
+                if (typeof __yj_setGlobal !== 'function') throw new Error('Global writes unavailable');
+                __yj_setGlobal(String(key), value);
+            },
+            getLastMessageId: function() { return getChatMessages().length - 1; },
+            updateVariablesWith: function(updater, opts) {
+                const type = typeof opts === 'string' ? opts : (opts && opts.type) || 'chat';
+                if (type !== 'chat' && type !== 'global') throw new Error('Unknown variable scope');
+                const before = this.getVariables(type), copy = Object.assign(Object.create(null), before);
+                const next = updater(copy) || copy;
+                if (type === 'chat') replaceVariables(next);
+                else {
+                    Object.keys(before).forEach(k => { if (!Object.prototype.hasOwnProperty.call(next, k)) this.setGlobalVar(k, null); });
+                    Object.keys(next).forEach(k => { if (next[k] !== before[k]) this.setGlobalVar(k, next[k]); });
+                }
+                return next;
+            },
+            substituteParams: function(text) {
+                return String(text).replace(/\\{\\{(getvar|getglobalvar)::([^{}]+)\\}\\}/gi, (_, type, key) =>
+                    (type.toLowerCase() === 'getvar' ? getVar(key) : this.getGlobalVar(key)) || '');
+            },
+            getLorebookEntries: getWorldbook,
             getVar: getVar,
             setVar: setVar,
             insertOrAssignVariables: insertOrAssignVariables,
@@ -380,6 +424,7 @@ public enum StoryTavernScriptRuntime {
                 };
             }
         };
+        TavernHelper.substitudeMacros = TavernHelper.substituteParams;
         window.TavernHelper = TavernHelper;
         window.SillyTavern = SillyTavern;
         """

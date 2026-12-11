@@ -90,6 +90,7 @@ struct StoryPresetWorkshopView: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle(inspectingVersion == nil ? "叙事预设" : "预设详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)
@@ -327,7 +328,7 @@ struct StoryPresetWorkshopView: View {
                 loadingRow(text: "正在读取预设结构详情…")
             }
 
-            VStack(spacing: 12) {
+            LazyVStack(spacing: 12) {
                 ForEach(presets) { summary in
                     presetSummaryRow(summary)
                 }
@@ -391,6 +392,8 @@ struct StoryPresetWorkshopView: View {
     private func toggleGlobalPresetButton(_ summary: StoryPresetSummary, isSelected: Bool) -> some View {
         Button {
             globalPresetID = isSelected ? "" : summary.id
+            UserDefaults.standard.set(isSelected, forKey: "story.globalPresetDisabled")
+            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
             StoryHaptics.selection()
         } label: {
             Label(isSelected ? "已默认启用" : "设为启用", systemImage: isSelected ? "checkmark.circle.fill" : "circle")
@@ -677,6 +680,7 @@ struct StoryPresetWorkshopView: View {
                     let hadNoGlobalPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if hadNoGlobalPreset {
                         globalPresetID = version.summary.id
+                        UserDefaults.standard.set(false, forKey: "story.globalPresetDisabled")
                     }
                     importFeedback = (
                         false,
@@ -687,6 +691,13 @@ struct StoryPresetWorkshopView: View {
                 } else {
                     importFeedback = (true, "已导入「\(version.summary.name)」，检出 \(version.issues.count) 项问题，暂不可选用。")
                 }
+                if version.entries.isEmpty {
+                    importFeedback = (
+                        true,
+                        "「\(version.summary.name)」没有可用的提示词条目。若这是酒馆插件或脚本包（如 JS-Slash-Runner、流式补丁），请改到「酒馆工坊 → 插件与扩展」导入。"
+                    )
+                }
+                NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
                 withMotion {
                     inspectingVersion = version
                 }
@@ -694,7 +705,7 @@ struct StoryPresetWorkshopView: View {
                 return
             } catch {
                 guard !Task.isCancelled, importRequestID == reqID, isViewActive else { return }
-                importFeedback = (true, "预设导入失败：\(error.localizedDescription)")
+                importFeedback = (true, "预设导入失败：\(error.localizedDescription)。如果选的是酒馆插件或脚本包，请到「酒馆工坊 → 插件与扩展」导入。")
             }
         }
     }
@@ -736,7 +747,9 @@ struct StoryPresetWorkshopView: View {
         if updated.summary.canSelect,
            globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             globalPresetID = updated.summary.id
+            UserDefaults.standard.set(false, forKey: "story.globalPresetDisabled")
         }
+        NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
     }
 
     private func confirmDeletePreset(_ target: StoryPresetSummary) {
@@ -771,6 +784,7 @@ struct StoryPresetWorkshopView: View {
                 if globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines) == target.id {
                     globalPresetID = ""
                 }
+                NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
                 StoryHaptics.selection()
                 importFeedback = (false, "已删除预设「\(target.name)」，不影响已创建故事的历史记录。")
             } catch is CancellationError {
@@ -1037,7 +1051,7 @@ struct StoryPresetDetailView: View {
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
                     .overlay { cardBorder(appearance.edge.opacity(0.7)) }
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(version.regexRules.enumerated()), id: \.offset) { _, rule in
                         presetRegexRuleRow(rule)
                     }
@@ -1125,7 +1139,7 @@ struct StoryPresetDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
-                VStack(spacing: 10) {
+                LazyVStack(spacing: 10) {
                     ForEach(Array(version.entries.enumerated()), id: \.offset) { index, entry in
                         entryRow(index: index, entry: entry)
                     }
@@ -1362,6 +1376,26 @@ struct StoryPresetDetailView: View {
 
             Spacer(minLength: 4)
 
+            if let group = entry.menuGroup?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+                let menuText = [group, entry.menuLabel?.trimmingCharacters(in: .whitespacesAndNewlines)]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                HStack(spacing: 3) {
+                    Image(systemName: entry.isRadioMenu ? "dot.circle.and.hand.point.up.left.fill" : "list.bullet.indent")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("\(entry.isRadioMenu ? "单选" : "菜单") · \(menuText)")
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(appearance.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(appearance.subtleSurface, in: Capsule())
+                .accessibilityIdentifier("story.preset.entry.menu")
+            }
+
             if showsEditIndicator {
                 HStack(spacing: 3) {
                     Image(systemName: "pencil")
@@ -1440,10 +1474,38 @@ struct StoryPresetDetailView: View {
             injectionPosition: original.injectionPosition,
             injectionDepth: original.injectionDepth,
             injectionOrder: original.injectionOrder,
-            injectionTriggers: original.injectionTriggers
+            injectionTriggers: original.injectionTriggers,
+            menuGroup: original.menuGroup,
+            menuLabel: original.menuLabel,
+            isRadioMenu: original.isRadioMenu
         )
         var updatedVersion = version
         updatedVersion.entries[index] = updatedEntry
+        // CatGodML radio groups are mutually exclusive: turning one on turns the others in that group off.
+        if enabled, original.isRadioMenu,
+           let group = original.menuGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !group.isEmpty {
+            for other in updatedVersion.entries.indices where other != index {
+                let sibling = updatedVersion.entries[other]
+                guard sibling.enabled, sibling.isRadioMenu, !sibling.isHistory,
+                      sibling.menuGroup?.trimmingCharacters(in: .whitespacesAndNewlines) == group else { continue }
+                updatedVersion.entries[other] = StoryPresetEntry(
+                    identifier: sibling.identifier,
+                    name: sibling.name,
+                    role: sibling.role,
+                    enabled: false,
+                    content: sibling.content,
+                    isHistory: sibling.isHistory,
+                    injectionPosition: sibling.injectionPosition,
+                    injectionDepth: sibling.injectionDepth,
+                    injectionOrder: sibling.injectionOrder,
+                    injectionTriggers: sibling.injectionTriggers,
+                    menuGroup: sibling.menuGroup,
+                    menuLabel: sibling.menuLabel,
+                    isRadioMenu: sibling.isRadioMenu
+                )
+            }
+        }
 
         let generation = UUID()
         toggleGeneration = generation
@@ -1673,6 +1735,7 @@ struct StoryPresetEntryEditorSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("编辑预设条目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)
@@ -1930,7 +1993,10 @@ struct StoryPresetEntryEditorSheet: View {
             injectionPosition: injectionPosition,
             injectionDepth: max(0, injectionDepth),
             injectionOrder: entry.injectionOrder,
-            injectionTriggers: entry.injectionTriggers
+            injectionTriggers: entry.injectionTriggers,
+            menuGroup: entry.menuGroup,
+            menuLabel: entry.menuLabel,
+            isRadioMenu: entry.isRadioMenu
         )
         isSaving = true
         errorMessage = nil
@@ -1949,110 +2015,6 @@ struct StoryPresetEntryEditorSheet: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = "保存失败：\(error.localizedDescription)"
-            }
-        }
-    }
-}
-
-/// Read-only sheet presented from `StorySessionTheaterView` to inspect the session's locked preset version.
-@MainActor
-struct StoryLockedPresetSheet: View {
-    let presetID: String
-    @ObservedObject var model: LibraryViewModel
-    let appearance: LibraryAppearance
-
-    @State private var version: StoryPresetVersion?
-    @State private var isLoading = false
-    @State private var errorMessage: String?
-    @State private var isViewActive = false
-    @State private var loadGeneration = UUID()
-    @State private var loadTask: Task<Void, Never>?
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let version {
-                    StoryPresetDetailView(
-                        version: version,
-                        appearance: appearance,
-                        isLockedBanner: true
-                    )
-                } else if isLoading {
-                    VStack(spacing: 12) {
-                        ProgressView().tint(appearance.accent)
-                        Text("正在读取本局锁定预设…")
-                            .font(.subheadline)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 12) {
-                        Text("未能读取锁定预设版本")
-                            .font(.headline)
-                        Text(errorMessage ?? "本地存档中未找到指纹 \(StoryPresetWorkshopView.shortHash(presetID)) 对应的预设版本。")
-                            .font(.footnote)
-                            .foregroundStyle(appearance.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-                        Button("重新读取") {
-                            triggerLoad()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .background(appearance.page.ignoresSafeArea())
-            .foregroundStyle(appearance.foreground)
-            .navigationTitle("本局锁定预设")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .font(AppVisualStyle.actionFont)
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityIdentifier("story.preset.locked.close")
-                }
-            }
-        }
-        .onAppear {
-            isViewActive = true
-            triggerLoad()
-        }
-        .onDisappear {
-            isViewActive = false
-            loadGeneration = UUID()
-            loadTask?.cancel()
-            loadTask = nil
-        }
-        .accessibilityIdentifier("story.preset.locked.sheet")
-    }
-
-    private func triggerLoad() {
-        guard isViewActive, let store = model.service?.store else { return }
-        let gen = UUID()
-        loadGeneration = gen
-        loadTask?.cancel()
-        isLoading = true
-        errorMessage = nil
-
-        loadTask = Task { @MainActor in
-            defer {
-                if loadGeneration == gen {
-                    isLoading = false
-                    loadTask = nil
-                }
-            }
-            do {
-                let loaded = try await store.storyPreset(id: presetID)
-                guard !Task.isCancelled, loadGeneration == gen, isViewActive else { return }
-                version = loaded
-            } catch {
-                guard !Task.isCancelled, loadGeneration == gen, isViewActive else { return }
-                errorMessage = error.localizedDescription
             }
         }
     }

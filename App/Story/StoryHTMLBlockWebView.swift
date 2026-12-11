@@ -280,12 +280,49 @@ enum StoryHTMLDocumentBuilder {
     </style>
     """
 
+    private static let backdropFilterRegex = try! NSRegularExpression(
+        pattern: #"(?i)(-webkit-)?backdrop-filter\s*:\s*[^;}\n]+"#
+    )
+    private static let infiniteAnimationRegex = try! NSRegularExpression(
+        pattern: #"(?i)(\banimation(?:-iteration-count)?\s*:[^;}\n]*?)\binfinite\b"#
+    )
+
+    /// Softens heavy offscreen GPU blur (`backdrop-filter`) and infinite CSS animations
+    /// in the rendered WKWebView copy only (never mutates stored turn prose).
+    private static func optimizeHeavyRenderCSS(in rawHTML: String) -> String {
+        let lower = rawHTML.lowercased()
+        let hasBackdrop = lower.contains("backdrop-filter")
+        let hasInfinite = lower.contains("infinite")
+        guard hasBackdrop || hasInfinite else { return rawHTML }
+        var output = rawHTML
+        if hasBackdrop {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = backdropFilterRegex.stringByReplacingMatches(
+                in: output,
+                options: [],
+                range: range,
+                withTemplate: "$1backdrop-filter: none"
+            )
+        }
+        if hasInfinite {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = infiniteAnimationRegex.stringByReplacingMatches(
+                in: output,
+                options: [],
+                range: range,
+                withTemplate: "$1 1"
+            )
+        }
+        return output
+    }
+
     static func wrap(html: String, tokens: StoryHTMLStyleTokens) -> String {
+        let optimizedHTML = optimizeHeavyRenderCSS(in: html)
         let injectionHead = headPreamble(tokens: tokens)
-        let nsHTML = html as NSString
+        let nsHTML = optimizedHTML as NSString
         let fullRange = NSRange(location: 0, length: nsHTML.length)
 
-        if let headMatch = headOpenRegex.firstMatch(in: html, range: fullRange) {
+        if let headMatch = headOpenRegex.firstMatch(in: optimizedHTML, range: fullRange) {
             let insertAt = NSMaxRange(headMatch.range)
             let prefix = nsHTML.substring(to: insertAt)
             let suffix = nsHTML.substring(from: insertAt)
@@ -293,7 +330,7 @@ enum StoryHTMLDocumentBuilder {
             return injectHeightGuard(into: withHead)
         }
 
-        if let htmlMatch = htmlOpenRegex.firstMatch(in: html, range: fullRange) {
+        if let htmlMatch = htmlOpenRegex.firstMatch(in: optimizedHTML, range: fullRange) {
             let insertAt = NSMaxRange(htmlMatch.range)
             let prefix = nsHTML.substring(to: insertAt)
             let suffix = nsHTML.substring(from: insertAt)
@@ -312,7 +349,7 @@ enum StoryHTMLDocumentBuilder {
         </head>
         <body>
         <div id="__yj_root">
-        \(html)
+        \(optimizedHTML)
         </div>
         </body>
         </html>
@@ -642,8 +679,29 @@ enum StoryHTMLDocumentBuilder {
     })();
     """
 
-    static func stscriptBridgeUserScript(enabled: Bool, isDark: Bool) -> String {
+    static func safeJSONObjectLiteral(_ dict: [String: String]) -> String {
+        guard !dict.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+              let raw = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return raw
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            .replacingOccurrences(of: "</", with: "<\\/")
+    }
+
+    static func stscriptBridgeUserScript(
+        enabled: Bool,
+        isDark: Bool,
+        initialChatVars: [String: String] = [:],
+        initialGlobalVars: [String: String] = [:],
+        latestFloor: Int = 0
+    ) -> String {
         let initialTheme = isDark ? "dark" : "light"
+        let initialChatJSON = enabled ? safeJSONObjectLiteral(initialChatVars) : "{}"
+        let initialGlobalJSON = enabled ? safeJSONObjectLiteral(initialGlobalVars) : "{}"
+        let initialFloorValue = enabled ? max(0, latestFloor) : 0
         let invokeBody: String
         if enabled {
             invokeBody = """
@@ -702,17 +760,24 @@ enum StoryHTMLDocumentBuilder {
         (function() {
           if (window.__yjSTscriptInstalled) return;
           window.__yjSTscriptInstalled = true;
+          var bridgeEnabled = \(enabled ? "true" : "false");
         \(invokeBody)
           window.STscript = invokeSTscript;
           window.stscript = invokeSTscript;
           window.triggerSlash = invokeSTscript;
 
-          var localVars = Object.create(null);
+          var localVars = Object.assign(Object.create(null), \(initialChatJSON));
+          var globalVars = Object.assign(Object.create(null), \(initialGlobalJSON));
+          var currentLatestFloor = \(initialFloorValue);
           var eventListeners = Object.create(null);
           function stringifyValue(value) {
             if (value == null) return '';
             if (typeof value === 'string') return value;
             try { return JSON.stringify(value); } catch (_) { return String(value); }
+          }
+          function parseJSONSafe(raw, fallback) {
+            if (!raw || typeof raw !== 'string') return fallback;
+            try { return JSON.parse(raw); } catch (_) { return fallback; }
           }
           function quoteKey(key) {
             var clean = String(key == null ? '' : key).trim();
@@ -731,10 +796,66 @@ enum StoryHTMLDocumentBuilder {
             if (!eventListeners[eventName]) eventListeners[eventName] = [];
             eventListeners[eventName].push(fn);
           }
+          function offEvent(eventName, fn) {
+            var list = eventListeners[eventName];
+            if (!list || !list.length) return;
+            if (typeof fn !== 'function') {
+              delete eventListeners[eventName];
+              return;
+            }
+            eventListeners[eventName] = list.filter(function(item) { return item !== fn; });
+          }
+          function copyMap(map) {
+            var out = {};
+            var keys = Object.keys(map || {});
+            for (var i = 0; i < keys.length; i++) {
+              out[keys[i]] = map[keys[i]];
+            }
+            return out;
+          }
+          function isGlobalOpts(opts) {
+            return !!(opts && typeof opts === 'object' && String(opts.type || '').toLowerCase() === 'global');
+          }
+          function substituteLocalMacros(text) {
+            if (text == null) return '';
+            var str = String(text);
+            if (!bridgeEnabled) return str;
+            return str.replace(/\\{\\{\\s*(getglobalvar|getvar|var|lastMessageId)(?:::([^}]+))?\\s*\\}\\}/gi, function(match, fn, arg) {
+              var lower = String(fn || '').toLowerCase();
+              if (lower === 'lastmessageid') return String(currentLatestFloor);
+              var key = String(arg == null ? '' : arg).trim();
+              if (!key) return '';
+              if (lower === 'getglobalvar') {
+                return Object.prototype.hasOwnProperty.call(globalVars, key) ? String(globalVars[key]) : '';
+              }
+              return Object.prototype.hasOwnProperty.call(localVars, key) ? String(localVars[key]) : '';
+            });
+          }
+
+          window.__yjSyncVariables = function(nextChat, nextGlobal, nextFloor) {
+            if (!bridgeEnabled) return;
+            try {
+              var c = Object.create(null);
+              if (nextChat && typeof nextChat === 'object') {
+                Object.keys(nextChat).forEach(function(k) { c[k] = stringifyValue(nextChat[k]); });
+              }
+              localVars = c;
+              var g = Object.create(null);
+              if (nextGlobal && typeof nextGlobal === 'object') {
+                Object.keys(nextGlobal).forEach(function(k) { g[k] = stringifyValue(nextGlobal[k]); });
+              }
+              globalVars = g;
+              if (typeof nextFloor === 'number' && isFinite(nextFloor)) {
+                currentLatestFloor = Math.max(0, Math.floor(nextFloor));
+              }
+              emitEvent('variables_updated', { chat: copyMap(localVars), global: copyMap(globalVars) });
+            } catch (_) {}
+          };
 
           var tavernHelper = {
             triggerSlash: invokeSTscript,
             getVar: function(key) {
+              if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
               return invokeSTscript('/getvar ' + k).then(function(val) {
@@ -744,6 +865,7 @@ enum StoryHTMLDocumentBuilder {
             },
             getVariable: function(key) { return tavernHelper.getVar(key); },
             setVar: function(key, value) {
+              if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
               var s = stringifyValue(value);
@@ -751,28 +873,123 @@ enum StoryHTMLDocumentBuilder {
               return invokeSTscript('/setvar ' + k + ' ' + s);
             },
             setVariable: function(key, value) { return tavernHelper.setVar(key, value); },
-            getVariables: function() { return Object.assign({}, localVars); },
-            replaceVariables: function(vars) {
-              if (!vars || typeof vars !== 'object') return Promise.resolve(Object.assign({}, localVars));
-              var keys = Object.keys(vars);
-              var tasks = keys.map(function(k) { return tavernHelper.setVar(k, vars[k]); });
-              return Promise.all(tasks).then(function() { return Object.assign({}, localVars); });
+            getGlobalVar: function(key) {
+              if (!bridgeEnabled) return Promise.resolve('');
+              var k = quoteKey(key);
+              if (!k) return Promise.resolve('');
+              return invokeSTscript('/getglobalvar ' + k).then(function(val) {
+                globalVars[String(key)] = val;
+                return val;
+              });
             },
-            insertOrAssignVariables: function(vars) { return tavernHelper.replaceVariables(vars); },
+            setGlobalVar: function(key, value) {
+              if (!bridgeEnabled) return Promise.resolve('');
+              var k = quoteKey(key);
+              if (!k) return Promise.resolve('');
+              var s = stringifyValue(value);
+              globalVars[String(key)] = s;
+              return invokeSTscript('/setglobalvar ' + k + ' ' + s);
+            },
+            getVariables: function(opts) {
+              if (!bridgeEnabled) return {};
+              return isGlobalOpts(opts) ? copyMap(globalVars) : copyMap(localVars);
+            },
+            replaceVariables: function(vars, opts) {
+              if (!bridgeEnabled) return Promise.resolve({});
+              var useGlobal = isGlobalOpts(opts);
+              if (!vars || typeof vars !== 'object') {
+                return Promise.resolve(useGlobal ? copyMap(globalVars) : copyMap(localVars));
+              }
+              var keys = Object.keys(vars);
+              var tasks = keys.map(function(k) {
+                return useGlobal ? tavernHelper.setGlobalVar(k, vars[k]) : tavernHelper.setVar(k, vars[k]);
+              });
+              return Promise.all(tasks).then(function() {
+                return useGlobal ? copyMap(globalVars) : copyMap(localVars);
+              });
+            },
+            insertOrAssignVariables: function(vars, opts) { return tavernHelper.replaceVariables(vars, opts); },
+            updateVariablesWith: function(updater, opts) {
+              if (!bridgeEnabled) return Promise.resolve({});
+              var snapshot = tavernHelper.getVariables(opts);
+              if (typeof updater !== 'function') return Promise.resolve(snapshot);
+              var draft = copyMap(snapshot);
+              var returned;
+              try { returned = updater(draft); } catch (_) { return Promise.resolve(snapshot); }
+              var next = (returned && typeof returned === 'object') ? returned : draft;
+              var changed = {};
+              var keys = Object.keys(next);
+              for (var i = 0; i < keys.length; i++) {
+                var key = keys[i];
+                var nextVal = stringifyValue(next[key]);
+                if (snapshot[key] !== nextVal) {
+                  changed[key] = nextVal;
+                }
+              }
+              return tavernHelper.replaceVariables(changed, opts);
+            },
+            getLastMessageId: function() {
+              return bridgeEnabled ? currentLatestFloor : 0;
+            },
+            getChatMessages: function(range) {
+              if (!bridgeEnabled) return Promise.resolve([]);
+              var arg = (range == null || String(range).trim() === '') ? '' : ' ' + stringifyValue(range);
+              return invokeSTscript('/getchatmessages' + arg).then(function(raw) {
+                var parsed = parseJSONSafe(raw, []);
+                return Array.isArray(parsed) ? parsed : [];
+              });
+            },
+            getLorebookEntries: function(name) {
+              if (!bridgeEnabled) return Promise.resolve([]);
+              var arg = (name == null || String(name).trim() === '') ? '' : ' ' + stringifyValue(name);
+              return invokeSTscript('/getlorebook' + arg).then(function(raw) {
+                var parsed = parseJSONSafe(raw, []);
+                return Array.isArray(parsed) ? parsed : [];
+              });
+            },
+            getWorldbook: function(name) { return tavernHelper.getLorebookEntries(name); },
+            upsertWorldbookEntry: function(name, content) {
+              if (!bridgeEnabled) return Promise.resolve('');
+              var k = quoteKey(name);
+              if (!k) return Promise.resolve('');
+              return invokeSTscript('/setlore ' + k + ' ' + stringifyValue(content));
+            },
+            getPreset: function(name) {
+              if (!bridgeEnabled) return Promise.resolve(null);
+              var arg = (name == null || String(name).trim() === '') ? '' : ' ' + stringifyValue(name);
+              return invokeSTscript('/getpreset' + arg).then(function(raw) {
+                return parseJSONSafe(raw, null);
+              });
+            },
+            setPresetEntryEnabled: function(id, enabledFlag) {
+              if (!bridgeEnabled) return Promise.resolve('');
+              var k = quoteKey(id);
+              if (!k) return Promise.resolve('');
+              return invokeSTscript('/setpreset ' + k + ' ' + (enabledFlag ? 'on' : 'off'));
+            },
+            substitudeMacros: substituteLocalMacros,
+            substituteParams: substituteLocalMacros,
             setInput: function(text) { return invokeSTscript('/setinput ' + stringifyValue(text)); },
             appendInput: function(text) { return invokeSTscript('/appendinput ' + stringifyValue(text)); },
             eventOn: onEvent,
+            eventOff: offEvent,
+            eventRemoveListener: offEvent,
             eventEmit: emitEvent
           };
           window.TavernHelper = Object.assign(window.TavernHelper || {}, tavernHelper);
           if (typeof window.getVar !== 'function') window.getVar = tavernHelper.getVar;
           if (typeof window.setVar !== 'function') window.setVar = tavernHelper.setVar;
+          if (typeof window.getGlobalVar !== 'function') window.getGlobalVar = tavernHelper.getGlobalVar;
+          if (typeof window.setGlobalVar !== 'function') window.setGlobalVar = tavernHelper.setGlobalVar;
           if (typeof window.getVariables !== 'function') window.getVariables = tavernHelper.getVariables;
+          if (typeof window.substitudeMacros !== 'function') window.substitudeMacros = tavernHelper.substitudeMacros;
+          if (typeof window.substituteParams !== 'function') window.substituteParams = tavernHelper.substituteParams;
 
           var stEventTypes = {
             MESSAGE_RECEIVED: 'message_received',
             MESSAGE_SENT: 'message_sent',
-            CHAT_CHANGED: 'chat_changed'
+            CHAT_CHANGED: 'chat_changed',
+            VARIABLES_UPDATED: 'variables_updated'
           };
 
           var virtualTextarea = null;
@@ -843,12 +1060,18 @@ enum StoryHTMLDocumentBuilder {
           window.SillyTavern = window.SillyTavern || {
             saveSettingsDebounced: saveSettingsNoop,
             getContext: function() {
+              var chatSnap = bridgeEnabled ? copyMap(localVars) : {};
+              var globalSnap = bridgeEnabled ? copyMap(globalVars) : {};
               return {
                 extensionSettings: stExtensionSettings,
                 saveSettingsDebounced: saveSettingsNoop,
                 chat: [],
-                eventSource: { on: onEvent, emit: emitEvent },
+                chatMetadata: { variables: chatSnap },
+                variables: { local: chatSnap, global: globalSnap },
+                lastMessageId: bridgeEnabled ? currentLatestFloor : 0,
+                eventSource: { on: onEvent, off: offEvent, removeListener: offEvent, emit: emitEvent },
                 event_types: stEventTypes,
+                substituteParams: substituteLocalMacros,
                 executeSlashCommandsWithOptions: function(cmd) { return invokeSTscript(cmd); },
                 generate: function() {
                   var val = (virtualTextarea && virtualTextarea.value ? String(virtualTextarea.value) : lastSyncedInput).trim();
@@ -895,13 +1118,220 @@ enum StoryHTMLDocumentBuilder {
     }
 }
 
+// MARK: - Live LRU WKWebView Reuse Pool & Host Container
+
+@MainActor
+private final class StoryWKHostContainerView: UIView {
+    weak var attachedWebView: WKWebView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func attach(_ webView: WKWebView) {
+        if attachedWebView === webView, webView.superview === self {
+            if webView.frame != bounds {
+                webView.frame = bounds
+            }
+            return
+        }
+        attachedWebView?.removeFromSuperview()
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.frame = bounds
+        addSubview(webView)
+        attachedWebView = webView
+    }
+
+    func detachCurrentWebView() {
+        attachedWebView?.removeFromSuperview()
+        attachedWebView = nil
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let webView = attachedWebView, webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+}
+
+@MainActor
+final class StoryLiveWKWebViewPool {
+    static let shared = StoryLiveWKWebViewPool()
+
+    struct Key: Hashable {
+        let sessionID: UUID?
+        let blockID: String
+        let html: String
+        let isDark: Bool
+        let interactiveBridgeEnabled: Bool
+    }
+
+    final class Entry {
+        let id = UUID()
+        var key: Key
+        let webView: WKWebView
+        let proxy: StoryWeakScriptMessageProxy
+        var loadedTokens: StoryHTMLStyleTokens?
+        var hasLoadedContent: Bool = false
+        var hasInstalledScripts: Bool = false
+        var installedBridgeEnabled: Bool?
+        var installedIsDark: Bool?
+        var latestMeasuredHeight: CGFloat = 0
+        var lastSyncedVarPayload: String = ""
+        var lastUsedSeq: UInt64 = 0
+        var isMounted: Bool = false
+
+        init(key: Key, webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+            self.key = key
+            self.webView = webView
+            self.proxy = proxy
+        }
+    }
+
+    private static let maxPooledEntries = 8
+    private static let sharedProcessPool = WKProcessPool()
+
+    private var entries: [Entry] = []
+    private var prewarmed: (webView: WKWebView, proxy: StoryWeakScriptMessageProxy)?
+    private var accessCounter: UInt64 = 0
+
+    private init() {}
+
+    /// Asynchronously prewarms one idle WKWebView sharing `sharedProcessPool`
+    /// so the first frontend HTML card skips WebKit XPC cold-start latency.
+    func prewarmIfNeeded() {
+        guard prewarmed == nil, entries.isEmpty else { return }
+        prewarmed = makeRawWebView()
+    }
+
+    func checkout(
+        sessionID: UUID?,
+        blockID: String,
+        html: String,
+        tokens: StoryHTMLStyleTokens,
+        interactiveBridgeEnabled: Bool
+    ) -> Entry {
+        let key = Key(
+            sessionID: sessionID,
+            blockID: blockID,
+            html: html,
+            isDark: tokens.isDark,
+            interactiveBridgeEnabled: interactiveBridgeEnabled
+        )
+        accessCounter &+= 1
+
+        // 1. Reuse an unmounted live entry with exact same content/theme/bridge key (O(1) DOM hit)
+        if let existing = entries.first(where: { !$0.isMounted && $0.key == key }) {
+            existing.isMounted = true
+            existing.lastUsedSeq = accessCounter
+            return existing
+        }
+
+        // 2. Otherwise consume prewarmed idle WKWebView if available
+        let pair: (webView: WKWebView, proxy: StoryWeakScriptMessageProxy)
+        if let warm = prewarmed {
+            prewarmed = nil
+            pair = warm
+        } else {
+            pair = makeRawWebView()
+        }
+
+        let entry = Entry(key: key, webView: pair.webView, proxy: pair.proxy)
+        entry.isMounted = true
+        entry.lastUsedSeq = accessCounter
+        entries.append(entry)
+        evictIfNeeded()
+        return entry
+    }
+
+    func release(_ entry: Entry) {
+        entry.isMounted = false
+        entry.proxy.coordinator = nil
+        entry.webView.navigationDelegate = nil
+        entry.webView.uiDelegate = nil
+        entry.webView.removeFromSuperview()
+        accessCounter &+= 1
+        entry.lastUsedSeq = accessCounter
+        evictIfNeeded()
+    }
+
+    func clear() {
+        for entry in entries {
+            teardownRaw(webView: entry.webView, proxy: entry.proxy)
+        }
+        entries.removeAll(keepingCapacity: false)
+        if let warm = prewarmed {
+            teardownRaw(webView: warm.webView, proxy: warm.proxy)
+            prewarmed = nil
+        }
+    }
+
+    private func evictIfNeeded() {
+        while entries.count > Self.maxPooledEntries {
+            guard let victimIndex = entries.indices
+                .filter({ !entries[$0].isMounted })
+                .min(by: { entries[$0].lastUsedSeq < entries[$1].lastUsedSeq }) else {
+                break
+            }
+            let victim = entries.remove(at: victimIndex)
+            teardownRaw(webView: victim.webView, proxy: victim.proxy)
+        }
+    }
+
+    private func makeRawWebView() -> (webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+        let config = WKWebViewConfiguration()
+        config.processPool = Self.sharedProcessPool
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.allowsInlineMediaPlayback = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let proxy = StoryWeakScriptMessageProxy(coordinator: nil)
+        config.userContentController.add(proxy, name: StorySandboxedWKWebView.heightMessageName)
+        config.userContentController.add(proxy, name: StorySandboxedWKWebView.stscriptMessageName)
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.bounces = false
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.panGestureRecognizer.isEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        return (webView, proxy)
+    }
+
+    private func teardownRaw(webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+        proxy.coordinator = nil
+        let controller = webView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.heightMessageName)
+        controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.stscriptMessageName)
+        controller.removeAllUserScripts()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+    }
+}
+
 // MARK: - Sandboxed WKWebView Representable
 
 @MainActor
-private final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     weak var coordinator: StorySandboxedWKWebView.Coordinator?
 
-    init(coordinator: StorySandboxedWKWebView.Coordinator) {
+    init(coordinator: StorySandboxedWKWebView.Coordinator?) {
         self.coordinator = coordinator
     }
 
@@ -911,10 +1341,15 @@ private final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandle
 }
 
 @MainActor
-private struct StorySandboxedWKWebView: UIViewRepresentable {
+struct StorySandboxedWKWebView: UIViewRepresentable {
+    let sessionID: UUID?
+    let blockID: String
     let html: String
     let tokens: StoryHTMLStyleTokens
     let interactiveBridgeEnabled: Bool
+    let branchVariables: [String: String]
+    let globalVariables: [String: String]
+    let latestFloor: Int
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let onHeightChange: @MainActor (CGFloat) -> Void
@@ -922,7 +1357,6 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
 
     static let heightMessageName = "yjHeight"
     static let stscriptMessageName = "yjSTscript"
-    private static let sharedProcessPool = WKProcessPool()
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -934,77 +1368,61 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
         )
     }
 
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.processPool = Self.sharedProcessPool
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.allowsInlineMediaPlayback = false
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-
-        let proxy = StoryWeakScriptMessageProxy(coordinator: context.coordinator)
-        config.userContentController.add(proxy, name: Self.heightMessageName)
-        config.userContentController.add(proxy, name: Self.stscriptMessageName)
-
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
-        webView.isOpaque = false
-        webView.backgroundColor = .clear
-        webView.scrollView.backgroundColor = .clear
-        webView.scrollView.bounces = false
-        webView.scrollView.isScrollEnabled = false
-        webView.scrollView.panGestureRecognizer.isEnabled = false
-        webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.showsHorizontalScrollIndicator = false
-
-        context.coordinator.webView = webView
-        context.coordinator.loadIfNeeded(
+    func makeUIView(context: Context) -> StoryWKHostContainerView {
+        let host = StoryWKHostContainerView(frame: .zero)
+        context.coordinator.attachOrReload(
+            in: host,
+            sessionID: sessionID,
+            blockID: blockID,
             html: html,
             tokens: tokens,
             interactiveBridgeEnabled: interactiveBridgeEnabled,
-            in: webView
+            branchVariables: branchVariables,
+            globalVariables: globalVariables,
+            latestFloor: latestFloor
         )
-        return webView
+        return host
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+    func updateUIView(_ uiView: StoryWKHostContainerView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.webView = uiView
         coordinator.interactiveBridgeEnabled = interactiveBridgeEnabled
         coordinator.minHeight = minHeight
         coordinator.maxHeight = maxHeight
         coordinator.onHeightChange = onHeightChange
         coordinator.onBridgeCommand = onBridgeCommand
-        coordinator.loadIfNeeded(
+        coordinator.attachOrReload(
+            in: uiView,
+            sessionID: sessionID,
+            blockID: blockID,
             html: html,
             tokens: tokens,
             interactiveBridgeEnabled: interactiveBridgeEnabled,
-            in: uiView
+            branchVariables: branchVariables,
+            globalVariables: globalVariables,
+            latestFloor: latestFloor
         )
-        coordinator.syncScrollCapability(in: uiView)
     }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.teardown(webView: uiView)
+    static func dismantleUIView(_ uiView: StoryWKHostContainerView, coordinator: Coordinator) {
+        coordinator.detachToPool(from: uiView)
     }
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         weak var webView: WKWebView?
+        private var currentEntry: StoryLiveWKWebViewPool.Entry?
         var interactiveBridgeEnabled: Bool
         var minHeight: CGFloat
         var maxHeight: CGFloat
         var onHeightChange: @MainActor (CGFloat) -> Void
         var onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
-        private var lastLoadedHTML: String?
-        private var lastTokens: StoryHTMLStyleTokens?
-        private var lastBridgeEnabled: Bool?
-        private var hasInstalledScripts = false
-        private(set) var latestMeasuredHeight: CGFloat = 0
         private var activeTasks: [UUID: Task<Void, Never>] = [:]
-        private var isTornDown = false
+        private var isDetached = false
+        private var latestChatVariables: [String: String] = [:]
+        private var latestGlobalVariables: [String: String] = [:]
+        private var latestFloorCount: Int = 0
 
         init(
             interactiveBridgeEnabled: Bool,
@@ -1020,33 +1438,85 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
             self.onBridgeCommand = onBridgeCommand
         }
 
-        func loadIfNeeded(
+        func attachOrReload(
+            in host: StoryWKHostContainerView,
+            sessionID: UUID?,
+            blockID: String,
             html: String,
             tokens: StoryHTMLStyleTokens,
             interactiveBridgeEnabled: Bool,
-            in webView: WKWebView
+            branchVariables: [String: String],
+            globalVariables: [String: String],
+            latestFloor: Int
         ) {
-            guard lastLoadedHTML != html
-                    || lastTokens != tokens
-                    || lastBridgeEnabled != interactiveBridgeEnabled else {
+            isDetached = false
+            latestChatVariables = interactiveBridgeEnabled ? branchVariables : [:]
+            latestGlobalVariables = interactiveBridgeEnabled ? globalVariables : [:]
+            latestFloorCount = interactiveBridgeEnabled ? max(0, latestFloor) : 0
+
+            let desiredKey = StoryLiveWKWebViewPool.Key(
+                sessionID: sessionID,
+                blockID: blockID,
+                html: html,
+                isDark: tokens.isDark,
+                interactiveBridgeEnabled: interactiveBridgeEnabled
+            )
+
+            let entry: StoryLiveWKWebViewPool.Entry
+            if let existing = currentEntry, existing.key == desiredKey {
+                entry = existing
+            } else {
+                if let previous = currentEntry {
+                    StoryLiveWKWebViewPool.shared.release(previous)
+                    currentEntry = nil
+                }
+                entry = StoryLiveWKWebViewPool.shared.checkout(
+                    sessionID: sessionID,
+                    blockID: blockID,
+                    html: html,
+                    tokens: tokens,
+                    interactiveBridgeEnabled: interactiveBridgeEnabled
+                )
+                currentEntry = entry
+            }
+
+            let targetWebView = entry.webView
+            self.webView = targetWebView
+            entry.proxy.coordinator = self
+            targetWebView.navigationDelegate = self
+            targetWebView.uiDelegate = self
+            host.attach(targetWebView)
+
+            if entry.hasLoadedContent && entry.loadedTokens == tokens {
+                syncScrollCapability(in: targetWebView, measuredHeight: entry.latestMeasuredHeight)
+                if interactiveBridgeEnabled {
+                    syncVariablesIfNeeded(in: targetWebView, entry: entry)
+                }
+                if entry.latestMeasuredHeight > 0 {
+                    onHeightChange(entry.latestMeasuredHeight)
+                }
                 return
             }
-            let needsScriptReload = !hasInstalledScripts
-                || lastBridgeEnabled != interactiveBridgeEnabled
-                || lastTokens?.isDark != tokens.isDark
-            lastLoadedHTML = html
-            lastTokens = tokens
-            lastBridgeEnabled = interactiveBridgeEnabled
-            latestMeasuredHeight = 0
+
+            let needsScriptReload = !entry.hasInstalledScripts
+                || entry.installedBridgeEnabled != interactiveBridgeEnabled
+                || entry.installedIsDark != tokens.isDark
+            entry.loadedTokens = tokens
+            entry.hasLoadedContent = true
+            entry.latestMeasuredHeight = 0
+            entry.lastSyncedVarPayload = ""
 
             if needsScriptReload {
-                let controller = webView.configuration.userContentController
+                let controller = targetWebView.configuration.userContentController
                 controller.removeAllUserScripts()
                 controller.addUserScript(
                     WKUserScript(
                         source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
                             enabled: interactiveBridgeEnabled,
-                            isDark: tokens.isDark
+                            isDark: tokens.isDark,
+                            initialChatVars: latestChatVariables,
+                            initialGlobalVars: latestGlobalVariables,
+                            latestFloor: latestFloorCount
                         ),
                         injectionTime: .atDocumentStart,
                         forMainFrameOnly: true
@@ -1059,15 +1529,29 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
                         forMainFrameOnly: true
                     )
                 )
-                hasInstalledScripts = true
+                entry.hasInstalledScripts = true
+                entry.installedBridgeEnabled = interactiveBridgeEnabled
+                entry.installedIsDark = tokens.isDark
             }
 
             let wrapped = StoryHTMLDocumentBuilder.wrap(html: html, tokens: tokens)
-            webView.loadHTMLString(wrapped, baseURL: nil)
+            targetWebView.loadHTMLString(wrapped, baseURL: nil)
+            syncScrollCapability(in: targetWebView, measuredHeight: 0)
         }
 
-        func syncScrollCapability(in webView: WKWebView) {
-            let needsInternalScroll = latestMeasuredHeight > maxHeight + 1
+        private func syncVariablesIfNeeded(in webView: WKWebView, entry: StoryLiveWKWebViewPool.Entry) {
+            guard interactiveBridgeEnabled, !isDetached else { return }
+            let chatJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(latestChatVariables)
+            let globalJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(latestGlobalVariables)
+            let payload = "\(chatJSON)|\(globalJSON)|\(latestFloorCount)"
+            guard entry.lastSyncedVarPayload != payload else { return }
+            entry.lastSyncedVarPayload = payload
+            let script = "window.__yjSyncVariables && window.__yjSyncVariables(\(chatJSON), \(globalJSON), \(latestFloorCount));"
+            webView.evaluateJavaScript(script, completionHandler: nil)
+        }
+
+        func syncScrollCapability(in webView: WKWebView, measuredHeight: CGFloat) {
+            let needsInternalScroll = measuredHeight > maxHeight + 1
             if webView.scrollView.isScrollEnabled != needsInternalScroll {
                 webView.scrollView.isScrollEnabled = needsInternalScroll
             }
@@ -1079,24 +1563,22 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
             }
         }
 
-        func teardown(webView: WKWebView) {
-            isTornDown = true
+        func detachToPool(from host: StoryWKHostContainerView) {
+            isDetached = true
             for task in activeTasks.values {
                 task.cancel()
             }
             activeTasks.removeAll()
-            let controller = webView.configuration.userContentController
-            controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.heightMessageName)
-            controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.stscriptMessageName)
-            controller.removeAllUserScripts()
-            webView.navigationDelegate = nil
-            webView.uiDelegate = nil
-            webView.stopLoading()
+            host.detachCurrentWebView()
+            if let entry = currentEntry {
+                StoryLiveWKWebViewPool.shared.release(entry)
+                currentEntry = nil
+            }
             self.webView = nil
         }
 
         func handleScriptMessage(_ message: WKScriptMessage) {
-            guard !isTornDown else { return }
+            guard !isDetached else { return }
 
             if message.name == StorySandboxedWKWebView.heightMessageName {
                 let measured: CGFloat?
@@ -1109,10 +1591,11 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
                 }
                 guard let height = measured, height.isFinite, height > 0 else { return }
                 let clamped = max(minHeight, height)
-                guard abs(clamped - latestMeasuredHeight) >= 1.0 else { return }
-                latestMeasuredHeight = clamped
+                let previousHeight = currentEntry?.latestMeasuredHeight ?? 0
+                guard abs(clamped - previousHeight) >= 1.0 else { return }
+                currentEntry?.latestMeasuredHeight = clamped
                 if let webView {
-                    syncScrollCapability(in: webView)
+                    syncScrollCapability(in: webView, measuredHeight: clamped)
                 }
                 onHeightChange(clamped)
                 return
@@ -1143,7 +1626,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
                 let task = Task { @MainActor [weak self] in
                     defer { self?.activeTasks.removeValue(forKey: taskID) }
                     let response = await handler(request)
-                    guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                    guard let self, !self.isDetached, !Task.isCancelled else { return }
                     self.resolveSTscript(id: reqID, value: response)
                 }
                 activeTasks[taskID] = task
@@ -1151,7 +1634,7 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
         }
 
         private func resolveSTscript(id: Int, value: String) {
-            guard !isTornDown, let webView else { return }
+            guard !isDetached, let webView else { return }
             let encoded = Self.jsStringLiteral(value)
             let script = "window.__yjResolveSTscript && window.__yjResolveSTscript(\(id), \(encoded), null);"
             webView.evaluateJavaScript(script, completionHandler: nil)
@@ -1186,12 +1669,16 @@ private struct StorySandboxedWKWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !isTornDown else { return }
-            let theme = (lastTokens?.isDark == true) ? "dark" : "light"
+            guard !isDetached else { return }
+            let theme = (currentEntry?.loadedTokens?.isDark == true) ? "dark" : "light"
             webView.evaluateJavaScript(
                 "window.__yjApplyTheme && window.__yjApplyTheme('\(theme)'); window.__yjMeasureHeight && window.__yjMeasureHeight();",
                 completionHandler: nil
             )
+            if interactiveBridgeEnabled, let entry = currentEntry {
+                entry.lastSyncedVarPayload = ""
+                syncVariablesIfNeeded(in: webView, entry: entry)
+            }
         }
 
         // MARK: - WKUIDelegate (Block Popups & Hanging Dialogs)
@@ -1276,6 +1763,9 @@ struct StoryHTMLBlockWebView: View {
     let html: String
     let style: StoryResolvedStyle
     let interactiveBridgeEnabled: Bool
+    let branchVariables: [String: String]
+    let globalVariables: [String: String]
+    let latestFloor: Int
     let badgeTitle: String
     let badgeIcon: String
     let minHeight: CGFloat
@@ -1289,11 +1779,15 @@ struct StoryHTMLBlockWebView: View {
     @State private var didCopySource = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.storyCurrentSessionID) private var storySessionID
 
     init(
         html: String,
         style: StoryResolvedStyle,
         interactiveBridgeEnabled: Bool,
+        branchVariables: [String: String] = [:],
+        globalVariables: [String: String] = [:],
+        latestFloor: Int = 0,
         badgeTitle: String = "前端视图",
         badgeIcon: String = "rectangle.3.group",
         minHeight: CGFloat = 80,
@@ -1304,6 +1798,9 @@ struct StoryHTMLBlockWebView: View {
         self.html = html
         self.style = style
         self.interactiveBridgeEnabled = interactiveBridgeEnabled
+        self.branchVariables = branchVariables
+        self.globalVariables = globalVariables
+        self.latestFloor = latestFloor
         self.badgeTitle = badgeTitle
         self.badgeIcon = badgeIcon
         self.minHeight = minHeight
@@ -1463,9 +1960,14 @@ struct StoryHTMLBlockWebView: View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
                 StorySandboxedWKWebView(
+                    sessionID: storySessionID,
+                    blockID: accessibilityID ?? "story.htmlBlock.card",
                     html: html,
                     tokens: tokens,
                     interactiveBridgeEnabled: interactiveBridgeEnabled,
+                    branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
+                    globalVariables: interactiveBridgeEnabled ? globalVariables : [:],
+                    latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
                     minHeight: minHeight,
                     maxHeight: maxHeight,
                     onHeightChange: { newHeight in
@@ -1602,6 +2104,9 @@ struct StoryTurnNarrationContentView: View {
             html: html,
             style: style,
             interactiveBridgeEnabled: interactiveBridgeEnabled,
+            branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
+            globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+            latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
             badgeTitle: "沉浸模板",
             badgeIcon: "sparkles.rectangle.stack",
             accessibilityID: "story.turn.template.\(turnSequence)",
@@ -1729,6 +2234,9 @@ struct StoryTurnNarrationContentView: View {
                         html: htmlFragment,
                         style: style,
                         interactiveBridgeEnabled: interactiveBridgeEnabled,
+                        branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
+                        globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+                        latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
                         badgeTitle: "前端视图",
                         badgeIcon: "rectangle.3.group",
                         accessibilityID: "story.turn.html.\(turnSequence).\(index)",
@@ -1741,6 +2249,9 @@ struct StoryTurnNarrationContentView: View {
                                 html: extracted.cleanedHTML,
                                 style: style,
                                 interactiveBridgeEnabled: interactiveBridgeEnabled,
+                                branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
+                                globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+                                latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
                                 badgeTitle: "前端视图",
                                 badgeIcon: "rectangle.3.group",
                                 accessibilityID: "story.turn.html.\(turnSequence).\(index)",
@@ -2576,18 +3087,26 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         generationStatuses[key] = .generating
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.inlineImage")
+            let startedAt = ProcessInfo.processInfo.systemUptime
             defer {
+                StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if self.activeGenerationTasks[key]?.id == runID {
                     self.activeGenerationTasks.removeValue(forKey: key)
                 }
             }
             do {
-                let refPaths = StoryIllustrationDirector.referencePaths(
-                    forPrompt: effectivePrompt,
-                    sheets: visualSheets
+                // At most two on-screen character references. Never blend the previous scene's composition
+                // with character portraits: that fuses silhouettes into multi-headed images.
+                let refPaths = Array(
+                    StoryIllustrationDirector.referencePaths(
+                        forPrompt: effectivePrompt,
+                        sheets: visualSheets
+                    ).prefix(2)
                 )
                 var refData: [Data] = []
-                if StoryInlineImageGuidance.batchMode() == .sequential,
+                if refPaths.isEmpty,
+                   StoryInlineImageGuidance.batchMode() == .sequential,
                    let sid = sessionID,
                    let prevItem = self.items(for: sid).first,
                    prevItem.id != existingGalleryItemID,
@@ -2600,13 +3119,22 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
                     referenceImageData: refData,
                     configuration: configuration
                 )
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else {
+                    StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .illustration, durationMs: durationMs)
                     return
                 }
                 guard let image = UIImage(data: data) else {
+                    StoryRequestLogCenter.shared.recordFailure(
+                        sessionID: sessionID,
+                        role: .illustration,
+                        error: StoryGenerationError.incomplete,
+                        durationMs: durationMs
+                    )
                     self.generationStatuses[key] = .failed("返回的图片数据无法解码。")
                     return
                 }
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .illustration, durationMs: durationMs)
                 if let existingID = existingGalleryItemID,
                    self.items.contains(where: { $0.id == existingID }) {
                     self.update(id: existingID, prompt: promptToUse, image: image)
@@ -2619,15 +3147,30 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
                 }
                 self.generationStatuses.removeValue(forKey: key)
             } catch is CancellationError {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .illustration, durationMs: durationMs)
                 if self.activeGenerationTasks[key]?.id == runID,
                    self.generationStatuses[key] == .generating {
                     self.generationStatuses.removeValue(forKey: key)
                 }
             } catch {
+                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+                StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .illustration, error: error, durationMs: durationMs)
+                if let sid = sessionID {
+                    StoryAuxiliaryModelNoticeCenter.shared.report(
+                        StoryAuxiliaryModelFailure(
+                            kind: .illustration,
+                            sessionID: sid,
+                            taskName: "正文配图",
+                            modelName: nil,
+                            error: error
+                        )
+                    )
+                }
                 guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else {
                     return
                 }
-                self.generationStatuses[key] = .failed("画面生成失败：\(error.localizedDescription)")
+                self.generationStatuses[key] = .failed("画面生成失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))")
             }
         }
         activeGenerationTasks[key] = (id: runID, task: task)

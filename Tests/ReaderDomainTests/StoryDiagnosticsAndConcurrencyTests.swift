@@ -77,6 +77,29 @@ struct StoryDiagnosticsAndConcurrencyTests {
                                                        storage: storage, readChat: { throw StoryModelVaultError.unavailable })
         #expect(first.runtime == runtime)
         #expect(try summaryKey(root) == "summary-key")
+        let suite = UUID().uuidString, prefs = try #require(UserDefaults(suiteName: suite)); defer { prefs.removePersistentDomain(forName: suite) }
+        #expect(!StoryFateDiceSettings.isEnabled(defaults: prefs) && StoryFateDiceSettings.showRollBadge(defaults: prefs))
+        let id = UUID(), other = UUID()
+        StoryFeatureModelRouting.setProfileID(id, for: .fateDiceJudge, defaults: prefs)
+        #expect(StoryFeatureModelRouting.profileID(for: .fateDiceJudge, defaults: prefs) == id && StoryFeatureModelRouting.profileID(for: .stageSummary, defaults: prefs) == nil)
+        var frozen = try chat.validated(); frozen.featureBinding = (.fateDiceJudge, id)
+        let entries = [(id,"bound-key"), (other,"different-key")].map { pair -> [String: Any] in
+            ["metadata":["id":pair.0.uuidString, "name":"Fixture", "role":"chat", "endpoint":chat.endpoint, "model":chat.model], "apiKey":pair.1]
+        }
+        let fixtureBytes = try JSONSerialization.data(withJSONObject: ["entries":entries])
+        let profiles = Vault.ProfileStorage(read: { fixtureBytes }, write: { _ in })
+        #expect(try Vault.readRecord(matching: frozen, storage: profiles, defaults: prefs, readChat: { chat })?.apiKey == "bound-key")
+        let legacy = try #require(try Vault.readRecord(matching: frozen, storage: profiles, defaults: prefs, readChat: { chat }))
+        #expect(legacy.directStorySend == nil)
+        #expect(throws: StoryModelVaultError.self) { try Vault.credential(for: frozen, record: legacy, requireDirectApproval: true) }
+        let defaultSummary = try #require(try Vault.readRecord(matching: first, storage: storage, readChat: { chat }))
+        #expect(defaultSummary.directStorySend == false)
+        #expect(throws: StoryModelVaultError.self) { try Vault.credential(for: first, record: defaultSummary, requireDirectApproval: true) }
+        let approved = try Vault.saveSummaryConfiguration(endpoint: root, model: chat.model, apiKey: "summary-key", runtime: runtime, directStorySend: true, storage: storage, readChat: { chat })
+        let approvedRecord = try #require(try Vault.readRecord(matching: approved, storage: storage, readChat: { chat }))
+        #expect(try Vault.credential(for: approved, record: approvedRecord, requireDirectApproval: true) == "summary-key")
+        StoryFeatureModelRouting.setProfileID(other, for: .fateDiceJudge, defaults: prefs)
+        #expect(try Vault.readRecord(matching: frozen, storage: profiles, defaults: prefs, readChat: { chat }) == nil)
         let primary = try chat.validated()
         #expect(first == primary && first.credentialScope == .summary && primary.credentialScope == .chat)
         #expect(try transportKey(first) == "summary-key")
@@ -170,6 +193,18 @@ struct StoryDiagnosticsAndConcurrencyTests {
     }
 
     @Test func imageCatalogRepairsAuthorizationAndProtocol() async throws {
+        let cache = StoryModelVault.ConfigCache()
+        var reads = 0
+        var record: StoryModelVault.Record? = nil
+        func lookup() throws -> StoryModelVault.Metadata {
+            try cache.value(\.chat, .chat) { reads += 1; return record }
+        }
+        #expect(try !lookup().hasKey)
+        record = .init(endpoint: root + "/chat/completions", model: "fixture", apiKey: "sample", approvedLANEndpoint: nil)
+        #expect(try !lookup().hasKey && reads == 1) // Cached absence; no extra IPC.
+        cache.chat = nil // A successful vault write invalidates this slot.
+        let updated = try lookup()
+        #expect(updated.hasKey(for: root) && !updated.hasKey(for: "https://other.invalid") && reads == 2)
         for canReuse in [true, false] {
             let report = try await Checker.check(.image, endpoint: root, model: "x", approvedLANEndpoint: nil,
                                                   canReuseChatKey: { target in

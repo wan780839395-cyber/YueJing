@@ -71,6 +71,7 @@ struct StoryWorldBookManagerSheet: View {
                 .padding(16)
             }
             .background(appearance.page.ignoresSafeArea())
+            .storyKeyboardDismissible()
             .navigationTitle("世界书管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -638,6 +639,7 @@ private struct StoryWorldBookEntryEditorSheet: View {
                     Stepper("扫描轮数：\(scanDepth)", value: $scanDepth, in: 1...30)
                 }
             }
+            .storyKeyboardDismissible()
             .navigationTitle(existing == nil ? "新增世界书条目" : "编辑世界书条目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -848,6 +850,7 @@ struct StoryBookWorldBookDistillSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("从原著提炼")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(appearance.page, for: .navigationBar)

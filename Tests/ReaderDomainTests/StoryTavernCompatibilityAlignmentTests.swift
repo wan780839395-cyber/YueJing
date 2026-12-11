@@ -9,6 +9,31 @@ struct StoryTavernCompatibilityAlignmentTests {
     )
 
     @Test func presetScheduledTasksParseExecuteAndSyncVariablesAndWorldBook() async throws {
+        let menuFixture = #"""
+        {"prompts":[{"identifier":"voice","content":"<<<|catgodml|radio:声线:冷静>>>Keep it brief.<<<|catgodml|registerThinkingStep:private-step>>>"},{"identifier":"chatHistory","marker":true}],
+        "prompt_order":[{"character_id":100000,"order":[{"identifier":"voice","enabled":true},{"identifier":"chatHistory","enabled":true}]},{"character_id":42,"order":[{"identifier":"chatHistory","enabled":true}]}],
+        "extensions":{"tavern_helper":{"scripts":[{"id":"literal","enabled":true,"content":"eventOn('generation_started', () => { TavernHelper.setVar('mode','ready'); TavernHelper.injectPrompts([{id:'one',content:'Native note'}]); }); eventOn('message_received', function(){setVar('seen','yes');});"}]}}}
+        """#
+        let menu = try StoryPresetParser.parse(Data(menuFixture.utf8), fallbackName: "Menu")
+        let voice = try #require(menu.entries.first)
+        #expect(voice.menuGroup == "声线" && voice.menuLabel == "冷静" && voice.isRadioMenu)
+        let sessionFixture = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "B", roleKind: .original, roleName: "R", premise: "", opening: "Start", presetID: nil, createdAt: Date())
+        let preview = try StoryGenerationBuilder.prepare(session: sessionFixture, turns: [], preset: menu, action: "Go", configuration: config)
+        var formatPreset = menu
+        formatPreset.chatFormat = .init(assistantPrefill: "Prefill", chatSquash: .init(separator: "|", prefix: "<", suffix: ">"))
+        var settings = StoryTavernConfiguration(); settings.illustrationMode = .off
+        let ruling = StoryFateDiceRoller.fusedResult(situationScore: 46, luck: 0, mode: .aiRealismOnly, attribute: .body, opposition: .even, profile: nil)
+        let ruled = try StoryGenerationBuilder.prepare(session: sessionFixture, turns: [], preset: formatPreset, action: "Go", configuration: config, tavern: settings, diceRuling: ruling)
+        let note = try #require(ruled.messages.firstIndex { $0.content.contains(ruling.ruling) })
+        #expect(ruled.messages[note].content.hasPrefix("<") && ruled.messages[note].content.hasSuffix(">"))
+        #expect(ruled.messages[note + 1].content == "Go" && ruled.messages.last == .init(role: "assistant", content: "Prefill"))
+        #expect(ruling.ruling.contains("完全服从当前预设") && ruling.ruling.contains("代价须改变局面"))
+        #expect(preview.messages.contains(.init(role: "system", content: "Keep it brief.")) && !preview.messages.contains { $0.content.contains("catgodml") })
+        #expect(preview.messages.contains(.init(role: "system", content: "Native note")))
+        var attempt = preview.pluginAttempt; attempt.afterModelReply("reply")
+        #expect(attempt.context.pendingVariables == ["mode":"ready", "seen":"yes"])
+        var inert = try #require(menu.scheduledTasks.first); inert.commands = "<<taskjs>>document.body.append('x')<</taskjs>>"
+        #expect(StoryTavernPluginMapper.presetHook(inert) == nil)
         let json = #"""
         {"prompts":[{"identifier":"main","role":"system","content":"Context: {{xbgetvar::EngineMain.summary}}"},
                     {"identifier":"chatHistory","marker":true}],
@@ -253,6 +278,20 @@ struct StoryTavernCompatibilityAlignmentTests {
     }
 
     @Test func macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion() throws {
+        let fencedDecision = "<thought>{wrong}</thought><think>{also wrong}</think>\n```json\n{\"needsCheck\":true,\"attribute\":\"悟性\",\"relativePower\":\"stronger\",\"reason\":\"含 } 符号\"}\n```\n{extra}"
+        let decision = try StoryFateDiceJudge.decision(from: fencedDecision)
+        #expect(decision.needsCheck && decision.attribute == .insight && decision.relativePower == .stronger)
+        func outcome(_ roll: Int) -> String { StoryFateDiceRoller.result(roll: roll, attribute: .luck, opposition: .even, profile: nil).outcome }
+        #expect([17, 18, 36, 54, 84].map(outcome) == ["凶险吃瘪", "小挫受阻", "险胜带耗", "顺遂得手", "大成功"])
+        #expect(StoryFateDiceRoller.result(roll: 70, attribute: .luck, opposition: .stronger, profile: nil).ruling.contains("巧妙周旋"))
+        let suite = UUID().uuidString, defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        StoryGlobalVariablesStore.set("before", forKey: "shared", defaults: defaults)
+        var globals = StoryGlobalVariablesStore.load(defaults: defaults), local = ["shared": "local"], room = 4096
+        let shared = try StoryMacroExpander.expand("{{getvar::shared}}|{{setglobalvar::shared::after}}{{getglobalvar::shared}}|{{random:x,x}}|{{model}}|{{input}}|{{charIfNotGroup}}", user: "U", character: "C", variables: &local, globalVariables: &globals, context: .init(model: "M", input: "I"), remainingBytes: &room)
+        #expect(shared == "local|after|x|M|I|C" && local["shared"] == "local")
+        StoryGlobalVariablesStore.save(globals, defaults: defaults)
+        #expect(StoryGlobalVariablesStore.get("shared", defaults: defaults) == "after")
         var vars = ["hp": "10"]
         let ctx = StoryMacroExpander.Context(
             persona: "青云外门弟子",
@@ -417,6 +456,8 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(multiGroupRefs.ordinary.values.flatMap { $0 }.map(\.content) == ["高分多组内容"])
     }
     @Test func tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs() throws {
+        let helpers = StoryTavernScriptRuntime.run(scriptSource: "TavernHelper.updateVariablesWith(v => { v.state = 'ready' }); TavernHelper.setVar('proof', [TavernHelper.getLastMessageId(), TavernHelper.substitudeMacros('{{getvar::state}}'), TavernHelper.getLorebookEntries().length, Object.keys(TavernHelper.getVariables('global')).length].join(':'));", chatMessages: [("user", "question")], worldBookEntries: [("Entry", "Visible", [])])
+        #expect(helpers.errorMessage == nil && helpers.variableUpdates["proof"] == "0:ready:1:0")
         let script = """
         eventOn('generation_started', function() {
             TavernHelper.setVar('mood', '冷静');

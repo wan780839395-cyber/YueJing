@@ -25,8 +25,8 @@ private final class StoryFirstOutput: @unchecked Sendable {
 }
 
 class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static func makeSession(for target: URL) -> URLSession {
-        URLSession(configuration: settings(for: target), delegate: StoryModelSessionPolicy(), delegateQueue: nil)
+    private static func makeSession(for target: URL, timeout: TimeInterval = 180) -> URLSession {
+        URLSession(configuration: settings(for: target, timeout: timeout), delegate: StoryModelSessionPolicy(), delegateQueue: nil)
     }
     static let sharedHTTPSSession = makeSession(for: URL(string: "https://localhost")!)
     static let sharedHTTPSession = makeSession(for: URL(string: "http://localhost")!)
@@ -35,12 +35,14 @@ class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Send
     static func bytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
         guard let target = request.url else { throw URLError(.badURL) }
         let https = target.scheme?.lowercased() == "https"
-        let session = https ? sharedHTTPSSession : sharedHTTPSession
+        let extended = request.timeoutInterval > 180
+        let session = extended ? makeSession(for: target, timeout: request.timeoutInterval) : (https ? sharedHTTPSSession : sharedHTTPSession)
+        defer { if extended { session.finishTasksAndInvalidate() } }
         let evidence = StoryHandshakeEvidence()
         return try await retryOpeningHandshake(https: https, safeToReplay: { request.httpMethod == "GET" || evidence.confirmedUnsent }) {
             try await session.bytes(for: request, delegate: evidence)
         } retry: {
-            let fresh = makeSession(for: target)
+            let fresh = makeSession(for: target, timeout: request.timeoutInterval)
             defer { fresh.finishTasksAndInvalidate() }
             return try await fresh.bytes(for: request)
         }
@@ -70,7 +72,7 @@ class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Send
         }
     }
 
-    static func settings(for target: URL) -> URLSessionConfiguration {
+    static func settings(for target: URL, timeout: TimeInterval = 180) -> URLSessionConfiguration {
         let settings = URLSessionConfiguration.ephemeral
         settings.httpCookieStorage = nil
         settings.httpShouldSetCookies = false
@@ -78,7 +80,7 @@ class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Send
         settings.requestCachePolicy = .reloadIgnoringLocalCacheData
         settings.urlCredentialStorage = nil
         settings.tlsMinimumSupportedProtocolVersion = .TLSv12
-        settings.timeoutIntervalForRequest = 180
+        settings.timeoutIntervalForRequest = max(180, timeout)
         // Absolute timeouts are applied per operation, including to long user-configured generations.
         settings.timeoutIntervalForResource = TimeInterval(Int32.max)
         if target.scheme == "http" {

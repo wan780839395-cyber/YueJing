@@ -99,9 +99,16 @@ public struct StoryTavernConfiguration: Sendable {
 
 public struct StoryGenerationDraft: Identifiable, Sendable {
     public let id: UUID
-    let configuration: StoryModelConfiguration
+    private(set) var configuration: StoryModelConfiguration
+    /// Keep the confirmed payload frozen; callers must rebuild for stream, sampling, or content changes.
+    public func withUpdatedRuntime(_ runtime: StoryModelRuntimeSettings) -> Self {
+        var copy = self
+        copy.configuration.runtime = runtime
+        return copy
+    }
     public var endpoint: URL { configuration.endpoint }
     public var model: String { configuration.model }
+    public let diceRuling: StoryFateDiceRollResult?
     public let permitsIllustrationDirector: Bool
     public let presetName: String?
     let presetID: String?
@@ -113,6 +120,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let expectedCount: Int
     let action: String
     let memoryRevision: Int
+    let globalVariableUpdates: [String: String]
     let worldBookActivations: Set<String>
     let body: Data
     let toolDefinitions: [StoryModelTool]
@@ -158,12 +166,15 @@ enum StoryGenerationBuilder {
                         continuityFacts: [StoryContinuityFact] = [],
                         stateAnchor: StoryStateAnchor? = nil,
                         visualSheets: [StoryCharacterVisualSheet] = [],
-                        worldVisualProfile: StoryWorldVisualProfile? = nil) throws -> StoryGenerationDraft {
+                        worldVisualProfile: StoryWorldVisualProfile? = nil, diceRuling: StoryFateDiceRollResult? = nil) throws -> StoryGenerationDraft {
         let action = try validatedAction(raw)
         let recent = turns.suffix(config.runtime.recentCount(turns.count))
         let specs = tavern.declarativePlugins.filter(\.enabled)
         guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
         var plugins = tavern.plugins
+        if StoryCustomScheduledTaskStore.isMasterEnabled() {
+            plugins += (preset?.scheduledTasks ?? []).compactMap(StoryTavernPluginMapper.presetHook)
+        }
         for spec in specs { plugins.append(try StoryDeclarativePlugin(spec)) }
         var worldBook = tavern.worldBook
         worldBook.entries += tavern.storedWorldBookEntries.map(\.entry)
@@ -188,7 +199,7 @@ enum StoryGenerationBuilder {
             chatMessages: chatSnapshots,
             worldBookEntries: worldBookSnapshots
         )
-        var macroVariables = attempt.context.macroVariables
+        var macroVariables = attempt.context.macroVariables.merging(attempt.context.pendingVariables) { _, new in new }
         macroVariables.merge(attempt.context.values) { _, native in native }
         let regexMacros = StoryRegexPipeline.macroValues(user: session.roleName, character: tavern.characterName, variables: macroVariables)
         let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [], macros: regexMacros)
@@ -222,6 +233,7 @@ enum StoryGenerationBuilder {
         if tavern.generationType == .continue, let nudge = preset?.chatFormat?.continueNudge { definitions.append(nudge) }
         definitions += triggered.filter(\.enabled).map(\.content)
         if let card { definitions += [card.systemPrompt, card.postHistoryInstructions, card.description, card.personality, card.scenario, card.mesExample, card.firstMessage] }
+        if let depth = card?.depthPrompt { definitions.append(depth.prompt) }
         let imported = (preset?.regexRules ?? []) + (card?.regexRules ?? [])
         definitions += imported.filter(\.enabled).map(\.pattern)
         definitions += tools.flatMap { [$0.name, $0.description] }
@@ -277,12 +289,14 @@ enum StoryGenerationBuilder {
         let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
             .init(role: "user", content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary)
         ]
+        let originalGlobals = StoryGlobalVariablesStore.load()
+        var globalVariables = originalGlobals
         let macroContext = StoryMacroExpander.Context(
             persona: session.profile?.formattedAnchorText ?? session.premise,
             lastUserMessage: action,
             lastCharMessage: turns.last?.narration ?? session.customOpening ?? session.opening,
             lastMessage: action,
-            lastMessageId: turns.count
+            lastMessageId: turns.count, model: config.model, input: action
         )
         var remainingBytes = StoryBuffer.maxBytes
         func expandInfo(_ list: [StoryModelMessage]?, slotRole: String? = nil) throws -> [StoryModelMessage] {
@@ -292,7 +306,7 @@ enum StoryGenerationBuilder {
                     msg.content,
                     user: session.roleName,
                     character: tavern.characterName,
-                    variables: &macroVariables,
+                    variables: &macroVariables, globalVariables: &globalVariables,
                     context: macroContext,
                     remainingBytes: &remainingBytes
                 )
@@ -380,8 +394,10 @@ enum StoryGenerationBuilder {
                             rows = [.init(role: entry.role, content: value)]
                         } else { rows = [] }
                     case nil:
-                        let text = try StoryMacroExpander.expand(entry.content, user: session.roleName, character: tavern.characterName,
-                                                                 variables: &macroVariables, context: macroContext, remainingBytes: &remainingBytes)
+                        let template = StoryCatGodMarkup.stripped(entry.content)
+                        if template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                        let text = try StoryMacroExpander.expand(template, user: session.roleName, character: tavern.characterName,
+                                                                 variables: &macroVariables, globalVariables: &globalVariables, context: macroContext, remainingBytes: &remainingBytes)
                         rows = [.init(role: entry.role, content: text)]
                     }
                     switch entry.injectionPosition {
@@ -401,8 +417,11 @@ enum StoryGenerationBuilder {
         guard let historyStart else { throw StoryGenerationError.unsupported }
         if preset == nil, !guidance.isEmpty {
             // The illustration note is not a historical turn: never count it when computing preset depth.
-            let actionSlot = sceneHistory.count - (card?.postHistoryInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? 2 : 1)
+            let actionSlot = brief.actionIndex
             injections[actionSlot, default: []].insert((Int.min, .init(role: "system", content: guidance)), at: 0)
+        }
+        if let diceRuling {
+            injections[brief.actionIndex, default: []].append((Int.max - 1, .init(role: "system", content: diceRuling.ruling)))
         }
         for slot in injections.keys.sorted(by: >) {
             let rows = injections[slot, default: []].sorted { $0.order < $1.order }
@@ -414,7 +433,7 @@ enum StoryGenerationBuilder {
         func appendTemplate(_ template: String?, role: String) throws {
             guard let template, !template.isEmpty else { return }
             let text = try StoryMacroExpander.expand(template, user: session.roleName, character: tavern.characterName,
-                                                     variables: &macroVariables, context: macroContext, remainingBytes: &remainingBytes)
+                                                     variables: &macroVariables, globalVariables: &globalVariables, context: macroContext, remainingBytes: &remainingBytes)
             if !text.isEmpty { messages.append(.init(role: role, content: text)) }
         }
         if tavern.generationType == .continue { try appendTemplate(format?.continueNudge, role: "system") }
@@ -486,10 +505,10 @@ enum StoryGenerationBuilder {
         }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        return .init(id: UUID(), configuration: config, permitsIllustrationDirector: tavern.illustrationMode == .directorAPI && builtInAllowed, presetName: preset?.summary.name, presetID: preset?.summary.id,
+        return .init(id: UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: tavern.illustrationMode == .directorAPI && builtInAllowed, presetName: preset?.summary.name, presetID: preset?.summary.id,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
-                     worldBookActivations: hits.newActivations,
+                     globalVariableUpdates: globalVariables.filter { originalGlobals[$0.key] != $0.value }, worldBookActivations: hits.newActivations,
                      body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: attempt.context.macroVariables,
                          inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt)
     }
@@ -498,17 +517,17 @@ enum StoryGenerationBuilder {
 extension LibraryService {
     /// Preparation is local unless remote vector retrieval was explicitly enabled.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
-                                       configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init()) async throws -> StoryGenerationDraft {
+                                       configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil) async throws -> StoryGenerationDraft {
         let preset: StoryPresetVersion?
         if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
         return try await prepareStoryGeneration(session: session, expectedCount: expectedCount, action: action,
-                                                configuration: configuration, preset: preset, tavern: tavern)
+                                                configuration: configuration, preset: preset, tavern: tavern, diceRuling: diceRuling)
     }
 
     /// An explicit selection (including nil) applies to this request, not the stored session.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
                                        configuration: StoryModelConfiguration, preset: StoryPresetVersion?,
-                                       tavern: StoryTavernConfiguration = .init()) async throws -> StoryGenerationDraft {
+                                       tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil) async throws -> StoryGenerationDraft {
         try Task.checkCancellation()
         let turns = try await store.storyTurns(sessionID: session.id)
         guard expectedCount == turns.count else { throw StoryTurnError.staleCount }
@@ -546,7 +565,7 @@ extension LibraryService {
         return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references, tavernSummary: summary, bookSnippets: snippets,
-            continuityFacts: continuityFacts, stateAnchor: stateAnchor, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile)
+            continuityFacts: continuityFacts, stateAnchor: stateAnchor, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile, diceRuling: diceRuling)
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
@@ -605,6 +624,7 @@ extension LibraryService {
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
             worldBookActivations: completed.worldBookActivations)
+        StoryGlobalVariablesStore.merge(completed.globalVariableUpdates)
         await store.runDuePresetTasks(session: draft.session, presetID: draft.presetID, turn: turn) { task in
             let configuration = LibraryStore.resolvedTaskConfiguration(for: task, fallback: config)
             return StoryModelTransport(configuration: configuration, fetch: analysisCompletion)
@@ -612,7 +632,7 @@ extension LibraryService {
         storyPluginHost.onTurnCommitted(turn, attempt: attempt) { [store] interval, template in
             var modelName: String?
             do {
-                let summaryConfig = (try? StoryModelVault.loadSummaryConfiguration()) ?? config
+                guard let summaryConfig = StoryModelVault.resolveFeatureConfiguration(for: .stageSummary, fallback: config) else { throw StoryModelVaultError.configurationChanged }
                 modelName = summaryConfig.model
                 return try await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
                                                          customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)

@@ -320,6 +320,25 @@ enum StoryPresetSlot: String, Sendable {
     var template: String { "{{\(rawValue)}}" }
 }
 
+enum StoryCatGodMarkup {
+    private static let token = try! NSRegularExpression(pattern: #"(?is)<<<\|catgodml\|(.*?)>>>"#)
+    static func menu(_ text: String) -> (String, String, Bool)? {
+        guard text.contains("<<<") else { return nil }
+        let source = text as NSString
+        for m in token.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let fields = source.substring(with: m.range(at: 1)).split(separator: ":", maxSplits: 2).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if fields.count == 3, ["menu", "radio"].contains(fields[0].lowercased()), !fields[1].isEmpty, !fields[2].isEmpty {
+                return (fields[1], fields[2], fields[0].lowercased() == "radio")
+            }
+        }
+        return nil
+    }
+    static func stripped(_ text: String) -> String {
+        guard text.contains("<<<") else { return text }
+        return token.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+}
+
 public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let identifier: String
     public let name: String
@@ -330,13 +349,17 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let injectionPosition: Int
     public let injectionDepth: Int
     public let injectionOrder: Int
+    public let menuGroup: String?, menuLabel: String?, isRadioMenu: Bool
     public var injectionTriggers: [String] = []
     let isBuiltinSlot: Bool
     var slot: StoryPresetSlot? { isBuiltinSlot ? StoryPresetSlot(rawValue: identifier) : nil }
 
     public init(identifier: String, name: String = "", role: String, enabled: Bool, content: String,
                 isHistory: Bool, injectionPosition: Int = 0, injectionDepth: Int = 4, injectionOrder: Int = 100,
-                isBuiltinSlot: Bool? = nil, injectionTriggers: [String] = []) {
+                isBuiltinSlot: Bool? = nil, injectionTriggers: [String] = [], menuGroup: String? = nil, menuLabel: String? = nil, isRadioMenu: Bool = false) {
+        let menu = StoryCatGodMarkup.menu(name) ?? StoryCatGodMarkup.menu(content)
+        self.menuGroup = menuGroup ?? menu?.0; self.menuLabel = menuLabel ?? menu?.1
+        self.isRadioMenu = isRadioMenu || menu?.2 == true
         self.injectionTriggers = injectionTriggers
         self.isBuiltinSlot = isBuiltinSlot ?? (StoryPresetSlot(rawValue: identifier)?.template == content)
         self.identifier = identifier
@@ -363,7 +386,9 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
                   injectionDepth: try fields.decodeIfPresent(Int.self, forKey: .injectionDepth) ?? 4,
                   injectionOrder: try fields.decodeIfPresent(Int.self, forKey: .injectionOrder) ?? 100,
                   isBuiltinSlot: try fields.decodeIfPresent(Bool.self, forKey: .isBuiltinSlot) ?? false,
-                  injectionTriggers: try fields.decodeIfPresent([String].self, forKey: .injectionTriggers) ?? [])
+                  injectionTriggers: try fields.decodeIfPresent([String].self, forKey: .injectionTriggers) ?? [],
+                  menuGroup: try fields.decodeIfPresent(String.self, forKey: .menuGroup), menuLabel: try fields.decodeIfPresent(String.self, forKey: .menuLabel),
+                  isRadioMenu: try fields.decodeIfPresent(Bool.self, forKey: .isRadioMenu) ?? false)
     }
 }
 
@@ -551,7 +576,12 @@ enum StoryPresetParser {
         let box = row["x"]?.object?["LittleWhiteBox"]?.object ?? row["x.LittleWhiteBox"]?.object ?? row["LittleWhiteBox"]?.object ?? [:]
         let tpl = box["tpl"]?.object ?? [:], raw = box["tplRaw"]?.object ?? [:]
         let pref = box["userPref"]?.object ?? [:], clean = box["clean"]?.object ?? [:]
-        let archive = box["archiveCall"]?.object ?? [:], disabled = row["disabled"]?.bool ?? false
+        // A nonempty placeholder is not an endpoint. Do not fall through to a billed default model.
+        let api = box["api"]?.object ?? row["api"]?.object
+        let endpoint = api?["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let target = URLComponents(string: endpoint)
+        let placeholder = !endpoint.isEmpty && (!["http", "https"].contains(target?.scheme?.lowercased() ?? "") || target?.host?.isEmpty != false)
+        let archive = box["archiveCall"]?.object ?? [:], disabled = row["disabled"]?.bool == true || placeholder
         let messages = (tpl["scaffold"]?.array ?? raw["scaffold"]?.array ?? []).compactMap { item -> StoryPresetTaskMessage? in
             guard let message = item.object, let text = message["text"]?.string else { return nil }
             return .init(role: message["role"]?.string ?? "system", text: text)
@@ -653,8 +683,12 @@ enum StoryPresetParser {
                 guard let rows = group.object["order"]?.array else { throw StoryPresetParseError.group }
                 return rows
             }.filter { !$0.isEmpty }
-            guard orders.count == 1 else { throw StoryPresetParseError.fallbackGroup }
-            order = orders[0]
+            let defaults = parsed.filter { $0.id == 100000 }.compactMap { $0.object["order"]?.array }.filter { rows in
+                rows.contains { $0.object?["identifier"]?.string == "chatHistory" && $0.object?["enabled"]?.bool == true }
+            }
+            let candidates = defaults.isEmpty ? orders : defaults
+            guard candidates.count == 1 else { throw StoryPresetParseError.fallbackGroup }
+            order = candidates[0]
         }
         guard order.count <= 16_384 else { throw StoryPresetParseError.limit }
         return order

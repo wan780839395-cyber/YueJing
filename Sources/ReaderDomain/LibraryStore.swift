@@ -1606,7 +1606,17 @@ extension LibraryStore {
             tasks = StoryCustomScheduledTaskStore.load(scope: scope); executionSource = .custom(scope)
         }
         guard let task = tasks.first(where: { $0.id == taskID && !$0.disabled }) else { throw StoryPresetStorageError.unavailable }
-        let updates = try await execute(task, source: executionSource, session: session, expectedTurn: nil, transport: nil)
+        // This one request is an explicit native retry of the selected notice, not a script or automatic hook.
+        let config: StoryModelConfiguration
+        if let id = task.assignedProfileID {
+            guard let selected = try StoryModelVault.loadConfiguration(forProfileID: id) else { throw StoryModelVaultError.configurationChanged }
+            config = selected
+        } else if let selected = try StoryModelVault.loadSummaryConfiguration() ?? StoryModelVault.load() { config = selected }
+        else { throw StoryModelVaultError.configurationChanged }
+        let manual = StoryModelTransport(configuration: config) { selected, body in
+            try await StoryModelTransport.complete(configuration: selected, body: body) { _ in }
+        }
+        let updates = try await execute(task, source: executionSource, session: session, expectedTurn: nil, transport: manual)
         await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: session.id, kind: .scheduledTask, taskID: taskID, source: source)
         return updates
     }
@@ -1631,6 +1641,8 @@ extension LibraryStore {
         func run(_ tasks: [StoryPresetScheduledTask], source: TaskSource) async {
             for task in tasks where !task.disabled && task.autoEnabled && !task.buttonActivated && !task.scaffold.isEmpty
                     && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
+                // A browser-only helper is not a scheduled native model task.
+                if task.commands.contains("<<taskjs>>"), StoryTavernPluginMapper.isBrowserOnly(task.commands) { continue }
                 guard !Task.isCancelled else { return }
                 // A follow-up failure cannot undo a committed turn or prevent another independent task.
                 let transport = transportForTask?(task)
@@ -1690,15 +1702,17 @@ extension LibraryStore {
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        let reply = try await transport.fetch(config, body)
-        guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
-        let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)
-        if expectedTurn != nil, case .custom(let scope) = source,
-           !Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) {
-            throw StoryTurnError.staleCount
+        return try await StoryRequestLogCenter.measure(sessionID: session.id, role: .scheduledTask) {
+            let reply = try await transport.fetch(config, body)
+            guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
+            let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)
+            if expectedTurn != nil, case .custom(let scope) = source,
+               !Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) {
+                throw StoryTurnError.staleCount
+            }
+            try self.publishTaskUpdates(updates, task: task, sessionID: session.id, source: source, latest: turns.last?.id)
+            return updates
         }
-        try publishTaskUpdates(updates, task: task, sessionID: session.id, source: source, latest: turns.last?.id)
-        return updates
     }
 
     private func publishTaskUpdates(_ updates: [String: String], task: StoryPresetScheduledTask, sessionID: UUID,

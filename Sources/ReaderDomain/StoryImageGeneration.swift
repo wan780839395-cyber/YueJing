@@ -78,20 +78,21 @@ public enum StoryImageModelVault {
         return record
     }
 
-    private final class ConfigCache: @unchecked Sendable { var value: StoryImageModelConfiguration?? }
+    private struct Metadata { let configuration: StoryImageModelConfiguration?, hasKey: Bool }
+    private final class ConfigCache: @unchecked Sendable { var value: Metadata? }
     private static let cacheLock = NSLock()
     private static let configCache = ConfigCache()
-
-    public static func load() throws -> StoryImageModelConfiguration? {
+    private static func metadata() throws -> Metadata {
         try cacheLock.withLock {
             if let cached = configCache.value { return cached }
-            let loaded = try read()?.validated()
-            configCache.value = .some(loaded)
-            return loaded
+            let record = try read()
+            let value = Metadata(configuration: try record?.validated(), hasKey: record?.apiKey.isEmpty == false)
+            configCache.value = value
+            return value
         }
     }
-
-    public static func hasSavedKey() -> Bool { (try? read()?.apiKey.isEmpty) == false }
+    public static func load() throws -> StoryImageModelConfiguration? { try metadata().configuration }
+    public static func hasSavedKey() -> Bool { (try? metadata().hasKey) == true }
 
     public static func sameOrigin(_ lhs: String, _ rhs: String) -> Bool {
         guard let left = StoryModelVault.normalizedEndpoint(lhs).flatMap(URL.init(string:)),
@@ -134,6 +135,7 @@ public enum StoryImageModelVault {
             guard status == errSecSuccess else { throw StoryModelVaultError.unavailable }
             configCache.value = nil
         }
+        StoryModelVault.notifyConfigurationChange()
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, size: String = "1024x1024") throws {
@@ -152,8 +154,9 @@ public enum StoryImageModelVault {
         try cacheLock.withLock {
             let status = SecItemDelete(identity as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw StoryModelVaultError.unavailable }
-            configCache.value = .some(nil)
+            configCache.value = nil
         }
+        StoryModelVault.notifyConfigurationChange()
     }
 
     fileprivate static func credential(for configuration: StoryImageModelConfiguration) throws -> String {
@@ -253,7 +256,7 @@ public enum StoryImageGenerator {
     public static func generate(prompt: String, referenceImagePaths: [String], referenceImageData: [Data], configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
         let operation: @Sendable () async throws -> Data = {
             var seen = Set<Data>()
-            let images = (referenceImageData + loadReferenceImageData(from: referenceImagePaths)).filter { !$0.isEmpty && seen.insert($0).inserted }
+            let images = (referenceImageData + loadReferenceImageData(from: Array(referenceImagePaths.prefix(2)))).filter { !$0.isEmpty && seen.insert($0).inserted }
             return try await perform(prompt: prompt, configuration: configuration, fetch: fetch, references: images)
         }
         if fetch != nil { return try await operation() }
@@ -261,24 +264,21 @@ public enum StoryImageGenerator {
     }
 
     public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String, profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
-        var parts = ["Solo character portrait of \(sheet.name); waist-up, three-quarter view at eye level, face unobstructed, hands in frame",
-                     "Soft directional key light, subtle rim light, fabric texture and material detail, 85mm portrait framing, shallow depth of field; no lettering or collage"]
+        var parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
+                     "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
         func add(_ label: String, _ value: String) {
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { parts.append(label + ": " + text) }
         }
-        add("Recognizable appearance", sheet.appearanceTokens); add("Outfit and silhouette", sheet.outfitTokens)
-        add("Signature weapon or prop", sheet.weaponAndPropsTokens); add("Role", sheet.roleTag)
+        add("Face and hair", sheet.appearanceTokens); add("Clothing", sheet.outfitTokens)
+        add("Visible prop", sheet.weaponAndPropsTokens); add("Setting", stylePrompt)
+        if let stylePreset { add("Rendering", stylePreset.promptTokens) }
         if sheet.isProtagonist, let profile {
-            add("Gender", profile.gender); add("Age", profile.age)
-            add("Occupation and background", [profile.identity, profile.background].filter { !$0.isEmpty }.joined(separator: "; "))
-            add("Expression and bearing", profile.personality)
-            for (name, value) in profile.traits.sorted(by: { $0.key < $1.key }) { add(name, value) }
-        } else {
-            add("Character notes", sheet.notes); add("Expression and bearing", sheet.favorabilityImpression)
-        }
-        add("World and cultural setting", stylePrompt)
-        return StoryImageStylePreset.composePrompt(base: parts.joined(separator: ". "), style: stylePreset)
+            add("Secondary visual context", String((profile.polishedDossier ?? "").prefix(300)))
+            add("Subject", [profile.gender, profile.age].filter { !$0.isEmpty }.joined(separator: ", "))
+            add("Profile role context", ([profile.identity, profile.personality] + profile.traits.sorted { $0.key < $1.key }.map(\.value)).filter { !$0.isEmpty }.joined(separator: "; "))
+        } else { add("Profile role context", [sheet.roleTag, sheet.notes, sheet.favorabilityImpression].filter { !$0.isEmpty }.joined(separator: "; ")) }
+        return parts.joined(separator: " ")
     }
 
     public static func generateCharacterPortrait(for sheet: StoryCharacterVisualSheet, stylePrompt: String, configuration: StoryImageModelConfiguration,
@@ -342,13 +342,16 @@ public enum StoryImageGenerator {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let chat = endpoint.path.hasSuffix("/chat/completions")
         func body(including images: [Data]) throws -> Data {
-            let urls = images.map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
+            let urls = images.prefix(2).map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
             var json: [String: Any] = ["model": configuration.model]
             if chat {
                 var content: Any = prompt
                 if !urls.isEmpty {
                     var parts: [[String: Any]] = [["type": "text", "text": prompt]]
-                    for url in urls { parts.append(["type": "image_url", "image_url": ["url": url]]) }
+                    for (index, url) in urls.enumerated() {
+                        parts.append(["type": "text", "text": "Reference #\(index + 1) belongs to subject \(index + 1) in the scene description. Use its facial proportions, hair and garment colors for this subject only. Stage the pose, camera and setting from the written scene."])
+                        parts.append(["type": "image_url", "image_url": ["url": url]])
+                    }
                     content = parts
                 }
                 json["messages"] = [["role": "user", "content": content]]

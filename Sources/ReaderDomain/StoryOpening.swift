@@ -517,7 +517,10 @@ public enum StoryImmersiveOpeningGenerator {
                                            preset: StoryPresetVersion? = nil) throws -> Draft {
         let stage = session.profile?.entryHook.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let stageRule = stage.isEmpty ? "" : "请判断开局舞台、人际关系与近期目标能否自然接入原著开篇：能则自然相遇；若身处别峰或独立门庭，就从玩家所在地与身边人物写起，把原著开篇当作同期背景线索，不强行同地，也不提前达成目标。\n"
-        let prompt = "根据原著开篇与角色档案写本分支序幕，以可立即回应的入场钩子收尾。不替玩家决定行动。\n"
+        let prompt = """
+        先在 <character_dossier> 与 </character_dossier> 之间用 180–300 字整理人物小传：可辨的外观与仪态、说话腔调与反差癖好、与开篇相接的来历、眼下牵挂。将看似矛盾的回答合理并置，尊重玩家原意；不改变性别、年龄、种族、境界、特质，不赠宝或虚抬战力，未有依据的留白不当作原著事实。
+        再在 <opening_prose> 与 </opening_prose> 之间写本分支序幕，以可立即回应的入场钩子收尾。不替玩家决定行动。
+        """ + "\n"
             + stageRule + (session.profile?.promptText ?? session.premise)
         var seed = session
         seed.customOpening = nil
@@ -527,17 +530,48 @@ public enum StoryImmersiveOpeningGenerator {
     }
 
     public static func generateOpening(_ draft: Draft, onPartial: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> String {
-        try await generateOpening(draft) { config, body in
-            try await StoryModelTransport.complete(configuration: config, body: body, onPartial: onPartial)
+        try await generateOpeningWithDossier(draft, onPartial: onPartial).opening
+    }
+
+    public static func generateOpeningWithDossier(_ draft: Draft, onPartial: @escaping @Sendable (String) async -> Void = { _ in }) async throws -> (opening: String, polishedDossier: String?) {
+        let raw = try await StoryModelTransport.complete(configuration: draft.configuration, body: draft.body) { partial in
+            await onPartial(openingParts(partial, final: false).opening)
         }
+        return try completedOpening(raw)
     }
 
     static func generateOpening(_ draft: Draft, completion: StoryCompletion) async throws -> String {
-        let raw = try await completion(draft.configuration, draft.body)
+        try completedOpening(await completion(draft.configuration, draft.body)).opening
+    }
+
+    static func openingParts(_ text: String, final: Bool) -> (opening: String, polishedDossier: String?) {
+        let dossierTag = "<character_dossier>", proseTag = "<opening_prose>"
+        var dossier: String?
+        if let start = text.range(of: dossierTag, options: .caseInsensitive),
+           let end = text.range(of: "</character_dossier>", options: .caseInsensitive, range: start.upperBound..<text.endIndex) {
+            let body = text[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            dossier = body.isEmpty ? nil : String(body.prefix(300))
+        }
+        let opening: Substring
+        if let start = text.range(of: proseTag, options: .caseInsensitive) {
+            let tail = text[start.upperBound...]
+            opening = tail[..<(tail.range(of: "</opening_prose>", options: .caseInsensitive)?.lowerBound ?? tail.endIndex)]
+        } else if text.range(of: dossierTag, options: .caseInsensitive) != nil {
+            return ("", dossier)
+        } else { opening = text[...] }
+        if !final, let last = opening.lastIndex(of: "<") {
+            let fragment = opening[last...].lowercased()
+            if [dossierTag, proseTag, "</opening_prose>"].contains(where: { $0.hasPrefix(fragment) }) { return (String(opening[..<last]), dossier) }
+        }
+        return (String(opening), dossier)
+    }
+
+    private static func completedOpening(_ raw: String) throws -> (opening: String, polishedDossier: String?) {
         try Task.checkCancellation()
-        let text = StoryMemoryProtocol.sections(raw).narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = openingParts(StoryMemoryProtocol.sections(raw).narration, final: true)
+        let text = result.opening.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw StoryGenerationError.incomplete }
-        return text
+        return (text, result.polishedDossier)
     }
 
     public static func composeOfflineOpening(session: StorySession) -> String {

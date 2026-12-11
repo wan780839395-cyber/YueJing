@@ -241,6 +241,7 @@ extension StoryPresetPresentationTests {
         var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true, appearanceTokens: "乌发", outfitTokens: "青袍", weaponAndPropsTokens: "铜铃", roleTag: "访客", notes: "利落", favorabilityImpression: "从容")
         func prompt() -> String { StoryImageGenerator.characterPortraitPrompt(for: sheet, stylePrompt: "临江古城", profile: profile, stylePreset: style) }
         let hero = prompt()
+        #expect(hero.hasPrefix("85mm") && hero.range(of: "Face and hair")!.lowerBound < hero.range(of: "Profile role context")!.lowerBound)
         for text in [style.promptTokens, "乌发", "青袍", "铜铃", "信使", "挽袖", "waist-up", "rim light", "临江古城"] { #expect(hero.contains(text)) }
         sheet.isProtagonist = false
         let supporting = prompt()
@@ -284,6 +285,19 @@ extension StoryPresetPresentationTests {
 
 extension StoryPresetPresentationTests {
     @Test func sixAttributesEnforceBudgetAndTranslateExtremeScores() throws {
+        let weak = StoryFateDiceRoller.result(roll: 1, attribute: .body, opposition: .weaker, profile: nil)
+        let even = StoryFateDiceRoller.result(roll: 1, attribute: .will, opposition: .even, profile: nil)
+        let strong = StoryFateDiceRoller.result(roll: 100, attribute: .luck, opposition: .stronger, profile: nil)
+        #expect(weak.ruling.contains("不写战败") && weak.outcome == "顺遂得手" && even.outcome == "凶险吃瘪" && strong.ruling.contains("完成关键目标并脱身"))
+        #expect(strong.badgeText == "🎲 气运检定 · 大成功")
+        func fused(_ score: Int?, _ luck: Int, _ mode: StoryFateDiceMode, _ relative: StoryFateDiceRoller.Opposition = .even) -> StoryFateDiceRollResult {
+            StoryFateDiceRoller.fusedResult(situationScore: score, luck: luck, mode: mode, attribute: .body, opposition: relative, profile: nil)
+        }
+        #expect(fused(34, 4, .hybrid).totalScore == 38 && fused(34, 4, .hybrid).outcome == "小挫受阻")
+        #expect(fused(52, 100, .hybrid).roll == 15 && fused(52, -100, .hybrid).roll == -15)
+        #expect(fused(nil, 100, .aiRealismOnly) == fused(52, -100, .aiRealismOnly))
+        #expect(fused(nil, 0, .aiRealismOnly, .stronger).situationScore == 36 && fused(0, -15, .hybrid, .weaker).totalScore == 72)
+        #expect(fused(38, 15, .aiRealismOnly).badgeText.hasPrefix("⚖️") && fused(99, 0, .hybrid).situationScore == 90)
         var attrs = StoryCharacterAttributes.balanced
         #expect(attrs.totalAllocated == 30 && attrs.remainingPoints == 0 && attrs.isBalanced)
         for (_, preset) in StoryCharacterAttributes.presets { #expect(preset.isBalanced) }

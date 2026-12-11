@@ -28,6 +28,14 @@ struct StoryImmersiveTests {
             return try StoryGenerationBuilder.prepare(session: s, turns: turns, preset: p, action: "停", configuration: saved, tavern: plain)
         }
         let d = try prepare()
+        var extended = settings
+        extended.firstTokenTimeoutSeconds = 300; extended.totalTimeoutSeconds = 600
+        let refreshed = d.withUpdatedRuntime(extended)
+        #expect(refreshed.id == d.id && refreshed.body == d.body && refreshed.messages == d.messages)
+        #expect(d.configuration.runtime == settings && refreshed.configuration.runtime == extended)
+        let longRequest = try StoryModelTransport.request(configuration: refreshed.configuration, body: refreshed.body, record: record)
+        #expect(longRequest.timeoutInterval == 300)
+        #expect(StoryModelSessionPolicy.settings(for: refreshed.endpoint, timeout: longRequest.timeoutInterval).timeoutIntervalForRequest == 300)
         let request = try StoryModelTransport.request(configuration: saved, body: d.body, record: record)
         #expect(request.timeoutInterval == settings.firstTokenTimeoutSeconds)
         let bytes = try #require(request.httpBody)
@@ -272,6 +280,14 @@ struct StoryImmersiveTests {
     }
 
     @Test func frontendBlocksTemplatesAndBridgeStayDataOnly() {
+        #expect(StorySTscriptCommandParser.parse("/setglobalvar key=phase dawn") == .setGlobalVariable(key: "phase", value: "dawn"))
+        #expect(StorySTscriptCommandParser.parse("/getglobalvar phase") == .getGlobalVariable("phase"))
+        #expect(StorySTscriptCommandParser.parse("/addvar coins 2") == .addVariable(key: "coins", delta: "2"))
+        #expect(StorySTscriptCommandParser.parse("/incvar coins") == .incVariable("coins"))
+        #expect(StorySTscriptCommandParser.parse("/decvar coins") == .decVariable("coins"))
+        #expect(StorySTscriptCommandParser.parse("/getchatmessages 0-2") == .getChatMessages("0-2"))
+        #expect(StorySTscriptCommandParser.parse("/getlorebook") == .getLorebook(nil))
+        #expect(StorySTscriptCommandParser.parse("/getpreset") == .getPreset(nil))
         let card = "<div><div>嵌套</div></div>"
         #expect(StoryFrontendBlockParser.split("前\n```html\n<script>x()</script>\n```\n\(card)\n后") ==
                 [.prose("前\n"), .html("<script>x()</script>\n"), .prose("\n"), .html(card), .prose("\n后")])
@@ -294,6 +310,13 @@ struct StoryImmersiveTests {
         let p = try await f.service.store.saveStoryPreset(StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "节奏"))
         let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "", presetID: p.summary.id, profile: profile, customOpening: "旧序幕")
         typealias G = StoryImmersiveOpeningGenerator
+        let tagged = "<character_dossier>一位风尘仆仆的信使。</character_dossier><opening_prose>敲门。</opening_prose>"
+        let parts = G.openingParts(tagged, final: true)
+        #expect(parts.opening == "敲门。" && parts.polishedDossier == "一位风尘仆仆的信使。")
+        for chunk in ["<character_d", "<character_dossier>私有草稿", "<character_dossier>小传</character_dossier><opening_p"] {
+            #expect(G.openingParts(chunk, final: false).opening.isEmpty)
+        }
+        #expect(G.openingParts("敲门。", final: true).opening == "敲门。" && G.openingParts("敲门。", final: true).polishedDossier == nil)
         let offline = G.composeOfflineOpening(session: s)
         #expect(offline.contains(s.opening) && offline.contains(profile.entryHook))
         var cfg = config
@@ -479,6 +502,16 @@ struct StoryImmersiveTests {
 
     @Test func chatImageGenerationReadsImagesBlocksAndMarkdown() async throws {
         let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let referenceBytes = [Data([1]), Data([2]), Data([3])]
+        _ = try await StoryImageGenerator.generate(prompt: "Two travelers", referenceImagePaths: [], referenceImageData: referenceBytes, configuration: cfg) { request in
+            let bytes = try #require(request.httpBody)
+            let payload = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let messages = try #require(payload["messages"] as? [[String: Any]])
+            let parts = try #require(messages.first?["content"] as? [[String: Any]])
+            #expect(parts.compactMap { $0["type"] as? String } == ["text", "text", "image_url", "text", "image_url"])
+            #expect((parts[1]["text"] as? String)?.contains("Reference #1") == true && (parts[3]["text"] as? String)?.contains("Reference #2") == true)
+            return Data(#"{"choices":[{"message":{"images":[{"b64_json":"AP8B"}]}}]}"#.utf8)
+        }
         for message in [
             #"{"images":[{"image_url":{"url":"data:image/png;base64,AP8B"}}]}"#,
             #"{"images":["data:image/png;base64,AP8B"]}"#,
@@ -522,6 +555,10 @@ struct StoryImmersiveTests {
     }
 
     @Test func v2CardReadsCharacterAndEmbeddedBook() async throws {
+        let fixtureCard = try StoryTavernCardParser.parse(data: Data(#"{"name":"R","extensions":{"depth_prompt":{"prompt":"At end","depth":0,"role":"assistant"},"SPreset":{"RegexBinding":{"regexes":[{"findRegex":"/a/g","replaceString":"b","markdownOnly":true}]}},"tavern_helper":{"scripts":[{"id":"script","content":"void 0;","enabled":false}]}}}"#.utf8))
+        #expect(fixtureCard.regexRules.count == 1 && fixtureCard.helperScripts.first?.enabled == false)
+        let seeded = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "B", roleKind: .original, roleName: "R", premise: "", opening: "Start", presetID: nil, createdAt: Date(), profile: fixtureCard.sessionProfile)
+        #expect(StorySceneBrief(session: seeded, turns: [], memory: .empty, action: "Go").history.last == .init(role: "assistant", content: "At end"))
         let data = Data(#"{"spec":"chara_card_v2","data":{"name":"阿禾","description":"引路人","personality":"寡言","scenario":"渡口","first_mes":"上船吧。","mes_example":"船往北走。","extensions":{"unknown":true},"character_book":{"entries":[{"keys":["北岸"],"content":"北岸有灯。"}]}}}"#.utf8)
         let card = try StoryTavernCardParser.parse(data: data)
         #expect([card.name, card.description, card.personality, card.scenario, card.firstMessage, card.mesExample] ==

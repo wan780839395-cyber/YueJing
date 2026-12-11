@@ -12,13 +12,25 @@ public struct StoryCharacterQA: Codable, Equatable, Sendable {
 }
 
 /// Branch-owned input for character-card markers. Never inferred from the player Q&A or canon.
+public struct StoryCardDepthPrompt: Codable, Equatable, Sendable {
+    public let prompt: String, depth: Int, role: String
+}
+
+/// Imported as inert data; enabling or executing code is a separate host decision.
+public struct StoryCardScript: Codable, Equatable, Sendable, Identifiable {
+    public let id: String, name: String, content: String, enabled: Bool
+}
+
 public struct StoryCardFields: Codable, Equatable, Sendable {
     public let name: String, description: String, personality: String, scenario: String
     public let firstMessage: String, mesExample: String, systemPrompt: String, postHistoryInstructions: String
     public let alternateGreetings: [String], regexRules: [StoryRegexRule]
+    public var depthPrompt: StoryCardDepthPrompt? = nil
+    public var helperScripts: [StoryCardScript]? = nil
 }
 
 public struct StoryCharacterProfile: Codable, Equatable, Sendable {
+    public var polishedDossier: String? = nil
     public var gender: String = ""
     public var age: String = ""
     public var attributes: StoryCharacterAttributes? = nil
@@ -50,9 +62,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
                 difficulty: StoryCharacterDifficulty? = nil, pickedTraits: [StoryCharacterTrait] = [], rolledTraits: [StoryCharacterTrait] = [],
                 pickedKeepsakes: [StoryCharacterKeepsake] = [], rolledKeepsakes: [StoryCharacterKeepsake] = [],
                 rollTicketsSpent: Int = 0, misfortuneCompensation: Int = 0,
-                personalityCompass: StoryPersonalityCompass? = nil, companion: StoryOpeningCompanion? = nil, realm: StoryCharacterRealmOption? = nil) {
+                personalityCompass: StoryPersonalityCompass? = nil, companion: StoryOpeningCompanion? = nil, realm: StoryCharacterRealmOption? = nil, polishedDossier: String? = nil) {
         self.gender = gender; self.age = age; self.attributes = attributes
         self.race = race; self.origin = origin; self.appearanceNote = appearanceNote; self.initialRelationship = initialRelationship
+        self.polishedDossier = polishedDossier
         self.realm = realm
         self.difficulty = difficulty; self.pickedTraits = pickedTraits; self.rolledTraits = rolledTraits
         self.pickedKeepsakes = pickedKeepsakes; self.rolledKeepsakes = rolledKeepsakes
@@ -66,6 +79,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        polishedDossier = try fields.decodeIfPresent(String.self, forKey: .polishedDossier)
         gender = try fields.decodeIfPresent(String.self, forKey: .gender) ?? ""
         age = try fields.decodeIfPresent(String.self, forKey: .age) ?? ""
         attributes = try fields.decodeIfPresent(StoryCharacterAttributes.self, forKey: .attributes)
@@ -101,6 +115,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         var lines = (fields + traits.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
             .filter { !$0.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map { "\($0.0)：\($0.1)" }
+        if let dossier = polishedDossier, !dossier.isEmpty { lines.append("人物小传（派生参考，原设定优先）：" + dossier) }
         for qa in qaRecords where !qa.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("\(qa.dimension)｜问：\(qa.question)\n答：\(qa.answer)")
         }

@@ -18,9 +18,11 @@ struct StoryConfigCenterView: View {
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
+    @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
+    @AppStorage(StoryFateDiceSettings.showRollBadgeKey) private var fateDiceShowBadge = true
+    @AppStorage(StoryFateDiceSettings.modeKey) private var fateDiceModeRaw = StoryFateDiceMode.hybrid.rawValue
     @State private var textModelName: String?
     @State private var summaryModelName: String?
-    @State private var onboardingModelName: String?
     @State private var imageModelName: String?
     @State private var activePresetName: String?
     @State private var installedPluginCount = 0
@@ -30,6 +32,9 @@ struct StoryConfigCenterView: View {
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @State private var isPresentingPresetWorkshop = false
     @State private var isPresentingTavernWorkshop = false
+    @State private var isPresentingRequestLog = false
+    @ObservedObject private var noticeCenter = StoryAuxiliaryModelNoticeCenter.shared
+    @ObservedObject private var requestLogCenter = StoryRequestLogCenter.shared
     @State private var presetRefreshTask: Task<Void, Never>?
     @State private var localSummariesTask: Task<Void, Never>?
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
@@ -47,7 +52,6 @@ struct StoryConfigCenterView: View {
     private var modelSummaryText: String {
         var extraRoles: [String] = []
         if summaryModelName != nil { extraRoles.append("摘要") }
-        if onboardingModelName != nil { extraRoles.append("问答") }
         if imageModelName != nil { extraRoles.append("生图") }
         if let textModelName {
             if extraRoles.isEmpty {
@@ -74,6 +78,13 @@ struct StoryConfigCenterView: View {
             return taskPart
         }
         return "扩展 \(enabledPluginCount)/\(installedPluginCount) · \(taskPart)"
+    }
+
+    private enum ConfigCenterRoute: Hashable {
+        case illustration
+        case readingDisplay
+        case plugins
+        case tavernImport
     }
 
     var body: some View {
@@ -106,6 +117,22 @@ struct StoryConfigCenterView: View {
                     .font(AppVisualStyle.actionFont)
                     .foregroundStyle(appearance.accent)
                     .accessibilityIdentifier("story.config.close")
+                }
+            }
+            .navigationDestination(for: ConfigCenterRoute.self) { destination in
+                switch destination {
+                case .illustration:
+                    StoryIllustrationSettingsSubpage(appearance: appearance)
+                case .readingDisplay:
+                    StoryReadingDisplaySubpage(appearance: appearance)
+                case .plugins:
+                    StoryPluginListView(
+                        model: model,
+                        appearance: appearance,
+                        sessionID: sessionID
+                    )
+                case .tavernImport:
+                    tavernImportSubpage
                 }
             }
         }
@@ -157,7 +184,17 @@ struct StoryConfigCenterView: View {
                 )
             }
         }
+        .sheet(isPresented: $isPresentingRequestLog) {
+            StoryRequestLogSheet(appearance: appearance, sessionID: sessionID)
+        }
         .onAppear {
+            refreshLocalSummaries()
+            refreshActivePresetSummary()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in
+            refreshLocalSummaries()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .storyTavernSettingsDidChange)) { _ in
             refreshLocalSummaries()
             refreshActivePresetSummary()
         }
@@ -185,7 +222,6 @@ struct StoryConfigCenterView: View {
             appearance: appearance,
             textModelName: textModelName,
             summaryModelName: summaryModelName,
-            onboardingModelName: onboardingModelName,
             imageModelName: imageModelName,
             activePresetName: activePresetName,
             extensionSummaryText: extensionSummaryText,
@@ -209,9 +245,9 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "key",
                         title: "模型接口与多角色配置",
-                        subtitle: "分别配置主对话、摘要/任务、入戏问答与生图接口及密钥",
+                        subtitle: "分别配置主对话、摘要/任务与生图接口及密钥",
                         badgeText: modelSummaryText,
-                        isHighlighted: textModelName != nil || summaryModelName != nil || onboardingModelName != nil || imageModelName != nil
+                        isHighlighted: textModelName != nil || summaryModelName != nil || imageModelName != nil
                     )
                 }
                 .buttonStyle(.plain)
@@ -219,9 +255,7 @@ struct StoryConfigCenterView: View {
 
                 StoryConfigRowDivider(appearance: appearance)
 
-                NavigationLink {
-                    StoryIllustrationSettingsSubpage(appearance: appearance)
-                } label: {
+                NavigationLink(value: ConfigCenterRoute.illustration) {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "sparkles.rectangle.stack",
@@ -263,9 +297,7 @@ struct StoryConfigCenterView: View {
 
                 StoryConfigRowDivider(appearance: appearance)
 
-                NavigationLink {
-                    StoryReadingDisplaySubpage(appearance: appearance)
-                } label: {
+                NavigationLink(value: ConfigCenterRoute.readingDisplay) {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "textformat.size",
@@ -277,6 +309,62 @@ struct StoryConfigCenterView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.readingDisplay")
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                Toggle(isOn: $fateDiceEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("命运骰子判定")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.foreground)
+                        Text("默认关闭；开启后发送前将当前行动、上一幕结尾（至多400字）与境界交给选定裁判或摘要模型判定，可能产生少量调用费用")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                }
+                .tint(appearance.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("story.config.fateDice.enabled")
+
+                if fateDiceEnabled {
+                    StoryConfigRowDivider(appearance: appearance)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("判定方式")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                        Picker("判定方式", selection: $fateDiceModeRaw) {
+                            Text("AI 胜算 + 骰子微调").tag(StoryFateDiceMode.hybrid.rawValue)
+                            Text("纯 AI 写实无骰").tag(StoryFateDiceMode.aiRealismOnly.rawValue)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("story.config.fateDice.mode")
+                        Text("只约束战果与真实代价，不覆盖预设文风、前端与选项格式")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    StoryConfigRowDivider(appearance: appearance)
+
+                    Toggle(isOn: $fateDiceShowBadge) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("明骰战报徽章")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(appearance.foreground)
+                            Text("关闭后改为暗骰纯剧情，不显示检定结果胶囊")
+                                .font(.caption2)
+                                .foregroundStyle(appearance.secondary)
+                        }
+                    }
+                    .tint(appearance.accent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .accessibilityIdentifier("story.config.fateDice.showBadge")
+                }
             }
         }
     }
@@ -287,13 +375,7 @@ struct StoryConfigCenterView: View {
             appearance: appearance
         ) {
             VStack(spacing: 0) {
-                NavigationLink {
-                    StoryPluginListView(
-                        model: model,
-                        appearance: appearance,
-                        sessionID: sessionID
-                    )
-                } label: {
+                NavigationLink(value: ConfigCenterRoute.plugins) {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "puzzlepiece.extension",
@@ -327,9 +409,7 @@ struct StoryConfigCenterView: View {
 
                 StoryConfigRowDivider(appearance: appearance)
 
-                NavigationLink {
-                    tavernImportSubpage
-                } label: {
+                NavigationLink(value: ConfigCenterRoute.tavernImport) {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "person.text.rectangle",
@@ -341,6 +421,27 @@ struct StoryConfigCenterView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.config.importSubpage")
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                let pendingFailures = sessionID.map { noticeCenter.queuedFailures(for: $0).count }
+                    ?? noticeCenter.queuedFailuresBySession.values.reduce(0) { $0 + $1.count }
+                Button {
+                    isPresentingRequestLog = true
+                } label: {
+                    StoryConfigActionRow(
+                        appearance: appearance,
+                        icon: pendingFailures > 0 ? "exclamationmark.triangle" : "list.bullet.rectangle",
+                        title: "请求与脚本日志",
+                        subtitle: "查看未覆盖的失败队列及近期脱敏请求与脚本耗时",
+                        badgeText: pendingFailures > 0
+                            ? "\(pendingFailures) 条待处理"
+                            : (requestLogCenter.entries.isEmpty ? "暂无" : "\(requestLogCenter.entries.count) 条"),
+                        isHighlighted: pendingFailures > 0
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.config.requestLog")
             }
         }
     }
@@ -684,16 +785,14 @@ struct StoryConfigCenterView: View {
     private func refreshLocalSummaries() {
         localSummariesTask?.cancel()
         localSummariesTask = Task {
-            let snapshot: (text: String?, summary: String?, onboarding: String?, image: String?, totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
+            let snapshot: (text: String?, summary: String?, image: String?, totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
                 let textConfig = try? StoryModelVault.load()
                 let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
-                let onboardingConfig = try? StoryModelVault.loadOnboardingConfiguration()
                 let imageConfig = try? StoryImageModelVault.load()
                 let plugins = StoryDeclarativePluginSettings.loadAll()
                 return (
                     text: Self.nonEmptyTrimmed(textConfig?.model),
                     summary: Self.nonEmptyTrimmed(summaryConfig?.model),
-                    onboarding: Self.nonEmptyTrimmed(onboardingConfig?.model),
                     image: Self.nonEmptyTrimmed(imageConfig?.model),
                     totalPlugins: plugins.count,
                     enabledPlugins: plugins.filter(\.enabled).count
@@ -703,7 +802,6 @@ struct StoryConfigCenterView: View {
                 guard !Task.isCancelled else { return }
                 textModelName = snapshot.text
                 summaryModelName = snapshot.summary
-                onboardingModelName = snapshot.onboarding
                 imageModelName = snapshot.image
                 installedPluginCount = snapshot.totalPlugins
                 enabledPluginCount = snapshot.enabledPlugins
@@ -745,14 +843,13 @@ private struct StoryConfigReadinessHeroCard: View {
     let appearance: LibraryAppearance
     let textModelName: String?
     let summaryModelName: String?
-    let onboardingModelName: String?
     let imageModelName: String?
     let activePresetName: String?
     let extensionSummaryText: String
     let isExtensionActive: Bool
 
     private var configuredRoleCount: Int {
-        [textModelName, summaryModelName, onboardingModelName, imageModelName]
+        [textModelName, summaryModelName, imageModelName]
             .compactMap { $0 }
             .count
     }
@@ -769,7 +866,7 @@ private struct StoryConfigReadinessHeroCard: View {
                         .foregroundStyle(appearance.secondary)
                 }
                 Spacer(minLength: 6)
-                Text("\(configuredRoleCount)/4 模型")
+                Text("\(configuredRoleCount)/3 模型")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(textModelName != nil ? appearance.accent : appearance.sealAccent)
                     .padding(.horizontal, 9)
@@ -796,11 +893,6 @@ private struct StoryConfigReadinessHeroCard: View {
                     label: "摘要模型",
                     value: summaryModelName ?? "跟随主对话",
                     isReady: summaryModelName != nil
-                )
-                readinessCell(
-                    label: "入戏问答模型",
-                    value: onboardingModelName ?? (summaryModelName != nil ? "跟随摘要" : "跟随主对话"),
-                    isReady: onboardingModelName != nil
                 )
                 readinessCell(
                     label: "生图模型",

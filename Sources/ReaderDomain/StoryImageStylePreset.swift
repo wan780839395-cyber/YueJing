@@ -18,15 +18,15 @@ public struct StoryImageStylePreset: Identifiable, Codable, Equatable, Sendable 
 
     public static let builtInPresets: [Self] = [
         builtIn("default", "跟随剧情", "不附加画风关键词", ""),
-        builtIn("anime-cel", "日系赛璐璐动漫", "清晰线稿与鲜明色块", "anime style, cel shading, crisp lineart, vibrant colors, luminous rim lighting, detailed eyes, studio anime key visual, dynamic camera angle, clean gradient shading, expressive hand gestures"),
-        builtIn("painterly-fantasy", "厚涂幻想插画", "丰富笔触与戏剧明暗", "painterly concept art illustration, rich brushwork, volumetric lighting, atmospheric depth, intricate costume details, dramatic light and shadow"),
-        builtIn("guofeng-ink", "国风仙侠水墨", "水墨、云雾与金色点染", "Chinese guofeng xianxia illustration, East Asian aesthetic, flowing ink wash accents, silk Hanfu and jade textures, ethereal mist, gilded highlights, classical Chinese architectural motifs, poetic composition"),
-        builtIn("cinematic-live", "电影实拍质感", "浅景深与自然光影", "cinematic film still, 35mm anamorphic lens, shallow depth of field, natural skin texture, moody filmic color grading, realistic lighting, practical light sources, candid mid-action framing"),
-        builtIn("watercolor-ln", "水彩轻小说", "透明水色与柔和日光", "soft watercolor illustration, delicate translucent washes, warm sunlight bloom, airy luminous palette, gentle expressive linework"),
-        builtIn("gothic-oil", "哥特暗黑油画", "烛光、暗影与画布肌理", "dark gothic oil painting, baroque shadows, candlelit glow, antique muted palette, textured canvas impasto, haunting elegance"),
-        builtIn("cyberpunk-neon", "赛博霓虹都市", "雨夜反光与全息霓虹", "cyberpunk neon cityscape, rain-slicked reflections, cyan and magenta holographic glow, high-contrast night lighting, futuristic techwear details"),
-        builtIn("retro-film", "复古胶片纪实", "胶片颗粒与暖色光晕", "1990s analog 35mm film photography, subtle film grain, warm halation, nostalgic candid framing, soft natural shadows"),
-        builtIn("nextgen-3d-cg", "次世代 3D 电影抓拍", "物理光影材质、浅景深与动态抓拍", "next-generation 3D cinematic render, physically based materials, subsurface skin scattering, fine fabric weave, shallow depth of field, close focal detail, crisp rim light and bounce light, candid mid-motion capture, filmic color grading, high dynamic range")
+        builtIn("anime-cel", "日系赛璐璐动漫", "清晰线稿与鲜明色块", "anime style, cel shading, crisp lineart, vibrant colors, luminous rim lighting, detailed eyes, studio anime key visual, dynamic camera angle, clean gradient shading, expressive hand gestures, flat shadow shapes follow fabric folds"),
+        builtIn("painterly-fantasy", "厚涂幻想插画", "丰富笔触与戏剧明暗", "painterly concept art illustration, rich brushwork, volumetric lighting, atmospheric depth, intricate costume details, dramatic light and shadow, broad blocks of paint preserve a readable facial contour"),
+        builtIn("guofeng-ink", "国风仙侠水墨", "水墨、云雾与金色点染", "Chinese guofeng xianxia illustration, East Asian aesthetic, flowing ink wash accents, silk Hanfu and jade textures, ethereal mist, gilded highlights, classical Chinese architectural motifs, poetic composition, dry-brush contours dissolve into diluted washes behind the subject"),
+        builtIn("cinematic-live", "电影实拍质感", "浅景深与自然光影", "cinematic film still, 35mm anamorphic lens, shallow depth of field, natural skin texture, moody filmic color grading, realistic lighting, practical light sources, candid mid-action framing, focus falls from the near eye into a soft background"),
+        builtIn("watercolor-ln", "水彩轻小说", "透明水色与柔和日光", "soft watercolor illustration, delicate translucent washes, warm sunlight bloom, airy luminous palette, gentle expressive linework, quiet pigment edges gather at the shadow folds"),
+        builtIn("gothic-oil", "哥特暗黑油画", "烛光、暗影与画布肌理", "dark gothic oil painting, baroque shadows, candlelit glow, antique muted palette, textured canvas impasto, haunting elegance, a single candle edge separates the cheek from the dark"),
+        builtIn("cyberpunk-neon", "赛博霓虹都市", "雨夜反光与全息霓虹", "cyberpunk neon cityscape, rain-slicked reflections, cyan and magenta holographic glow, high-contrast night lighting, futuristic techwear details, restrained spill light picks out smooth technical fabric"),
+        builtIn("retro-film", "复古胶片纪实", "胶片颗粒与暖色光晕", "1990s analog 35mm film photography, subtle film grain, warm halation, nostalgic candid framing, soft natural shadows, soft grain remains consistent across skin and surroundings"),
+        builtIn("nextgen-3d-cg", "次世代 3D 电影抓拍", "物理光影材质、浅景深与动态抓拍", "next-generation 3D cinematic render, physically based materials, subsurface skin scattering, fine fabric weave, shallow depth of field, close focal detail, crisp rim light and bounce light, candid mid-motion capture, filmic color grading, high dynamic range, physically draped layers catch one restrained specular highlight")
     ]
 
     public static func composePrompt(base: String, style: Self?) -> String {

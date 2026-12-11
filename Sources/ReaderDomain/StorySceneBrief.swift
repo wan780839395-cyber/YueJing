@@ -85,7 +85,7 @@ public enum StoryInlineImageGuidance {
     public static func setIncludeSceneFacts(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: includeSceneFactsKey) }
     public static func autoIllustrate(defaults: UserDefaults = .standard) -> Bool { flag(autoIllustrateKey, defaults) }
     public static func setAutoIllustrate(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: autoIllustrateKey) }
-    public static let instruction = "文中插图：每次回复都要在最有画面感的段落之后另起一行，写出一张独立单图的 [img: 英文画面描述]。描述要交代人物站位与视线、手部动作、服饰配饰层次、光线与镜头；一张图只表现一个瞬间，不写分格、拼图或文字。"
+    public static let instruction = "After each selected passage, add one [img: English scene description] line. Frame one or two named subjects in a close-up, medium close-up or medium shot. Give each a position, torso angle, gaze and visible hand action. Set the camera at a stated angle, place the focal face on a third, and soften the foreground at f/1.4–2.0. Use a consistent key light, readable facial features, naturally spaced fingers and smooth folds on clothing visible within the frame. Use concrete visual details from this passage."
     static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
         enabled && !definitions.contains { text in
             text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil
@@ -98,6 +98,7 @@ public struct StorySceneBrief: Sendable {
     public let bookID: String
     public let bookVersion: String
     public let entries: [StoryBriefEntry]
+    let actionIndex: Int
     let history: [StoryModelMessage]
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
@@ -132,11 +133,18 @@ public struct StorySceneBrief: Sendable {
             messages += [.init(role: "user", content: regex.apply(.promptHistory, to: turn.action, placement: .action, depth: depth)),
                          .init(role: "assistant", content: regex.apply(.promptHistory, to: turn.narration, placement: .narration, depth: depth))]
         }
+        var actionSlot = messages.count
         rows.append(.init(.playerAction,action,"本轮行动，结果尚未发生")); messages.append(.init(role:"user",content:action))
         if let text = card?.postHistoryInstructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(.init(role: "system", content: text))
         }
-        entries = rows; history = messages
+        if let depth = card?.depthPrompt {
+            // Keep identity/canon first: depth counts visible messages, never moves the frozen context.
+            let slot = messages.count - min(max(0, depth.depth), messages.count - 1)
+            messages.insert(.init(role: depth.role, content: depth.prompt), at: slot)
+            if slot <= actionSlot { actionSlot += 1 }
+        }
+        actionIndex = actionSlot; entries = rows; history = messages
     }
     static let writerInstruction = "你负责执笔本局小说，不是与玩家聊天。让行动的后果发生在场景中，不替玩家做重大决定。仅引用已提供的原著依据；分支事件不改写原著。分别核对每个人当时能知道什么，听闻不等于证实，在场不等于认出。承诺、履行和失约是不同事件，证据不足时不替人物下结论。"
 }

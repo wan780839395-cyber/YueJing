@@ -185,6 +185,8 @@ public enum StoryImmersiveTemplateRenderer {
 }
 
 public enum StorySTscriptCommand: Equatable, Sendable {
+    case getGlobalVariable(String), setGlobalVariable(key: String, value: String), addVariable(key: String, delta: String), incVariable(String), decVariable(String)
+    case getChatMessages(String?), getLorebook(String?), getPreset(String?)
     case setInput(String), appendInput(String), send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
 }
 
@@ -200,10 +202,19 @@ public enum StorySTscriptCommandParser {
         case "/send": return .send(args)
         case "/echo": return .echo(args)
         case "/trigger": return .trigger(args)
-        case "/getvar", "/xbgetvar":
+        case "/getchatmessages": return .getChatMessages(args.isEmpty ? nil : args)
+        case "/getlorebook", "/getworldbook": return .getLorebook(args.isEmpty ? nil : args)
+        case "/getpreset": return .getPreset(args.isEmpty ? nil : args)
+        case "/getvar", "/xbgetvar", "/getglobalvar", "/incvar", "/decvar":
             let key = args.hasPrefix("key=") ? String(args.dropFirst(4)) : args
-            return key.isEmpty ? nil : .getVariable(key)
-        case "/setvar", "/xbsetvar", "/sendas":
+            guard !key.isEmpty else { return nil }
+            switch verb.lowercased() {
+            case "/getglobalvar": return .getGlobalVariable(key)
+            case "/incvar": return .incVariable(key)
+            case "/decvar": return .decVariable(key)
+            default: return .getVariable(key)
+            }
+        case "/setvar", "/xbsetvar", "/sendas", "/setglobalvar", "/addvar":
             let asName = verb.lowercased() == "/sendas"
             let prefix = asName ? "name=" : "key="
             let rest = args.hasPrefix(prefix) ? args.dropFirst(prefix.count) : args[...]
@@ -216,6 +227,8 @@ public enum StorySTscriptCommandParser {
             }
             guard !key.isEmpty, tail.first?.isWhitespace == true else { return nil }
             let value = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if verb.lowercased() == "/setglobalvar" { return .setGlobalVariable(key: String(key), value: value) }
+            if verb.lowercased() == "/addvar" { return .addVariable(key: String(key), delta: value) }
             return asName ? .sendAs(name: String(key), text: value) : .setVariable(key: String(key), value: value)
         default: return nil
         }

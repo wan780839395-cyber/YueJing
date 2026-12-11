@@ -259,8 +259,10 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         let directory = Self.portraitsDirectory
 
         tasksBySession[sessionID] = Task { @MainActor [weak self] in
+            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.autoPortrait")
             var failedAttempts: Set<String> = []
             defer {
+                StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if let self, self.generationsBySession[sessionID] == runID {
                     self.tasksBySession.removeValue(forKey: sessionID)
                     if self.activeSessionID == sessionID {
@@ -310,6 +312,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
                     self.activeSessionID = sessionID
                     self.activeCharacterName = sheet.name
                     let turnIndex = max(sheet.effectiveTurnIndex, baseTurnIndex)
+                    let portraitStart = ProcessInfo.processInfo.systemUptime
                     do {
                         _ = try await StoryImageGenerator.generateCharacterPortrait(
                             for: sheet,
@@ -322,11 +325,27 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
                             stylePreset: stylePreset,
                             automatic: true
                         )
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
+                        StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .portrait, durationMs: durationMs)
                         guard !Task.isCancelled, self.generationsBySession[sessionID] == runID else { return }
                         self.lastUpdatedToken &+= 1
                     } catch is CancellationError {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
+                        StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: durationMs)
                         continue
                     } catch {
+                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
+                        StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .portrait, error: error, durationMs: durationMs)
+                        StoryAuxiliaryModelNoticeCenter.shared.report(
+                            StoryAuxiliaryModelFailure(
+                                kind: .portrait,
+                                sessionID: sessionID,
+                                taskID: sheet.id.uuidString,
+                                taskName: "角色定妆照",
+                                modelName: nil,
+                                error: error
+                            )
+                        )
                         // Record failed fingerprint in this drain so we never retry infinitely; manual retry stays open.
                         failedAttempts.insert(attemptKey)
                         if self.generationsBySession[sessionID] == runID {
@@ -1148,6 +1167,7 @@ struct StoryCharacterProfileSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("角色卡册与配角羁绊")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1603,8 +1623,10 @@ struct StoryCharacterProfileSheet: View {
                         .allowsHitTesting(false)
                 }
             } else {
-                ForEach(supportingVisualSheets) { sheet in
-                    supportingBondCard(sheet)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(supportingVisualSheets) { sheet in
+                        supportingBondCard(sheet)
+                    }
                 }
             }
         }
@@ -2206,7 +2228,7 @@ struct StoryCharacterCardTemplatePickerSheet: View {
                         Text("暂无已保存的角色卡模板")
                             .font(.headline)
                             .foregroundStyle(appearance.foreground)
-                        Text("在任意故事的角色卡册中点击「存为角色卡模板」，即可在跨局或入戏问答时一键载入。")
+                        Text("在任意故事的角色卡册中点击「存为角色卡模板」，即可在跨局创建故事时一键载入。")
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
                             .multilineTextAlignment(.center)
@@ -2215,7 +2237,7 @@ struct StoryCharacterCardTemplatePickerSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
+                        LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(templates) { template in
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack(spacing: 8) {
@@ -2284,6 +2306,7 @@ struct StoryCharacterCardTemplatePickerSheet: View {
                 }
             }
             .background(appearance.page.ignoresSafeArea())
+            .storyKeyboardDismissible()
             .navigationTitle("角色卡模板库")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2335,6 +2358,7 @@ struct StoryCharacterVisualManagerSheet: View {
                     .background(appearance.page.ignoresSafeArea())
                     .foregroundStyle(appearance.foreground)
                     .tint(appearance.accent)
+                    .storyKeyboardDismissible()
                     .navigationTitle("生图世界观与角色形象")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -2483,8 +2507,10 @@ struct StoryCharacterVisualManagerSheet: View {
                         .frame(maxWidth: .infinity)
                         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     } else {
-                        ForEach(sheets) { sheet in
-                            visualSheetRow(sheet)
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(sheets) { sheet in
+                                visualSheetRow(sheet)
+                            }
                         }
                     }
         }
@@ -2951,6 +2977,7 @@ private struct StoryCharacterVisualEditorSheet: View {
             }
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
+            .storyKeyboardDismissible()
             .navigationTitle(initial.name.isEmpty ? "新增角色形象" : "编辑角色形象")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3083,6 +3110,7 @@ struct StoryActionTemplatesSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("快捷行动模板与收藏")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3528,14 +3556,12 @@ struct StoryContinuityAndSummarySection: View {
                 .accessibilityIdentifier("story.memory.runStageSummary")
             }
 
-            let auxiliaryStageError: String? = {
-                if let failure = auxiliaryNoticeCenter.latestFailureBySession[sessionID],
-                   failure.kind == .stageSummary {
-                    let suffix = failure.modelName.map { "（\($0)）" } ?? ""
-                    return "摘要模型\(suffix)后台整理失败：\(failure.message)"
-                }
-                return nil
-            }()
+            let auxiliaryStageFailure = auxiliaryNoticeCenter.queuedFailures(for: sessionID)
+                .last(where: { $0.kind == .stageSummary })
+            let auxiliaryStageError: String? = auxiliaryStageFailure.map { failure in
+                let suffix = failure.modelName.map { "（\($0)）" } ?? ""
+                return "摘要模型\(suffix)后台整理失败：\(failure.message)"
+            }
             if let summaryError = stageSummaryErrorMessage ?? auxiliaryStageError {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -3550,7 +3576,9 @@ struct StoryContinuityAndSummarySection: View {
                     Spacer(minLength: 4)
                     Button {
                         StoryHaptics.selection()
-                        StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID: sessionID)
+                        if let failure = auxiliaryStageFailure {
+                            StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: sessionID)
+                        }
                         onRunStageSummary()
                     } label: {
                         Label("重试摘要", systemImage: "arrow.clockwise")
@@ -3839,6 +3867,7 @@ struct StoryPresetScheduledTasksSheet: View {
             } else {
                 NavigationStack {
                     tasksScrollContent
+                        .storyKeyboardDismissible()
                         .navigationTitle("预设周期任务与脚本")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -4209,6 +4238,7 @@ struct StoryPresetScheduledTasksSheet: View {
                         .lineLimit(4...10)
                 }
             }
+            .storyKeyboardDismissible()
             .navigationTitle(selectedScope == .character ? "新建角色任务" : "新建全局任务")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -4925,6 +4955,7 @@ struct StoryExtensionsAndStateHubSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
+            .storyKeyboardDismissible()
             .navigationTitle("扩展与状态")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -4936,7 +4967,14 @@ struct StoryExtensionsAndStateHubSheet: View {
                 }
             }
             .onAppear {
-                importedPlugins = StoryDeclarativePluginSettings.loadAll()
+                Task {
+                    let loaded = await Task.detached(priority: .userInitiated) {
+                        StoryDeclarativePluginSettings.loadAll()
+                    }.value
+                    await MainActor.run {
+                        importedPlugins = loaded
+                    }
+                }
             }
             .sheet(item: $activeScriptPlugin) { plugin in
                 let hostTask = StoryPresetScheduledTask(

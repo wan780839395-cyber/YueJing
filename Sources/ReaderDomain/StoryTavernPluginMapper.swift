@@ -44,6 +44,22 @@ public enum StoryTavernPluginMapper {
         }
     }
 
+    static func isBrowserOnly(_ source: String) -> Bool {
+        ["twintailPlugin", "import(", "document.", "window.top", "window.frameElement", "window.XBTasks"].contains { source.contains($0) }
+    }
+
+    /// Parse the entire wrapped script as a literal-only grammar. Never evaluate imported source here.
+    static func presetHook(_ task: StoryPresetScheduledTask) -> (any StoryNativePlugin)? {
+        guard task.autoEnabled, !task.disabled, !task.buttonActivated, task.triggerTiming.lowercased() == "chat_changed" else { return nil }
+        let text = task.commands.trimmingCharacters(in: .whitespacesAndNewlines)
+        let open = "<<taskjs>>", close = "<</taskjs>>"
+        guard text.hasPrefix(open), text.hasSuffix(close), text.utf8.count <= 64 * 1024 else { return nil }
+        let body = String(text.dropFirst(open.count).dropLast(close.count))
+        guard !isBrowserOnly(body) else { return nil }
+        var script = Script(body)
+        return try? script.presetHook()
+    }
+
     public static func map(manifestJSON: String?, scriptSource: String) -> Mapping {
         var preview = Preview()
         if let manifestJSON {
@@ -280,6 +296,7 @@ private struct Preview {
     mutating func analyzeScript(_ source: String) {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if trimmed.contains("twintailPlugin") || explicitID == "twintailPlugin" || name == "twintailPlugin" { info = "浏览器流式补丁不在此运行。阅境使用原生流式连接与中断检测。"; return }
         if capturedScriptSource == nil { capturedScriptSource = trimmed }
         var script = Script(trimmed)
         issues.formUnion(script.hostFeatures())
@@ -408,6 +425,52 @@ private struct Script {
         return found
     }
 
+    mutating func presetHook() throws -> LiteralPresetHook {
+        var result = LiteralPresetHook()
+        while next != nil {
+            if take(";") { continue }
+            if take("eventOn") {
+                try need("(")
+                let event: String
+                if take("tavern_events") { try need("."); event = try word().lowercased() } else { event = try literal().lowercased() }
+                try need(",")
+                let function = take("function"); try need("("); try need(")")
+                if !function { try need("="); try need(">") }; try need("{")
+                guard ["generation_started", "chat_changed", "message_received"].contains(event) else { throw ParseError.unsupported }
+                while !take("}") {
+                    if take(";") { continue }
+                    let action = try presetAction()
+                    if event == "message_received" { result.after.append(action) } else { result.before.append(action) }
+                }
+                try need(")")
+            } else { result.before.append(try presetAction()) }
+        }
+        return result
+    }
+
+    mutating func presetAction() throws -> LiteralPresetHook.Action {
+        if take("TavernHelper") { try need(".") }
+        if take("setVar") {
+            try need("("); let key = try literal(); try need(","); let value = try literal(); try need(")")
+            guard validName(key) else { throw ParseError.unsupported }
+            return .set(key, value)
+        }
+        try need("injectPrompts"); try need("("); try need("[")
+        var texts: [String] = []
+        repeat {
+            try need("{"); var fields: [String: String] = [:]
+            repeat {
+                let key = nextIsQuoted ? try literal() : try word(); try need(":")
+                guard ["id", "content", "role"].contains(key), fields[key] == nil else { throw ParseError.unsupported }
+                fields[key] = try literal()
+            } while take(",")
+            try need("}")
+            guard let text = fields["content"], !text.isEmpty, (fields["role"] ?? "system") == "system" else { throw ParseError.unsupported }
+            texts.append(text)
+        } while take(",")
+        try need("]"); try need(")"); return .notes(texts)
+    }
+
     mutating func read(into preview: inout Preview) throws {
         while next != nil {
             if take(";") { continue }
@@ -479,5 +542,20 @@ private struct Script {
         if let value {
             body.actions.append(.setVariable(key: key, value: value))
         } else { body.readKey = key }
+    }
+}
+
+private struct LiteralPresetHook: StoryNativePlugin {
+    enum Action: Sendable { case set(String, String), notes([String]) }
+    var before: [Action] = [], after: [Action] = []
+    func beforePromptBuild(_ context: inout StoryPluginContext) { apply(before, to: &context) }
+    func afterModelReply(_ narration: String, context: inout StoryPluginContext) { apply(after, to: &context) }
+    private func apply(_ actions: [Action], to context: inout StoryPluginContext) {
+        for action in actions {
+            switch action {
+            case let .set(key, value): context.pendingVariables[key] = value
+            case let .notes(texts): context.promptNotes += texts
+            }
+        }
     }
 }

@@ -9,10 +9,11 @@ enum StoryMacroExpander {
         var lastMessage: String = ""
         var lastMessageId: Int = 0
         var now: Date = Date()
+        var group = "", model = "", input = "", idleDuration = ""
     }
 
     private static let token = try! NSRegularExpression(
-        pattern: #"(?<!\{)\{\{(//[^}]*|[A-Za-z_][A-Za-z0-9_]*(?:::[^}]*|:\d+[dD]\d+)?)\}\}(?!\})"#
+        pattern: #"(?<!\{)\{\{(//[^}]*|random:[^}]+|[A-Za-z_][A-Za-z0-9_]*(?:::[^}]*|:\d+[dD]\d+)?)\}\}(?!\})"#
     )
 
     static func expand(_ template: String, user: String, character: String, variables: [String: String],
@@ -24,6 +25,12 @@ enum StoryMacroExpander {
 
     static func expand(_ template: String, user: String, character: String, variables: inout [String: String],
                        context: Context = Context(), remainingBytes: inout Int) throws -> String {
+        // Legacy callers supplied a single snapshot, including keys referenced by getglobalvar.
+        var globals = variables
+        return try expand(template, user: user, character: character, variables: &variables, globalVariables: &globals, context: context, remainingBytes: &remainingBytes)
+    }
+
+    static func expand(_ template: String, user: String, character: String, variables: inout [String: String], globalVariables: inout [String: String], context: Context = Context(), remainingBytes: inout Int) throws -> String {
         let source = template as NSString
         var end = 0, result = ""
         var trimNextLeading = false
@@ -64,7 +71,17 @@ enum StoryMacroExpander {
             let parts = body.components(separatedBy: "::")
             let head = parts[0].lowercased()
 
+            if body.lowercased().hasPrefix("random:"), !body.lowercased().hasPrefix("random::") {
+                let choices = body.dropFirst(7).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                try append(choices.randomElement() ?? ""); end = NSMaxRange(match.range); continue
+            }
+            let global = ["getglobalvar", "setglobalvar", "addglobalvar", "incglobalvar", "decglobalvar"].contains(head)
             switch head {
+            case "group": try append(context.group)
+            case "model": try append(context.model)
+            case "input": try append(context.input)
+            case "idle_duration": try append(context.idleDuration)
+            case "charifnotgroup": try append(context.group.isEmpty ? character : "")
             case "user" where parts.count == 1:
                 try append(user)
             case "char" where parts.count == 1:
@@ -98,37 +115,37 @@ enum StoryMacroExpander {
                 try append(variables[parts[1]] ?? rawToken)
             case "getvar", "getglobalvar", "xbgetvar":
                 if parts.count == 2 && !parts[1].isEmpty {
-                    try append(StoryVariablePath.read(parts[1], in: variables) ?? "")
+                    try append(StoryVariablePath.read(parts[1], in: global ? globalVariables : variables) ?? "")
                 } else {
                     try append(rawToken)
                 }
             case "setvar", "setglobalvar":
                 if parts.count >= 3 && !parts[1].isEmpty {
                     let value = parts.dropFirst(2).joined(separator: "::")
-                    variables[parts[1]] = value
+                    if global { globalVariables[parts[1]] = value } else { variables[parts[1]] = value }
                 } else {
                     try append(rawToken)
                 }
             case "addvar", "addglobalvar":
                 if parts.count >= 3 && !parts[1].isEmpty {
                     let delta = parts.dropFirst(2).joined(separator: "::")
-                    let current = variables[parts[1]] ?? "0"
-                    if let lhs = Double(current), let rhs = Double(delta), lhs.isFinite, rhs.isFinite {
+                    let current = (global ? globalVariables : variables)[parts[1]]
+                    let value: String
+                    if let lhs = Double(current ?? "0"), let rhs = Double(delta), lhs.isFinite, rhs.isFinite {
                         let sum = lhs + rhs
-                        variables[parts[1]] = (sum.rounded() == sum && abs(sum) < 1e12) ? String(Int(sum)) : String(sum)
-                    } else {
-                        variables[parts[1]] = (variables[parts[1]] ?? "") + delta
-                    }
+                        value = (sum.rounded() == sum && abs(sum) < 1e12) ? String(Int(sum)) : String(sum)
+                    } else { value = (current ?? "") + delta }
+                    if global { globalVariables[parts[1]] = value } else { variables[parts[1]] = value }
                 } else {
                     try append(rawToken)
                 }
             case "incvar", "incglobalvar", "decvar", "decglobalvar":
                 if parts.count == 2 && !parts[1].isEmpty {
                     let step: Double = head.hasPrefix("inc") ? 1 : -1
-                    let current = Double(variables[parts[1]] ?? "0") ?? 0
+                    let current = Double((global ? globalVariables : variables)[parts[1]] ?? "0") ?? 0
                     let next = current + step
                     let formatted = (next.rounded() == next && abs(next) < 1e12) ? String(Int(next)) : String(next)
-                    variables[parts[1]] = formatted
+                    if global { globalVariables[parts[1]] = formatted } else { variables[parts[1]] = formatted }
                     try append(formatted)
                 } else {
                     try append(rawToken)

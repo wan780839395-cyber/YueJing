@@ -74,6 +74,30 @@
     {
       "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
       "name": "staleScriptEditCannotOverwriteNewerTurn"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "presetScheduledTasksParseExecuteAndSyncVariablesAndWorldBook"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
+    },
+    {
+      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "name": "imageCatalogRepairsAuthorizationAndProtocol"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "runtimeRecordFreezesSamplingAndExplicitHistoryWindow"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
     }
   ],
   "build_timeout_seconds": 900,

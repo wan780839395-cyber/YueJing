@@ -11,12 +11,13 @@ public struct StoryTavernCard: Sendable {
     public let postHistoryInstructions: String
     public let alternateGreetings: [String]
     public let regexRules: [StoryRegexRule]
+    public let depthPrompt: StoryCardDepthPrompt?, helperScripts: [StoryCardScript]
 
     public var sessionProfile: StoryCharacterProfile {
         .init(tavernCard: .init(name: name, description: description, personality: personality, scenario: scenario,
                                 firstMessage: firstMessage, mesExample: mesExample, systemPrompt: systemPrompt,
                                 postHistoryInstructions: postHistoryInstructions, alternateGreetings: alternateGreetings,
-                                regexRules: regexRules))
+                                regexRules: regexRules, depthPrompt: depthPrompt, helperScripts: helperScripts.isEmpty ? nil : helperScripts))
     }
 
     /// An alternate is a fallback, not additional history. Preserve the selected text's formatting.
@@ -35,7 +36,7 @@ public struct StoryTavernCard: Sendable {
         systemPrompt: String = "",
         postHistoryInstructions: String = "",
         alternateGreetings: [String] = [],
-        regexRules: [StoryRegexRule] = []
+        regexRules: [StoryRegexRule] = [], depthPrompt: StoryCardDepthPrompt? = nil, helperScripts: [StoryCardScript] = []
     ) {
         self.name = name
         self.description = description
@@ -47,7 +48,7 @@ public struct StoryTavernCard: Sendable {
         self.systemPrompt = systemPrompt
         self.postHistoryInstructions = postHistoryInstructions
         self.alternateGreetings = alternateGreetings
-        self.regexRules = regexRules
+        self.regexRules = regexRules; self.depthPrompt = depthPrompt; self.helperScripts = helperScripts
     }
 }
 public enum StoryTavernCardParser {
@@ -85,7 +86,20 @@ public enum StoryTavernCardParser {
         }
         let altGreetings = card["alternate_greetings"] as? [String] ?? []
         let extObj = (card["extensions"] as? [String: Any]) ?? (root["extensions"] as? [String: Any])
-        let rawRegex = (extObj?["regex_scripts"] as? [[String: Any]]) ?? []
+        let binding = (extObj?["SPreset"] as? [String: Any])?["RegexBinding"] as? [String: Any]
+        let rawRegex = (extObj?["regex_scripts"] as? [[String: Any]] ?? []) + (binding?["regexes"] as? [[String: Any]] ?? [])
+        let depthPrompt = (extObj?["depth_prompt"] as? [String: Any]).flatMap { row -> StoryCardDepthPrompt? in
+            guard let prompt = row["prompt"] as? String, !prompt.isEmpty else { return nil }
+            let role = row["role"] as? String ?? "system"
+            guard ["system", "assistant", "user"].contains(role) else { return nil }
+            return .init(prompt: prompt, depth: max(0, row["depth"] as? Int ?? 4), role: role)
+        }
+        let helper = extObj?["tavern_helper"] as? [String: Any]
+        let scripts = (helper?["scripts"] as? [[String: Any]] ?? []).enumerated().compactMap { index, row -> StoryCardScript? in
+            guard let content = row["content"] as? String, !content.isEmpty else { return nil }
+            let id = row["id"] as? String ?? "card-script-\(index + 1)"
+            return .init(id: id, name: row["name"] as? String ?? id, content: content, enabled: row["enabled"] as? Bool ?? true)
+        }
         let regexRules: [StoryRegexRule] = rawRegex.compactMap { row in
             guard let pattern = row["findRegex"] as? String, !pattern.isEmpty,
                   let replacement = row["replaceString"] as? String else { return nil }
@@ -114,7 +128,7 @@ public enum StoryTavernCardParser {
                      systemPrompt: card["system_prompt"] as? String ?? "",
                      postHistoryInstructions: card["post_history_instructions"] as? String ?? "",
                      alternateGreetings: altGreetings,
-                     regexRules: regexRules)
+                     regexRules: regexRules, depthPrompt: depthPrompt, helperScripts: scripts)
     }
     // Inspect chunk boundaries without decoding pixels. Prefer a usable ccv3 over its
     // backwards-compatible chara copy when the PNG carries both versions.
