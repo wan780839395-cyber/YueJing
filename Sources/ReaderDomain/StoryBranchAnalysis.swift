@@ -75,7 +75,7 @@ struct StoryBranchAnalysis: Decodable, Sendable {
                     customPromptTemplate: String?, configuration: StoryModelConfiguration,
                     defaults: UserDefaults = .standard,
                     completion: StoryCompletion) async throws -> StorySummaryDraft? {
-        try await StoryRequestLogCenter.measure(sessionID: sessionID, role: .stageSummary) {
+        try await StoryRequestMeasure.run(sessionID: sessionID, role: .stageSummary) {
             let turns = try await store.storyTurns(sessionID: sessionID)
                 .filter { $0.sequence <= turn.sequence }.suffix(max(1, interval))
             guard turns.last?.id == turn.id else { throw StoryTurnError.staleCount }

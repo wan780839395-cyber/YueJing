@@ -57,22 +57,25 @@ public struct StoryRequestLogEntry: Codable, Equatable, Identifiable, Sendable {
         let category: StoryRequestLogEntry.Category = error is URLError ? .network : error is StoryModelVaultError ? .configuration : (error is StoryModelTransportError || error is DecodingError) ? .response : .other
         record(sessionID, role, .failed, durationMs, category)
     }
-    nonisolated static func measure<T: Sendable>(sessionID: UUID?, role: StoryRequestLogRole, isolation: isolated (any Actor)? = #isolation, _ operation: () async throws -> T) async throws -> T {
+    public func clearAll() { entries = []; defaults.removeObject(forKey: Self.key) }
+    public func clear(sessionID: UUID) { entries.removeAll { $0.sessionID == sessionID }; persist() }
+}
+
+enum StoryRequestMeasure {
+    static func run<T: Sendable>(sessionID: UUID?, role: StoryRequestLogRole, isolation: isolated (any Actor)? = #isolation, _ operation: () async throws -> T) async throws -> T {
         let start = ProcessInfo.processInfo.systemUptime
         func elapsed() -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
         do {
             let value = try await operation()
-            await shared.recordSuccess(sessionID: sessionID, role: role, durationMs: elapsed())
+            await StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: role, durationMs: elapsed())
             return value
         } catch {
             if error is CancellationError || Task.isCancelled {
-                await shared.recordCancelled(sessionID: sessionID, role: role, durationMs: elapsed())
+                await StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: role, durationMs: elapsed())
             } else {
-                await shared.recordFailure(sessionID: sessionID, role: role, error: error, durationMs: elapsed())
+                await StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: role, error: error, durationMs: elapsed())
             }
             throw error
         }
     }
-    public func clearAll() { entries = []; defaults.removeObject(forKey: Self.key) }
-    public func clear(sessionID: UUID) { entries.removeAll { $0.sessionID == sessionID }; persist() }
 }

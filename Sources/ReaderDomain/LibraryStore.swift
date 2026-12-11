@@ -1702,7 +1702,7 @@ extension LibraryStore {
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        return try await StoryRequestLogCenter.measure(sessionID: session.id, role: .scheduledTask) {
+        return try await StoryRequestMeasure.run(sessionID: session.id, role: .scheduledTask) {
             let reply = try await transport.fetch(config, body)
             guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
             let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)

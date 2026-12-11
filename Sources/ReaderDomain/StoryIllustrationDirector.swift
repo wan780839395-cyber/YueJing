@@ -167,7 +167,7 @@ public enum StoryIllustrationDirector {
         let body = try JSONSerialization.data(withJSONObject: ["model": configuration.model, "stream": false,
             "messages": [["role": "system", "content": system], ["role": "user", "content": String(decoding: input, as: UTF8.self)]]])
         try Task.checkCancellation()
-        return try await StoryRequestLogCenter.measure(sessionID: session.id, role: .illustration) {
+        return try await StoryRequestMeasure.run(sessionID: session.id, role: .illustration) {
             let reply = try await StoryModelTransport.complete(configuration: configuration, body: body) { _ in }
             try Task.checkCancellation()
             return try plan.applying(reply)
