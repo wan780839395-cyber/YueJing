@@ -1126,7 +1126,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
         case "uninjectPrompts":
             if let ids = dict["ids"] as? [String], !ids.isEmpty {
-                StoryHostPromptInjectionStore.remove(ids: Set(ids), sessionID: sessionID)
+                StoryHostPromptInjectionStore.remove(ids: ids, sessionID: sessionID)
             }
 
         case "notice":
