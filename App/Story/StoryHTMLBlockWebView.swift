@@ -779,6 +779,14 @@ enum StoryHTMLDocumentBuilder {
             if (!raw || typeof raw !== 'string') return fallback;
             try { return JSON.parse(raw); } catch (_) { return fallback; }
           }
+          function hydrateValue(raw) {
+            if (typeof raw !== 'string') return raw;
+            var t = raw.trim();
+            if ((t.charAt(0) === '{' && t.charAt(t.length - 1) === '}') || (t.charAt(0) === '[' && t.charAt(t.length - 1) === ']')) {
+              try { return JSON.parse(t); } catch (_) { return raw; }
+            }
+            return raw;
+          }
           function quoteKey(key) {
             var clean = String(key == null ? '' : key).trim();
             if (!clean) return '';
@@ -789,6 +797,15 @@ enum StoryHTMLDocumentBuilder {
             var list = eventListeners[eventName] || [];
             for (var i = 0; i < list.length; i++) {
               try { list[i].apply(null, args); } catch (_) {}
+            }
+            if (bridgeEnabled && eventName && eventName !== 'variables_updated') {
+              try {
+                window.webkit.messageHandlers.\(StorySandboxedWKWebView.stscriptMessageName).postMessage({
+                  id: 0,
+                  relayEvent: String(eventName),
+                  payload: args.length > 0 ? args[0] : null
+                });
+              } catch (_) {}
             }
           }
           function onEvent(eventName, fn) {
@@ -809,7 +826,7 @@ enum StoryHTMLDocumentBuilder {
             var out = {};
             var keys = Object.keys(map || {});
             for (var i = 0; i < keys.length; i++) {
-              out[keys[i]] = map[keys[i]];
+              out[keys[i]] = hydrateValue(map[keys[i]]);
             }
             return out;
           }
@@ -930,6 +947,12 @@ enum StoryHTMLDocumentBuilder {
             },
             getLastMessageId: function() {
               return bridgeEnabled ? currentLatestFloor : 0;
+            },
+            getCurrentMessageId: function() {
+              return bridgeEnabled ? currentLatestFloor : 0;
+            },
+            get this_message() {
+              return { message_id: bridgeEnabled ? currentLatestFloor : 0 };
             },
             getChatMessages: function(range) {
               if (!bridgeEnabled) return Promise.resolve([]);
@@ -1602,32 +1625,57 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             }
 
             if message.name == StorySandboxedWKWebView.stscriptMessageName {
-                guard let dict = message.body as? [String: Any],
-                      let reqIDNumber = dict["id"] as? NSNumber,
+                guard let dict = message.body as? [String: Any] else { return }
+                if let relayEvent = dict["relayEvent"] as? String, !relayEvent.isEmpty,
+                   let sessionID = currentEntry?.sessionID {
+                    var payloadJSON: String?
+                    if let payload = dict["payload"],
+                       !(payload is NSNull),
+                       JSONSerialization.isValidJSONObject(payload),
+                       let data = try? JSONSerialization.data(withJSONObject: payload),
+                       let str = String(data: data, encoding: .utf8) {
+                        payloadJSON = str
+                    } else if let strPayload = dict["payload"] as? String,
+                              let data = try? JSONSerialization.data(withJSONObject: [strPayload]),
+                              let arr = String(data: data, encoding: .utf8) {
+                        payloadJSON = "(\(arr))[0]"
+                    }
+                    StoryPersistentWebHostPool.shared.broadcastHostEvent(
+                        sessionID: sessionID,
+                        eventName: relayEvent,
+                        payloadJSON: payloadJSON
+                    )
+                    return
+                }
+                guard let reqIDNumber = dict["id"] as? NSNumber,
                       let rawCommand = dict["command"] as? String else {
                     return
                 }
                 let reqID = reqIDNumber.intValue
                 let userTriggered = (dict["userTriggered"] as? Bool) ?? false
 
-                guard interactiveBridgeEnabled,
-                      let parsed = StorySTscriptCommandParser.parse(rawCommand) else {
+                let commands = interactiveBridgeEnabled ? StorySTscriptCommandParser.splitCommands(rawCommand) : []
+                guard interactiveBridgeEnabled, !commands.isEmpty else {
                     resolveSTscript(id: reqID, value: "")
                     return
                 }
 
-                let request = StorySTscriptBridgeRequest(
-                    command: parsed,
-                    rawCommand: rawCommand,
-                    userTriggered: userTriggered
-                )
                 let taskID = UUID()
                 let handler = onBridgeCommand
                 let task = Task { @MainActor [weak self] in
                     defer { self?.activeTasks.removeValue(forKey: taskID) }
-                    let response = await handler(request)
+                    var finalResponse = ""
+                    for parsed in commands {
+                        let request = StorySTscriptBridgeRequest(
+                            command: parsed,
+                            rawCommand: rawCommand,
+                            userTriggered: userTriggered
+                        )
+                        finalResponse = await handler(request)
+                        guard !Task.isCancelled else { return }
+                    }
                     guard let self, !self.isDetached, !Task.isCancelled else { return }
-                    self.resolveSTscript(id: reqID, value: response)
+                    self.resolveSTscript(id: reqID, value: finalResponse)
                 }
                 activeTasks[taskID] = task
             }
@@ -2205,7 +2253,7 @@ struct StoryTurnNarrationContentView: View {
         StoryHTMLBlockWebView(html: html, style: style, interactiveBridgeEnabled: interactiveBridgeEnabled,
                               branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
                               globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
-                              latestFloor: interactiveBridgeEnabled ? latestFloor : 0, badgeTitle: "前端视图",
+                              latestFloor: interactiveBridgeEnabled ? turnSequence : 0, badgeTitle: "前端视图",
                               badgeIcon: "rectangle.3.group", accessibilityID: "story.turn.html.\(turnSequence).\(index)",
                               onBridgeCommand: onBridgeCommand)
     }

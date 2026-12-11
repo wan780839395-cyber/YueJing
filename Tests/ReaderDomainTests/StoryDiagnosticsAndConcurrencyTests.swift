@@ -333,4 +333,26 @@ struct StoryDiagnosticsAndConcurrencyTests {
         let native = StoryPresetDiagnostics.diagnose(version([])).samplePreview
         #expect(native.extractedChoices.first == "拆开信封" && native.extractedTips == "雨声渐近。")
     }
+
+    @Test func inlineSingleRequestFateDiceProvidesDeterministicPromptAndBadge() {
+        let suite = UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        #expect(StoryFateDiceSettings.executionMode(defaults: prefs) == .inlineSingleRequest)
+        var attrs = StoryCharacterAttributes()
+        attrs[.martial] = 8
+        attrs[.wit] = 6
+        let profile = StoryCharacterProfile(
+            attributes: attrs,
+            difficulty: .hard,
+            realm: .init(id: "ning-shen", name: "凝神境", cost: 0, summary: "初窥门径", promptRule: "不可越阶硬撼高境")
+        )
+        let hybrid = StoryFateDiceJudge.inlineRuling(profile: profile, mode: .hybrid, luck: -12)
+        #expect(hybrid.isInlineMerged && hybrid.roll == -12)
+        #expect(hybrid.ruling.contains("单次内联战局裁决") && hybrid.ruling.contains("凝神境") && hybrid.ruling.contains("-12"))
+        #expect(hybrid.badgeText.contains("单次合并") && hybrid.badgeText.contains("-12"))
+        let pure = StoryFateDiceJudge.inlineRuling(profile: profile, mode: .aiRealismOnly, luck: 10)
+        #expect(pure.isInlineMerged && pure.roll == 0 && pure.ruling.contains("关闭随机骰点"))
+        #expect(pure.badgeText == "⚖️ 单次写实判定（无随机骰）")
+    }
 }

@@ -37,10 +37,14 @@ public struct StoryDeclarativePluginSpec: Codable, Sendable, Identifiable {
 struct StoryDeclarativePlugin: StoryPlugin {
     typealias Spec = StoryDeclarativePluginSpec
     let tools: [StoryModelTool]
+    private let pluginID: String
+    private let pluginName: String
     private let captures: [(pattern: NSRegularExpression, group: Int, key: String)]
     private let scriptSource: String?
     init(_ spec: Spec) throws {
         guard !spec.id.isEmpty, !spec.name.isEmpty else { throw StoryGenerationError.unsupported }
+        self.pluginID = spec.id
+        self.pluginName = spec.name
         var captures: [(NSRegularExpression, Int, String)] = []
         var bindings: [String: ([Spec.Action], [String: String])] = [:]
         for rule in spec.rules {
@@ -60,6 +64,8 @@ struct StoryDeclarativePlugin: StoryPlugin {
         // by a trusted request-local handler; otherwise fail only that call, never invent a receipt.
         let names = spec.tools.map(\.name)
         guard Set(names).count == names.count else { throw StoryGenerationError.unsupported }
+        let ownerID = spec.id
+        let ownerName = spec.name
         tools = try spec.tools.map { tool in
             let binding = bindings.removeValue(forKey: tool.name)
             if binding == nil, let native = StoryPluginHost.xbTool(tool.name) { return native }
@@ -83,6 +89,16 @@ struct StoryDeclarativePlugin: StoryPlugin {
                         template.entryID = try state.upsertWorldBookEntry(id: target, content: text, keywords: keys).id
                     }
                 }
+                StoryPluginExecutionLogCenter.recordDetached(.init(
+                    sessionID: state.sessionID,
+                    pluginID: ownerID,
+                    pluginName: ownerName,
+                    phase: .toolCall,
+                    engine: .nativeDeclarative,
+                    status: .effective,
+                    toolCallsCount: 1,
+                    detailSummary: "已调用工具 \(tool.name)"
+                ))
                 return try JSONEncoder().encode(result.mapValues(render))
             }
         }
@@ -91,39 +107,156 @@ struct StoryDeclarativePlugin: StoryPlugin {
 
     func beforePromptBuild(_ context: inout StoryPluginContext) {
         guard let scriptSource else { return }
+        if scriptSource.utf8.count > 512 * 1024 && StoryTavernPluginMapper.requiresBrowserNetworkHook(scriptSource) {
+            StoryPluginExecutionLogCenter.recordDetached(.init(
+                sessionID: context.sessionID,
+                pluginID: pluginID,
+                pluginName: pluginName,
+                phase: .preGeneration,
+                engine: .jsCore,
+                status: .partialNetworkOnly,
+                detailSummary: "该插件包含浏览器 fetch/DOM 拦截且脚本较大，原生沙箱已跳过并交由 ST-Host WebView；改写 HTTP 请求体模块不拦截原生 Swift 请求。"
+            ))
+            return
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let storedLS = StoryPluginWebStorageStore.shared.loadLocalStorage()
+        let mergedVars = context.macroVariables.merging(context.pendingVariables) { _, new in new }
+        let globalSnapshot = StoryGlobalVariablesStore.load()
+        var preHost = StoryTavernScriptRuntime.HostContext(sessionID: context.sessionID)
+        preHost.globalVariables = globalSnapshot
+        preHost.onSetGlobalVariable = { key, value in
+            StoryGlobalVariablesStore.set(value, forKey: key)
+        }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
             sessionID: context.sessionID,
             eventName: "generation_started",
-            variables: context.pendingVariables,
+            variables: mergedVars,
+            localStorage: storedLS,
             chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
-            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) },
+            hostContext: preHost
         )
-        guard result.errorMessage == nil else { return }
+        let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        persistLocalStorageChanges(from: result, initial: storedLS)
+        if let err = result.errorMessage {
+            StoryPluginExecutionLogCenter.recordDetached(.init(
+                sessionID: context.sessionID,
+                pluginID: pluginID,
+                pluginName: pluginName,
+                phase: .preGeneration,
+                engine: .jsCore,
+                status: err.contains("超时") ? .timedOut : .failed,
+                durationMs: durationMs,
+                detailSummary: err
+            ))
+            return
+        }
         for (k, v) in result.variableUpdates { context.pendingVariables[k] = v }
         for key in result.removedVariables { context.pendingVariables.removeValue(forKey: key) }
+        let varChanges = result.variableUpdates.count + result.removedVariables.count
+        let injectCount = result.injectedPrompts.count
+        StoryPluginExecutionLogCenter.recordDetached(.init(
+            sessionID: context.sessionID,
+            pluginID: pluginID,
+            pluginName: pluginName,
+            phase: .preGeneration,
+            engine: .jsCore,
+            status: (varChanges > 0 || injectCount > 0) ? .effective : .noOp,
+            durationMs: durationMs,
+            promptInjectionsCount: injectCount,
+            variableUpdatesCount: varChanges,
+            detailSummary: result.logs.first ?? ""
+        ))
     }
 
     func afterModelReply(_ narration: String, context: inout StoryPluginContext) {
         let text = narration as NSString
+        var regexUpdates = 0
         for capture in captures {
             guard let match = capture.pattern.firstMatch(in: narration, range: NSRange(location: 0, length: text.length)) else { continue }
             let range = match.range(at: capture.group)
-            if range.location != NSNotFound { context.pendingVariables[capture.key] = text.substring(with: range) }
+            if range.location != NSNotFound {
+                context.pendingVariables[capture.key] = text.substring(with: range)
+                regexUpdates += 1
+            }
+        }
+        if regexUpdates > 0 {
+            StoryPluginExecutionLogCenter.recordDetached(.init(
+                sessionID: context.sessionID,
+                pluginID: pluginID,
+                pluginName: pluginName,
+                phase: .postReply,
+                engine: .nativeDeclarative,
+                status: .effective,
+                variableUpdatesCount: regexUpdates,
+                detailSummary: "回复正则捕获 \(regexUpdates) 项变量"
+            ))
         }
         guard let scriptSource else { return }
+        if scriptSource.utf8.count > 512 * 1024 && StoryTavernPluginMapper.requiresBrowserNetworkHook(scriptSource) {
+            return
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let storedLS = StoryPluginWebStorageStore.shared.loadLocalStorage()
+        let mergedVars = context.macroVariables.merging(context.pendingVariables) { _, new in new }
+        let globalSnapshot = StoryGlobalVariablesStore.load()
+        var postHost = StoryTavernScriptRuntime.HostContext(sessionID: context.sessionID)
+        postHost.globalVariables = globalSnapshot
+        postHost.onSetGlobalVariable = { key, value in
+            StoryGlobalVariablesStore.set(value, forKey: key)
+        }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
             sessionID: context.sessionID,
             eventName: "message_received",
             eventPayload: narration,
-            variables: context.pendingVariables,
+            variables: mergedVars,
+            localStorage: storedLS,
             chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
-            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) },
+            hostContext: postHost
         )
-        guard result.errorMessage == nil else { return }
+        let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        persistLocalStorageChanges(from: result, initial: storedLS)
+        if let err = result.errorMessage {
+            StoryPluginExecutionLogCenter.recordDetached(.init(
+                sessionID: context.sessionID,
+                pluginID: pluginID,
+                pluginName: pluginName,
+                phase: .postReply,
+                engine: .jsCore,
+                status: err.contains("超时") ? .timedOut : .failed,
+                durationMs: durationMs,
+                detailSummary: err
+            ))
+            return
+        }
         for (k, v) in result.variableUpdates { context.pendingVariables[k] = v }
         for key in result.removedVariables { context.pendingVariables.removeValue(forKey: key) }
+        let varChanges = result.variableUpdates.count + result.removedVariables.count
+        let injectCount = result.injectedPrompts.count
+        StoryPluginExecutionLogCenter.recordDetached(.init(
+            sessionID: context.sessionID,
+            pluginID: pluginID,
+            pluginName: pluginName,
+            phase: .postReply,
+            engine: .jsCore,
+            status: (varChanges > 0 || injectCount > 0) ? .effective : .noOp,
+            durationMs: durationMs,
+            promptInjectionsCount: injectCount,
+            variableUpdatesCount: varChanges,
+            detailSummary: result.logs.first ?? ""
+        ))
+    }
+
+    private func persistLocalStorageChanges(from result: StoryTavernScriptResult, initial: [String: String]) {
+        guard !result.localStorageUpdates.isEmpty || !result.removedLocalStorageKeys.isEmpty else { return }
+        var next = initial
+        for (k, v) in result.localStorageUpdates { next[k] = v }
+        for k in result.removedLocalStorageKeys { next.removeValue(forKey: k) }
+        StoryPluginWebStorageStore.shared.replaceLocalStorage(next)
     }
 }
 

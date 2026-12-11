@@ -595,4 +595,503 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(try await f.store.storyPreset(id: preset.summary.id) == updated)
     }
 
+    @Test func largePluginStorageMigratesAndBypassesFourMiBDefaultsLimit() throws {
+        let suiteName = "dev.yuejing.tests.pluginstorage.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluginStorage-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let bigPayload = "//" + String(repeating: "a", count: 4 * 1024 * 1024 + 512)
+        let bigSpec = StoryDeclarativePluginSpec(id: "big-plugin", name: "Big Script", enabled: true, tools: [], rules: [], scriptSource: bigPayload)
+        let plainSpec = StoryDeclarativePluginSpec(id: "plain-plugin", name: "Plain", enabled: false, tools: [], rules: [], scriptSource: nil)
+
+        StoryDeclarativePluginStorage.saveAll([bigSpec, plainSpec], defaults: defaults, directory: tempDir)
+        let rawDefaultsCount = defaults.data(forKey: StoryDeclarativePluginStorage.defaultsKey)?.count ?? .max
+        #expect(rawDefaultsCount < 4096)
+
+        let light = StoryDeclarativePluginStorage.loadLight(defaults: defaults)
+        #expect(light.count == 2)
+        #expect(light.allSatisfy { $0.scriptSource == nil })
+        #expect(StoryDeclarativePluginStorage.hasExternalScript(forPluginID: "big-plugin", defaults: defaults, directory: tempDir))
+        #expect(!StoryDeclarativePluginStorage.hasExternalScript(forPluginID: "plain-plugin", defaults: defaults, directory: tempDir))
+
+        let hydrated = StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir)
+        #expect(hydrated.first(where: { $0.id == "big-plugin" })?.scriptSource == bigPayload)
+        #expect(hydrated.first(where: { $0.id == "plain-plugin" })?.scriptSource == nil)
+
+        // Legacy inline defaults payload migrates to disk on first loadAll().
+        let legacyEncoded = try JSONEncoder().encode([bigSpec])
+        defaults.set(legacyEncoded, forKey: StoryDeclarativePluginStorage.defaultsKey)
+        try? FileManager.default.removeItem(at: tempDir)
+        let migrated = StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir)
+        #expect(migrated.first?.scriptSource == bigPayload)
+        #expect((defaults.data(forKey: StoryDeclarativePluginStorage.defaultsKey)?.count ?? .max) < 4096)
+    }
+
+    @Test func mapperKeepsTwintailScriptAndClassifiesBrowserFetchHooks() throws {
+        let twintailJSON = #"""
+        {
+          "type": "script",
+          "enabled": true,
+          "name": "双马尾插件-v5.4.5",
+          "id": "5ded9f42-twintail-test",
+          "content": "const API_NAME = '__twintailPlugin__'; const CHAT_ENDPOINT = '/api/backends/chat-completions/generate'; window.fetch = function(){}; eventMakeFirst('GENERATION_STARTED', function(){});",
+          "button": { "enabled": true, "buttons": [{ "name": "⚙ 双马尾插件", "visible": true }] }
+        }
+        """#
+        let mappings = try StoryTavernPluginMapper.importJSON(Data(twintailJSON.utf8), fallbackName: "TwinTail")
+        #expect(mappings.count == 1)
+        let mapping = try #require(mappings.first)
+        #expect(mapping.format == .tavernHelperScript)
+        #expect(mapping.spec.enabled)
+        #expect(mapping.spec.scriptSource?.contains("__twintailPlugin__") == true)
+        #expect(mapping.scriptButtons == ["⚙ 双马尾插件"])
+        let tier = StoryTavernPluginMapper.compatibilityTier(for: mapping.spec, unmappedFeatures: mapping.unmappedFeatures, format: mapping.format)
+        #expect(tier == .partialWithBrowserNetworkHook)
+        #expect(!StoryTavernPluginMapper.unsupportedHighlights(for: mapping).isEmpty)
+
+        let pureHostJSON = #"""
+        {
+          "type": "script",
+          "enabled": true,
+          "name": "Pure Host Hook",
+          "id": "pure-host-1",
+          "content": "eventOn('GENERATION_STARTED', function() { setVar('ok', '1'); });"
+        }
+        """#
+        let pure = try #require(try StoryTavernPluginMapper.importJSON(Data(pureHostJSON.utf8), fallbackName: "Pure").first)
+        let pureTier = StoryTavernPluginMapper.compatibilityTier(for: pure.spec, unmappedFeatures: pure.unmappedFeatures, format: pure.format)
+        #expect(pureTier == .scriptHostCompatible)
+    }
+
+    @Test func remoteInstallerSupportsMultiScriptJSONExtensionlessURLsAndDiagnosticHTTP() async throws {
+        let bundleJSON = #"""
+        [
+          {"type":"script","id":"s1","name":"One","enabled":true,"content":"eventOn('MESSAGE_RECEIVED', ()=>{});"},
+          {"type":"script","id":"s2","name":"Two","enabled":true,"content":"eventOn('GENERATION_STARTED', ()=>{});"}
+        ]
+        """#
+        let results = try await StoryTavernRemoteInstaller.installAll(from: "https://example.invalid/download/plugin-bundle") { _ in
+            Data(bundleJSON.utf8)
+        }
+        #expect(results.count == 2)
+        #expect(results.map(\.spec.id) == ["s1", "s2"])
+        #expect(results.allSatisfy { $0.format == .tavernHelperScript && !($0.spec.scriptSource ?? "").isEmpty })
+
+        await #expect(throws: StoryPluginRemoteFetchError.htmlPageReturned(host: "example.invalid")) {
+            _ = try await StoryTavernRemoteInstaller.installAll(from: "https://example.invalid/login") { _ in
+                Data("<!DOCTYPE html><html><body>Login</body></html>".utf8)
+            }
+        }
+        let expired = StoryPluginRemoteFetchError.httpStatus(403, host: "cdn.discordapp.com")
+        #expect((expired.errorDescription ?? "").contains("403"))
+        #expect((expired.errorDescription ?? "").contains("Discord"))
+    }
+
+    @Test func scriptRuntimePolyfillsLocalStorageMakeFirstAndExecutionLogs() async throws {
+        let suiteName = "dev.yuejing.tests.pluginstore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("WebStorage-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let script = #"""
+        var order = [];
+        eventOn('generation_started', function() { order.push('normal'); setVar('order', order.join(',')); });
+        eventMakeFirst('generation_started', function() {
+            order.push('first');
+            var b64 = btoa('Hi');
+            var decoded = atob(b64);
+            var bytes = new TextEncoder().encode(decoded);
+            var round = new TextDecoder().decode(bytes);
+            localStorage.setItem('k', round + ':' + String(typeof performance.now() === 'number'));
+            setVar('lsPeek', localStorage.getItem('k'));
+        });
+        """#
+        let res = StoryTavernScriptRuntime.run(
+            scriptSource: script,
+            eventName: "generation_started",
+            localStorage: ["existing": "1"]
+        )
+        #expect(res.errorMessage == nil)
+        #expect(res.variableUpdates["order"] == "first,normal")
+        #expect(res.variableUpdates["lsPeek"] == "Hi:true")
+        #expect(res.localStorageUpdates["k"] == "Hi:true")
+
+        let store = StoryPluginWebStorageStore(directory: tempDir)
+        store.replaceLocalStorage(res.localStorageUpdates)
+        #expect(store.loadLocalStorage()["k"] == "Hi:true")
+        store.saveExtensionSettingsJSONData(Data("{\"demo\":{\"enabled\":true}}".utf8))
+        #expect(String(data: store.loadExtensionSettingsJSONData(), encoding: .utf8)?.contains("demo") == true)
+
+        let sid = UUID()
+        let summary = await MainActor.run {
+            let center = StoryPluginExecutionLogCenter(defaults: defaults)
+            center.record(StoryPluginExecutionEntry(
+                sessionID: sid,
+                pluginID: "p1",
+                pluginName: "Demo",
+                phase: .preGeneration,
+                engine: .jsCore,
+                status: .effective,
+                durationMs: 12,
+                variableUpdatesCount: 2
+            ))
+            let latest = center.latestEntry(forPluginID: "p1", sessionID: sid)
+            center.clear(sessionID: sid)
+            return (latest?.effectsSummary, center.latestEntry(forPluginID: "p1", sessionID: sid))
+        }
+        #expect(summary.0 == "±2 变量")
+        #expect(summary.1 == nil)
+    }
+
+    @Test func presetPassthroughFieldsMergeSafelyAndRespectCredentials() throws {
+        let json = #"""
+        {
+          "name": "PassthroughPreset",
+          "reasoning_effort": "high",
+          "new_chat_prompt": "新开场导语",
+          "names_behavior": 2,
+          "presence_penalty": 0.6,
+          "custom_include_body": "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048},\"api_key\":\"LEAK\",\"model\":\"OVERRIDE\"}",
+          "custom_exclude_body": ["presence_penalty", "model"],
+          "api_key": "CANARY_SECRET",
+          "prompts": [
+            {"identifier": "main", "role": "system", "content": "Setting"},
+            {"identifier": "chatHistory", "marker": true}
+          ],
+          "prompt_order": [
+            {"character_id": 100001, "order": [{"identifier": "main", "enabled": true}, {"identifier": "chatHistory", "enabled": true}]}
+          ]
+        }
+        """#
+        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Pass")
+        #expect(preset.chatFormat?.reasoningEffort == "high")
+        #expect(preset.chatFormat?.newChatPrompt == "新开场导语")
+        #expect(preset.chatFormat?.namesBehavior == 2)
+        #expect(preset.chatFormat?.customIncludeBodyJSON?.contains("budget_tokens") == true)
+        #expect(preset.chatFormat?.customIncludeBodyJSON?.contains("LEAK") == false)
+        #expect(!preset.effectiveIgnoredFields.contains("custom_include_body"))
+        #expect(!preset.effectiveIgnoredFields.contains("custom_exclude_body"))
+        #expect(!preset.effectiveIgnoredFields.contains("new_chat_prompt"))
+
+        let sessionFixture = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "B", roleKind: .original, roleName: "R", premise: "", opening: "Start", presetID: preset.summary.id, createdAt: Date())
+        let draft = try StoryGenerationBuilder.prepare(session: sessionFixture, turns: [], preset: preset, action: "Go", configuration: config)
+        let bodyObj = try #require(try JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+        #expect(bodyObj["reasoning_effort"] as? String == "high")
+        #expect((bodyObj["thinking"] as? [String: Any])?["budget_tokens"] as? Int == 2048)
+        #expect(bodyObj["presence_penalty"] == nil)
+        #expect(bodyObj["model"] as? String == config.model)
+        #expect(bodyObj["api_key"] == nil && !String(decoding: draft.body, as: UTF8.self).contains("CANARY_SECRET"))
+    }
+
+    @Test func virtualNetworkBridgeReconcilesToolsAndParsesTransformedResponses() throws {
+        let suiteName = "dev.yuejing.tests.bridge.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(StoryPluginBridgeSettings.isVirtualFetchBridgeEnabled(defaults: defaults))
+        #expect(StoryPluginBridgeSettings.allowsExternalNetwork(defaults: defaults))
+        #expect(StoryPluginBridgeSettings.isVirtualFetchBridgeActive(defaults: defaults))
+        StoryPluginBridgeSettings.setBypassActive(true, defaults: defaults)
+        #expect(!StoryPluginBridgeSettings.isVirtualFetchBridgeActive(defaults: defaults))
+
+        let origObj: [String: Any] = [
+            "model": "fixture",
+            "messages": [["role": "user", "content": "hi"]],
+            "tools": [["type": "function", "function": ["name": "update_affinity", "description": "d", "parameters": ["type": "object"]]]],
+            "tool_choice": "auto"
+        ]
+        let origData = try JSONSerialization.data(withJSONObject: origObj)
+        let nativeNames = StoryToolCoordinationGuard.nativeToolNames(fromBody: origData)
+        #expect(nativeNames == ["update_affinity"])
+
+        // Plugin strips tools accidentally -> Guard re-attaches native tools and keeps loop active.
+        let strippedPluginData = try JSONSerialization.data(withJSONObject: [
+            "model": "fixture",
+            "messages": [["role": "user", "content": "rewritten"]],
+            "api_key": "BAD"
+        ])
+        let preserved = StoryToolCoordinationGuard.reconcile(originalBody: origData, pluginBody: strippedPluginData, nativeToolNames: nativeNames)
+        #expect(preserved.nativeToolsPreserved && !preserved.disablesNativeToolLoop)
+        let mergedPreserved = try #require(try JSONSerialization.jsonObject(with: preserved.mergedBody) as? [String: Any])
+        #expect(mergedPreserved["api_key"] == nil && (mergedPreserved["tools"] as? [[String: Any]])?.count == 1)
+
+        // Plugin wraps its own foreign tool shell -> Guard yields native loop cleanly with notice.
+        let foreignPluginData = try JSONSerialization.data(withJSONObject: [
+            "model": "fixture",
+            "messages": [["role": "user", "content": "rewritten"]],
+            "tools": [["type": "function", "function": ["name": "luke_shell_envelope"]]]
+        ])
+        let yielded = StoryToolCoordinationGuard.reconcile(originalBody: origData, pluginBody: foreignPluginData, nativeToolNames: nativeNames)
+        #expect(!yielded.nativeToolsPreserved && yielded.disablesNativeToolLoop)
+        #expect(yielded.conflictNotice?.contains("luke_shell_envelope") == true)
+
+        let sse = """
+        data: {"choices":[{"delta":{"reasoning_content":"先推理"}}]}
+
+        data: {"choices":[{"delta":{"content":"再输出正文"}}]}
+
+        data: [DONE]
+
+        """
+        let sseParsed = try #require(StoryVirtualResponseParser.parse(rawBody: sse, contentType: "text/event-stream", allowsTools: false))
+        #expect(sseParsed.text.contains("<think>") && sseParsed.text.contains("先推理") && sseParsed.text.contains("再输出正文"))
+
+        let jsonAggregated = #"{"choices":[{"message":{"reasoning_content":"Why","content":"Hi"}}]}"#
+        let jsonParsed = try #require(StoryVirtualResponseParser.parse(rawBody: jsonAggregated, contentType: "application/json", allowsTools: false))
+        #expect(jsonParsed.text == "<think>\nWhy\n</think>\nHi")
+    }
+
+    @Test func virtualGenerationBridgeRoutesTurnAndAvoidsForeignToolLoopCrash() async throws {
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let service = f.service
+        let session = try await service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "")
+
+        let draft = try await service.prepareStoryGeneration(
+            session: session,
+            expectedCount: 0,
+            action: "推开木门",
+            configuration: config
+        )
+
+        let turned = try await service.generateStoryTurn(
+            draft,
+            virtualExecutor: { sid, _, body, _, _, partial in
+                #expect(sid == session.id && !body.isEmpty)
+                await partial("门轴轻响。")
+                return StoryVirtualGenerationResult(
+                    text: "门轴轻响，屋内烛火未熄。",
+                    disablesNativeToolLoop: true,
+                    conflictNotice: "已避让插件工具外壳"
+                )
+            },
+            onPartial: { _ in }
+        )
+        #expect(turned.narration == "门轴轻响，屋内烛火未熄。")
+
+        let draft2 = try await service.prepareStoryGeneration(
+            session: session,
+            expectedCount: 1,
+            action: "走近烛台",
+            configuration: config
+        )
+        await #expect(throws: StoryModelTransportError.unsupportedTools) {
+            _ = try await service.generateStoryTurn(
+                draft2,
+                virtualExecutor: { _, _, _, _, _, _ in
+                    StoryVirtualGenerationResult(
+                        text: "",
+                        rawCalls: [.init(id: "c1", name: "foreign_tool", arguments: "{}")],
+                        disablesNativeToolLoop: true
+                    )
+                },
+                onPartial: { _ in }
+            )
+        }
+    }
+
+    @Test func openHostRemoteInstallerPreservesManifestScriptsAndRejectsEmptyOnes() async throws {
+        let repo = "https://github.com/example/open-ext"
+        let manifestURL = "https://raw.githubusercontent.com/example/open-ext/main/manifest.json"
+        let entryURL = "https://raw.githubusercontent.com/example/open-ext/main/index.js"
+        let items = try await StoryTavernRemoteInstaller.installForOpenHost(from: repo) { url in
+            switch url.absoluteString {
+            case manifestURL:
+                return Data(#"{"name":"open-ext","display_name":"Open Ext","version":"2.0.0","js":"index.js"}"#.utf8)
+            case entryURL:
+                return Data("window.fetch = function(){};".utf8)
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        #expect(items.count == 1)
+        let first = try #require(items.first)
+        #expect(first.format == .extensionManifest && first.spec.enabled)
+        #expect(first.spec.scriptSource?.contains("window.fetch") == true)
+
+        await #expect(throws: StoryPluginInstallError.self) {
+            _ = try await StoryTavernRemoteInstaller.installForOpenHost(from: repo) { url in
+                url.absoluteString == manifestURL
+                    ? Data(#"{"name":"empty-ext","js":"index.js"}"#.utf8)
+                    : Data("   ".utf8)
+            }
+        }
+    }
+
+    @Test func nestedMacrosDottedVariablePersistenceAndExtendedSTMacros() async throws {
+        var vars: [String: String] = ["keyName": "stat_data.hp"]
+        var globals: [String: String] = [:]
+        var room = StoryBuffer.maxBytes
+        let ctx = StoryMacroExpander.Context(
+            persona: "P",
+            lastUserMessage: "U",
+            lastCharMessage: "C",
+            lastMessage: "U",
+            lastMessageId: 2,
+            description: "剑宗弟子",
+            personality: "沉稳",
+            scenario: "论剑大会",
+            mesExamples: "<START>示例",
+            original: "CARD_SYS"
+        )
+        let tpl = "{{setvar::{{keyName}}::88}}{{getvar::stat_data.hp}}|{{calc::(10+2)*3}}|{{roll:d1+4}}|{{roll 2d1}}|{{description}}|{{personality}}|{{scenario}}|{{original}}|{{isMobile}}"
+        let expanded = try StoryMacroExpander.expand(tpl, user: "阿明", character: "掌门", variables: &vars, globalVariables: &globals, context: ctx, remainingBytes: &room)
+        #expect(expanded == "88|36|5|2|剑宗弟子|沉稳|论剑大会|CARD_SYS|true")
+        #expect(StoryVariablePath.read("stat_data.hp", in: vars) == "88")
+
+        let presetJSON = #"""
+        {
+          "new_chat_prompt": "[NEW_CHAT]",
+          "names_behavior": 2,
+          "prompts": [
+            {"identifier": "main", "role": "system", "content": "{{setvar::realm::筑基}}{{original}}"},
+            {"identifier": "chatHistory", "marker": true}
+          ],
+          "prompt_order": [{"character_id": 100001, "order": [{"identifier": "main", "enabled": true}, {"identifier": "chatHistory", "enabled": true}]}]
+        }
+        """#
+        let preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "MacroTest")
+        let card = StoryCardFields(
+            name: "掌门",
+            description: "Desc",
+            personality: "Pers",
+            scenario: "Scen",
+            firstMessage: "Hi",
+            mesExample: "",
+            systemPrompt: "BASE_SYS",
+            postHistoryInstructions: "",
+            alternateGreetings: [],
+            regexRules: []
+        )
+        var profile = StoryCharacterProfile()
+        profile.tavernCard = card
+        let session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "剑宗", roleKind: .original,
+                                   roleName: "阿明", premise: "弟子", opening: "山门", presetID: nil, profile: profile, createdAt: Date())
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset, action: "行礼", configuration: config)
+        #expect(draft.initialToolState.variables["realm"] == "筑基")
+        #expect(draft.pluginAttempt.context.pendingVariables["realm"] == "筑基")
+        #expect(draft.messages.contains { $0.content.contains("BASE_SYS") })
+        #expect(draft.messages.contains { $0.content.contains("[NEW_CHAT]") })
+        #expect(draft.messages.contains { $0.role == "user" && $0.content.hasPrefix("阿明: ") })
+    }
+
+    @Test func worldBookRecursionControlsPermanentRegexAndAtomicRegenerate() async throws {
+        let wbJSON = #"""
+        {
+          "entries": [
+            {"comment": "Seed", "content": "TRIGGER_NEXT", "key": ["山门"], "excludeRecursion": true, "position": 0, "order": 1},
+            {"comment": "ExcludedFollowup", "content": "SHOULD_NOT_FIRE", "key": ["TRIGGER_NEXT"], "delayUntilRecursion": true, "position": 0, "order": 2},
+            {"comment": "UnblockedSeed", "content": "FIRE_DELAYED", "key": ["石阶"], "position": 0, "order": 3},
+            {"comment": "DelayedTarget", "content": "FIRED_IN_ROUND1", "key": ["FIRE_DELAYED"], "delayUntilRecursion": true, "useProbability": false, "probability": 0, "position": 0, "order": 4}
+          ]
+        }
+        """#
+        let entries = try StoryWorldBookEntry.importSillyTavernJSON(Data(wbJSON.utf8))
+        let wb = StoryWorldBook(entries: entries)
+        let hits1 = wb.references(turns: [], action: "山门") { 99 }
+        #expect(hits1[.beforePreset]?.map(\.content) == ["TRIGGER_NEXT"])
+        let hits2 = wb.references(turns: [], action: "石阶") { 99 }
+        #expect(hits2[.beforePreset]?.map(\.content) == ["FIRE_DELAYED", "FIRED_IN_ROUND1"])
+
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "林", premise: "修")
+        let sourceRule = StoryRegexRule(name: "perm", pattern: "旧词", replacement: "新词", enabled: true, stages: [.source], placement: [2])
+        var tavern = StoryTavernConfiguration()
+        tavern.regex = StoryRegexPipeline().addingPresetRules([sourceRule])
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+
+        let d1 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "进门", configuration: config, tavern: tavern)
+        let t1 = try await f.service.runConfirmedStoryGeneration(d1) { _, _ in "看见旧词。" }
+        #expect(t1.narration == "看见新词。")
+
+        // Atomic regenerate keeps original turn intact if not committed; commits cleanly when runConfirmedStoryGeneration finishes.
+        let d2 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "重看", configuration: config, tavern: tavern, replacingLatestTurnID: t1.id)
+        #expect((try await f.store.storyTurns(sessionID: session.id)).first?.id == t1.id)
+        let t2 = try await f.service.runConfirmedStoryGeneration(d2) { _, _ in "改为他处旧词。" }
+        let after = try await f.store.storyTurns(sessionID: session.id)
+        #expect(after.count == 1 && after.first?.id == t2.id && after.first?.narration == "改为他处新词。")
+    }
+
+    @Test func declarativePluginMergesBranchGlobalsAndHydratesNestedObjects() throws {
+        StoryGlobalVariablesStore.clear()
+        defer { StoryGlobalVariablesStore.clear() }
+        StoryGlobalVariablesStore.set("金丹", forKey: "realm")
+
+        let plugin = try StoryDeclarativePlugin(.init(
+            id: "nested-check",
+            name: "Nested Check",
+            enabled: true,
+            tools: [],
+            rules: [],
+            scriptSource: """
+            eventOn('generation_started', function() {
+                const vars = TavernHelper.getVariables();
+                const hp = (vars.stat_data && vars.stat_data.hp) || 0;
+                const g = TavernHelper.getGlobalVar('realm');
+                TavernHelper.setVar('stat_data.hp', hp + 5);
+                TavernHelper.setVar('seen_global', g);
+                TavernHelper.setGlobalVar('realm', '元婴');
+            });
+            """
+        ))
+        var ctx = StoryPluginContext(sessionID: UUID(), action: "探查", values: [:])
+        ctx.macroVariables = ["stat_data": #"{"hp":10}"#]
+        plugin.beforePromptBuild(&ctx)
+
+        #expect(ctx.pendingVariables["seen_global"] == "金丹")
+        #expect(StoryVariablePath.read("stat_data.hp", in: ctx.pendingVariables) == "15")
+        #expect(StoryGlobalVariablesStore.get("realm") == "元婴")
+    }
+
+    @Test func remoteBundleInstallerAndPipedSTscriptCommands() async throws {
+        let suiteDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluginBundle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: suiteDir) }
+
+        let repo = "https://github.com/example/bundled-ext"
+        let manifestURL = "https://raw.githubusercontent.com/example/bundled-ext/main/manifest.json"
+        let entryURL = "https://raw.githubusercontent.com/example/bundled-ext/main/index.js"
+        let helperURL = "https://raw.githubusercontent.com/example/bundled-ext/main/lib/helper.js"
+        let cssURL = "https://raw.githubusercontent.com/example/bundled-ext/main/style.css"
+
+        let results = try await StoryTavernRemoteInstaller.installForOpenHost(from: repo, bundleDirectory: suiteDir) { url in
+            switch url.absoluteString {
+            case manifestURL:
+                return Data(#"{"name":"bundled-ext","version":"1.0.0","js":"index.js","css":"style.css"}"#.utf8)
+            case entryURL:
+                return Data("import { greet } from './lib/helper.js'; window.extGreet = greet;".utf8)
+            case helperURL:
+                return Data("export function greet() { return 'ok'; }".utf8)
+            case cssURL:
+                return Data(".ext-box { color: gold; }".utf8)
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        let installed = try #require(results.first)
+        let loadedBundle = try #require(StoryPluginBundleStorage.load(forPluginID: installed.spec.id, directory: suiteDir))
+        #expect(loadedBundle.cssText?.contains(".ext-box") == true)
+        #expect(loadedBundle.files["lib/helper.js"] != nil)
+
+        let piped = StorySTscriptCommandParser.splitCommands("/setvar mood \"Calm | Ready\" | /inject id=a position=chat depth=2 Note | /setlore 门 开 | /setpreset main off | /genraw 续写")
+        #expect(piped == [
+            .setVariable(key: "mood", value: "\"Calm | Ready\""),
+            .inject(id: "a", content: "Note", position: "in_chat", depth: 2),
+            .setLorebook(title: "门", content: "开"),
+            .setPresetEntryEnabled(identifier: "main", enabled: false),
+            .genRaw("续写")
+        ])
+    }
+
 }

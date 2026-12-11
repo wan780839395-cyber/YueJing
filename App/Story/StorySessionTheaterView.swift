@@ -149,6 +149,8 @@ struct StorySessionTheaterView: View {
     @State private var toolCallingUnsupportedAlertMessage: String?
     @StateObject private var actionDraftHolder = StoryActionDraftHolder()
     @StateObject private var settingsPresentationHolder = StorySettingsPresentationHolder()
+    @ObservedObject private var hostLiveState = StoryHostLiveBridgeState.shared
+    @ObservedObject private var hostPopupCenter = StoryHostPopupCenter.shared
     @State private var settingsBadgeTask: Task<Void, Never>?
     @State private var deferredSheetTask: Task<Void, Never>?
     @State private var isOpeningExpanded = true
@@ -555,13 +557,7 @@ struct StorySessionTheaterView: View {
                         },
                         onToggleVariables: {
                             StoryHaptics.selection()
-                            if reduceMotion {
-                                isBranchVariablesExpanded.toggle()
-                            } else {
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                    isBranchVariablesExpanded.toggle()
-                                }
-                            }
+                            toggleBranchVariablesInspector()
                         },
                         onOpenSettings: {
                             isActionFocused = false
@@ -583,10 +579,15 @@ struct StorySessionTheaterView: View {
 
             if !shouldShowOnboardingOverlay && !isDeletingSession {
                 StoryTheaterFloatingQuickOrb(style: style, characterCount: floatingDeckCharacterCount,
-                    hasVariables: !branchVariables.isEmpty, isVariablesExpanded: isBranchVariablesExpanded, isBusy: isBusyWithTurn,
+                    hasVariables: !branchVariables.isEmpty, isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded, isBusy: isBusyWithTurn,
+                    scriptButtons: hostLiveState.scriptButtonsBySession[session.id] ?? [],
                     onOpenCharacterDeck: { dismissKeyboard(); isPresentingCharacterDeck = true },
                     onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
-                    onToggleVariables: { isBranchVariablesExpanded.toggle() })
+                    onToggleVariables: { toggleBranchVariablesInspector() },
+                    onTriggerScriptButton: { title in
+                        StoryHaptics.selection()
+                        StoryPersistentWebHostPool.shared.triggerScriptButton(sessionID: session.id, name: title)
+                    })
                 if isPresentingCharacterDeck {
                     StoryHandFanCharacterDeckOverlay(session: effectiveSession, appearance: appearance, style: style,
                         onCallCharacter: { name in isPresentingCharacterDeck = false; callCharacter(name) },
@@ -716,7 +717,7 @@ struct StorySessionTheaterView: View {
                         }
                 }
                 .padding(.horizontal, style.proseHorizontalInset)
-                .padding(.top, isFloatingStatusBarVisible ? 84 : 24)
+                .padding(.top, isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 24)
                 .padding(.bottom, 16)
             }
             .contentShape(Rectangle())
@@ -1332,8 +1333,30 @@ struct StorySessionTheaterView: View {
                 .accessibilityIdentifier("story.keyboard.done")
             }
         }
+        .overlay(alignment: .topLeading) {
+            StoryPersistentWebHostMountView(sessionID: session.id)
+                .frame(width: 1, height: 1)
+                .opacity(0.001)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .sheet(item: Binding(
+            get: {
+                guard let req = hostPopupCenter.activePopup,
+                      req.sessionID == session.id,
+                      !req.presentWhenInteractive else { return nil }
+                return req
+            },
+            set: { next in
+                if next == nil { StoryHostPopupCenter.shared.finishCurrent(accepted: false, input: nil) }
+            }
+        )) { req in
+            StoryHostPopupModalSheet(request: req, appearance: appearance)
+                .presentationDetents([.medium, .large])
+        }
         .onAppear {
             isViewActive = true
+            StoryPersistentWebHostPool.shared.ensureBridgeRegistered()
             StoryLiveWKWebViewPool.shared.prewarmIfNeeded()
             quickActions = StoryQuickActionSettings.loadAll()
             restoreRecipeForCurrentSession()
@@ -1363,6 +1386,7 @@ struct StorySessionTheaterView: View {
         .onDisappear {
             isViewActive = false
             cancelAllAsyncWork()
+            StoryPersistentWebHostPool.shared.release(sessionID: session.id)
             StoryLiveWKWebViewPool.shared.clear()
         }
         .onChange(of: session.id) { _ in
@@ -2078,45 +2102,27 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func toggleBranchVariablesInspector() {
+        let apply = {
+            if !isBranchVariablesExpanded {
+                isBranchVariablesExpanded = true
+                isVariablesExpanded = true
+            } else {
+                isVariablesExpanded.toggle()
+            }
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                apply()
+            }
+        }
+    }
+
     private func turnFooterActionRow(turn: StoryTurn, isLatest: Bool, style: StoryResolvedStyle) -> some View {
         let hasSwipes = isLatest && swipeTurnSequence == turn.sequence && swipeCandidates.count > 1
-        return HStack(spacing: 10) {
-            if hasSwipes {
-                HStack(spacing: 4) {
-                    Button {
-                        switchSwipeCandidate(for: turn, delta: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(swipeActiveIndex <= 0 || isBusyWithTurn || isRegeneratingTurn)
-                    .accessibilityLabel("上一候选版本")
-
-                    Text("\(swipeActiveIndex + 1)/\(swipeCandidates.count)")
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(style.secondary)
-
-                    Button {
-                        switchSwipeCandidate(for: turn, delta: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(swipeActiveIndex >= swipeCandidates.count - 1 || isBusyWithTurn || isRegeneratingTurn)
-                    .accessibilityLabel("下一候选版本")
-                }
-                .foregroundStyle(style.accent)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(style.subtleSurface.opacity(0.75), in: Capsule())
-            }
-
-            Spacer(minLength: 4)
-
+        let buttonsCluster = HStack(spacing: 8) {
             Button {
                 triggerManualIllustrate(turn)
             } label: {
@@ -2184,6 +2190,59 @@ struct StorySessionTheaterView: View {
             .buttonStyle(.plain)
             .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession)
             .accessibilityIdentifier("story.turn.edit.\(turn.sequence)")
+        }
+
+        let swipeCluster = Group {
+            if hasSwipes {
+                HStack(spacing: 4) {
+                    Button {
+                        switchSwipeCandidate(for: turn, delta: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(swipeActiveIndex <= 0 || isBusyWithTurn || isRegeneratingTurn)
+                    .accessibilityLabel("上一候选版本")
+
+                    Text("\(swipeActiveIndex + 1)/\(swipeCandidates.count)")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(style.secondary)
+
+                    Button {
+                        switchSwipeCandidate(for: turn, delta: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(swipeActiveIndex >= swipeCandidates.count - 1 || isBusyWithTurn || isRegeneratingTurn)
+                    .accessibilityLabel("下一候选版本")
+                }
+                .foregroundStyle(style.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(style.subtleSurface.opacity(0.75), in: Capsule())
+            }
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                swipeCluster
+                Spacer(minLength: 4)
+                buttonsCluster
+            }
+            VStack(alignment: .trailing, spacing: 6) {
+                if hasSwipes {
+                    HStack {
+                        swipeCluster
+                        Spacer(minLength: 0)
+                    }
+                }
+                buttonsCluster
+            }
         }
         .padding(.top, 4)
     }
@@ -2324,9 +2383,8 @@ struct StorySessionTheaterView: View {
     }
 
     private func triggerSwipeRegenerate(_ turn: StoryTurn) {
-        guard !isBusyWithTurn, !isRegeneratingTurn, let service = model.service else { return }
+        guard !isBusyWithTurn, !isRegeneratingTurn, model.service != nil else { return }
         guard turn.id == turns.last?.id else { return }
-        isRegeneratingTurn = true
         if swipeTurnSequence != turn.sequence {
             swipeTurnSequence = turn.sequence
             swipeCandidates = [turn.narration]
@@ -2334,23 +2392,8 @@ struct StorySessionTheaterView: View {
         } else if !swipeCandidates.contains(turn.narration) {
             swipeCandidates.append(turn.narration)
         }
-        let originalAction = turn.action
-        let expectedCount = turns.count
-        Task { @MainActor in
-            defer { isRegeneratingTurn = false }
-            do {
-                _ = try await service.popLastStoryTurn(sessionID: session.id, expectedCount: expectedCount)
-                turns.removeAll { $0.id == turn.id }
-                actionDraftHolder.store.text = originalAction
-                triggerPrepareRemoteGeneration(generationType: .regenerate)
-            } catch {
-                setSubmitBanner(
-                    "主对话模型重新生成失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
-                    retryTitle: "重试",
-                    retryAction: { triggerSwipeRegenerate(turn) }
-                )
-            }
-        }
+        actionDraftHolder.store.text = turn.action
+        triggerPrepareRemoteGeneration(generationType: .regenerate, replacingTurnID: turn.id)
     }
 
     private func switchSwipeCandidate(for turn: StoryTurn, delta: Int) {
@@ -2372,6 +2415,11 @@ struct StorySessionTheaterView: View {
                 if let idx = turns.firstIndex(where: { $0.id == updated.id }) {
                     turns[idx] = updated
                 }
+                StoryPersistentWebHostPool.shared.broadcastHostEvent(
+                    sessionID: session.id,
+                    eventName: "message_swiped",
+                    payloadJSON: "\(max(0, updated.sequence - 1))"
+                )
             } catch {
                 submitBannerMessage = "切换候选版本失败：\(error.localizedDescription)"
             }
@@ -3277,7 +3325,6 @@ struct StorySessionTheaterView: View {
         directorTask = nil
         illustratingTurnID = nil
         isIllustratingOpening = false
-        StoryCharacterAutoPortraitCoordinator.shared.cancel(sessionID: session.id)
         pendingDraft = nil
         pendingDraftPreparedConfig = nil
         pendingMemoryDraft = nil
@@ -3922,7 +3969,8 @@ struct StorySessionTheaterView: View {
 
     private func triggerPrepareRemoteGeneration(
         forcePreview: Bool = false,
-        generationType: StoryGenerationType = .normal
+        generationType: StoryGenerationType = .normal,
+        replacingTurnID: UUID? = nil
     ) {
         guard canSubmitRemoteAction, let service = model.service else { return }
         guard let config = try? StoryModelVault.load() else {
@@ -3981,32 +4029,37 @@ struct StorySessionTheaterView: View {
                     }) ?? false)
                 let hasEnabledPluginScripts = StoryDeclarativePluginSettings.enabledPlugins().contains(where: {
                     !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                })
+                }) || !(currentSession.profile?.tavernCard?.helperScripts ?? []).filter(\.enabled).isEmpty
                 if hasBackgroundPresetHooks || hasEnabledPluginScripts {
+                    let turnsForHooks = replacingTurnID != nil ? Array(turns.dropLast()) : turns
                     resolvedPreset = await StoryPresetScriptHookRunner.applyPreGenerationHooks(
                         session: currentSession,
                         preset: resolvedPreset,
-                        turns: turns,
+                        turns: turnsForHooks,
                         modelName: config.model,
                         service: service
                     )
                 }
                 var diceRuling: StoryFateDiceRollResult? = nil
                 if fateDiceEnabled {
-                    submitBannerMessage = "正在判定局势…"
-                    let previousEnding = String((turns.last?.narration ?? currentSession.opening).suffix(400))
-                    diceRuling = await StoryFateDiceJudge.judge(
-                        previousEnding: previousEnding,
-                        action: actionText,
-                        profile: currentSession.profile
-                    )
-                    guard !Task.isCancelled,
-                          activePrepareID == reqID,
-                          isViewActive,
-                          isRouteActive,
-                          session.id == currentSession.id else { return }
-                    if submitBannerMessage == "正在判定局势…" {
-                        submitBannerMessage = nil
+                    if StoryFateDiceSettings.executionMode() == .inlineSingleRequest {
+                        diceRuling = StoryFateDiceJudge.inlineRuling(profile: currentSession.profile)
+                    } else {
+                        submitBannerMessage = "正在判定局势…"
+                        let previousEnding = String((turns.last?.narration ?? currentSession.opening).suffix(400))
+                        diceRuling = await StoryFateDiceJudge.judge(
+                            previousEnding: previousEnding,
+                            action: actionText,
+                            profile: currentSession.profile
+                        )
+                        guard !Task.isCancelled,
+                              activePrepareID == reqID,
+                              isViewActive,
+                              isRouteActive,
+                              session.id == currentSession.id else { return }
+                        if submitBannerMessage == "正在判定局势…" {
+                            submitBannerMessage = nil
+                        }
                     }
                 }
                 pendingFateDiceBadge = diceRuling?.badgeText
@@ -4017,7 +4070,8 @@ struct StorySessionTheaterView: View {
                     configuration: config,
                     preset: resolvedPreset,
                     tavern: tavern,
-                    diceRuling: diceRuling
+                    diceRuling: diceRuling,
+                    replacingLatestTurnID: replacingTurnID
                 )
                 guard !Task.isCancelled,
                       activePrepareID == reqID,
@@ -4221,7 +4275,9 @@ struct StorySessionTheaterView: View {
                     generateTask = nil
                     streamingHolder.store.reset()
                 }
-                if !turns.contains(where: { $0.id == newTurn.id || $0.sequence == newTurn.sequence }) {
+                if let idx = turns.firstIndex(where: { $0.sequence == newTurn.sequence || $0.id == effectiveDraft.replacingTurnID || $0.id == newTurn.id }) {
+                    turns[idx] = newTurn
+                } else {
                     turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
@@ -5838,6 +5894,72 @@ struct StorySessionTheaterView: View {
                 submitBannerMessage = trimmed
             }
             return trimmed
+
+        case .addGlobalVariable(let key, let delta):
+            let cur = (StoryGlobalVariablesStore.get(key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let add = delta.trimmingCharacters(in: .whitespacesAndNewlines)
+            let next: String
+            if let lhs = Double(cur.isEmpty ? "0" : cur), let rhs = Double(add) {
+                let sum = lhs + rhs
+                next = (sum.rounded() == sum && abs(sum) < 1e15) ? String(Int64(sum)) : String(sum)
+            } else {
+                next = (StoryGlobalVariablesStore.get(key) ?? "") + delta
+            }
+            StoryGlobalVariablesStore.set(next, forKey: key)
+            return next
+
+        case .incGlobalVariable(let key):
+            let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
+            let val = cur + 1
+            let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
+            StoryGlobalVariablesStore.set(next, forKey: key)
+            return next
+
+        case .decGlobalVariable(let key):
+            let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
+            let val = cur - 1
+            let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
+            StoryGlobalVariablesStore.set(next, forKey: key)
+            return next
+
+        case .setLorebook(let title, let content):
+            guard let service = model.service else { return "" }
+            let record = StoryWorldBookRecord(id: UUID().uuidString, sessionID: session.id, keywords: [title], content: content, groupName: "default")
+            try? await service.saveStoryWorldBookEntry(record)
+            return content
+
+        case .setPresetEntryEnabled(let identifier, let enabled):
+            guard let service = model.service, var preset = activePresetVersion,
+                  let idx = preset.entries.firstIndex(where: { $0.identifier == identifier || $0.name == identifier }) else {
+                return ""
+            }
+            preset.entries[idx].enabled = enabled
+            if let saved = try? await service.updateStoryPresetVersion(preset) {
+                activePresetVersion = saved
+            }
+            return enabled ? "true" : "false"
+
+        case .inject(let id, let content, let position, let depth):
+            StoryHostPromptInjectionStore.upsert(
+                [StoryHostPromptInjection(id: id, role: "system", content: content, position: position, depth: depth, order: 0)],
+                sessionID: session.id
+            )
+            return content
+
+        case .flushInject(let id):
+            if let id, !id.isEmpty {
+                StoryHostPromptInjectionStore.remove(ids: [id], sessionID: session.id)
+            } else {
+                StoryHostPromptInjectionStore.save([], sessionID: session.id)
+            }
+            return ""
+
+        case .gen(let prompt), .genRaw(let prompt):
+            guard let service = model.service, let cfg = try? StoryModelVault.load() else { return "" }
+            let transport = StoryModelTransport(configuration: cfg) { c, body in
+                try await StoryModelTransport.complete(configuration: c, body: body, requireDirectApproval: true) { _ in }
+            }
+            return (try? await service.runStoryHostRawGeneration(sessionID: session.id, prompt: prompt, systemPrompt: nil, transport: transport)) ?? ""
         }
     }
 
@@ -6646,8 +6768,10 @@ private struct StoryTheaterSettingsSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    StoryConfigGroupCard(title: "1. 本局档案与画廊", appearance: appearance) {
+                VStack(alignment: .leading, spacing: 16) {
+                    sessionOverviewStrip
+
+                    StoryConfigGroupCard(title: "本局档案与画廊", appearance: appearance) {
                         VStack(spacing: 0) {
                             NavigationLink(value: SettingsSubpageRoute.sessionProgress) {
                                 StoryConfigActionRow(
@@ -6692,13 +6816,13 @@ private struct StoryTheaterSettingsSheet: View {
                         }
                     }
 
-                    StoryConfigGroupCard(title: "2. 阅读表现与配图", appearance: appearance) {
+                    StoryConfigGroupCard(title: "阅读表现与配图", appearance: appearance) {
                         VStack(spacing: 0) {
                             StoryTheaterReadingSettingsRows(appearance: appearance, isImmersiveReading: isImmersiveReading)
                         }
                     }
 
-                    StoryConfigGroupCard(title: "3. 模型、预设与扩展", appearance: appearance) {
+                    StoryConfigGroupCard(title: "模型、预设与扩展", appearance: appearance) {
                         VStack(spacing: 0) {
                             Button(action: onOpenModelConfig) {
                                 StoryConfigActionRow(
@@ -6767,7 +6891,7 @@ private struct StoryTheaterSettingsSheet: View {
                     }
 
                     if let onDeleteSession {
-                        StoryConfigGroupCard(title: "4. 本局管理", appearance: appearance) {
+                        StoryConfigGroupCard(title: "本局管理", appearance: appearance) {
                             Button(role: .destructive, action: onDeleteSession) {
                                 HStack(spacing: 12) {
                                     Image(systemName: "trash")
@@ -6837,6 +6961,76 @@ private struct StoryTheaterSettingsSheet: View {
             }
         }
         .accessibilityIdentifier("story.settings.sheet")
+    }
+
+    private var sessionOverviewStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .accessibilityHidden(true)
+                Text("本局运行概况")
+                    .font(.system(.subheadline, design: .serif).weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                if isImmersiveReading {
+                    Text("专注阅读")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(appearance.accentSoft, in: Capsule())
+                }
+            }
+
+            HStack(spacing: 8) {
+                overviewPill(icon: "cpu", title: modelName ?? "未配主模型", active: modelName != nil)
+                overviewPill(icon: "slider.horizontal.3", title: activePresetName ?? "原生默认", active: activePresetName != nil)
+                overviewPill(icon: "photo.stack", title: "\(generatedImageCount) 张插画", active: generatedImageCount > 0)
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [
+                    appearance.surface,
+                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.14 : 0.2)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func overviewPill(icon: String, title: String, active: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(active ? appearance.accent : appearance.secondary)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.caption2.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? appearance.foreground : appearance.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.page.opacity(appearance.isDarkSurface ? 0.55 : 0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(active ? appearance.accent.opacity(0.22) : appearance.edge.opacity(0.45), lineWidth: 0.55)
+                .allowsHitTesting(false)
+        }
     }
 
     // MARK: - Level-2 Subpages
@@ -7145,22 +7339,39 @@ private struct StoryTurnEditSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("第 \(turn.sequence) 幕 · 玩家行动") {
+                Section {
                     TextEditor(text: $actionText)
                         .frame(minHeight: 72)
                         .font(.subheadline)
+                        .foregroundStyle(appearance.foreground)
+                        .scrollContentBackground(.hidden)
+                } header: {
+                    Text("第 \(turn.sequence) 幕 · 玩家行动")
+                        .foregroundStyle(appearance.secondary)
                 }
-                Section("第 \(turn.sequence) 幕 · AI 叙事正文") {
+                .listRowBackground(appearance.surface)
+
+                Section {
                     TextEditor(text: $narrationText)
                         .frame(minHeight: 200)
                         .font(.subheadline)
+                        .foregroundStyle(appearance.foreground)
+                        .scrollContentBackground(.hidden)
+                } header: {
+                    Text("第 \(turn.sequence) 幕 · AI 叙事正文")
+                        .foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .navigationTitle("编辑第 \(turn.sequence) 幕")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
@@ -7171,6 +7382,7 @@ private struct StoryTurnEditSheet: View {
                             dismiss()
                         }
                     }
+                    .foregroundStyle(appearance.accent)
                     .disabled(!canSave)
                 }
             }
@@ -7982,9 +8194,6 @@ private struct StoryRecapTimelineSheet: View {
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
-    @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
-    @AppStorage(StoryFateDiceSettings.showRollBadgeKey) private var fateDiceShowBadge = true
-    @AppStorage(StoryFateDiceSettings.modeKey) private var fateDiceModeRaw = StoryFateDiceMode.hybrid.rawValue
 
     private var illustrationBadgeText: String {
         let modeText = autoGenerateImages ? "自动" : "手动"
@@ -8028,59 +8237,10 @@ private struct StoryRecapTimelineSheet: View {
 
             StoryConfigRowDivider(appearance: appearance)
 
-            Toggle(isOn: $fateDiceEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("命运骰子判定")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text("默认关闭；开启后发送前将当前行动、上一幕结尾（至多400字）与境界交给选定裁判或摘要模型判定，可能产生少量调用费用")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                }
-            }
-            .tint(appearance.accent)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .accessibilityIdentifier("story.settings.fateDice.enabled")
-
-            if fateDiceEnabled {
-                StoryConfigRowDivider(appearance: appearance)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("判定方式")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    Picker("判定方式", selection: $fateDiceModeRaw) {
-                        Text("AI 胜算 + 骰子微调").tag(StoryFateDiceMode.hybrid.rawValue)
-                        Text("纯 AI 写实无骰").tag(StoryFateDiceMode.aiRealismOnly.rawValue)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("story.settings.fateDice.mode")
-                    Text("只约束战果与真实代价，不覆盖预设文风、前端与选项格式")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                StoryConfigRowDivider(appearance: appearance)
-
-                Toggle(isOn: $fateDiceShowBadge) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("明骰战报徽章")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Text("关闭后转为暗骰纯剧情，不显示检定结果胶囊")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                }
-                .tint(appearance.accent)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .accessibilityIdentifier("story.settings.fateDice.showBadge")
-            }
+            StoryFateDiceSettingsRows(
+                appearance: appearance,
+                accessibilityPrefix: "story.settings.fateDice"
+            )
         }
     }
 }

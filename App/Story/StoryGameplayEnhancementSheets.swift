@@ -4158,7 +4158,7 @@ struct StoryPresetScheduledTasksSheet: View {
                     Text("+ 新建任务")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(Color.white)
+                .foregroundStyle(appearance.primaryButtonForeground)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -4221,30 +4221,43 @@ struct StoryPresetScheduledTasksSheet: View {
             : .global
         return NavigationStack {
             Form {
-                Section("任务基础信息") {
+                Section {
                     TextField("任务名称（例如：剧情状态总结）", text: $newTaskName)
+                        .foregroundStyle(appearance.foreground)
                     Stepper(value: $newTaskInterval, in: 0...100) {
                         HStack {
                             Text("自动间隔")
+                                .foregroundStyle(appearance.foreground)
                             Spacer()
                             Text(newTaskInterval <= 0 ? "0（仅手动）" : "每 \(newTaskInterval) 幕")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(appearance.secondary)
                         }
                     }
                     Stepper(value: $newTaskHistoryDepth, in: 1...100) {
                         HStack {
                             Text("历史幕数 (historyDepth)")
+                                .foregroundStyle(appearance.foreground)
                             Spacer()
                             Text("\(newTaskHistoryDepth) 幕")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(appearance.secondary)
                         }
                     }
+                } header: {
+                    Text("任务基础信息").foregroundStyle(appearance.secondary)
                 }
-                Section("任务提示词") {
+                .listRowBackground(appearance.surface)
+                Section {
                     TextField("输入任务执行提示词（可用 [标签]...[/标签] 提取变量）", text: $newTaskPrompt, axis: .vertical)
+                        .foregroundStyle(appearance.foreground)
                         .lineLimit(4...10)
+                } header: {
+                    Text("任务提示词").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .storyKeyboardDismissible()
             .navigationTitle(selectedScope == .character ? "新建角色任务" : "新建全局任务")
             .navigationBarTitleDisplayMode(.inline)
@@ -4896,9 +4909,12 @@ struct StoryExtensionsAndStateHubSheet: View {
     let onRunStageSummary: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var pluginLogCenter = StoryPluginExecutionLogCenter.shared
     @State private var selectedTab: Tab = .presetTasks
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
+    @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
     @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+    @State private var isPresentingUniversalHost = false
 
     var body: some View {
         NavigationStack {
@@ -4976,12 +4992,27 @@ struct StoryExtensionsAndStateHubSheet: View {
             .onAppear {
                 Task {
                     let loaded = await Task.detached(priority: .userInitiated) {
-                        StoryDeclarativePluginSettings.loadAll()
+                        (
+                            plugins: StoryDeclarativePluginSettings.loadAll(),
+                            meta: StoryDeclarativePluginSettings.loadMetadataMap()
+                        )
                     }.value
                     await MainActor.run {
-                        importedPlugins = loaded
+                        importedPlugins = loaded.plugins
+                        pluginMetadataMap = loaded.meta
                     }
                 }
+            }
+            .sheet(isPresented: $isPresentingUniversalHost) {
+                let aggregatedButtons = importedPlugins.filter(\.enabled).flatMap { plugin in
+                    pluginMetadataMap[plugin.id]?.scriptButtons ?? []
+                }
+                StoryUniversalExtensionsHostSheet(
+                    sessionID: sessionID,
+                    service: service,
+                    appearance: appearance,
+                    initialScriptButtons: aggregatedButtons
+                )
             }
             .sheet(item: $activeScriptPlugin) { plugin in
                 let hostTask = StoryPresetScheduledTask(
@@ -5040,13 +5071,42 @@ struct StoryExtensionsAndStateHubSheet: View {
 
     private var importedScriptsTabContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
+                Button {
+                    isPresentingUniversalHost = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "puzzlepiece.extension.fill")
+                            .font(.footnote.weight(.semibold))
+                        Text("打开通用扩展宿主 (#extensions_settings)")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.75)
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(appearance.accent.opacity(0.28), lineWidth: 0.6)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("story.extensionsHub.universalHost")
+
+                StoryPluginBridgeControlsCard(appearance: appearance)
+
                 if importedPlugins.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("暂无已导入脚本", systemImage: "doc.badge.plus")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(appearance.foreground)
-                        Text("在「酒馆工坊」导入第三方声明式插件或扩展脚本后，可在此统一开关或打开脚本面板。")
+                        Text("在「酒馆工坊」导入第三方声明式插件或扩展脚本后，可在此统一开关、打开脚本面板并查看运行回执。")
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
                     }
@@ -5058,6 +5118,15 @@ struct StoryExtensionsAndStateHubSheet: View {
                         importedPluginCard(plugin)
                     }
                 }
+
+                StoryPluginExecutionLogSection(
+                    entries: pluginLogCenter.entries,
+                    sessionID: sessionID,
+                    appearance: appearance,
+                    onClear: {
+                        pluginLogCenter.clear(sessionID: sessionID)
+                    }
+                )
             }
             .padding(16)
         }
@@ -5066,16 +5135,34 @@ struct StoryExtensionsAndStateHubSheet: View {
 
     private func importedPluginCard(_ plugin: StoryDeclarativePluginSpec) -> some View {
         let hasScript = !(plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let meta = pluginMetadataMap[plugin.id]
+        let tier = meta?.compatibilityTier ?? meta.map {
+            StoryTavernPluginMapper.compatibilityTier(
+                for: plugin,
+                unmappedFeatures: $0.unmappedFeatures,
+                format: $0.format
+            )
+        }
+        let latestLog = pluginLogCenter.latestEntry(forPluginID: plugin.id, sessionID: sessionID)
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(plugin.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Text(hasScript ? "包含可执行脚本 · ST-Host 宿主支持" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(hasScript ? "包含可执行脚本 · ST-Host 宿主支持" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                        if let tier {
+                            StoryPluginCompatibilityBadgePill(tier: tier, appearance: appearance)
+                        }
+                    }
+                    if let latestLog {
+                        StoryPluginLatestRunReceiptLine(entry: latestLog, appearance: appearance)
+                    }
                 }
                 Spacer(minLength: 4)
                 Toggle(
@@ -5092,6 +5179,13 @@ struct StoryExtensionsAndStateHubSheet: View {
                 )
                 .labelsHidden()
                 .tint(appearance.accent)
+            }
+
+            if let tier, tier == .partialWithBrowserNetworkHook {
+                Text(tier.detailNote)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.sealAccent)
+                    .lineLimit(2)
             }
 
             if hasScript {
@@ -5247,6 +5341,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         weak var webView: WKWebView?
         private var currentVersion: StoryPresetVersion
         private var currentVariables: [String: String]
+        private var snapshotTurnsByID: [UUID: StoryTurn] = [:]
 
         init(parent: StoryTaskJSWebViewRepresentable) {
             self.parent = parent
@@ -5262,6 +5357,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 var charName = "Character"
                 if let service = self.parent.service {
                     turns = (try? await service.store.storyTurns(sessionID: self.parent.sessionID)) ?? []
+                    self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
+                    if self.currentVariables.isEmpty,
+                       let latestVars = try? await service.storyTavernVariables(sessionID: self.parent.sessionID),
+                       !latestVars.isEmpty {
+                        self.currentVariables = latestVars
+                    }
                     if let sessions = try? await service.store.storySessions(),
                        let session = sessions.first(where: { $0.id == self.parent.sessionID }) {
                         let trimmedRole = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5275,6 +5376,42 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
+        static func serializePersistedWebStorageForJS() -> String {
+            let map = StoryPluginWebStorageStore.shared.loadLocalStorage()
+            guard let data = try? JSONSerialization.data(withJSONObject: map, options: []),
+                  let json = String(data: data, encoding: .utf8) else {
+                return "{}"
+            }
+            return json
+        }
+
+        static func serializePersistedExtensionSettingsForJS() -> String {
+            let data = StoryPluginWebStorageStore.shared.loadExtensionSettingsJSONData()
+            return String(data: data, encoding: .utf8) ?? "{}"
+        }
+
+        static func persistExtensionSettingsFromJS(_ rawDict: [String: Any]) {
+            guard JSONSerialization.isValidJSONObject(rawDict),
+                  let data = try? JSONSerialization.data(withJSONObject: rawDict, options: []) else { return }
+            StoryPluginWebStorageStore.shared.saveExtensionSettingsJSONData(data)
+        }
+
+        static func persistWebStorageFromJS(_ rawDict: [String: Any]) {
+            var normalized: [String: String] = [:]
+            for (k, v) in rawDict {
+                if let str = v as? String {
+                    normalized[k] = str
+                } else if let num = v as? NSNumber {
+                    normalized[k] = num.stringValue
+                } else if JSONSerialization.isValidJSONObject(v),
+                          let data = try? JSONSerialization.data(withJSONObject: v),
+                          let str = String(data: data, encoding: .utf8) {
+                    normalized[k] = str
+                }
+            }
+            StoryPluginWebStorageStore.shared.replaceLocalStorage(normalized)
+        }
+
         func makeHTML(turns: [StoryTurn] = [], name1: String = "User", name2: String = "Character") -> String {
             let rawScript = Self.stripTaskJSTag(from: parent.task.commands)
             let rewrittenScript = Self.rewriteRelativeImports(in: rawScript)
@@ -5285,6 +5422,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let variablesPayload = Self.serializeVariablesForJS(currentVariables)
             let chatPayload = Self.serializeChatForJS(turns: turns, name1: name1, name2: name2)
             let savedProfilesPayload = Self.serializeSavedProfilesForJS()
+            let persistedStoragePayload = Self.serializePersistedWebStorageForJS()
+            let persistedExtSettingsPayload = Self.serializePersistedExtensionSettingsForJS()
             let presetNameJSON = Self.jsonLiteral(currentVersion.summary.name)
             let name1JSON = Self.jsonLiteral(name1)
             let name2JSON = Self.jsonLiteral(name2)
@@ -5346,29 +5485,33 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               <script>
               (function() {
                 (function setupSafeStorage() {
-                  const memStore = {};
+                  const memStore = Object.assign({}, \(persistedStoragePayload));
+                  let flushTimer = null;
+                  function scheduleStorageFlush() {
+                    if (flushTimer) return;
+                    flushTimer = setTimeout(function() {
+                      flushTimer = null;
+                      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
+                        window.webkit.messageHandlers.xbTaskBridge.postMessage({ type: 'syncWebStorage', items: memStore });
+                      }
+                    }, 80);
+                  }
                   const safeStorage = {
                     getItem: function(k) { return Object.prototype.hasOwnProperty.call(memStore, String(k)) ? memStore[String(k)] : null; },
-                    setItem: function(k, v) { memStore[String(k)] = String(v); },
-                    removeItem: function(k) { delete memStore[String(k)]; },
-                    clear: function() { Object.keys(memStore).forEach(function(k) { delete memStore[k]; }); },
+                    setItem: function(k, v) { memStore[String(k)] = String(v); scheduleStorageFlush(); },
+                    removeItem: function(k) { delete memStore[String(k)]; scheduleStorageFlush(); },
+                    clear: function() { Object.keys(memStore).forEach(function(k) { delete memStore[k]; }); scheduleStorageFlush(); },
                     key: function(i) { const ks = Object.keys(memStore); return ks[i] !== undefined ? ks[i] : null; },
                     get length() { return Object.keys(memStore).length; }
                   };
                   window.__stSafeStorage = safeStorage;
                   try {
-                    const testKey = '__st_storage_probe__';
-                    window.localStorage.setItem(testKey, '1');
-                    window.localStorage.removeItem(testKey);
-                  } catch (_) {
-                    try {
-                      Object.defineProperty(window, 'localStorage', {
-                        configurable: true,
-                        enumerable: true,
-                        get: function() { return safeStorage; }
-                      });
-                    } catch (__) {}
-                  }
+                    Object.defineProperty(window, 'localStorage', {
+                      configurable: true,
+                      enumerable: true,
+                      get: function() { return safeStorage; }
+                    });
+                  } catch (_) {}
                 })();
 
                 (function setupJQueryShim() {
@@ -5721,7 +5864,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   }
                 }
                 window.__xbRenderScriptButtonsBar = renderScriptButtonsBar;
-                const extSettings = {
+                const extSettings = Object.assign({}, \(persistedExtSettingsPayload), {
                   LittleWhiteBox: {
                     tasksEnabled: \(tasksEnabledLiteral),
                     presetTasks: presetTaskMap
@@ -5731,7 +5874,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     presetTasks: presetTaskMap,
                     scheduledTasks: initialTasks
                   }
-                };
+                });
+                window.extension_settings = extSettings;
 
                 function postBridge(payload) {
                   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
@@ -5756,6 +5900,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 function saveAllToHost() {
                   syncPresetEntriesToHost();
                   postBridge({ type: 'saveAllTasks', tasks: initialTasks });
+                  postBridge({ type: 'syncExtensionSettings', data: extSettings });
                 }
 
                 window.__stScriptModule = {
@@ -5996,15 +6141,30 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     return list;
                   },
                   setChatMessages: function(messages) {
+                    const updates = [];
                     if (Array.isArray(messages)) {
                       messages.forEach(function(item) {
                         if (!item || typeof item !== 'object') return;
                         const id = typeof item.message_id === 'number' ? item.message_id : -1;
                         if (id >= 0 && id < initialChat.length) {
-                          if (typeof item.message === 'string') initialChat[id].mes = item.message;
-                          else if (typeof item.mes === 'string') initialChat[id].mes = item.mes;
+                          const nextText = typeof item.message === 'string'
+                            ? item.message
+                            : (typeof item.mes === 'string' ? item.mes : null);
+                          if (nextText !== null) {
+                            initialChat[id].mes = nextText;
+                            if (initialChat[id].turn_id) {
+                              updates.push({
+                                turn_id: String(initialChat[id].turn_id),
+                                is_user: !!initialChat[id].is_user,
+                                message: nextText
+                              });
+                            }
+                          }
                         }
                       });
+                    }
+                    if (updates.length > 0) {
+                      postBridge({ type: 'setChatMessages', updates: updates });
                     }
                     return initialChat;
                   },
@@ -6018,17 +6178,20 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     postBridge({ type: 'uninjectPrompts', ids: idList });
                     return true;
                   },
-                  setExtensionPrompt: function(key, value, position, depth) {
+                  setExtensionPrompt: function(key, value, position, depth, scan, role) {
                     const id = String(key || '').trim();
                     if (!id) return false;
                     const text = value == null ? '' : String(value);
                     if (!text.trim()) {
                       postBridge({ type: 'uninjectPrompts', ids: [id] });
                     } else {
-                      const pos = (position === 1 || position === 'in_chat') ? 'in_chat' : 'before_prompt';
+                      const posMap = ['after_prompt', 'in_chat', 'before_prompt'];
+                      const roleMap = ['system', 'user', 'assistant'];
+                      const pos = typeof position === 'number' ? (posMap[position] || 'before_prompt') : String(position || 'before_prompt');
+                      const mappedRole = typeof role === 'number' ? (roleMap[role] || 'system') : String(role || 'system');
                       postBridge({
                         type: 'injectPrompts',
-                        items: [{ id: id, role: 'system', content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
+                        items: [{ id: id, role: mappedRole, content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
                       });
                     }
                     return true;
@@ -6105,21 +6268,45 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 const stEventTypes = {
                   MESSAGE_SENT: 'message_sent',
                   MESSAGE_RECEIVED: 'message_received',
+                  CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
                   GENERATION_STARTED: 'generation_started',
                   GENERATION_AFTER_COMMANDS: 'generation_after_commands',
                   GENERATION_ENDED: 'generation_ended',
+                  GENERATION_STOPPED: 'generation_stopped',
                   CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
                   CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
                   CHAT_CHANGED: 'chat_changed',
                   OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
+                  PRESET_CHANGED: 'preset_changed',
                   SETTINGS_UPDATED: 'settings_updated',
                   WORLDINFO_UPDATED: 'worldinfo_updated',
+                  WORLD_INFO_ACTIVATED: 'world_info_activated',
                   CHARACTER_EDITED: 'character_edited'
                 };
 
                 const stEventSource = {
                   events: eventListeners,
                   on: function(ev, fn) { return window.TavernHelper.eventOn(ev, fn); },
+                  makeFirst: function(ev, fn) {
+                    const key = String(ev || '');
+                    if (!key || typeof fn !== 'function') return function() {};
+                    if (!eventListeners[key]) eventListeners[key] = [];
+                    eventListeners[key].unshift(fn);
+                    return function() {
+                      if (!eventListeners[key]) return;
+                      eventListeners[key] = eventListeners[key].filter(function(item) { return item !== fn; });
+                    };
+                  },
+                  off: function(ev, fn) {
+                    const key = String(ev || '');
+                    if (!key || !eventListeners[key]) return;
+                    if (typeof fn === 'function') {
+                      eventListeners[key] = eventListeners[key].filter(function(item) { return item !== fn; });
+                    } else {
+                      delete eventListeners[key];
+                    }
+                  },
+                  removeListener: function(ev, fn) { stEventSource.off(ev, fn); },
                   once: function(ev, fn) {
                     if (typeof fn !== 'function') return function() {};
                     let unsub = null;
@@ -6544,12 +6731,44 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let name = (dict["name"] as? String) ?? "default"
                 let entries = (dict["entries"] as? [[String: Any]]) ?? []
                 Task { await handleUpsertWorldbookEntries(callId: callId, name: name, entries: entries) }
+            case "syncWebStorage":
+                if let items = dict["items"] as? [String: Any] {
+                    Self.persistWebStorageFromJS(items)
+                }
+            case "syncExtensionSettings":
+                if let rawSettings = dict["data"] as? [String: Any] {
+                    Self.persistExtensionSettingsFromJS(rawSettings)
+                }
+            case "setChatMessages":
+                if let updates = dict["updates"] as? [[String: Any]] {
+                    Task { await applySetChatMessages(updates) }
+                }
             case "stscript":
                 if let cmd = dict["command"] as? String, !cmd.isEmpty {
                     parent.onNotice("已执行脚本命令：\(cmd)")
                 }
             default:
                 break
+            }
+        }
+
+        private func applySetChatMessages(_ updates: [[String: Any]]) async {
+            guard let service = parent.service else { return }
+            for raw in updates {
+                guard let idText = raw["turn_id"] as? String,
+                      let turnID = UUID(uuidString: idText),
+                      let snapshot = snapshotTurnsByID[turnID],
+                      let message = raw["message"] as? String else { continue }
+                let isUser = (raw["is_user"] as? Bool) ?? false
+                if let saved = try? await service.editStoryTurn(
+                    sessionID: parent.sessionID,
+                    turnID: turnID,
+                    action: isUser ? message : nil,
+                    narration: isUser ? nil : message,
+                    expected: snapshot
+                ) {
+                    snapshotTurnsByID[turnID] = saved
+                }
             }
         }
 
@@ -7547,64 +7766,11 @@ struct StoryUniversalExtensionsHostSheet: View {
     let appearance: LibraryAppearance
     var initialScriptButtons: [String] = []
 
-    private var enabledScriptPlugins: [StoryDeclarativePluginSpec] {
-        StoryDeclarativePluginSettings.enabledPlugins().filter {
-            !($0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        }
-    }
-
     var body: some View {
-        let plugins = enabledScriptPlugins
-        let scripts = plugins.compactMap { $0.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let hostTask = StoryPresetScheduledTask(
-            id: "universal-extensions-host",
-            name: "通用扩展宿主 (#extensions_settings)",
-            commands: "",
-            interval: 0,
-            floorType: "all",
-            triggerTiming: "after_ai",
-            disabled: false,
-            buttonActivated: true,
-            autoEnabled: false,
-            extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
-            scaffold: [],
-            specialIndex: nil,
-            specialRoleType: nil,
-            historyDepth: nil,
-            includeWorldInfo: false,
-            userPrefEnabled: false,
-            userPrefRole: "user",
-            userPrefBefore: "",
-            userPrefAfter: "",
-            userPrefInsertAt: nil,
-            userPrefText: "",
-            cleanAnchors: [],
-            cleanBlockTags: [],
-            cleanStripComments: false,
-            archiveCallEnabled: false,
-            archiveAutoSync: false,
-            archiveEntries: [:]
-        )
-        let emptyVersion = StoryPresetVersion(
-            summary: StoryPresetSummary(id: "universal-extensions-host", name: "Universal Host", canSelect: true),
-            entries: [],
-            issues: [],
-            parameters: [:],
-            ignoredFields: [],
-            regexRules: []
-        )
-        StoryTaskJSWebViewSheet(
+        StoryPersistentWebHostInteractiveSheet(
             sessionID: sessionID,
-            task: hostTask,
-            version: emptyVersion,
-            variables: [:],
             service: service,
-            appearance: appearance,
-            initialScriptButtons: initialScriptButtons,
-            extraScriptSources: scripts,
-            onVersionUpdated: { _ in },
-            onVariablesUpdated: { _ in }
+            appearance: appearance
         )
     }
 }
@@ -7612,83 +7778,7 @@ struct StoryUniversalExtensionsHostSheet: View {
 // MARK: - Headless Pre-Generation & Post-Reply <<taskjs>> / Plugin Hook Runner
 
 @MainActor
-final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
-    private enum HookPhase {
-        case chatChanged
-        case preGeneration
-        case postReply(replyText: String)
-
-        var jsPhaseName: String {
-            switch self {
-            case .chatChanged: return "chat_changed"
-            case .preGeneration: return "pre_generation"
-            case .postReply: return "post_reply"
-            }
-        }
-    }
-
-    private var currentVersion: StoryPresetVersion
-    private let hasRealPreset: Bool
-    private var currentVariables: [String: String]
-    private let session: StorySession
-    private let modelName: String?
-    private let masterTasksEnabled: Bool
-    private let service: LibraryService
-    private var didMutatePreset = false
-    private var didMutateVariables = false
-    private var snapshotTurnsByID: [UUID: StoryTurn] = [:]
-    private var pendingTurnEdits: [UUID: (action: String?, narration: String?)] = [:]
-    private var persistedUpdatedTurns: [StoryTurn] = []
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var webView: WKWebView?
-
-    private init(
-        session: StorySession,
-        preset: StoryPresetVersion,
-        hasRealPreset: Bool,
-        variables: [String: String],
-        modelName: String?,
-        masterTasksEnabled: Bool,
-        service: LibraryService
-    ) {
-        self.session = session
-        self.currentVersion = preset
-        self.hasRealPreset = hasRealPreset
-        self.currentVariables = variables
-        self.modelName = modelName
-        self.masterTasksEnabled = masterTasksEnabled
-        self.service = service
-    }
-
-    private static func emptyPresetPlaceholder() -> StoryPresetVersion {
-        StoryPresetVersion(
-            summary: StoryPresetSummary(id: "headless-plugin-host", name: "Default", canSelect: false),
-            entries: [],
-            issues: [],
-            parameters: [:],
-            ignoredFields: [],
-            regexRules: []
-        )
-    }
-
-    private static func enabledPluginScripts() -> [String] {
-        StoryDeclarativePluginSettings.enabledPlugins().compactMap { plugin in
-            let trimmed = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? nil : trimmed
-        }
-    }
-
-    private static func eligibleBackgroundHookTasks(in preset: StoryPresetVersion?, masterEnabled: Bool) -> [StoryPresetScheduledTask] {
-        guard masterEnabled else { return [] }
-        return (preset?.scheduledTasks ?? []).filter { task in
-            task.autoEnabled
-                && !task.disabled
-                && !task.buttonActivated
-                && task.scaffold.isEmpty
-                && task.commands.localizedCaseInsensitiveContains("<<taskjs>>")
-        }
-    }
-
+enum StoryPresetScriptHookRunner {
     @discardableResult
     static func applyChatChangedHooks(
         session: StorySession,
@@ -7697,29 +7787,16 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         modelName: String? = nil,
         service: LibraryService
     ) async -> [StoryTurn] {
-        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
-        let pluginScripts = enabledPluginScripts()
-        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return [] }
-
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
-        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
-        let runner = StoryPresetScriptHookRunner(
+        let result = await StoryPersistentWebHostPool.shared.host(for: session.id).runHooks(
             session: session,
-            preset: preset ?? emptyPresetPlaceholder(),
-            hasRealPreset: preset != nil,
-            variables: variables,
-            modelName: resolvedModel,
-            masterTasksEnabled: masterEnabled,
-            service: service
-        )
-        _ = await runner.run(
-            hookTasks: hookTasks,
-            extraScripts: pluginScripts,
+            preset: preset,
             turns: turns,
+            modelName: resolvedModel,
+            service: service,
             phase: .chatChanged
         )
-        return runner.persistedUpdatedTurns
+        return result.updatedTurns
     }
 
     static func applyPreGenerationHooks(
@@ -7729,29 +7806,16 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         modelName: String? = nil,
         service: LibraryService
     ) async -> StoryPresetVersion? {
-        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
-        let pluginScripts = enabledPluginScripts()
-        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return preset }
-
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
-        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
-        let runner = StoryPresetScriptHookRunner(
+        let result = await StoryPersistentWebHostPool.shared.host(for: session.id).runHooks(
             session: session,
-            preset: preset ?? emptyPresetPlaceholder(),
-            hasRealPreset: preset != nil,
-            variables: variables,
-            modelName: resolvedModel,
-            masterTasksEnabled: masterEnabled,
-            service: service
-        )
-        let updated = await runner.run(
-            hookTasks: hookTasks,
-            extraScripts: pluginScripts,
+            preset: preset,
             turns: turns,
+            modelName: resolvedModel,
+            service: service,
             phase: .preGeneration
         )
-        return preset != nil ? updated : nil
+        return result.preset
     }
 
     @discardableResult
@@ -7763,778 +7827,15 @@ final class StoryPresetScriptHookRunner: NSObject, WKScriptMessageHandler {
         modelName: String? = nil,
         service: LibraryService
     ) async -> [StoryTurn] {
-        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks = eligibleBackgroundHookTasks(in: preset, masterEnabled: masterEnabled)
-        let pluginScripts = enabledPluginScripts()
-        guard !hookTasks.isEmpty || !pluginScripts.isEmpty else { return [] }
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
-        let variables = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
-        let runner = StoryPresetScriptHookRunner(
+        let result = await StoryPersistentWebHostPool.shared.host(for: session.id).runHooks(
             session: session,
-            preset: preset ?? emptyPresetPlaceholder(),
-            hasRealPreset: preset != nil,
-            variables: variables,
-            modelName: resolvedModel,
-            masterTasksEnabled: masterEnabled,
-            service: service
-        )
-        _ = await runner.run(
-            hookTasks: hookTasks,
-            extraScripts: pluginScripts,
+            preset: preset,
             turns: turns,
+            modelName: resolvedModel,
+            service: service,
             phase: .postReply(replyText: replyText)
         )
-        return runner.persistedUpdatedTurns
-    }
-
-    private func run(
-        hookTasks: [StoryPresetScheduledTask],
-        extraScripts: [String],
-        turns: [StoryTurn],
-        phase: HookPhase
-    ) async -> StoryPresetVersion {
-        self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
-        let config = WKWebViewConfiguration()
-        let controller = WKUserContentController()
-        controller.add(self, name: "xbTaskBridge")
-        config.userContentController = controller
-
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
-        self.webView = wv
-
-        let html = makeHeadlessHTML(hookTasks: hookTasks, extraScripts: extraScripts, turns: turns, phase: phase)
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            self.continuation = cont
-            wv.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_200_000_000)
-                self?.finishIfNeeded()
-            }
-        }
-
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
-        self.webView = nil
-
-        guard !Task.isCancelled else { return currentVersion }
-
-        if didMutateVariables {
-            try? await service.importStoryVariables(
-                StoryVariableSnapshot(sessionID: session.id, values: currentVariables)
-            )
-        }
-        if didMutatePreset, hasRealPreset {
-            if let saved = try? await service.updateStoryPresetVersion(currentVersion) {
-                currentVersion = saved
-            }
-        }
-        if !pendingTurnEdits.isEmpty {
-            for (turnID, edit) in pendingTurnEdits {
-                guard !Task.isCancelled,
-                      let snapshot = snapshotTurnsByID[turnID] else {
-                    continue
-                }
-                if let saved = try? await service.editStoryTurn(
-                    sessionID: session.id,
-                    turnID: turnID,
-                    action: edit.action,
-                    narration: edit.narration,
-                    expected: snapshot
-                ) {
-                    persistedUpdatedTurns.append(saved)
-                }
-            }
-        }
-        return currentVersion
-    }
-
-    private func finishIfNeeded() {
-        guard let cont = continuation else { return }
-        continuation = nil
-        cont.resume()
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let dict = message.body as? [String: Any],
-              let type = dict["type"] as? String else { return }
-        switch type {
-        case "syncPresetEntries":
-            let orderArray = (dict["order"] as? [[String: Any]]) ?? []
-            let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
-            applySyncPresetEntriesInMemory(order: orderArray, prompts: promptsArray)
-        case "setProps":
-            let targetName = (dict["name"] as? String) ?? ""
-            let props = (dict["props"] as? [String: Any]) ?? [:]
-            applySetPropsInMemory(targetName: targetName, props: props)
-        case "replaceVariables":
-            if let rawVars = dict["variables"] as? [String: Any] {
-                applyReplaceVariablesInMemory(rawVars)
-            }
-        case "injectPrompts":
-            if let items = dict["items"] as? [[String: Any]] {
-                let parsed: [StoryHostPromptInjection] = items.compactMap { raw in
-                    guard let id = (raw["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !id.isEmpty,
-                          let content = raw["content"] as? String else { return nil }
-                    let role = (raw["role"] as? String) ?? "system"
-                    let position = (raw["position"] as? String) ?? "before_prompt"
-                    let depth = (raw["depth"] as? Int) ?? (raw["depth"] as? NSNumber)?.intValue ?? 0
-                    let order = (raw["order"] as? Int) ?? (raw["order"] as? NSNumber)?.intValue ?? 0
-                    return StoryHostPromptInjection(
-                        id: id,
-                        role: role,
-                        content: content,
-                        position: position,
-                        depth: depth,
-                        order: order
-                    )
-                }
-                if !parsed.isEmpty {
-                    StoryHostPromptInjectionStore.upsert(parsed, sessionID: session.id)
-                }
-            }
-        case "uninjectPrompts":
-            if let ids = dict["ids"] as? [String] {
-                StoryHostPromptInjectionStore.remove(ids: ids, sessionID: session.id)
-            }
-        case "setChatMessages":
-            if let updates = dict["updates"] as? [[String: Any]] {
-                applySetChatMessagesInMemory(updates)
-            }
-        case "hookDone":
-            finishIfNeeded()
-        default:
-            break
-        }
-    }
-
-    private func applySetPropsInMemory(targetName: String, props: [String: Any]) {
-        let trimmedTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTarget.isEmpty, !props.isEmpty else { return }
-        guard let idx = currentVersion.scheduledTasks.firstIndex(where: { $0.name == trimmedTarget || $0.id == trimmedTarget }) else {
-            return
-        }
-        var task = currentVersion.scheduledTasks[idx]
-        var changed = false
-        if let disabled = props["disabled"] as? Bool, disabled != task.disabled {
-            task.disabled = disabled
-            changed = true
-        }
-        if let interval = (props["interval"] as? Int) ?? (props["interval"] as? NSNumber)?.intValue, interval != task.interval {
-            task.interval = max(0, interval)
-            changed = true
-        }
-        if let commands = props["commands"] as? String, commands != task.commands {
-            task.commands = commands
-            changed = true
-        }
-        if let buttonActivated = props["buttonActivated"] as? Bool, buttonActivated != task.buttonActivated {
-            task.buttonActivated = buttonActivated
-            changed = true
-        }
-        if changed {
-            currentVersion.scheduledTasks[idx] = task
-            didMutatePreset = true
-        }
-    }
-
-    private func applySyncPresetEntriesInMemory(order: [[String: Any]], prompts: [[String: Any]]) {
-        let merged = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
-            existing: currentVersion.entries,
-            order: order,
-            prompts: prompts
-        )
-        guard merged.changed else { return }
-        currentVersion.entries = merged.entries
-        didMutatePreset = true
-    }
-
-    private func applyReplaceVariablesInMemory(_ rawVars: [String: Any]) {
-        var normalized: [String: String] = [:]
-        for (key, value) in rawVars {
-            if let str = value as? String {
-                normalized[key] = str
-            } else if let num = value as? NSNumber {
-                normalized[key] = num.stringValue
-            } else if JSONSerialization.isValidJSONObject(value),
-                      let data = try? JSONSerialization.data(withJSONObject: value),
-                      let str = String(data: data, encoding: .utf8) {
-                normalized[key] = str
-            }
-        }
-        currentVariables = normalized
-        didMutateVariables = true
-    }
-
-    private func applySetChatMessagesInMemory(_ updates: [[String: Any]]) {
-        for raw in updates {
-            guard let idText = raw["turn_id"] as? String,
-                  let turnID = UUID(uuidString: idText),
-                  snapshotTurnsByID[turnID] != nil,
-                  let message = raw["message"] as? String else {
-                continue
-            }
-            let isUser = (raw["is_user"] as? Bool) ?? false
-            var current = pendingTurnEdits[turnID] ?? (action: nil, narration: nil)
-            if isUser {
-                current.action = message
-            } else {
-                current.narration = message
-            }
-            pendingTurnEdits[turnID] = current
-        }
-    }
-
-    private func makeHeadlessHTML(
-        hookTasks: [StoryPresetScheduledTask],
-        extraScripts: [String],
-        turns: [StoryTurn],
-        phase: HookPhase
-    ) -> String {
-        typealias Host = StoryTaskJSWebViewRepresentable.Coordinator
-        let name1 = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "User" : session.roleName
-        let name2 = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Character" : session.bookTitle
-        let tasksPayload = Host.serializeTasksForJS(currentVersion.scheduledTasks)
-        let oaiSettingsPayload = Host.serializeOAISettingsForJS(currentVersion.entries, modelName: modelName)
-        let hiddenModelControls = Host.hiddenModelControlsHTML(modelName: modelName)
-        let variablesPayload = Host.serializeVariablesForJS(currentVariables)
-        let chatPayload = Host.serializeChatForJS(turns: turns, name1: name1, name2: name2)
-        let presetNameJSON = Host.jsonLiteral(currentVersion.summary.name)
-        let name1JSON = Host.jsonLiteral(name1)
-        let name2JSON = Host.jsonLiteral(name2)
-        let jqShim = Host.jQueryShimJS()
-
-        let taskScripts: [String] = hookTasks.map { task in
-            let stripped = Host.stripTaskJSTag(from: task.commands)
-            let rewritten = Host.rewriteRelativeImports(in: stripped)
-            return Data(rewritten.utf8).base64EncodedString()
-        }
-        let pluginEncodedScripts: [String] = extraScripts.map { src in
-            let stripped = Host.stripTaskJSTag(from: src)
-            let rewritten = Host.rewriteRelativeImports(in: stripped)
-            return Data(rewritten.utf8).base64EncodedString()
-        }
-        let encodedScripts = taskScripts + pluginEncodedScripts
-        let scriptsArrayJSON: String = {
-            guard let data = try? JSONSerialization.data(withJSONObject: encodedScripts),
-                  let str = String(data: data, encoding: .utf8) else { return "[]" }
-            return str
-        }()
-
-        let phaseNameJSON = Host.jsonLiteral(phase.jsPhaseName)
-        let replyTextJSON: String
-        switch phase {
-        case .chatChanged, .preGeneration:
-            replyTextJSON = "\"\""
-        case .postReply(let replyText):
-            replyTextJSON = Host.jsonLiteral(replyText)
-        }
-        let tasksEnabledLiteral = masterTasksEnabled ? "true" : "false"
-
-        return """
-        <!doctype html>
-        <html>
-        <head>
-          <meta charset="utf-8">
-          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline';">
-          <script>
-          (function() {
-            const blockedNetErr = function(api) { return new Error('Network blocked in headless hook sandbox: ' + api); };
-            window.fetch = function() { return Promise.reject(blockedNetErr('fetch')); };
-            window.XMLHttpRequest = function() { throw blockedNetErr('XMLHttpRequest'); };
-            if (navigator) {
-              try { navigator.sendBeacon = function() { return false; }; } catch (_) {}
-            }
-            window.WebSocket = function() { throw blockedNetErr('WebSocket'); };
-            window.EventSource = function() { throw blockedNetErr('EventSource'); };
-            const nativeSetTimeout = window.setTimeout.bind(window);
-            const nativeClearTimeout = window.clearTimeout.bind(window);
-            const pendingShortTimers = new Set();
-            window.setTimeout = function(fn, delay) {
-              const ms = Number(delay) || 0;
-              const args = Array.prototype.slice.call(arguments, 2);
-              if (typeof fn === 'function' && ms <= 2500) {
-                let id = 0;
-                id = nativeSetTimeout(function() {
-                  pendingShortTimers.delete(id);
-                  try { fn.apply(window, args); } catch (_) {}
-                }, ms);
-                pendingShortTimers.add(id);
-                return id;
-              }
-              return nativeSetTimeout.apply(window, arguments);
-            };
-            window.clearTimeout = function(id) {
-              pendingShortTimers.delete(id);
-              return nativeClearTimeout(id);
-            };
-            function waitForShortTimers(maxMs) {
-              return new Promise(function(resolve) {
-                const deadline = Date.now() + (maxMs || 2400);
-                function check() {
-                  if (pendingShortTimers.size === 0 || Date.now() >= deadline) {
-                    resolve();
-                  } else {
-                    nativeSetTimeout(check, 35);
-                  }
-                }
-                nativeSetTimeout(check, 20);
-              });
-            }
-            \(jqShim)
-            const presetName = \(presetNameJSON);
-            const initialTasks = \(tasksPayload);
-            const initialOAISettings = \(oaiSettingsPayload);
-            const initialChat = \(chatPayload);
-            const userName1 = \(name1JSON);
-            const charName2 = \(name2JSON);
-            const hookPhase = \(phaseNameJSON);
-            const latestReplyText = \(replyTextJSON);
-            let currentVariables = \(variablesPayload);
-            const presetTaskMap = {};
-            presetTaskMap[presetName] = initialTasks;
-            const extSettings = {
-              LittleWhiteBox: { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap },
-              xiaobai_ext: { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap, scheduledTasks: initialTasks }
-            };
-            window.extension_settings = extSettings;
-            const eventListeners = {};
-            const stEventTypes = {
-              MESSAGE_SENT: 'message_sent',
-              MESSAGE_RECEIVED: 'message_received',
-              GENERATION_STARTED: 'generation_started',
-              GENERATION_AFTER_COMMANDS: 'generation_after_commands',
-              GENERATION_ENDED: 'generation_ended',
-              CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
-              CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
-              CHAT_CHANGED: 'chat_changed',
-              OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
-              SETTINGS_UPDATED: 'settings_updated',
-              WORLDINFO_UPDATED: 'worldinfo_updated',
-              CHARACTER_EDITED: 'character_edited'
-            };
-            function postBridge(payload) {
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
-                window.webkit.messageHandlers.xbTaskBridge.postMessage(payload);
-              }
-            }
-            function syncPresetEntriesToHost() {
-              const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
-              if (!oai) return;
-              const orderGroup = Array.isArray(oai.prompt_order) && oai.prompt_order.length > 0 ? oai.prompt_order[0] : null;
-              const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
-              postBridge({
-                type: 'syncPresetEntries',
-                order: orderList,
-                prompts: Array.isArray(oai.prompts) ? oai.prompts : []
-              });
-            }
-            const stEventSource = {
-              events: eventListeners,
-              on: function(ev, fn) {
-                const key = String(ev || '');
-                if (!key || typeof fn !== 'function') return function() {};
-                if (!eventListeners[key]) eventListeners[key] = [];
-                eventListeners[key].push(fn);
-                return function() {
-                  if (!eventListeners[key]) return;
-                  eventListeners[key] = eventListeners[key].filter(function(f) { return f !== fn; });
-                };
-              },
-              once: function(ev, fn) {
-                let unsub = null;
-                unsub = stEventSource.on(ev, function() {
-                  if (unsub) unsub();
-                  return fn.apply(null, arguments);
-                });
-                return unsub;
-              },
-              emit: async function(ev) {
-                const key = String(ev || '');
-                const args = Array.prototype.slice.call(arguments, 1);
-                const list = eventListeners[key] ? eventListeners[key].slice() : [];
-                for (let i = 0; i < list.length; i++) {
-                  try { await list[i].apply(null, args); } catch (_) {}
-                }
-              }
-            };
-            window.__stScriptModule = {
-              saveSettings: syncPresetEntriesToHost,
-              saveSettingsDebounced: syncPresetEntriesToHost,
-              eventSource: stEventSource,
-              event_types: stEventTypes
-            };
-            window.__stOpenAIModule = {
-              oai_settings: initialOAISettings,
-              sendOpenAIRequest: async function() { return ''; }
-            };
-            window.__stWorldInfoModule = {
-              world_info: {},
-              selected_world_info: [],
-              loadWorldInfo: async function() { return { entries: {} }; },
-              saveWorldInfo: async function() { return true; }
-            };
-            window.oai_settings = initialOAISettings;
-            window.toastr = { info: function(){}, success: function(){}, warning: function(){}, error: function(){} };
-            window.TavernHelper = {
-              getVariables: function() { return Object.assign({}, currentVariables); },
-              replaceVariables: function(nextVars) {
-                if (nextVars && typeof nextVars === 'object') {
-                  const normalized = {};
-                  Object.keys(nextVars).forEach(function(k) {
-                    const v = nextVars[k];
-                    normalized[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
-                  });
-                  currentVariables = normalized;
-                  postBridge({ type: 'replaceVariables', variables: currentVariables });
-                }
-                return Object.assign({}, currentVariables);
-              },
-              insertOrAssignVariables: function(vars) {
-                if (vars && typeof vars === 'object') {
-                  Object.keys(vars).forEach(function(k) {
-                    const v = vars[k];
-                    currentVariables[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
-                  });
-                  postBridge({ type: 'replaceVariables', variables: currentVariables });
-                }
-                return Object.assign({}, currentVariables);
-              },
-              updateVariablesWith: function(fn) {
-                if (typeof fn === 'function') {
-                  const draft = Object.assign({}, currentVariables);
-                  const res = fn(draft);
-                  return window.TavernHelper.replaceVariables(res && typeof res === 'object' ? res : draft);
-                }
-                return Object.assign({}, currentVariables);
-              },
-              deleteVariable: function(key) {
-                const k = String(key || '');
-                if (k && Object.prototype.hasOwnProperty.call(currentVariables, k)) {
-                  delete currentVariables[k];
-                  postBridge({ type: 'replaceVariables', variables: currentVariables });
-                }
-                return Object.assign({}, currentVariables);
-              },
-              getChatMessages: function() {
-                return Array.isArray(initialChat) ? initialChat.map(function(m, idx) {
-                  return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
-                }) : [];
-              },
-              setChatMessages: function(messages) {
-                const updates = [];
-                if (Array.isArray(messages)) {
-                  messages.forEach(function(item) {
-                    if (!item || typeof item !== 'object') return;
-                    const id = typeof item.message_id === 'number' ? item.message_id : -1;
-                    if (id >= 0 && id < initialChat.length) {
-                      const nextText = typeof item.message === 'string'
-                        ? item.message
-                        : (typeof item.mes === 'string' ? item.mes : null);
-                      if (nextText !== null) {
-                        initialChat[id].mes = nextText;
-                        if (initialChat[id].turn_id) {
-                          updates.push({
-                            turn_id: String(initialChat[id].turn_id),
-                            is_user: !!initialChat[id].is_user,
-                            message: nextText
-                          });
-                        }
-                      }
-                    }
-                  });
-                }
-                if (updates.length > 0) {
-                  postBridge({ type: 'setChatMessages', updates: updates });
-                }
-                return initialChat;
-              },
-              injectPrompts: function(list) {
-                const items = Array.isArray(list) ? list : (list && typeof list === 'object' ? [list] : []);
-                postBridge({ type: 'injectPrompts', items: items });
-                return true;
-              },
-              uninjectPrompts: function(ids) {
-                const idList = Array.isArray(ids) ? ids.map(String) : (ids ? [String(ids)] : []);
-                postBridge({ type: 'uninjectPrompts', ids: idList });
-                return true;
-              },
-              setExtensionPrompt: function(key, value, position, depth) {
-                const id = String(key || '').trim();
-                if (!id) return false;
-                const text = value == null ? '' : String(value);
-                if (!text.trim()) {
-                  postBridge({ type: 'uninjectPrompts', ids: [id] });
-                } else {
-                  const pos = (position === 1 || position === 'in_chat') ? 'in_chat' : 'before_prompt';
-                  postBridge({
-                    type: 'injectPrompts',
-                    items: [{ id: id, role: 'system', content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
-                  });
-                }
-                return true;
-              },
-              eventOn: stEventSource.on,
-              eventEmit: stEventSource.emit
-            };
-            window.getVariables = window.TavernHelper.getVariables;
-            window.replaceVariables = window.TavernHelper.replaceVariables;
-            window.insertOrAssignVariables = window.TavernHelper.insertOrAssignVariables;
-            window.updateVariablesWith = window.TavernHelper.updateVariablesWith;
-            window.deleteVariable = window.TavernHelper.deleteVariable;
-            window.getChatMessages = window.TavernHelper.getChatMessages;
-            window.setChatMessages = window.TavernHelper.setChatMessages;
-            window.injectPrompts = window.TavernHelper.injectPrompts;
-            window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
-            window.eventOn = window.TavernHelper.eventOn;
-            window.eventEmit = window.TavernHelper.eventEmit;
-            window.SillyTavern = {
-              getContext: function() {
-                return {
-                  extensionSettings: extSettings,
-                  chatCompletionSettings: initialOAISettings,
-                  oai_settings: initialOAISettings,
-                  chat: initialChat,
-                  name1: userName1,
-                  name2: charName2,
-                  characterId: 0,
-                  characters: [{ name: charName2, avatar: 'character.png' }],
-                  eventSource: stEventSource,
-                  event_types: stEventTypes,
-                  getPresetManager: function() {
-                    return {
-                      getSelectedPresetName: function() { return presetName; },
-                      getCompletionPresetByName: function() { return initialOAISettings; }
-                    };
-                  },
-                  setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
-                  injectPrompts: window.TavernHelper.injectPrompts,
-                  uninjectPrompts: window.TavernHelper.uninjectPrompts,
-                  getChatMessages: window.TavernHelper.getChatMessages,
-                  saveSettings: syncPresetEntriesToHost,
-                  saveSettingsDebounced: syncPresetEntriesToHost
-                };
-              }
-            };
-            window.XBTasks = {
-              list: function() { return initialTasks.map(function(t) { return { task: t, scope: 'preset' }; }); },
-              find: function(name) {
-                for (let i = 0; i < initialTasks.length; i++) {
-                  if (initialTasks[i].name === name || initialTasks[i].id === name) {
-                    return { task: initialTasks[i], scope: 'preset' };
-                  }
-                }
-                return null;
-              },
-              setProps: async function(name, props, scope) {
-                const targetName = String(name || '');
-                const ref = window.XBTasks.find(targetName, scope);
-                const target = (ref && ref.task) ? ref.task : ref;
-                if (target && props && typeof props === 'object') {
-                  Object.assign(target, props);
-                  if (props.x && props.x.LittleWhiteBox && typeof props.x.LittleWhiteBox === 'object') {
-                    target.LittleWhiteBox = Object.assign(target.LittleWhiteBox || {}, props.x.LittleWhiteBox);
-                    Object.assign(target, props.x.LittleWhiteBox);
-                  }
-                  if (typeof props.disabled === 'boolean') {
-                    target.autoEnabled = !props.disabled;
-                  }
-                }
-                if (targetName && props && typeof props === 'object') {
-                  postBridge({ type: 'setProps', name: targetName, props: props });
-                }
-                return true;
-              }
-            };
-            function buildOrderedPromptReadyList() {
-              const prompts = Array.isArray(initialOAISettings.prompts) ? initialOAISettings.prompts : [];
-              const promptById = {};
-              for (let i = 0; i < prompts.length; i++) {
-                const p = prompts[i];
-                if (p && p.identifier) promptById[p.identifier] = p;
-              }
-              const orderGroup = Array.isArray(initialOAISettings.prompt_order) && initialOAISettings.prompt_order.length > 0
-                ? initialOAISettings.prompt_order[0]
-                : null;
-              const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
-              const list = [];
-              let chatHistoryInserted = false;
-              function appendChatHistory() {
-                if (chatHistoryInserted || !Array.isArray(initialChat)) return;
-                chatHistoryInserted = true;
-                for (let c = 0; c < initialChat.length; c++) {
-                  const m = initialChat[c];
-                  if (!m) continue;
-                  list.push({
-                    role: m.is_user ? 'user' : 'assistant',
-                    content: m.mes || '',
-                    __isChatHistory: true
-                  });
-                }
-              }
-              if (orderList.length > 0) {
-                for (let i = 0; i < orderList.length; i++) {
-                  const item = orderList[i];
-                  if (!item || !item.identifier) continue;
-                  const p = promptById[item.identifier];
-                  if (item.identifier === 'chatHistory') {
-                    const chatEnabled = (typeof item.enabled === 'boolean') ? item.enabled : (p ? !!p.enabled : true);
-                    if (chatEnabled) appendChatHistory();
-                    continue;
-                  }
-                  if (!p || p.marker) continue;
-                  const isEnabled = (typeof item.enabled === 'boolean') ? item.enabled : !!p.enabled;
-                  if (!isEnabled) continue;
-                  list.push({
-                    role: p.role || 'system',
-                    content: p.content || '',
-                    identifier: p.identifier,
-                    name: p.name || '',
-                    enabled: true
-                  });
-                }
-              } else {
-                for (let i = 0; i < prompts.length; i++) {
-                  const p = prompts[i];
-                  if (!p) continue;
-                  if (p.identifier === 'chatHistory') {
-                    if (p.enabled !== false) appendChatHistory();
-                    continue;
-                  }
-                  if (!p.enabled || p.marker) continue;
-                  list.push({
-                    role: p.role || 'system',
-                    content: p.content || '',
-                    identifier: p.identifier || '',
-                    name: p.name || '',
-                    enabled: true
-                  });
-                }
-              }
-              if (!chatHistoryInserted) {
-                appendChatHistory();
-              }
-              return list;
-            }
-            function applyPromptReadyEditsBack(promptReadyList) {
-              if (!Array.isArray(promptReadyList)) return;
-              const prompts = Array.isArray(initialOAISettings.prompts) ? initialOAISettings.prompts : [];
-              const promptById = {};
-              for (let i = 0; i < prompts.length; i++) {
-                const p = prompts[i];
-                if (p && p.identifier) promptById[p.identifier] = p;
-              }
-              const orderGroup = Array.isArray(initialOAISettings.prompt_order) && initialOAISettings.prompt_order.length > 0
-                ? initialOAISettings.prompt_order[0]
-                : null;
-              const orderById = {};
-              if (orderGroup && Array.isArray(orderGroup.order)) {
-                for (let i = 0; i < orderGroup.order.length; i++) {
-                  const o = orderGroup.order[i];
-                  if (o && o.identifier) orderById[o.identifier] = o;
-                }
-              }
-              let firstChatHistoryIndex = -1;
-              for (let i = 0; i < promptReadyList.length; i++) {
-                if (promptReadyList[i] && promptReadyList[i].__isChatHistory) {
-                  firstChatHistoryIndex = i;
-                  break;
-                }
-              }
-              const injectedItems = [];
-              for (let i = 0; i < promptReadyList.length; i++) {
-                const item = promptReadyList[i];
-                if (!item || item.__isChatHistory) continue;
-                const target = item.identifier ? promptById[item.identifier] : null;
-                if (target) {
-                  if (typeof item.content === 'string') {
-                    target.content = item.content;
-                  }
-                  if (typeof item.enabled === 'boolean') {
-                    target.enabled = item.enabled;
-                    if (orderById[item.identifier]) {
-                      orderById[item.identifier].enabled = item.enabled;
-                    }
-                  }
-                  if (item.role === 'system' || item.role === 'user' || item.role === 'assistant') {
-                    target.role = item.role;
-                  }
-                } else {
-                  const content = (typeof item.content === 'string') ? item.content : '';
-                  if (content.length > 0) {
-                    const role = (item.role === 'system' || item.role === 'user' || item.role === 'assistant')
-                      ? item.role
-                      : 'system';
-                    const position = (firstChatHistoryIndex >= 0 && i < firstChatHistoryIndex)
-                      ? 'before_prompt'
-                      : 'after_prompt';
-                    injectedItems.push({
-                      id: 'hook_prompt_ready_' + i,
-                      role: role,
-                      content: content,
-                      position: position,
-                      order: i
-                    });
-                  }
-                }
-              }
-              if (injectedItems.length > 0) {
-                postBridge({ type: 'injectPrompts', items: injectedItems });
-              }
-            }
-            window.__runHeadlessHooks = async function() {
-              const encodedList = \(scriptsArrayJSON);
-              const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-              for (let i = 0; i < encodedList.length; i++) {
-                try {
-                  const bin = atob(encodedList[i]);
-                  const bytes = new Uint8Array(bin.length);
-                  for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
-                  const src = new TextDecoder('utf-8').decode(bytes);
-                  const fn = new AsyncFunction(src);
-                  await fn();
-                } catch (_) {}
-              }
-              await new Promise(function(r) { nativeSetTimeout(r, 0); });
-              if (hookPhase === 'post_reply') {
-                const msgIndex = Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 1) - 1);
-                try { await stEventSource.emit(stEventTypes.MESSAGE_RECEIVED, msgIndex); } catch (_) {}
-                try { await stEventSource.emit(stEventTypes.GENERATION_ENDED, latestReplyText); } catch (_) {}
-                await waitForShortTimers(2400);
-                syncPresetEntriesToHost();
-              } else if (hookPhase === 'chat_changed') {
-                try { await stEventSource.emit(stEventTypes.CHAT_CHANGED, presetName); } catch (_) {}
-                try { await stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName); } catch (_) {}
-                try { await stEventSource.emit(stEventTypes.SETTINGS_UPDATED); } catch (_) {}
-                await waitForShortTimers(2400);
-                syncPresetEntriesToHost();
-              } else {
-                try { await stEventSource.emit(stEventTypes.GENERATION_STARTED, 'normal', {}, false); } catch (_) {}
-                try { await stEventSource.emit(stEventTypes.CHAT_COMPLETION_SETTINGS_READY, initialOAISettings); } catch (_) {}
-                const promptReadyList = buildOrderedPromptReadyList();
-                try {
-                  await stEventSource.emit(stEventTypes.CHAT_COMPLETION_PROMPT_READY, {
-                    chat: promptReadyList,
-                    dryRun: false
-                  });
-                } catch (_) {}
-                applyPromptReadyEditsBack(promptReadyList);
-                await waitForShortTimers(2400);
-                syncPresetEntriesToHost();
-              }
-              postBridge({ type: 'hookDone' });
-            };
-          })();
-          </script>
-        </head>
-        <body>
-          <div id="extensions_settings"></div>
-          <div id="extensions_settings2"></div>
-          \(hiddenModelControls)
-          <script>
-            window.__runHeadlessHooks && window.__runHeadlessHooks();
-          </script>
-        </body>
-        </html>
-        """
+        return result.updatedTurns
     }
 }

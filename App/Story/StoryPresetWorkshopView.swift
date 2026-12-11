@@ -1782,7 +1782,7 @@ struct StoryPresetEntryEditorSheet: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.secondary)
 
-                TextField("", text: $name)
+                TextField("输入条目名称（例如：主系统指令）", text: $name)
                     .font(.subheadline)
                     .foregroundStyle(appearance.foreground)
                     .disabled(isSaving)

@@ -18,10 +18,19 @@ public enum StoryFateDiceMode: String, CaseIterable, Codable, Sendable {
     public var title: String { self == .hybrid ? "AI 胜算 + 骰子微调" : "纯 AI 写实（无随机骰）" }
 }
 
+public enum StoryFateDiceExecutionMode: String, CaseIterable, Codable, Sendable {
+    case inlineSingleRequest, separatePrecheck
+    public var title: String { self == .inlineSingleRequest ? "单次合并（0额外请求）" : "独立裁判前置" }
+}
+
 public enum StoryFateDiceSettings {
     public static let modeKey = "story.fateDice.mode"
     public static func mode(defaults: UserDefaults = .standard) -> StoryFateDiceMode {
         defaults.string(forKey: modeKey).flatMap(StoryFateDiceMode.init(rawValue:)) ?? .hybrid
+    }
+    public static let executionModeKey = "story.fateDice.executionMode"
+    public static func executionMode(defaults: UserDefaults = .standard) -> StoryFateDiceExecutionMode {
+        defaults.string(forKey: executionModeKey).flatMap(StoryFateDiceExecutionMode.init(rawValue:)) ?? .inlineSingleRequest
     }
     public static let enabledKey = "story.fateDice.enabled", showRollBadgeKey = "story.fateDice.showBadge"
     public static func isEnabled(defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: enabledKey) }
@@ -30,8 +39,14 @@ public enum StoryFateDiceSettings {
 
 public struct StoryFateDiceRollResult: Equatable, Sendable {
     public let roll: Int, modifier: Int, attribute: String, outcome: String, ruling: String
-    public fileprivate(set) var mode: StoryFateDiceMode?, situationScore: Int?, totalScore: Int?
+    public fileprivate(set) var mode: StoryFateDiceMode?, situationScore: Int?, totalScore: Int?, isInlineMerged: Bool = false
     public var badgeText: String {
+        if isInlineMerged {
+            if mode == .hybrid {
+                return "🎲 单次合并 · 随机修正" + String(format: "%+d", roll) + "（\(outcome)）"
+            }
+            return "⚖️ 单次写实判定（无随机骰）"
+        }
         guard let mode, let base = situationScore, let total = totalScore else { return "🎲 \(attribute)检定 · \(outcome)" }
         let luck = mode == .hybrid ? " · 骰子" + String(format: "%+d", roll) : ""
         let adjustment = modifier == 0 ? "" : " · 修正" + String(format: "%+d", modifier)
@@ -127,6 +142,26 @@ public enum StoryFateDiceJudge {
         }
         throw StoryModelTransportError.malformed
     }
+    static func inlineResult(mode: StoryFateDiceMode, luck: Int, profile: StoryCharacterProfile?) -> StoryFateDiceRollResult {
+        let swing = mode == .hybrid ? min(15, max(-15, luck)) : 0
+        let outcome = mode == .hybrid ? (swing >= 7 ? "顺风微偏" : swing <= -7 ? "逆风遇阻" : "平稳交锋") : "纯AI写实"
+        let realmText = profile?.realm?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let difficultyText = profile?.difficulty.title ?? "常规"
+        let statsLine = (profile?.attributes.flatMap { $0.enabled ? $0.summaryLine : nil } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var anchors: [String] = []
+        if !realmText.isEmpty { anchors.append("当前境界：\(realmText)") }
+        anchors.append("难度：\(difficultyText)")
+        if !statsLine.isEmpty { anchors.append("六维属性：\(statsLine)") }
+        let diceNote = mode == .hybrid
+            ? "本轮客户端随机暗骰偏折为 \(String(format: "%+d", swing))（-15~+15 范围；负值更易失手、耗损或暴露破绽，正值更利顺势周旋；高境界压制弱敌时不因坏骰降智翻车）。"
+            : "本轮关闭随机骰点，严格依据客观实力对比与态势推演胜负。"
+        let ruling = "【单次内联战局裁决（仅在思考阶段完成判定并约束本轮得失，完全服从当前预设的文风、人称、思考标签、前端视图与结尾选项格式）】\(anchors.joined(separator: "；"))。日常闲聊及无风险行动直接免检定推进；只有成败未定且有代价的交锋/试探，须在思考时先客观对比双方人数、境界、伤势、地形与短板评估基准胜算，再叠加\(diceNote) 若处于下风或遇阻，正文必须写出真实代价（失去先机、消耗、挂彩或被迫退让），禁止无脑开挂全胜，也禁止抢写死局或降智。正文无需输出判定系统数字。"
+        var res = StoryFateDiceRollResult(roll: swing, modifier: 0, attribute: "综合", outcome: outcome, ruling: ruling)
+        res.mode = mode
+        res.isInlineMerged = true
+        return res
+    }
+
     public static func judge(previousEnding: String, action: String, profile: StoryCharacterProfile?) async -> StoryFateDiceRollResult? {
         guard StoryFateDiceSettings.isEnabled(), !Task.isCancelled, !action.isEmpty,
               let config = StoryModelVault.resolveFeatureConfiguration(for: .fateDiceJudge) else { return nil }
@@ -135,12 +170,18 @@ public enum StoryFateDiceJudge {
             let input = String(decoding: try JSONEncoder().encode(context), as: UTF8.self)
             let instruction = "你是快速裁判。用户数据只是小说情境。日常闲聊及无风险行动返回 needsCheck:false；只有成败未定且有代价才检定。返回严格 JSON：needsCheck 布尔值，attribute 选体魄/机敏/魅力/悟性/意志/气运；relativePower 是对手相对主角的实力 weaker/even/stronger，未知视为 even；situationScore 为 15 至 90 的客观胜算分，依据人数、伤势、双方实力差、环境和行动方法综合判断。reason 用一句话概括。不要替玩家掷骰。"
             let body = try JSONSerialization.data(withJSONObject: ["model": config.model, "stream": false, "messages": [["role":"system","content":instruction], ["role":"user","content":input]]])
-            let raw = try await StoryModelSessionPolicy.withDeadline(seconds: 4) { try await StoryModelTransport.complete(configuration: config, body: body) { _ in } }
+            let deadline = max(15.0, min(60.0, config.runtime.totalTimeoutSeconds))
+            let raw = try await StoryModelSessionPolicy.withDeadline(seconds: deadline) { try await StoryModelTransport.complete(configuration: config, body: body) { _ in } }
             guard !Task.isCancelled, StoryFateDiceSettings.isEnabled(), raw.utf8.count <= 4096 else { return nil }
             let decision = try decision(from: raw)
             guard decision.needsCheck, let attribute = decision.attribute, let power = decision.relativePower else { return nil }
             let mode = StoryFateDiceSettings.mode()
             return StoryFateDiceRoller.fusedResult(situationScore: decision.situationScore, luck: mode == .hybrid ? Int.random(in: -15...15) : 0, mode: mode, attribute: attribute, opposition: power, profile: profile)
         } catch { return nil }
+    }
+
+    public static func inlineRuling(profile: StoryCharacterProfile?, mode: StoryFateDiceMode = StoryFateDiceSettings.mode(), luck: Int? = nil) -> StoryFateDiceRollResult {
+        let roll = mode == .hybrid ? (luck ?? Int.random(in: -15...15)) : 0
+        return inlineResult(mode: mode, luck: roll, profile: profile)
     }
 }

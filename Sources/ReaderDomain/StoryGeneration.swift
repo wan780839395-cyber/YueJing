@@ -132,6 +132,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     }
     public let regex: StoryRegexPipeline
     let pluginAttempt: StoryPluginAttempt
+    public var replacingTurnID: UUID? = nil
     // Set only on the post-completion copy, never on the preview/request.
     var recallClips: [StoryRecallClip] = []
     var memoryWithoutSidecar: [StoryMemoryFact]?
@@ -152,8 +153,11 @@ public enum StoryGenerationError: Error, LocalizedError {
 enum StoryGenerationBuilder {
     private static let unknownFacts = "未知事实留白协议：世界书、分支记忆和本地原著片段均未证实的身世或亲属状态，必须自然留白，不得自行捏造。"
 
-    static func validatedAction(_ raw: String) throws -> String {
+    static func validatedAction(_ raw: String, generationType: StoryGenerationType = .normal) throws -> String {
         let action = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if action.isEmpty, [.continue, .regenerate, .swipe, .impersonate].contains(generationType) {
+            return ""
+        }
         guard !action.isEmpty else { throw StoryTurnError.invalidAction }
         return action
     }
@@ -167,7 +171,7 @@ enum StoryGenerationBuilder {
                         stateAnchor: StoryStateAnchor? = nil,
                         visualSheets: [StoryCharacterVisualSheet] = [],
                         worldVisualProfile: StoryWorldVisualProfile? = nil, diceRuling: StoryFateDiceRollResult? = nil) throws -> StoryGenerationDraft {
-        let action = try validatedAction(raw)
+        let action = try validatedAction(raw, generationType: tavern.generationType)
         let recent = turns.suffix(config.runtime.recentCount(turns.count))
         let specs = tavern.declarativePlugins.filter(\.enabled)
         guard Set(specs.map(\.id)).count == specs.count else { throw StoryGenerationError.unsupported }
@@ -191,7 +195,7 @@ enum StoryGenerationBuilder {
                 keywords: entry.keywords
             )
         }
-        let attempt = pluginHost.beforePromptBuild(
+        var attempt = pluginHost.beforePromptBuild(
             sessionID: session.id,
             action: action,
             plugins: plugins,
@@ -199,9 +203,17 @@ enum StoryGenerationBuilder {
             chatMessages: chatSnapshots,
             worldBookEntries: worldBookSnapshots
         )
+        let originalGlobals = StoryGlobalVariablesStore.load()
+        var globalVariables = originalGlobals
         var macroVariables = attempt.context.macroVariables.merging(attempt.context.pendingVariables) { _, new in new }
         macroVariables.merge(attempt.context.values) { _, native in native }
-        let regexMacros = StoryRegexPipeline.macroValues(user: session.roleName, character: tavern.characterName, variables: macroVariables)
+        let regexMacros = StoryRegexPipeline.macroValues(
+            user: session.roleName,
+            character: tavern.characterName,
+            variables: macroVariables,
+            globalVariables: globalVariables,
+            persona: session.profile?.formattedAnchorText ?? session.premise
+        )
         let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [], macros: regexMacros)
         let triggered = preset?.entries.filter { $0.injectionTriggers.isEmpty || $0.injectionTriggers.contains(tavern.generationType.rawValue) } ?? []
         let slots = Set(triggered.compactMap(\.slot))
@@ -222,7 +234,6 @@ enum StoryGenerationBuilder {
         let info = hits.ordinary.mapValues { $0.filter { !secrets.contains($0.content) } }
         let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
         var definitions = hostItems.map(\.content)
-        definitions += specs.compactMap(\.scriptSource)
         definitions += worldBook.entries.filter { worldBook.isEnabled($0) }.map(\.content)
         for task in preset?.scheduledTasks ?? [] where !task.disabled {
             definitions.append(task.commands)
@@ -253,8 +264,44 @@ enum StoryGenerationBuilder {
             let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 等容器内，也要在对应段落之后另起一行写 [img: 英文画面描述]，逐张落在各自画面的段落后，不要集中放在末尾或省略。"
             guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
+        let idleDurationText: String = {
+            guard let lastDate = turns.last?.createdAt else { return "" }
+            let seconds = max(0, Int(Date().timeIntervalSince(lastDate)))
+            if seconds < 60 { return "\(seconds)s" }
+            if seconds < 3600 { return "\(seconds / 60)m" }
+            if seconds < 86400 { return "\(seconds / 3600)h" }
+            return "\(seconds / 86400)d"
+        }()
+        let macroContext = StoryMacroExpander.Context(
+            persona: session.profile?.formattedAnchorText ?? session.premise,
+            lastUserMessage: action,
+            lastCharMessage: turns.last?.narration ?? session.customOpening ?? session.opening,
+            lastMessage: action.isEmpty ? (turns.last?.narration ?? "") : action,
+            lastMessageId: turns.count,
+            model: config.model,
+            input: action,
+            idleDuration: idleDurationText,
+            description: card?.description ?? "",
+            personality: card?.personality ?? "",
+            scenario: card?.scenario ?? "",
+            mesExamples: card?.mesExample ?? "",
+            messageSeed: turns.count
+        )
+        var remainingBytes = StoryBuffer.maxBytes
+        func expandLossy(_ rawText: String) -> String {
+            (try? StoryMacroExpander.expand(
+                rawText,
+                user: session.roleName,
+                character: tavern.characterName,
+                variables: &macroVariables,
+                globalVariables: &globalVariables,
+                context: macroContext,
+                remainingBytes: &remainingBytes
+            )) ?? rawText
+        }
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
-                                   includeCardExamples: !slots.contains(.dialogueExamples), regexMacros: regexMacros)
+                                   includeCardExamples: !slots.contains(.dialogueExamples), regexMacros: regexMacros,
+                                   expandTemplate: { expandLossy($0) })
         let read = snippets.filter { !$0.spoilerGuard && !secrets.contains($0.text) }.map(\.text)
         var notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0) }
         if !read.isEmpty {
@@ -289,17 +336,7 @@ enum StoryGenerationBuilder {
         let summary: [StoryModelMessage] = tavernSummary.isEmpty ? [] : [
             .init(role: "user", content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary)
         ]
-        let originalGlobals = StoryGlobalVariablesStore.load()
-        var globalVariables = originalGlobals
-        let macroContext = StoryMacroExpander.Context(
-            persona: session.profile?.formattedAnchorText ?? session.premise,
-            lastUserMessage: action,
-            lastCharMessage: turns.last?.narration ?? session.customOpening ?? session.opening,
-            lastMessage: action,
-            lastMessageId: turns.count, model: config.model, input: action
-        )
-        var remainingBytes = StoryBuffer.maxBytes
-        func expandInfo(_ list: [StoryModelMessage]?, slotRole: String? = nil) throws -> [StoryModelMessage] {
+        func expandInfo(_ list: [StoryModelMessage]?, slotRole: String? = nil, depth: Int? = nil) throws -> [StoryModelMessage] {
             guard let list, !list.isEmpty else { return [] }
             return try list.map { msg in
                 let expanded = try StoryMacroExpander.expand(
@@ -310,7 +347,8 @@ enum StoryGenerationBuilder {
                     context: macroContext,
                     remainingBytes: &remainingBytes
                 )
-                return StoryModelMessage(role: slotRole ?? msg.role, content: brief.regex.apply(.promptHistory, to: expanded, placement: .worldInfo))
+                let sourced = brief.regex.apply(.source, to: expanded, placement: .worldInfo, depth: depth)
+                return StoryModelMessage(role: slotRole ?? msg.role, content: brief.regex.apply(.promptHistory, to: sourced, placement: .worldInfo, depth: depth))
             }
         }
         // A declared slot owns its source (even when disabled); absent slots keep legacy placement.
@@ -322,11 +360,11 @@ enum StoryGenerationBuilder {
         let historyPrefix = notes + infoBeforeHistory + references + summary
         var sceneHistory = brief.history
         let cardFields: [(StoryPresetSlot, String)] = card.map {
-            [(.scenario, $0.scenario), (.charDescription, $0.description), (.charPersonality, $0.personality)]
+            [(.scenario, expandLossy($0.scenario)), (.charDescription, expandLossy($0.description)), (.charPersonality, expandLossy($0.personality))]
         } ?? []
         var slotText = Dictionary(uniqueKeysWithValues: cardFields)
         if let example = card?.mesExample, !example.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            slotText[.dialogueExamples] = "角色卡对白示例（非已发生事件）：\n" + example
+            slotText[.dialogueExamples] = "角色卡对白示例（非已发生事件）：\n" + expandLossy(example)
         }
         if slots.contains(.personaDescription) || cardFields.contains(where: { slots.contains($0.0) }) {
             // The brief combines player identity and canon in its first user message. Move only
@@ -359,7 +397,16 @@ enum StoryGenerationBuilder {
         var injections: [Int: [(order: Int, message: StoryModelMessage)]] = [:]
         for item in hostItems {
             let role = ["assistant", "user"].contains(item.role) ? item.role : "system"
-            let message = StoryModelMessage(role: role, content: item.content)
+            let expandedItem = try StoryMacroExpander.expand(
+                item.content,
+                user: session.roleName,
+                character: tavern.characterName,
+                variables: &macroVariables,
+                globalVariables: &globalVariables,
+                context: macroContext,
+                remainingBytes: &remainingBytes
+            )
+            let message = StoryModelMessage(role: role, content: expandedItem)
             switch item.position {
             case "in_chat", "at_depth":
                 let slot = sceneHistory.count - min(max(0, item.depth), sceneHistory.count)
@@ -372,8 +419,14 @@ enum StoryGenerationBuilder {
         messages += infoBeforePreset
         for row in hits.atDepth where !secrets.contains(row.message.content) {
             let slot = sceneHistory.count - min(max(0, row.depth), sceneHistory.count)
-            let expanded = try expandInfo([row.message])
+            let expanded = try expandInfo([row.message], depth: row.depth)
             injections[slot, default: []] += expanded.map { (row.order, $0) }
+        }
+        if turns.isEmpty, let newChat = preset?.chatFormat?.newChatPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !newChat.isEmpty {
+            let expandedNewChat = expandLossy(newChat)
+            if !expandedNewChat.isEmpty {
+                injections[0, default: []].insert((Int.min, .init(role: "system", content: expandedNewChat)), at: 0)
+            }
         }
         if let preset {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
@@ -381,7 +434,22 @@ enum StoryGenerationBuilder {
                 if entry.isHistory {
                     guard historyStart == nil, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
                     historyStart = messages.count + historyPrefix.count
-                    messages += history
+                    let historyToAppend: [StoryModelMessage]
+                    if preset.chatFormat?.namesBehavior == 2 {
+                        historyToAppend = history.enumerated().map { idx, msg in
+                            guard idx > 0 else { return msg }
+                            if msg.role == "user", !msg.content.hasPrefix("\(session.roleName):") {
+                                return .init(role: msg.role, content: "\(session.roleName): \(msg.content)")
+                            }
+                            if msg.role == "assistant", !msg.content.hasPrefix("\(tavern.characterName):") {
+                                return .init(role: msg.role, content: "\(tavern.characterName): \(msg.content)")
+                            }
+                            return msg
+                        }
+                    } else {
+                        historyToAppend = history
+                    }
+                    messages += historyToAppend
                 } else {
                     guard ["user","assistant","system"].contains(entry.role), entry.slot != nil || !entry.content.isEmpty else { throw StoryGenerationError.unsupported }
                     let rows: [StoryModelMessage]
@@ -396,8 +464,14 @@ enum StoryGenerationBuilder {
                     case nil:
                         let template = StoryCatGodMarkup.stripped(entry.content)
                         if template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                        var entryContext = macroContext
+                        if entry.identifier == "main" {
+                            entryContext.original = card?.systemPrompt ?? ""
+                        } else if entry.identifier == "jailbreak" {
+                            entryContext.original = card?.postHistoryInstructions ?? ""
+                        }
                         let text = try StoryMacroExpander.expand(template, user: session.roleName, character: tavern.characterName,
-                                                                 variables: &macroVariables, globalVariables: &globalVariables, context: macroContext, remainingBytes: &remainingBytes)
+                                                                 variables: &macroVariables, globalVariables: &globalVariables, context: entryContext, remainingBytes: &remainingBytes)
                         rows = [.init(role: entry.role, content: text)]
                     }
                     switch entry.injectionPosition {
@@ -503,13 +577,34 @@ enum StoryGenerationBuilder {
                 payload[key] = d
             }
         }
+        if let effort = preset?.chatFormat?.reasoningEffort,
+           !["auto", "none", "off", ""].contains(effort.lowercased()) {
+            payload["reasoning_effort"] = effort
+        }
+        if let includeRaw = preset?.chatFormat?.customIncludeBodyJSON,
+           let includeObj = try? JSONSerialization.jsonObject(with: Data(includeRaw.utf8)) as? [String: Any] {
+            let blocked: Set<String> = ["api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers", "model", "messages", "tools", "stream"]
+            for (k, v) in includeObj where !blocked.contains(k) {
+                payload[k] = v
+            }
+        }
+        if let excludeKeys = preset?.chatFormat?.customExcludeBodyKeys {
+            let protected: Set<String> = ["model", "messages"]
+            for k in excludeKeys where !protected.contains(k) {
+                payload.removeValue(forKey: k)
+            }
+        }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        for (k, v) in macroVariables where attempt.context.macroVariables[k] != v {
+            attempt.context.pendingVariables[k] = v
+        }
+        let committedAction = action.isEmpty ? raw : brief.regex.apply(.source, to: action, placement: .action, depth: 0)
         return .init(id: UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: tavern.illustrationMode == .directorAPI && builtInAllowed, presetName: preset?.summary.name, presetID: preset?.summary.id,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
-                     sceneBrief: brief, session: session, expectedCount: turns.count, action: action, memoryRevision: memory.revision,
+                     sceneBrief: brief, session: session, expectedCount: turns.count, action: committedAction, memoryRevision: memory.revision,
                      globalVariableUpdates: globalVariables.filter { originalGlobals[$0.key] != $0.value }, worldBookActivations: hits.newActivations,
-                     body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: attempt.context.macroVariables,
+                     body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: macroVariables,
                          inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt)
     }
 }
@@ -517,27 +612,34 @@ enum StoryGenerationBuilder {
 extension LibraryService {
     /// Preparation is local unless remote vector retrieval was explicitly enabled.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
-                                       configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil) async throws -> StoryGenerationDraft {
+                                       configuration: StoryModelConfiguration, tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil, replacingLatestTurnID: UUID? = nil) async throws -> StoryGenerationDraft {
         let preset: StoryPresetVersion?
         if let id = session.presetID { preset = try await store.storyPreset(id: id) } else { preset = nil }
         return try await prepareStoryGeneration(session: session, expectedCount: expectedCount, action: action,
-                                                configuration: configuration, preset: preset, tavern: tavern, diceRuling: diceRuling)
+                                                configuration: configuration, preset: preset, tavern: tavern, diceRuling: diceRuling, replacingLatestTurnID: replacingLatestTurnID)
     }
 
     /// An explicit selection (including nil) applies to this request, not the stored session.
     public func prepareStoryGeneration(session: StorySession, expectedCount: Int, action: String,
                                        configuration: StoryModelConfiguration, preset: StoryPresetVersion?,
-                                       tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil) async throws -> StoryGenerationDraft {
+                                       tavern: StoryTavernConfiguration = .init(), diceRuling: StoryFateDiceRollResult? = nil, replacingLatestTurnID: UUID? = nil) async throws -> StoryGenerationDraft {
         try Task.checkCancellation()
-        let turns = try await store.storyTurns(sessionID: session.id)
-        guard expectedCount == turns.count else { throw StoryTurnError.staleCount }
+        let rawTurns = try await store.storyTurns(sessionID: session.id)
+        guard expectedCount == rawTurns.count else { throw StoryTurnError.staleCount }
+        let turns: [StoryTurn]
+        if let replacingLatestTurnID {
+            guard rawTurns.last?.id == replacingLatestTurnID else { throw StoryTurnError.staleCount }
+            turns = Array(rawTurns.dropLast())
+        } else {
+            turns = rawTurns
+        }
         let summary = try await tavernSummary(sessionID: session.id, turns: turns)
         try Task.checkCancellation()
         try await recoverLocalStoryMemory(sessionID: session.id)
         let recentStart = turns.count - configuration.runtime.recentCount(turns.count) + 1
         let memory = try await store.storyMemoryContext(sessionID: session.id, action: action, recentStart: recentStart, expectedTurns: turns.count)
         let effective = try await store.storyTavernConfiguration(for: session.id, request: tavern)
-        let query = try StoryGenerationBuilder.validatedAction(action)
+        let query = try StoryGenerationBuilder.validatedAction(action, generationType: tavern.generationType)
         var references: [String] = []
         let vector = effective.vectorMemory
         if vector.enabled, vector.topK > 0, !turns.isEmpty {
@@ -547,9 +649,18 @@ extension LibraryService {
             if let embeddingProvider { provider = embeddingProvider }
             else if let remote = vector.remote { provider = try RemoteStoryEmbedding(remote, chat: configuration) }
             else { provider = LocalStoryEmbedding() }
+            let vectorMacros = StoryRegexPipeline.macroValues(
+                user: session.roleName,
+                character: effective.characterName,
+                variables: effective.branchVariables[session.id] ?? [:],
+                globalVariables: StoryGlobalVariablesStore.load(),
+                persona: session.profile?.formattedAnchorText ?? session.premise
+            )
+            let vectorRegex = effective.regex
+                .addingPresetRules(preset?.regexRules ?? [], macros: vectorMacros)
+                .addingPresetRules(session.profile?.tavernCard?.regexRules ?? [], macros: vectorMacros)
             references = try await StoryVectorMemory.references(sessionID: session.id, turns: turns, action: query,
-                topK: vector.topK, store: store, provider: provider, regex: effective.regex.addingPresetRules(preset?.regexRules ?? [], macros: StoryRegexPipeline.macroValues(
-                    user: session.roleName, character: effective.characterName, variables: effective.branchVariables[session.id] ?? [:])))
+                topK: vector.topK, store: store, provider: provider, regex: vectorRegex)
             try Task.checkCancellation()
         }
         let snippets = try await continuationBookSnippets(for: session, action: query, latestTurn: turns.last)
@@ -562,22 +673,103 @@ extension LibraryService {
         let stateAnchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: session.id)
         let visualSheets = StoryCharacterVisualStore.load(sessionID: session.id)
         let worldVisualProfile = StoryWorldVisualStore.load(sessionID: session.id)
-        return try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
+        var draft = try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references, tavernSummary: summary, bookSnippets: snippets,
             continuityFacts: continuityFacts, stateAnchor: stateAnchor, visualSheets: visualSheets, worldVisualProfile: worldVisualProfile, diceRuling: diceRuling)
+        draft.replacingTurnID = replacingLatestTurnID
+        return draft
     }
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
+                                  virtualExecutor: StoryVirtualGenerationBridge.Executor? = nil,
                                   onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryTurn {
         try await runConfirmedStoryGeneration(draft, analysisCompletion: { config, bytes in
             // This request was not in the turn preview; recheck direct-send consent in the vault.
             try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: true) { _ in }
         }) { config, bytes, tools in
-            try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: requireDirectApproval, tools: tools) { cumulative in
+            let forwardPartial: @Sendable (String) async -> Void = { cumulative in
                 let visible = draft.presetName == nil ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative
                 await onPartial(draft.regex.displayText(visible, depth: 0))
             }
+            let executorToUse: StoryVirtualGenerationBridge.Executor? = {
+                if let virtualExecutor { return virtualExecutor }
+                guard StoryPluginBridgeSettings.isVirtualFetchBridgeActive() else { return nil }
+                return { sessionID, config, body, nativeToolNames, approval, partial in
+                    try await StoryVirtualGenerationBridge.shared.executeIfRegistered(
+                        sessionID: sessionID,
+                        configuration: config,
+                        body: body,
+                        nativeToolNames: nativeToolNames,
+                        requireDirectApproval: approval,
+                        onPartial: partial
+                    )
+                }
+            }()
+            if let executorToUse {
+                let nativeNames = StoryToolCoordinationGuard.nativeToolNames(fromBody: bytes)
+                if let virtualResult = try await executorToUse(
+                    draft.session.id,
+                    config,
+                    bytes,
+                    nativeNames,
+                    requireDirectApproval,
+                    forwardPartial
+                ) {
+                    if let notice = virtualResult.conflictNotice, !notice.isEmpty {
+                        StoryPluginExecutionLogCenter.recordDetached(.init(
+                            sessionID: draft.session.id,
+                            pluginID: "virtual-fetch-bridge",
+                            pluginName: "虚拟 fetch 代理桥",
+                            phase: .preGeneration,
+                            engine: .wkWebViewHost,
+                            status: .effective,
+                            detailSummary: notice
+                        ))
+                    }
+                    if virtualResult.rawCalls.isEmpty {
+                        return virtualResult.text
+                    }
+                    if virtualResult.disablesNativeToolLoop {
+                        if !virtualResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return virtualResult.text
+                        }
+                        StoryPluginExecutionLogCenter.recordDetached(.init(
+                            sessionID: draft.session.id,
+                            pluginID: "virtual-fetch-bridge",
+                            pluginName: "虚拟 fetch 代理桥",
+                            phase: .toolCall,
+                            engine: .wkWebViewHost,
+                            status: .failed,
+                            detailSummary: "插件外壳工具返回了未接管的工具调用，可关闭插件工具通道或打开「纯净直连兜底」。"
+                        ))
+                        throw StoryModelTransportError.unsupportedTools
+                    }
+                    let mappedCalls = virtualResult.rawCalls.map {
+                        StoryToolCall(id: $0.id, name: $0.name, arguments: $0.arguments)
+                    }
+                    let nextBody = try await StoryModelTransport.appendToolRoundMessages(
+                        body: bytes,
+                        replyText: virtualResult.text,
+                        calls: mappedCalls,
+                        tools: tools
+                    )
+                    return try await StoryModelTransport.complete(
+                        configuration: config,
+                        body: nextBody,
+                        requireDirectApproval: requireDirectApproval,
+                        tools: tools,
+                        onPartial: forwardPartial
+                    )
+                }
+            }
+            return try await StoryModelTransport.complete(
+                configuration: config,
+                body: bytes,
+                requireDirectApproval: requireDirectApproval,
+                tools: tools,
+                onPartial: forwardPartial
+            )
         }
     }
 
@@ -605,7 +797,8 @@ extension LibraryService {
         guard raw.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
         let response: (narration: String, memory: String?, recall: String?) = draft.presetName == nil
             ? StoryMemoryProtocol.sections(raw) : (raw, nil, nil)
-        let prose = response.narration.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourcedProse = draft.regex.apply(.source, to: response.narration, placement: .narration, depth: 0)
+        let prose = sourcedProse.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prose.isEmpty else { throw StoryGenerationError.incomplete }
         let changes = response.memory.flatMap { try? StoryMemoryProtocol.parseChanges($0, narration: response.narration) }
         var completed = draft

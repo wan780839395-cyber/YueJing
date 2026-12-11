@@ -208,10 +208,37 @@ public enum StoryCustomScheduledTaskStore {
 
 public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
     public var assistantPrefill: String?, continueNudge: String?, squashSystem: Bool?
+    public var newChatPrompt: String?, namesBehavior: Int?, reasoningEffort: String?
+    public var maxContext: Int?
+    public var customIncludeBodyJSON: String?, customExcludeBodyKeys: [String]?
     public struct Squash: Codable, Equatable, Sendable {
         public let separator: String, prefix: String, suffix: String
     }
     public var chatSquash: Squash?
+
+    public init(
+        assistantPrefill: String? = nil,
+        continueNudge: String? = nil,
+        squashSystem: Bool? = nil,
+        newChatPrompt: String? = nil,
+        namesBehavior: Int? = nil,
+        reasoningEffort: String? = nil,
+        maxContext: Int? = nil,
+        customIncludeBodyJSON: String? = nil,
+        customExcludeBodyKeys: [String]? = nil,
+        chatSquash: Squash? = nil
+    ) {
+        self.assistantPrefill = assistantPrefill
+        self.continueNudge = continueNudge
+        self.squashSystem = squashSystem
+        self.newChatPrompt = newChatPrompt
+        self.namesBehavior = namesBehavior
+        self.reasoningEffort = reasoningEffort
+        self.maxContext = maxContext
+        self.customIncludeBodyJSON = customIncludeBodyJSON
+        self.customExcludeBodyKeys = customExcludeBodyKeys
+        self.chatSquash = chatSquash
+    }
 }
 
 public struct StoryPresetVersion: Codable, Equatable, Sendable {
@@ -227,7 +254,12 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     // this snapshot also carries its typed value; old, not-yet-reimported presets still report it.
     public var effectiveIgnoredFields: [String] {
         ignoredFields.filter { key in
-            !(key == "continue_nudge_prompt" && chatFormat?.continueNudge != nil || key == "squash_system_messages" && chatFormat?.squashSystem != nil)
+            !(key == "continue_nudge_prompt" && chatFormat?.continueNudge != nil
+                || key == "squash_system_messages" && chatFormat?.squashSystem != nil
+                || key == "new_chat_prompt" && chatFormat?.newChatPrompt != nil
+                || key == "names_behavior" && chatFormat?.namesBehavior != nil
+                || key == "custom_include_body" && chatFormat?.customIncludeBodyJSON != nil
+                || key == "custom_exclude_body" && !(chatFormat?.customExcludeBodyKeys ?? []).isEmpty)
         }
     }
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
@@ -484,15 +516,127 @@ enum StoryPresetParser {
                      issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root),
                      scheduledTasks: scheduledTasks(root, groups: groups))
         let squash = root["extensions"]?.object?["SPreset"]?.object?["ChatSquash"]?.object
-        var format = StoryPresetChatFormat(assistantPrefill: root["assistant_prefill"]?.string,
-                                          continueNudge: root["continue_nudge_prompt"]?.string,
-                                          squashSystem: root["squash_system_messages"]?.bool)
+        var format = StoryPresetChatFormat(
+            assistantPrefill: root["assistant_prefill"]?.string,
+            continueNudge: root["continue_nudge_prompt"]?.string,
+            squashSystem: root["squash_system_messages"]?.bool,
+            newChatPrompt: root["new_chat_prompt"]?.string,
+            namesBehavior: root["names_behavior"]?.integer,
+            reasoningEffort: {
+                guard let raw = root["reasoning_effort"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else { return nil }
+                return raw
+            }(),
+            maxContext: {
+                if let val = root["openai_max_context"]?.integer ?? root["max_context"]?.integer, val > 0 {
+                    return val
+                }
+                return nil
+            }(),
+            customIncludeBodyJSON: parseCustomIncludeBodyJSON(from: root["custom_include_body"]),
+            customExcludeBodyKeys: parseCustomExcludeBodyKeys(from: root["custom_exclude_body"])
+        )
         if let squash, squash["enabled"]?.bool == true {
             format.chatSquash = .init(separator: squash["separator"]?.string ?? "\n\n",
                                       prefix: squash["prefix"]?.string ?? "", suffix: squash["suffix"]?.string ?? "")
         }
         result.chatFormat = format
         return result
+    }
+
+    private static let disallowedPassthroughBodyKeys: Set<String> = [
+        "api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers",
+        "model", "messages", "tools", "stream"
+    ]
+
+    private static func parseCustomIncludeBodyJSON(from value: StoryPresetJSON?) -> String? {
+        guard let value else { return nil }
+        var obj: [String: Any]?
+        switch value {
+        case .object(let map):
+            var converted: [String: Any] = [:]
+            for (k, v) in map {
+                if let anyVal = jsonPrimitive(v) { converted[k] = anyVal }
+            }
+            obj = converted
+        case .string(let raw):
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.hasPrefix("{") && trimmed.hasSuffix("}"),
+               let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] {
+                obj = parsed
+            } else {
+                var yamlMap: [String: Any] = [:]
+                for line in trimmed.components(separatedBy: .newlines) {
+                    let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty, !clean.hasPrefix("#"),
+                          let colon = clean.firstIndex(of: ":") else { continue }
+                    let key = clean[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let valText = clean[clean.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty, !valText.isEmpty else { continue }
+                    if valText == "true" { yamlMap[key] = true }
+                    else if valText == "false" { yamlMap[key] = false }
+                    else if let intVal = Int(valText) { yamlMap[key] = intVal }
+                    else if let dblVal = Double(valText), dblVal.isFinite { yamlMap[key] = dblVal }
+                    else if (valText.hasPrefix("{") || valText.hasPrefix("[")),
+                            let nested = try? JSONSerialization.jsonObject(with: Data(valText.utf8)) {
+                        yamlMap[key] = nested
+                    } else {
+                        yamlMap[key] = valText.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    }
+                }
+                if !yamlMap.isEmpty { obj = yamlMap }
+            }
+        default:
+            return nil
+        }
+        guard var filtered = obj, !filtered.isEmpty else { return nil }
+        for blocked in disallowedPassthroughBodyKeys {
+            filtered.removeValue(forKey: blocked)
+        }
+        guard !filtered.isEmpty,
+              let encoded = try? JSONSerialization.data(withJSONObject: filtered, options: [.sortedKeys]),
+              let jsonString = String(data: encoded, encoding: .utf8) else {
+            return nil
+        }
+        return jsonString
+    }
+
+    private static func jsonPrimitive(_ value: StoryPresetJSON) -> Any? {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .string(let s): return s
+        case .number(let raw):
+            if let i = Int(raw) { return i }
+            if let d = Double(raw), d.isFinite { return d }
+            return nil
+        case .array(let arr):
+            return arr.compactMap { jsonPrimitive($0) }
+        case .object(let obj):
+            var out: [String: Any] = [:]
+            for (k, v) in obj {
+                if let converted = jsonPrimitive(v) { out[k] = converted }
+            }
+            return out
+        }
+    }
+
+    private static func parseCustomExcludeBodyKeys(from value: StoryPresetJSON?) -> [String]? {
+        guard let value else { return nil }
+        let protected: Set<String> = ["model", "messages"]
+        let rawKeys: [String]
+        switch value {
+        case .array(let arr):
+            rawKeys = arr.compactMap { $0.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        case .string(let raw):
+            rawKeys = raw.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        default:
+            return nil
+        }
+        let clean = rawKeys.filter { !$0.isEmpty && !protected.contains($0) }
+        return clean.isEmpty ? nil : clean
     }
 
     private static func blank(_ value: StoryPresetJSON?) -> Bool {

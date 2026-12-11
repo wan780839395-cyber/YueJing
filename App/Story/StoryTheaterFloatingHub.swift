@@ -15,9 +15,11 @@ struct StoryTheaterFloatingQuickOrb: View {
     let hasVariables: Bool
     let isVariablesExpanded: Bool
     let isBusy: Bool
+    var scriptButtons: [String] = []
     let onOpenCharacterDeck: () -> Void
     let onOpenExtensionsAndTasks: () -> Void
     let onToggleVariables: () -> Void
+    var onTriggerScriptButton: ((String) -> Void)? = nil
 
     @AppStorage("story.floatingOrb.dockRight") private var dockRight = true
     @AppStorage("story.floatingOrb.verticalFraction") private var verticalFraction: Double = 0.56
@@ -203,6 +205,24 @@ struct StoryTheaterFloatingQuickOrb: View {
             ) {
                 collapseMenu()
                 onToggleVariables()
+            }
+
+            if !scriptButtons.isEmpty {
+                Divider()
+                    .overlay(goldRim.opacity(0.22))
+                ForEach(scriptButtons.prefix(4), id: \.self) { buttonTitle in
+                    quickMenuRow(
+                        icon: "bolt.circle",
+                        title: buttonTitle,
+                        badge: "触发",
+                        isHighlighted: false,
+                        disabled: isBusy,
+                        accessibilityID: "story.floatingOrb.scriptButton.\(buttonTitle)"
+                    ) {
+                        collapseMenu()
+                        onTriggerScriptButton?(buttonTitle)
+                    }
+                }
             }
         }
         .padding(10)
@@ -418,9 +438,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
                         Spacer(minLength: 10)
                     } else {
-                        Spacer(minLength: 20)
+                        Spacer(minLength: 10)
                         handFanStage(availableSize: geo.size)
                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        Spacer(minLength: 10)
                     }
                 }
             }
@@ -522,10 +543,11 @@ struct StoryHandFanCharacterDeckOverlay: View {
     private func handFanStage(availableSize: CGSize) -> some View {
         let cards = deckCards
         let activeIdx = safeFocusedIndex
-        let miniWidth = min(136, max(106, availableSize.width * 0.33))
+        let maxFanWidthByHeight = max(168, (availableSize.height * 0.50) * (3.0 / 4.0))
+        let miniWidth = min(maxFanWidthByHeight, min(250, max(168, availableSize.width * 0.56)))
         let miniHeight = miniWidth * (4.0 / 3.0)
-        let spreadStep = min(64, max(44, (availableSize.width - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
-        let dragDelta = fanDragOffset / max(spreadStep, 48)
+        let spreadStep = min(84, max(54, (availableSize.width - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
+        let dragDelta = fanDragOffset / max(spreadStep, 52)
 
         return VStack(spacing: 14) {
             if cards.indices.contains(activeIdx) {
@@ -595,7 +617,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: miniHeight + 64)
+            .frame(height: miniHeight + 68)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 10)
@@ -675,8 +697,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
     // MARK: - Centered Drawn 3:4 Card Stage
 
     private func drawnCardStage(_ card: DeckCard, availableSize: CGSize) -> some View {
-        let maxWidthByHeight = max(220, (availableSize.height - 208) * (3.0 / 4.0))
-        let cardWidth = min(availableSize.width - 42, min(344, maxWidthByHeight))
+        let maxWidthByHeight = max(240, (availableSize.height - 156) * (3.0 / 4.0))
+        let cardWidth = min(availableSize.width - 28, min(420, maxWidthByHeight))
         let tint = cardAccent(for: card)
 
         return VStack(spacing: 14) {

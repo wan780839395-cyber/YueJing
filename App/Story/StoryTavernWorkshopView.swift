@@ -185,8 +185,9 @@ enum StoryVectorMemorySettings {
 }
 
 /// Persisted user-imported declarative plugins (`StoryDeclarativePluginSpec`).
+/// Heavy `scriptSource` bodies are stored on disk via `StoryDeclarativePluginStorage` to bypass iOS's 4 MiB `UserDefaults` cap.
 enum StoryDeclarativePluginSettings {
-    static let storageKey = "story.tavern.declarativePlugins"
+    static let storageKey = StoryDeclarativePluginStorage.defaultsKey
     static let suiteMapKey = "story.tavern.declarativePluginSuites"
     static let metadataMapKey = "story.tavern.declarativePluginMetadata"
 
@@ -195,11 +196,39 @@ enum StoryDeclarativePluginSettings {
         let unmappedFeatures: [String]
         let scriptButtons: [String]
         let info: String?
+        var compatibilityTier: StoryPluginCompatibilityTier? = nil
+        var supportsScriptExecution: Bool? = nil
+        var unsupportedHighlights: [String]? = nil
+
+        init(
+            format: StoryTavernPluginFormat,
+            unmappedFeatures: [String],
+            scriptButtons: [String],
+            info: String?,
+            compatibilityTier: StoryPluginCompatibilityTier? = nil,
+            supportsScriptExecution: Bool? = nil,
+            unsupportedHighlights: [String]? = nil
+        ) {
+            self.format = format
+            self.unmappedFeatures = unmappedFeatures
+            self.scriptButtons = scriptButtons
+            self.info = info
+            self.compatibilityTier = compatibilityTier
+            self.supportsScriptExecution = supportsScriptExecution
+            self.unsupportedHighlights = unsupportedHighlights
+        }
+    }
+
+    static func loadLight(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
+        StoryDeclarativePluginStorage.loadLight(defaults: defaults)
+    }
+
+    static func hasExternalScript(forPluginID id: String, defaults: UserDefaults = .standard) -> Bool {
+        StoryDeclarativePluginStorage.hasExternalScript(forPluginID: id, defaults: defaults)
     }
 
     static func loadAll(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
-        guard let data = defaults.data(forKey: storageKey) else { return [] }
-        return (try? JSONDecoder().decode([StoryDeclarativePluginSpec].self, from: data)) ?? []
+        StoryDeclarativePluginStorage.loadAll(defaults: defaults)
     }
 
     static func enabledPlugins(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
@@ -207,8 +236,7 @@ enum StoryDeclarativePluginSettings {
     }
 
     static func saveAll(_ specs: [StoryDeclarativePluginSpec], defaults: UserDefaults = .standard) {
-        guard let data = try? JSONEncoder().encode(specs) else { return }
-        defaults.set(data, forKey: storageKey)
+        StoryDeclarativePluginStorage.saveAll(specs, defaults: defaults)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
         }
@@ -241,16 +269,14 @@ enum StoryDeclarativePluginSettings {
     }
 
     static func updatingEnabled(_ spec: StoryDeclarativePluginSpec, to enabled: Bool) -> StoryDeclarativePluginSpec {
-        guard let encoded = try? JSONEncoder().encode(spec),
-              var object = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] else {
-            return spec
-        }
-        object["enabled"] = enabled
-        guard let updatedData = try? JSONSerialization.data(withJSONObject: object),
-              let updated = try? JSONDecoder().decode(StoryDeclarativePluginSpec.self, from: updatedData) else {
-            return spec
-        }
-        return updated
+        StoryDeclarativePluginSpec(
+            id: spec.id,
+            name: spec.name,
+            enabled: enabled,
+            tools: spec.tools,
+            rules: spec.rules,
+            scriptSource: spec.scriptSource
+        )
     }
 }
 
@@ -349,6 +375,7 @@ struct StoryTavernWorkshopView: View {
     @State private var feedbackMessage: String?
 
     @State private var isPresentingWorldBookEditor = false
+    @State private var editingWorldBook: StoryWorldBookRecord?
     @State private var isPresentingRegexEditor = false
     @State private var isPresentingQuickActionEditor = false
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
@@ -451,7 +478,19 @@ struct StoryTavernWorkshopView: View {
         .sheet(isPresented: $isPresentingWorldBookEditor) {
             StoryWorldBookEditorSheet(
                 appearance: appearance,
-                sessionID: sessionID
+                sessionID: sessionID,
+                existing: nil,
+                existingGroupName: nil
+            ) { record, groupName in
+                try await saveWorldBook(record, groupName: groupName)
+            }
+        }
+        .sheet(item: $editingWorldBook) { existing in
+            StoryWorldBookEditorSheet(
+                appearance: appearance,
+                sessionID: sessionID,
+                existing: existing,
+                existingGroupName: groupName(for: existing)
             ) { record, groupName in
                 try await saveWorldBook(record, groupName: groupName)
             }
@@ -481,7 +520,7 @@ struct StoryTavernWorkshopView: View {
             localDefaultsTask?.cancel()
             localDefaultsTask = Task {
                 let loaded: (groups: [String: String], actions: [StoryQuickAction], totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
-                    let plugins = StoryDeclarativePluginSettings.loadAll()
+                    let plugins = StoryDeclarativePluginSettings.loadLight()
                     return (
                         StoryWorldBookGroupSettings.loadMap(),
                         StoryQuickActionSettings.loadAll(),
@@ -929,6 +968,18 @@ struct StoryTavernWorkshopView: View {
                     .foregroundStyle(appearance.secondary)
 
                 Spacer(minLength: 8)
+
+                Button {
+                    editingWorldBook = entry
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 8)
 
                 Button(role: .destructive) {
                     Task { await deleteWorldBook(id: entry.id) }
@@ -1709,6 +1760,7 @@ struct StoryPluginListView: View {
     private enum PluginListRoute: Hashable {
         case xiaoBaiXSettings
     }
+    @StateObject private var pluginLogCenter = StoryPluginExecutionLogCenter.shared
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isPresentingRemoteInstallSheet = false
     @State private var isPresentingUniversalHost = false
@@ -1756,6 +1808,19 @@ struct StoryPluginListView: View {
 
 
                 declarativePluginsSection
+
+                StoryPluginBridgeControlsCard(appearance: appearance)
+
+                if !pluginLogCenter.entries.isEmpty {
+                    StoryPluginExecutionLogSection(
+                        entries: pluginLogCenter.entries,
+                        sessionID: sessionID,
+                        appearance: appearance,
+                        onClear: {
+                            pluginLogCenter.clear(sessionID: sessionID)
+                        }
+                    )
+                }
 
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -1869,8 +1934,8 @@ struct StoryPluginListView: View {
             )
         }
         .sheet(isPresented: $isPresentingRemoteInstallSheet) {
-            StoryRemotePluginInstallSheet(appearance: appearance) { result in
-                handleRemoteInstallResult(result)
+            StoryRemotePluginInstallSheet(appearance: appearance) { results in
+                handleRemoteInstallResults(results)
             }
         }
         .sheet(isPresented: $isPresentingUniversalHost) {
@@ -1923,7 +1988,7 @@ struct StoryPluginListView: View {
                             Text("尚未导入第三方插件规则")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(appearance.foreground)
-                            Text("支持通过 URL 安装扩展、导入 .json 声明式规则，或静态映射 .js 脚本（仅保存在本机，不执行 JS）")
+                            Text("支持通过 URL 安装扩展、导入酒馆脚本/扩展包 (.json) 或脚本 (.js)，默认在常驻 ST-Host 与虚拟网络桥中运行。")
                                 .font(.caption)
                                 .foregroundStyle(appearance.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2134,7 +2199,20 @@ struct StoryPluginListView: View {
         metadata: StoryDeclarativePluginSettings.PluginImportMetadata?,
         showsSettingsHint: Bool
     ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+        let trimmedScript = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasScriptSource = !trimmedScript.isEmpty || StoryDeclarativePluginSettings.hasExternalScript(forPluginID: plugin.id)
+        let resolvedTier: StoryPluginCompatibilityTier? = {
+            if let tier = metadata?.compatibilityTier { return tier }
+            guard let metadata else { return nil }
+            return StoryTavernPluginMapper.compatibilityTier(
+                for: plugin,
+                unmappedFeatures: metadata.unmappedFeatures,
+                format: metadata.format
+            )
+        }()
+        let latestLog = pluginLogCenter.latestEntry(forPluginID: plugin.id, sessionID: sessionID)
+
+        return HStack(alignment: .center, spacing: 12) {
             Image(systemName: matchedSuite != nil ? "sparkles.rectangle.stack" : "curlybraces.square")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(plugin.enabled ? appearance.accent : appearance.secondary)
@@ -2144,34 +2222,40 @@ struct StoryPluginListView: View {
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(plugin.name)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(1)
 
-                if let matchedSuite, !matchedSuite.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "link")
-                            .font(.system(size: 9, weight: .semibold))
-                            .accessibilityHidden(true)
-                        Text(matchedSuite)
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(appearance.accentSoft, in: Capsule())
-                    .accessibilityIdentifier("story.tavern.plugins.suiteBadge.\(plugin.id)")
-                } else if let metadata, metadata.format != .declarativeSpec {
-                    Text(metadata.format.displayTitle)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
+                HStack(spacing: 5) {
+                    if let matchedSuite, !matchedSuite.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "link")
+                                .font(.system(size: 9, weight: .semibold))
+                                .accessibilityHidden(true)
+                            Text(matchedSuite)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(appearance.subtleSurface, in: Capsule())
+                        .background(appearance.accentSoft, in: Capsule())
+                        .accessibilityIdentifier("story.tavern.plugins.suiteBadge.\(plugin.id)")
+                    } else if let metadata, metadata.format != .declarativeSpec {
+                        Text(metadata.format.displayTitle)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(appearance.subtleSurface, in: Capsule())
+                    }
+
+                    if let resolvedTier {
+                        StoryPluginCompatibilityBadgePill(tier: resolvedTier, appearance: appearance)
+                    }
                 }
 
                 Text("\(plugin.tools.count) 个工具 · \(plugin.rules.count) 条规则")
@@ -2179,51 +2263,59 @@ struct StoryPluginListView: View {
                     .foregroundStyle(appearance.secondary)
                     .lineLimit(1)
 
-                if let metadata, !metadata.scriptButtons.isEmpty {
-                    if let script = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !script.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(metadata.scriptButtons, id: \.self) { btnName in
-                                    Button {
-                                        Task { @MainActor in
-                                            await runPluginScriptButton(btnName, scriptSource: script)
-                                        }
-                                    } label: {
-                                        Text(btnName)
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(appearance.accent)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(appearance.accent.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("story.tavern.plugins.imported.button.\(plugin.id).\(btnName)")
-                                }
-                                Button {
-                                    activeScriptWebViewPlugin = plugin
-                                } label: {
-                                    Label("打开脚本面板", systemImage: "terminal.fill")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(appearance.accent)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(appearance.accentSoft, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    } else {
-                        Text("脚本按钮：\(formattedDiagnosticList(metadata.scriptButtons, limit: 4))")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(1)
-                    }
+                if let latestLog {
+                    StoryPluginLatestRunReceiptLine(entry: latestLog, appearance: appearance)
                 }
 
-                if let metadata, !metadata.unmappedFeatures.isEmpty, matchedSuite == nil {
-                    let hasScriptSource = !(plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let scriptButtons = metadata?.scriptButtons ?? []
+                if hasScriptSource {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(scriptButtons, id: \.self) { btnName in
+                                Button {
+                                    Task { @MainActor in
+                                        await runPluginScriptButton(btnName, plugin: plugin)
+                                    }
+                                } label: {
+                                    Text(btnName)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(appearance.accent)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(appearance.accent.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("story.tavern.plugins.imported.button.\(plugin.id).\(btnName)")
+                            }
+                            Button {
+                                activeScriptWebViewPlugin = plugin
+                            } label: {
+                                Label("打开脚本面板", systemImage: "terminal.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(appearance.accentSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("story.tavern.plugins.imported.panel.\(plugin.id)")
+                        }
+                    }
+                } else if !scriptButtons.isEmpty {
+                    Text("脚本按钮：\(formattedDiagnosticList(scriptButtons, limit: 4))")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+
+                let highlights = metadata?.unsupportedHighlights ?? []
+                if !highlights.isEmpty, matchedSuite == nil {
+                    Text("兼容说明：\(formattedDiagnosticList(highlights, limit: 3))")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(2)
+                } else if let metadata, !metadata.unmappedFeatures.isEmpty, matchedSuite == nil {
                     Text(
                         hasScriptSource
                             ? "检测到宿主接口：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))（可通过「打开脚本面板」在 ST-Host 中运行）"
@@ -2253,17 +2345,64 @@ struct StoryPluginListView: View {
     }
 
     @MainActor
-    private func runPluginScriptButton(_ buttonName: String, scriptSource: String) async {
+    private func runPluginScriptButton(_ buttonName: String, plugin: StoryDeclarativePluginSpec) async {
+        if let sessionID,
+           StoryPersistentWebHostPool.shared.existingHost(for: sessionID) != nil {
+            StoryPersistentWebHostPool.shared.triggerScriptButton(sessionID: sessionID, name: buttonName)
+            pluginLogCenter.record(StoryPluginExecutionEntry(
+                sessionID: sessionID,
+                pluginID: plugin.id,
+                pluginName: plugin.name,
+                phase: .scriptButton,
+                engine: .wkWebViewHost,
+                status: .effective,
+                detailSummary: "已派发按钮「\(buttonName)」至常驻 ST-Host"
+            ))
+            importErrorMessage = nil
+            importFeedbackIsNotice = false
+            importFeedbackMessage = "已触发「\(buttonName)」"
+            return
+        }
+        let scriptSource = plugin.scriptSource ?? ""
         var currentVariables: [String: String] = [:]
         if let sessionID, let service = model.service {
             currentVariables = (try? await service.exportStoryVariables(sessionID: sessionID).values) ?? [:]
         }
+        let existingLocalStorage = StoryPluginWebStorageStore.shared.loadLocalStorage()
+        let startedAt = Date()
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
+            sessionID: sessionID,
             eventName: "button:\(buttonName)",
-            variables: currentVariables
+            variables: currentVariables,
+            localStorage: existingLocalStorage
         )
+        let durationMs = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+
+        if !result.localStorageUpdates.isEmpty || !result.removedLocalStorageKeys.isEmpty {
+            var nextLS = existingLocalStorage
+            for (k, v) in result.localStorageUpdates { nextLS[k] = v }
+            for k in result.removedLocalStorageKeys { nextLS.removeValue(forKey: k) }
+            StoryPluginWebStorageStore.shared.replaceLocalStorage(nextLS)
+        }
+
+        let varChanges = result.variableUpdates.count + result.removedVariables.count
+        let promptCount = result.injectedPrompts.count
+        let hasEffect = varChanges > 0 || promptCount > 0 || !result.localStorageUpdates.isEmpty
+
         if let error = result.errorMessage, !error.isEmpty {
+            pluginLogCenter.record(StoryPluginExecutionEntry(
+                sessionID: sessionID,
+                pluginID: plugin.id,
+                pluginName: plugin.name,
+                phase: .scriptButton,
+                engine: .jsCore,
+                status: .failed,
+                durationMs: durationMs,
+                promptInjectionsCount: promptCount,
+                variableUpdatesCount: varChanges,
+                detailSummary: "按钮「\(buttonName)」报错：\(error)"
+            ))
             importFeedbackMessage = nil
             importErrorMessage = "脚本按钮「\(buttonName)」执行失败：\(error)"
             return
@@ -2283,14 +2422,40 @@ struct StoryPluginListView: View {
                     StoryVariableSnapshot(sessionID: sessionID, values: merged)
                 )
             } catch {
+                pluginLogCenter.record(StoryPluginExecutionEntry(
+                    sessionID: sessionID,
+                    pluginID: plugin.id,
+                    pluginName: plugin.name,
+                    phase: .scriptButton,
+                    engine: .jsCore,
+                    status: .failed,
+                    durationMs: durationMs,
+                    detailSummary: "按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
+                ))
                 importFeedbackMessage = nil
                 importErrorMessage = "脚本按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
                 return
             }
         }
+        pluginLogCenter.record(StoryPluginExecutionEntry(
+            sessionID: sessionID,
+            pluginID: plugin.id,
+            pluginName: plugin.name,
+            phase: .scriptButton,
+            engine: .jsCore,
+            status: hasEffect ? .effective : .noOp,
+            durationMs: durationMs,
+            promptInjectionsCount: promptCount,
+            variableUpdatesCount: varChanges,
+            detailSummary: hasEffect
+                ? "按钮「\(buttonName)」已触发"
+                : "按钮「\(buttonName)」已运行但未产出状态改动（若依赖 DOM UI 请用「打开脚本面板」）"
+        ))
         importErrorMessage = nil
-        importFeedbackIsNotice = false
-        importFeedbackMessage = "已触发「\(buttonName)」"
+        importFeedbackIsNotice = !hasEffect
+        importFeedbackMessage = hasEffect
+            ? "已触发「\(buttonName)」"
+            : "已运行「\(buttonName)」但未检测到状态变更；若该按钮用于界面弹窗，请点「打开脚本面板」"
     }
 
     private func importStatusBanner(tone: FeedbackTone, message: String) -> some View {
@@ -2353,6 +2518,57 @@ struct StoryPluginListView: View {
         .accessibilityIdentifier("story.tavern.plugins.feedback")
     }
 
+    private func makePluginImportMetadata(
+        for spec: StoryDeclarativePluginSpec,
+        format: StoryTavernPluginFormat,
+        unmappedFeatures: [String],
+        scriptButtons: [String],
+        info: String?,
+        highlights: [String]? = nil
+    ) -> StoryDeclarativePluginSettings.PluginImportMetadata {
+        let tier = StoryTavernPluginMapper.compatibilityTier(
+            for: spec,
+            unmappedFeatures: unmappedFeatures,
+            format: format
+        )
+        let hasScript = !(spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return StoryDeclarativePluginSettings.PluginImportMetadata(
+            format: format,
+            unmappedFeatures: unmappedFeatures,
+            scriptButtons: scriptButtons,
+            info: info,
+            compatibilityTier: tier,
+            supportsScriptExecution: hasScript,
+            unsupportedHighlights: highlights
+        )
+    }
+
+    private func recordImportCheckLog(
+        spec: StoryDeclarativePluginSpec,
+        tier: StoryPluginCompatibilityTier,
+        summary: String
+    ) {
+        let status: StoryPluginExecutionEntry.Status = {
+            switch tier {
+            case .nativeDeclarative, .scriptHostCompatible:
+                return .effective
+            case .partialWithBrowserNetworkHook:
+                return .partialNetworkOnly
+            case .browserHostOnly:
+                return .noOp
+            }
+        }()
+        pluginLogCenter.record(StoryPluginExecutionEntry(
+            sessionID: sessionID,
+            pluginID: spec.id,
+            pluginName: spec.name,
+            phase: .importCheck,
+            engine: tier == .nativeDeclarative ? .nativeDeclarative : .wkWebViewHost,
+            status: status,
+            detailSummary: summary
+        ))
+    }
+
     private func handlePluginRulePickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
         switch outcome {
         case .cancelled:
@@ -2386,15 +2602,25 @@ struct StoryPluginListView: View {
                     let trimmedName = mapping.spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmedID.isEmpty, !trimmedName.isEmpty else { continue }
                     upsertImportedPlugin(mapping.spec)
-                    pluginMetadataMap[mapping.spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+                    let highlights = StoryTavernPluginMapper.unsupportedHighlights(for: mapping)
+                    let meta = makePluginImportMetadata(
+                        for: mapping.spec,
                         format: mapping.format,
                         unmappedFeatures: mapping.unmappedFeatures,
                         scriptButtons: mapping.scriptButtons,
-                        info: mapping.info
+                        info: mapping.info,
+                        highlights: highlights
                     )
+                    pluginMetadataMap[mapping.spec.id] = meta
                     if pluginSuiteMap.removeValue(forKey: mapping.spec.id) != nil {
                         StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
                     }
+                    let tier = meta.compatibilityTier ?? .browserHostOnly
+                    recordImportCheckLog(
+                        spec: mapping.spec,
+                        tier: tier,
+                        summary: "\(tier.badgeTitle)：\(tier.detailNote)"
+                    )
                     validMappings.append(mapping)
                 }
 
@@ -2418,6 +2644,14 @@ struct StoryPluginListView: View {
 
                 importErrorMessage = nil
                 let allDeclarative = validMappings.allSatisfy { $0.format == .declarativeSpec }
+                let hasBrowserFetchHook = validMappings.contains {
+                    StoryTavernPluginMapper.compatibilityTier(
+                        for: $0.spec,
+                        unmappedFeatures: $0.unmappedFeatures,
+                        format: $0.format
+                    ) == .partialWithBrowserNetworkHook
+                }
+                let hasAnyEnabled = validMappings.contains { $0.spec.enabled }
                 if uniqueUnmapped.isEmpty && (totalRules > 0 || totalTools > 0 || allDeclarative) {
                     importFeedbackIsNotice = false
                     if validMappings.count == 1, let first = validMappings.first {
@@ -2437,9 +2671,13 @@ struct StoryPluginListView: View {
                     } else {
                         countSummary = "\(validMappings.count) 个脚本项"
                     }
-                    if !uniqueUnmapped.isEmpty {
+                    if hasBrowserFetchHook {
+                        let stateHint = hasAnyEnabled ? "已导入并启用（脚本面板与变量/事件钩子可运行），但请求体/流式 fetch 拦截对原生模型连接不生效。" : "已默认停用。"
+                        importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。\(stateHint)"
+                    } else if !uniqueUnmapped.isEmpty {
                         let hostList = formattedDiagnosticList(uniqueUnmapped, limit: 6)
-                        importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。检测到需酒馆浏览器宿主 API（\(hostList)），暂不可在本地原样执行，已默认停用。"
+                        let stateNote = hasAnyEnabled ? "已保存并在 ST-Host 中启用；部分接口（\(hostList)）将按兼容范围运行。" : "检测到需酒馆浏览器宿主 API（\(hostList)），暂不可在本地原样执行，已默认停用。"
+                        importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。\(stateNote)"
                     } else {
                         importFeedbackMessage = "已识别为\(formatTitles)并保存\(countSummary)。暂未提取到可直接运行的声明式规则或工具，你可在列表中自主决定启停。"
                     }
@@ -2484,21 +2722,26 @@ struct StoryPluginListView: View {
                     importErrorMessage = "这看起来是完整的酒馆预设 JSON（含 prompts / prompt_order），不是插件脚本。请返回「叙事预设」页面导入，导入后其中的正则、周期任务与脚本会一并识别。"
                     return
                 }
-                let isBrowserStreamPatch = lowerHead.contains("twintail")
                 let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
                 let spec = mapping.spec
                 upsertImportedPlugin(spec)
-                pluginMetadataMap[spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+                let highlights = StoryTavernPluginMapper.unsupportedHighlights(for: mapping)
+                let meta = makePluginImportMetadata(
+                    for: spec,
                     format: mapping.format,
                     unmappedFeatures: mapping.unmappedFeatures,
                     scriptButtons: mapping.scriptButtons,
-                    info: mapping.info
+                    info: mapping.info,
+                    highlights: highlights
                 )
+                pluginMetadataMap[spec.id] = meta
                 StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
+                let tier = meta.compatibilityTier ?? .browserHostOnly
+                recordImportCheckLog(spec: spec, tier: tier, summary: "\(tier.badgeTitle)：\(tier.detailNote)")
                 importErrorMessage = nil
-                if isBrowserStreamPatch {
+                if tier == .partialWithBrowserNetworkHook {
                     importFeedbackIsNotice = true
-                    importFeedbackMessage = "已保存「\(spec.name)」。这是浏览器端的流式防截断补丁，阅境已原生内置流式保活与防截断，无需启用它；保留仅供对照。"
+                    importFeedbackMessage = "已保存「\(spec.name)」（\(tier.badgeTitle)）。脚本已落盘保存（不受 UserDefaults 4 MiB 限制）；面板与事件钩子可运行，但浏览器 fetch/XHR 请求拦截不作用于原生模型直连。"
                 } else if spec.rules.isEmpty && spec.tools.isEmpty {
                     importFeedbackIsNotice = true
                     if !mapping.unmappedFeatures.isEmpty {
@@ -2520,16 +2763,51 @@ struct StoryPluginListView: View {
         }
     }
 
-    private func handleRemoteInstallResult(_ result: StoryRemotePluginInstallResult) {
+    private func handleRemoteInstallResults(_ results: [StoryRemotePluginInstallResult]) {
+        guard !results.isEmpty else { return }
+        if results.count == 1, let first = results.first {
+            handleSingleRemoteInstallResult(first)
+            return
+        }
+
+        for result in results {
+            let spec = result.spec
+            upsertImportedPlugin(spec)
+            let tier = StoryTavernPluginMapper.compatibilityTier(
+                for: spec,
+                unmappedFeatures: result.unmappedFeatures,
+                format: result.format
+            )
+            pluginMetadataMap[spec.id] = makePluginImportMetadata(
+                for: spec,
+                format: result.format,
+                unmappedFeatures: result.unmappedFeatures,
+                scriptButtons: result.scriptButtons,
+                info: result.info
+            )
+            recordImportCheckLog(spec: spec, tier: tier, summary: "URL 多项导入 · \(tier.badgeTitle)")
+        }
+        StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
+        importErrorMessage = nil
+        importFeedbackIsNotice = false
+        importFeedbackMessage = "已通过 URL 导入 \(results.count) 个插件脚本项，可在列表中查看兼容等级与运行回执。"
+        StoryHaptics.success()
+    }
+
+    private func handleSingleRemoteInstallResult(_ result: StoryRemotePluginInstallResult) {
         let spec = result.spec
         upsertImportedPlugin(spec)
-        pluginMetadataMap[spec.id] = StoryDeclarativePluginSettings.PluginImportMetadata(
+        let meta = makePluginImportMetadata(
+            for: spec,
             format: result.format,
             unmappedFeatures: result.unmappedFeatures,
             scriptButtons: result.scriptButtons,
             info: result.info
         )
+        pluginMetadataMap[spec.id] = meta
         StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
+        let tier = meta.compatibilityTier ?? .browserHostOnly
+        recordImportCheckLog(spec: spec, tier: tier, summary: "URL 导入 · \(tier.badgeTitle)：\(tier.detailNote)")
         importErrorMessage = nil
 
         let normalizedVersion: String? = {
@@ -2563,6 +2841,14 @@ struct StoryPluginListView: View {
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
         }
 
+        if tier == .partialWithBrowserNetworkHook {
+            let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
+            importFeedbackIsNotice = true
+            importFeedbackMessage = "已安装「\(spec.name)」\(versionTag)（\(tier.badgeTitle)）。脚本面板与事件钩子可运行，但浏览器 fetch 请求拦截不会作用于原生模型直连。"
+            StoryHaptics.success()
+            return
+        }
+
         if spec.rules.isEmpty && spec.tools.isEmpty {
             let versionTag = normalizedVersion.map { " v\($0)" } ?? ""
             importFeedbackIsNotice = true
@@ -2576,17 +2862,17 @@ struct StoryPluginListView: View {
         }
 
         let sourceHost = URL(string: result.sourceURL)?.host
-        var meta: [String] = []
+        var metaText: [String] = []
         if let normalizedVersion {
-            meta.append("版本 \(normalizedVersion)")
+            metaText.append("版本 \(normalizedVersion)")
         }
-        meta.append(result.format.displayTitle)
+        metaText.append(result.format.displayTitle)
         if let sourceHost, !sourceHost.isEmpty {
-            meta.append("来源 \(sourceHost)")
+            metaText.append("来源 \(sourceHost)")
         }
-        meta.append("\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则")
+        metaText.append("\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则")
         importFeedbackIsNotice = false
-        importFeedbackMessage = "已安装「\(spec.name)」（\(meta.joined(separator: " · "))）"
+        importFeedbackMessage = "已安装「\(spec.name)」（\(metaText.joined(separator: " · "))）"
         StoryHaptics.success()
     }
 
@@ -2619,6 +2905,7 @@ struct StoryPluginListView: View {
     private func deleteImportedPlugin(id: String) {
         importedPlugins.removeAll { $0.id == id }
         StoryDeclarativePluginSettings.saveAll(importedPlugins)
+        StoryPluginBundleStorage.remove(forPluginID: id)
         if pluginSuiteMap.removeValue(forKey: id) != nil {
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
         }
@@ -2631,10 +2918,16 @@ struct StoryPluginListView: View {
     }
 
     private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(appearance.secondary)
-            .padding(.horizontal, 4)
+        HStack(spacing: 6) {
+            Circle()
+                .fill(appearance.accent.opacity(0.8))
+                .frame(width: 5, height: 5)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.secondary)
+                .tracking(0.35)
+        }
+        .padding(.horizontal, 4)
     }
 
     private var insetDivider: some View {
@@ -3720,19 +4013,40 @@ private struct StoryXiaoBaiXToolModeSectionCard: View {
 private struct StoryWorldBookEditorSheet: View {
     let appearance: LibraryAppearance
     let sessionID: UUID?
+    let existing: StoryWorldBookRecord?
     let onSave: (StoryWorldBookRecord, String?) async throws -> Void
 
-    @State private var groupNameText = ""
-    @State private var keywordsText = ""
-    @State private var constant = false
-    @State private var priority = 0
-    @State private var position: StoryWorldBook.Position = .beforeHistory
-    @State private var content = ""
-    @State private var enabled = true
+    @State private var groupNameText: String
+    @State private var keywordsText: String
+    @State private var constant: Bool
+    @State private var priority: Int
+    @State private var position: StoryWorldBook.Position
+    @State private var content: String
+    @State private var enabled: Bool
     @State private var isSaving = false
     @State private var errorMessage: String?
 
     @Environment(\.dismiss) private var dismiss
+
+    init(
+        appearance: LibraryAppearance,
+        sessionID: UUID?,
+        existing: StoryWorldBookRecord? = nil,
+        existingGroupName: String? = nil,
+        onSave: @escaping (StoryWorldBookRecord, String?) async throws -> Void
+    ) {
+        self.appearance = appearance
+        self.sessionID = sessionID
+        self.existing = existing
+        self.onSave = onSave
+        self._groupNameText = State(initialValue: existingGroupName ?? existing?.groupName ?? "")
+        self._keywordsText = State(initialValue: existing?.keywords.joined(separator: ", ") ?? "")
+        self._constant = State(initialValue: existing?.constant ?? false)
+        self._priority = State(initialValue: existing?.priority ?? 0)
+        self._position = State(initialValue: existing?.position ?? .beforeHistory)
+        self._content = State(initialValue: existing?.content ?? "")
+        self._enabled = State(initialValue: existing?.enabled ?? true)
+    }
 
     private var canSave: Bool {
         !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving
@@ -3741,8 +4055,9 @@ private struct StoryWorldBookEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("触发条件") {
+                Section {
                     TextField("分组名称（可选）", text: $groupNameText)
+                        .foregroundStyle(appearance.foreground)
                         .accessibilityIdentifier("story.tavern.worldbook.editor.groupName")
 
                     Toggle("常驻注入", isOn: $constant)
@@ -3750,6 +4065,7 @@ private struct StoryWorldBookEditorSheet: View {
 
                     if !constant {
                         TextField("关键词（逗号或换行分隔）", text: $keywordsText)
+                            .foregroundStyle(appearance.foreground)
                     }
 
                     Stepper("优先级：\(priority)", value: $priority, in: -100...999)
@@ -3763,12 +4079,20 @@ private struct StoryWorldBookEditorSheet: View {
 
                     Toggle("启用", isOn: $enabled)
                         .tint(appearance.accent)
+                } header: {
+                    Text("触发条件").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
-                Section("条目内容") {
+                Section {
                     TextEditor(text: $content)
                         .frame(minHeight: 140)
+                        .foregroundStyle(appearance.foreground)
+                        .scrollContentBackground(.hidden)
+                } header: {
+                    Text("条目内容").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
                 if let errorMessage {
                     Section {
@@ -3776,19 +4100,25 @@ private struct StoryWorldBookEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(appearance.sealAccent)
                     }
+                    .listRowBackground(appearance.surface)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .storyKeyboardDismissible()
-            .navigationTitle("新增世界书条目")
+            .navigationTitle(existing == nil ? "新增世界书条目" : "编辑世界书条目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         submit()
                     }
+                    .foregroundStyle(appearance.accent)
                     .disabled(!canSave)
                 }
             }
@@ -3807,13 +4137,17 @@ private struct StoryWorldBookEditorSheet: View {
         let normalizedGroupName = StoryWorldBookGroupSettings.normalizedGroupName(groupNameText)
 
         let record = StoryWorldBookRecord(
-            sessionID: sessionID,
+            id: existing?.id ?? UUID().uuidString,
+            sessionID: existing == nil ? sessionID : existing?.sessionID.flatMap(UUID.init(uuidString:)),
             keywords: constant ? [] : parsedKeywords,
             content: trimmedContent,
             constant: constant,
             priority: priority,
+            scanDepth: existing?.scanDepth ?? 4,
             position: position,
-            enabled: enabled
+            enabled: enabled,
+            groupName: existing?.groupName,
+            spoilerGuard: existing?.spoilerGuard ?? false
         )
 
         isSaving = true
@@ -3856,31 +4190,41 @@ private struct StoryRegexEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("规则信息") {
+                Section {
                     TextField("规则名称", text: $name)
+                        .foregroundStyle(appearance.foreground)
 
                     Picker("作用阶段", selection: $stage) {
                         Text("仅展示").tag(StoryRegexPipeline.Stage.display)
                         Text("历史提示词").tag(StoryRegexPipeline.Stage.promptHistory)
+                        Text("永久源码改写").tag(StoryRegexPipeline.Stage.source)
                     }
 
                     Stepper("优先级：\(priority)", value: $priority, in: -100...999)
 
                     Toggle("启用", isOn: $enabled)
                         .tint(appearance.accent)
+                } header: {
+                    Text("规则信息").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
-                Section("表达式与替换") {
+                Section {
                     TextField("正则表达式", text: $pattern)
                         .font(.footnote.monospaced())
+                        .foregroundStyle(appearance.foreground)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
 
                     TextField("替换串（留空即删除）", text: $replacement)
                         .font(.footnote.monospaced())
+                        .foregroundStyle(appearance.foreground)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
+                } header: {
+                    Text("表达式与替换").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
                 if let errorMessage {
                     Section {
@@ -3888,14 +4232,19 @@ private struct StoryRegexEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(appearance.sealAccent)
                     }
+                    .listRowBackground(appearance.surface)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .storyKeyboardDismissible()
             .navigationTitle("新增正则规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
@@ -3974,20 +4323,28 @@ private struct StoryQuickActionEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("动作名称") {
+                Section {
                     TextField("例如：环顾四周 / 查探线索", text: $title)
+                        .foregroundStyle(appearance.foreground)
                         .accessibilityIdentifier("story.tavern.quickAction.editor.title")
+                } header: {
+                    Text("动作名称").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
                 Section {
                     TextEditor(text: $draftText)
                         .frame(minHeight: 96)
+                        .foregroundStyle(appearance.foreground)
+                        .scrollContentBackground(.hidden)
                         .accessibilityIdentifier("story.tavern.quickAction.editor.draft")
                 } header: {
-                    Text("填入草稿文本（可选）")
+                    Text("填入草稿文本（可选）").foregroundStyle(appearance.secondary)
                 } footer: {
                     Text("在剧场点击该快捷动作时，仅将文本填入可编辑输入框，绝不自动发送请求。")
+                        .foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
                 Section {
                     ForEach(variableUpdates.keys.sorted(), id: \.self) { key in
@@ -4016,35 +4373,45 @@ private struct StoryQuickActionEditorSheet: View {
                     HStack(spacing: 8) {
                         TextField("变量名", text: $pendingVarKey)
                             .font(.footnote.monospaced())
+                            .foregroundStyle(appearance.foreground)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                         TextField("变量值", text: $pendingVarValue)
                             .font(.footnote.monospaced())
+                            .foregroundStyle(appearance.foreground)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                         Button("添加") {
                             commitPendingVariable()
                         }
                         .font(.footnote.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
                         .disabled(trimmedPendingKey.isEmpty)
                     }
                 } header: {
-                    Text("同步更新分支变量（可选）")
+                    Text("同步更新分支变量（可选）").foregroundStyle(appearance.secondary)
                 } footer: {
                     Text("留空则仅填入草稿；配置后点击时会同步写入当前分支变量。")
+                        .foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .storyKeyboardDismissible()
             .navigationTitle("新增快捷动作")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         submit()
                     }
+                    .foregroundStyle(appearance.accent)
                     .disabled(!canSave)
                     .accessibilityIdentifier("story.tavern.quickAction.editor.save")
                 }
@@ -4082,7 +4449,7 @@ private struct StoryQuickActionEditorSheet: View {
 @MainActor
 private struct StoryRemotePluginInstallSheet: View {
     let appearance: LibraryAppearance
-    let onInstalled: (StoryRemotePluginInstallResult) -> Void
+    let onInstalled: ([StoryRemotePluginInstallResult]) -> Void
     @State private var urlText = ""
     @State private var isInstalling = false
     @State private var errorMessage: String?
@@ -4137,7 +4504,7 @@ private struct StoryRemotePluginInstallSheet: View {
                             .accessibilityIdentifier("story.tavern.plugins.remoteInstall.paste")
                         }
 
-                        TextField("https://github.com/RT15548/LittleWhiteBox", text: $urlText)
+                        TextField("https://example.com/plugin.json", text: $urlText)
                             .font(.footnote.monospaced())
                             .foregroundStyle(appearance.foreground)
                             .keyboardType(.URL)
@@ -4160,7 +4527,7 @@ private struct StoryRemotePluginInstallSheet: View {
                             }
                             .accessibilityIdentifier("story.tavern.plugins.remoteInstall.urlField")
 
-                        Text("支持粘贴 GitHub 仓库地址（如 https://github.com/RT15548/LittleWhiteBox）、分支路径，或 .json / .js 直链。下载后仅静态解析并映射为本地声明式规则，绝不执行远端 JavaScript。")
+                        Text("支持粘贴公开仓库地址（自动读取 manifest.json）、分支/文件直链，或任意 .json / .js 插件地址。注意带时效签名的临时附件链接过期后会返回 403/404，如失效请先保存本地再从文件导入。")
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -4321,9 +4688,9 @@ private struct StoryRemotePluginInstallSheet: View {
                 }
             }
             do {
-                let result = try await StoryTavernRemoteInstaller.install(from: targetURL)
+                let results = try await StoryTavernRemoteInstaller.installForOpenHost(from: targetURL)
                 guard !Task.isCancelled, installGeneration == generation else { return }
-                onInstalled(result)
+                onInstalled(results)
                 dismiss()
             } catch is CancellationError {
                 return
@@ -4337,18 +4704,21 @@ private struct StoryRemotePluginInstallSheet: View {
     }
 
     private func localizedInstallError(_ error: Error) -> String {
+        if let fetchError = error as? StoryPluginRemoteFetchError {
+            return fetchError.localizedDescription
+        }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .badURL, .unsupportedURL:
-                return "链接格式不受支持，请输入有效的 http/https GitHub 仓库地址或 .json / .js 直链。"
+                return "链接格式不受支持，请输入有效的 http/https GitHub 仓库地址或直链。"
             case .dataLengthExceedsMaximum:
-                return "远端文件超过内存保护范围，未安装。"
+                return "远端文件超过 64 MiB 安全保护范围，未安装。"
             case .badServerResponse, .fileDoesNotExist:
-                return "远端返回异常或未找到 manifest.json，请检查仓库地址、分支名或文件路径。"
+                return "远端返回异常或未找到 manifest.json / 插件文件，请检查链接是否有效或已过期。"
             case .cannotDecodeContentData:
-                return "远端文件不是有效的 UTF-8 文本，无法静态解析。"
+                return "远端文件不是有效的 UTF-8 文本，无法解析。"
             case .timedOut:
-                return "网络请求超时，请检查网络连接后重试。"
+                return "网络请求超时（60s），请检查网络连接或先下载到本地 JSON 后再导入。"
             case .notConnectedToInternet, .networkConnectionLost:
                 return "当前网络不可用，请联网后重试。"
             default:
@@ -4356,9 +4726,208 @@ private struct StoryRemotePluginInstallSheet: View {
             }
         }
         if error is DecodingError {
-            return "未能识别远端文件格式，请确认指向声明式插件 JSON 或酒馆扩展 manifest.json。"
+            return "未能识别远端文件格式，请确认指向声明式插件 JSON、酒馆助手脚本包或 manifest.json。"
         }
         return "安装失败：\(error.localizedDescription)"
+    }
+}
+
+// MARK: - Shared Plugin Compatibility & Execution Receipt Views
+
+@MainActor
+struct StoryPluginCompatibilityBadgePill: View {
+    let tier: StoryPluginCompatibilityTier
+    let appearance: LibraryAppearance
+
+    var body: some View {
+        let colors: (fg: Color, bg: Color) = {
+            switch tier {
+            case .nativeDeclarative:
+                return (appearance.accent, appearance.accentSoft)
+            case .scriptHostCompatible:
+                return (appearance.accent, appearance.accent.opacity(0.12))
+            case .partialWithBrowserNetworkHook:
+                return (appearance.sealAccent, appearance.sealSoft)
+            case .browserHostOnly:
+                return (appearance.secondary, appearance.subtleSurface)
+            }
+        }()
+        return Text(tier.badgeTitle)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(colors.fg)
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(colors.bg, in: Capsule())
+    }
+}
+
+@MainActor
+struct StoryPluginLatestRunReceiptLine: View {
+    let entry: StoryPluginExecutionEntry
+    let appearance: LibraryAppearance
+
+    var body: some View {
+        let statusColor: Color = {
+            switch entry.status {
+            case .effective:
+                return appearance.accent
+            case .noOp:
+                return appearance.secondary
+            case .partialNetworkOnly, .timedOut, .failed:
+                return appearance.sealAccent
+            }
+        }()
+        return HStack(spacing: 4) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 5, height: 5)
+            Text("最近·\(entry.phase.title)：\(entry.effectsSummary)")
+                .font(.caption2)
+                .foregroundStyle(statusColor)
+                .lineLimit(1)
+            if entry.durationMs > 0 {
+                Text("(\(entry.durationMs)ms)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+            }
+        }
+    }
+}
+
+@MainActor
+struct StoryPluginExecutionLogSection: View {
+    let entries: [StoryPluginExecutionEntry]
+    let sessionID: UUID?
+    let appearance: LibraryAppearance
+    let onClear: () -> Void
+    @State private var isExpanded = false
+
+    private var filteredEntries: [StoryPluginExecutionEntry] {
+        if let sessionID {
+            let scoped = entries.filter { $0.sessionID == nil || $0.sessionID == sessionID }
+            if !scoped.isEmpty { return Array(scoped.prefix(20)) }
+        }
+        return Array(entries.prefix(20))
+    }
+
+    private var hasIssue: Bool {
+        filteredEntries.prefix(3).contains { $0.status == .failed || $0.status == .timedOut }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(hasIssue ? appearance.sealAccent : (filteredEntries.isEmpty ? appearance.secondary.opacity(0.4) : appearance.accent))
+                        .frame(width: 6, height: 6)
+                    Text("运行与兼容回执")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                    Text(filteredEntries.isEmpty ? "暂无" : "\(filteredEntries.count) 条")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                    Spacer(minLength: 4)
+                    if isExpanded && !filteredEntries.isEmpty {
+                        Button("清除", action: onClear)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.secondary)
+                            .buttonStyle(.plain)
+                    }
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                if filteredEntries.isEmpty {
+                    Text("发送故事回合、触发工具或打开脚本面板后，这里会记录每次生效状态与耗时。")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(filteredEntries.enumerated()), id: \.element.id) { idx, entry in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(appearance.edge.opacity(0.4))
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 14)
+                            }
+                            logRow(entry)
+                        }
+                    }
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+                    }
+                }
+            }
+        }
+    }
+
+    private func logRow(_ entry: StoryPluginExecutionEntry) -> some View {
+        let statusColor: Color = {
+            switch entry.status {
+            case .effective: return appearance.accent
+            case .noOp: return appearance.secondary
+            case .partialNetworkOnly, .timedOut, .failed: return appearance.sealAccent
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(entry.pluginName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .lineLimit(1)
+                Text(entry.phase.title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(appearance.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(appearance.subtleSurface, in: Capsule())
+                Text(entry.engine.title)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                Text(entry.status.title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(statusColor)
+            }
+            HStack(spacing: 6) {
+                Text(entry.detailSummary.isEmpty ? entry.effectsSummary : entry.detailSummary)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if entry.durationMs > 0 {
+                    Text("\(entry.durationMs)ms")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -4491,5 +5060,96 @@ private struct StoryRegexAndMacroDebuggerCard: View {
                 .allowsHitTesting(false)
         }
         .accessibilityIdentifier("story.tavern.regex.debugger")
+    }
+}
+
+/// Compact 3-mode selector for SillyTavern script compatibility, external sub-API access, and pure-direct bypass.
+@MainActor
+struct StoryPluginBridgeControlsCard: View {
+    let appearance: LibraryAppearance
+
+    @AppStorage(StoryPluginBridgeSettings.virtualFetchBridgeEnabledKey) private var virtualFetchEnabled = true
+    @AppStorage(StoryPluginBridgeSettings.allowExternalNetworkKey) private var allowExternalNet = true
+    @AppStorage(StoryPluginBridgeSettings.bypassVirtualBridgeKey) private var bypassBridge = false
+
+    private enum BridgeMode: String, CaseIterable {
+        case openCompatible = "开放兼容"
+        case localOnly = "仅本地脚本"
+        case directBypass = "纯净直连"
+    }
+
+    private var currentMode: BridgeMode {
+        if bypassBridge || !virtualFetchEnabled { return .directBypass }
+        return allowExternalNet ? .openCompatible : .localOnly
+    }
+
+    private var summaryLine: String {
+        switch currentMode {
+        case .openCompatible:
+            return "常驻宿主 + 虚拟 fetch 代理 + 副 API 联网（主 API Key 绝不暴露给 JS，工具冲突自动避让）"
+        case .localOnly:
+            return "允许插件通过虚拟 fetch 修改主请求，但禁止脚本向外部域名/副 API 发起请求"
+        case .directBypass:
+            return "暂时绕过第三方插件的网络拦截与重写，下一回合恢复纯粹原生请求"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Text("兼容运行策略")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.secondary)
+                Spacer(minLength: 4)
+                Text(currentMode.rawValue)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(currentMode == .directBypass ? appearance.sealAccent : appearance.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(
+                        currentMode == .directBypass ? appearance.sealSoft : appearance.accentSoft,
+                        in: Capsule()
+                    )
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+
+            Picker("兼容运行策略", selection: Binding(
+                get: { currentMode },
+                set: { next in
+                    switch next {
+                    case .openCompatible:
+                        virtualFetchEnabled = true
+                        allowExternalNet = true
+                        bypassBridge = false
+                    case .localOnly:
+                        virtualFetchEnabled = true
+                        allowExternalNet = false
+                        bypassBridge = false
+                    case .directBypass:
+                        bypassBridge = true
+                    }
+                }
+            )) {
+                ForEach(BridgeMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .accessibilityIdentifier("story.tavern.plugins.bridgeMode")
+
+            Text(summaryLine)
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+        }
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
+        }
     }
 }

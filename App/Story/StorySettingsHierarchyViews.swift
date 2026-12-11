@@ -12,25 +12,28 @@ struct StoryConfigGroupCard<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+            HStack(spacing: 7) {
+                Circle()
                     .fill(appearance.accent)
-                    .frame(width: 3, height: 14)
+                    .frame(width: 5, height: 5)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(LibraryAppearance.sectionTitleFont)
-                    .foregroundStyle(appearance.foreground)
+                    .font(.caption.weight(.semibold))
+                    .tracking(0.35)
+                    .foregroundStyle(appearance.secondary)
                     .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 4)
 
             content()
                 .background(
                     appearance.surface,
-                    in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.78), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.65)
                         .allowsHitTesting(false)
                 }
         }
@@ -50,37 +53,53 @@ struct StoryConfigActionRow: View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: icon)
                 .font(.subheadline.weight(.medium))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(appearance.accent)
-                .frame(width: 32, height: 32)
+                .frame(width: 30, height: 30)
                 .background(
-                    appearance.accentSoft,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.9 : 0.85),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                 )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
+                    .lineLimit(1)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
+                    .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 8)
 
             if !badgeText.isEmpty {
-                Text(badgeText)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
-                        in: Capsule()
-                    )
+                HStack(spacing: 4) {
+                    if isHighlighted {
+                        Circle()
+                            .fill(appearance.accent)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                    Text(badgeText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
+                    in: Capsule()
+                )
             }
 
             Image(systemName: "chevron.right")
@@ -89,7 +108,7 @@ struct StoryConfigActionRow: View {
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 13)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -160,7 +179,7 @@ struct StoryConfigCardQuickStartBar: View {
                     if isStarting {
                         ProgressView()
                             .controlSize(.mini)
-                            .tint(.white)
+                            .tint(appearance.primaryButtonForeground)
                     } else {
                         Image(systemName: "sparkles")
                             .font(.caption2.weight(.semibold))
@@ -169,7 +188,7 @@ struct StoryConfigCardQuickStartBar: View {
                     Text(isStarting ? "建局中…" : "用此角色卡直接开局")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(appearance.primaryButtonForeground)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(appearance.accent, in: Capsule())
@@ -225,10 +244,15 @@ struct StoryIllustrationSettingsSubpage: View {
 
                         HStack(spacing: 12) {
                             Image(systemName: "photo.artframe")
-                                .font(.subheadline.weight(.medium))
+                                .font(.footnote.weight(.semibold))
+                                .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(appearance.accent)
-                                .frame(width: 32, height: 32)
-                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .frame(width: 30, height: 30)
+                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                        .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
+                                }
                                 .accessibilityHidden(true)
                             Toggle(isOn: $autoGenerateImages) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -387,10 +411,15 @@ struct StoryReadingDisplaySubpage: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 10) {
                                 Image(systemName: "text.alignleft")
-                                    .font(.subheadline.weight(.medium))
+                                    .font(.footnote.weight(.semibold))
+                                    .symbolRenderingMode(.hierarchical)
                                     .foregroundStyle(appearance.accent)
-                                    .frame(width: 32, height: 32)
-                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .frame(width: 30, height: 30)
+                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                            .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
+                                    }
                                     .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("阅读留白与行距")

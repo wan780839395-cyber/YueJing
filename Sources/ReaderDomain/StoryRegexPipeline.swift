@@ -4,8 +4,8 @@ import JavaScriptCore
 
 /// Operates only on derived strings. Stored turns and canon never enter a write path here.
 public struct StoryRegexPipeline: Sendable {
-    public enum Stage: String, Codable, Sendable { case promptHistory, display }
-    enum Placement: Int { case action = 1, narration = 2, worldInfo = 5, reasoning = 6 }
+    public enum Stage: String, Codable, Sendable { case source, promptHistory, display }
+    public enum Placement: Int, Sendable { case action = 1, narration = 2, worldInfo = 5, reasoning = 6 }
     public struct Rule: Sendable {
         public var enabled: Bool
         public let stage: Stage
@@ -154,16 +154,19 @@ public struct StoryRegexPipeline: Sendable {
     }
 
     /// Only explicit, read-only macro values are substituted. Unknown tokens remain literal.
-    public static func macroValues(user: String, character: String, variables: [String: String]) -> [String: String] {
-        var result = ["user": user, "char": character]
+    public static func macroValues(user: String, character: String, variables: [String: String], globalVariables: [String: String] = [:], persona: String = "") -> [String: String] {
+        var result = ["user": user, "char": character, "persona": persona]
+        for (name, value) in globalVariables {
+            for prefix in ["getglobalvar::"] { result[prefix + name] = value }
+        }
         for (name, value) in variables {
             for prefix in ["getvar::", "xbgetvar::", "var::"] { result[prefix + name] = value }
         }
         return result
     }
     private static let macroToken = try! NSRegularExpression(pattern: #"\{\{([^{}]+)\}\}"#)
-    private static func substituted(_ pattern: String, mode: Int, macros: [String: String]) -> String? {
-        guard mode == 1 || mode == 2, !macros.isEmpty else { return pattern }
+    private static func substituted(_ pattern: String, mode: Int, macros: [String: String], expandRegardlessOfMode: Bool = false) -> String? {
+        guard expandRegardlessOfMode || mode == 1 || mode == 2, !macros.isEmpty else { return pattern }
         let source = pattern as NSString
         var result = "", cursor = 0, remaining = StoryBuffer.maxBytes
         func append(_ text: String) -> Bool {
@@ -174,10 +177,31 @@ public struct StoryRegexPipeline: Sendable {
         }
         for match in macroToken.matches(in: pattern, range: NSRange(location: 0, length: source.length)) {
             let token = source.substring(with: match.range(at: 1))
-            guard let value = macros[token] else { continue }
+            let lower = token.lowercased()
+            let direct = macros[token] ?? macros[lower]
+            let resolved: String? = direct ?? {
+                if lower.hasPrefix("getvar::") || lower.hasPrefix("xbgetvar::") || lower.hasPrefix("var::"),
+                   let sep = token.range(of: "::") {
+                    let key = String(token[sep.upperBound...])
+                    if let hit = macros["getvar::" + key] { return hit }
+                    let rootKeys = key.components(separatedBy: ".")
+                    if let first = rootKeys.first, let raw = macros["getvar::" + first] {
+                        return StoryVariablePath.read(key, in: [first: raw])
+                    }
+                } else if lower.hasPrefix("getglobalvar::"), let sep = token.range(of: "::") {
+                    let key = String(token[sep.upperBound...])
+                    if let hit = macros["getglobalvar::" + key] { return hit }
+                    let rootKeys = key.components(separatedBy: ".")
+                    if let first = rootKeys.first, let raw = macros["getglobalvar::" + first] {
+                        return StoryVariablePath.read(key, in: [first: raw])
+                    }
+                }
+                return nil
+            }()
+            guard let value = resolved else { continue }
             guard value.utf8.count <= remaining,
                   append(source.substring(with: NSRange(location: cursor, length: match.range.location-cursor))),
-                  append(mode == 2 ? NSRegularExpression.escapedPattern(for: value) : value) else { return nil }
+                  append(mode == 2 && !expandRegardlessOfMode ? NSRegularExpression.escapedPattern(for: value) : value) else { return nil }
             cursor = NSMaxRange(match.range)
         }
         return append(source.substring(from: cursor)) ? result : nil
@@ -187,8 +211,9 @@ public struct StoryRegexPipeline: Sendable {
     public func addingPresetRules(_ imported: [StoryRegexRule], macros: [String: String] = [:]) -> Self {
         var result = self
         var factory: JSValue?
-        for source in imported where source.enabled && source.stages.contains(where: { $0 != .source }) {
+        for source in imported where source.enabled && !source.stages.isEmpty {
             var body = source.pattern, syntax = "native"
+            let rawReplacement = Self.substituted(source.replacement, mode: source.substituteRegex, macros: macros, expandRegardlessOfMode: true) ?? source.replacement
             let pattern: Pattern, replacement: String
             if body.hasPrefix("/") {
                 guard let end = body.lastIndex(of: "/"), end != body.startIndex else { continue }
@@ -198,12 +223,12 @@ public struct StoryRegexPipeline: Sendable {
                 if factory == nil { factory = JSContext()?.evaluateScript(Literal.factorySource) }
                 guard let factory, let re = Literal(factory: factory, body: body, flags: flags) else { continue }
                 pattern = .literal(re); syntax = "js:" + flags.sorted().map(String.init).joined()
-                replacement = source.replacement.replacingOccurrences(of: "{{match}}", with: "$&", options: .caseInsensitive)
+                replacement = rawReplacement.replacingOccurrences(of: "{{match}}", with: "$&", options: .caseInsensitive)
             } else {
                 guard let expanded = Self.substituted(body, mode: source.substituteRegex, macros: macros) else { continue }; body = expanded
                 // Legacy non-literal rules may contain ICU-only syntax such as (?s).
                 guard let re = try? NSRegularExpression(pattern: body) else { continue }
-                pattern = .native(re); replacement = Self.nativeTemplate(source.replacement)
+                pattern = .native(re); replacement = Self.nativeTemplate(rawReplacement)
             }
             for importedStage in source.stages {
                 guard let stage = Stage(rawValue: importedStage.rawValue),
@@ -240,5 +265,9 @@ public struct StoryRegexPipeline: Sendable {
 
     public func displayText(_ narration: String, depth: Int? = nil) -> String {
         apply(.display, to: narration, placement: .narration, depth: depth)
+    }
+
+    public func sourceText(_ text: String, placement: Placement = .narration, depth: Int? = nil) -> String {
+        apply(.source, to: text, placement: placement, depth: depth)
     }
 }

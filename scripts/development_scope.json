@@ -8,72 +8,8 @@
       "name": "presetNullFieldsRegexMatchTokenDepthAndWorldBookSelectivePositionAlignWithSillyTavern"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
-    },
-    {
       "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
       "name": "stHostBridgeBroadcastsEventsAndRunsGenerateRawAndMutations"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "openingPartsIgnoreThinkingPlaceholdersAndPreservePresetSectionsAcrossPresets"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "sixAttributesEnforceBudgetAndTranslateExtremeScores"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "anchorIllustrationDirectorRoutesByAnchorAndRespectsToggles"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "htmlFenceWithInnerBackticksAndInlineTagsParseAndDetectInteractiveOptions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "staticAvatarLeavesInlineGuidanceNearActionAndDirectorRequiresConsent"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "blindBoxRollChargesNonRefundableTicketsAndCapsNegativeFlaws"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "worldDeconstructionCachePersistsUpdatesClearsAndEvictsOldestBeyondTwentyFour"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "visualStoreDecodeCacheReflectsUpsertClearAndDirectDefaultsWrites"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "thirdTurnImageGuidanceFollowsPresetTailAndIgnoresReasoningMarkers"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "startingRealmCostsRespectBudgetAndOpeningStageIsOptional"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "seededSingleDrawUsesTierWeightsRatherThanCatalogSize"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "directorSkipsMalformedTagsInsideReasoningWithoutMovingUTF16Anchors"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "recurringAnalysisFailureReportsAuxiliaryNoticeWithoutFailingTurn"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "name": "duePresetTaskFailureReportsAuxiliaryNoticeWithoutBlockingRemainingTasks"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
-      "name": "staleScriptEditCannotOverwriteNewerTurn"
     },
     {
       "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
@@ -88,16 +24,40 @@
       "name": "tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs"
     },
     {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "worldBookRecursionControlsPermanentRegexAndAtomicRegenerate"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "declarativePluginMergesBranchGlobalsAndHydratesNestedObjects"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "name": "remoteBundleInstallerAndPipedSTscriptCommands"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "frontendBlocksTemplatesAndBridgeStayDataOnly"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "openingPartsIgnoreThinkingPlaceholdersAndPreservePresetSectionsAcrossPresets"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "name": "staleScriptEditCannotOverwriteNewerTurn"
+    },
+    {
       "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
       "name": "imageCatalogRepairsAuthorizationAndProtocol"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "runtimeRecordFreezesSamplingAndExplicitHistoryWindow"
-    },
-    {
       "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
       "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
+    },
+    {
+      "file": "YueJingHostTests/ReaderThemeUpdateTests.swift",
+      "name": "sameThemeUpdatesAreIdempotentAndRealChangesStillApply"
     }
   ],
   "build_timeout_seconds": 900,

@@ -18,9 +18,86 @@ public enum StoryTavernPluginFormat: String, Codable, Equatable, Sendable {
     }
 }
 
+public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
+    case nativeDeclarative
+    case scriptHostCompatible
+    case partialWithBrowserNetworkHook
+    case browserHostOnly
+
+    public var badgeTitle: String {
+        switch self {
+        case .nativeDeclarative: return "原生规则·全支持"
+        case .scriptHostCompatible: return "ST-Host 脚本"
+        case .partialWithBrowserNetworkHook: return "含浏览器 fetch 拦截"
+        case .browserHostOnly: return "浏览器宿主扩展"
+        }
+    }
+
+    public var detailNote: String {
+        switch self {
+        case .nativeDeclarative:
+            return "声明式规则与工具由原生引擎直接执行。"
+        case .scriptHostCompatible:
+            return "事件钩子、变量、提示词注入与脚本面板可在 ST-Host 中运行。"
+        case .partialWithBrowserNetworkHook:
+            return "面板按钮与事件钩子可载入，但改写 window.fetch / XHR 请求体与流式响应的模块无法拦截原生 Swift 请求。"
+        case .browserHostOnly:
+            return "未提取到可直接运行的原生规则、工具或脚本事件。"
+        }
+    }
+}
+
 /// Static import preview, not a JS host. Unmapped features are reported alongside usable mappings.
 public enum StoryTavernPluginMapper {
     static let scriptLimit = StoryBuffer.maxBytes
+
+    public static func requiresBrowserNetworkHook(_ source: String?) -> Bool {
+        guard let source, !source.isEmpty else { return false }
+        let markers = [
+            "window.fetch", "twintailPlugin", "__AR6__", "FETCH_MARKER",
+            "CHAT_ENDPOINT", "XMLHttpRequest", "fetch("
+        ]
+        return markers.contains { source.contains($0) }
+    }
+
+    public static func compatibilityTier(
+        for spec: StoryDeclarativePluginSpec,
+        unmappedFeatures: [String],
+        format: StoryTavernPluginFormat
+    ) -> StoryPluginCompatibilityTier {
+        let hasScript = !(spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if format == .declarativeSpec || (!spec.rules.isEmpty && !hasScript) {
+            return .nativeDeclarative
+        }
+        if hasScript {
+            let unmappedSet = Set(unmappedFeatures)
+            let hasNetworkHook = !unmappedSet.isDisjoint(with: ["fetch", "XMLHttpRequest", "WebSocket"])
+                || requiresBrowserNetworkHook(spec.scriptSource)
+            return hasNetworkHook ? .partialWithBrowserNetworkHook : .scriptHostCompatible
+        }
+        if !spec.tools.isEmpty || !spec.rules.isEmpty {
+            return .nativeDeclarative
+        }
+        return .browserHostOnly
+    }
+
+    public static func unsupportedHighlights(for mapping: Mapping) -> [String] {
+        var notes: [String] = []
+        let tier = compatibilityTier(for: mapping.spec, unmappedFeatures: mapping.unmappedFeatures, format: mapping.format)
+        if tier == .partialWithBrowserNetworkHook {
+            notes.append("浏览器 fetch/XHR 请求与流式拦截（原生模型连接不经过浏览器 fetch）")
+        }
+        let filtered = mapping.unmappedFeatures.filter {
+            !["TavernHelper", "SillyTavern", "eventOn", "eventOnce", "tavern_events",
+              "getChatMessages", "setChatMessages", "injectPrompts", "uninjectPrompts",
+              "setExtensionPrompt", "getPreset", "setPreset", "getWorldbook",
+              "createWorldbookEntries", "updateWorldbookWith", "getVariables",
+              "insertOrAssignVariables", "replaceVariables", "updateVariablesWith",
+              "getButtonEvent", "appendInexistentScriptButtons", "generateRaw"].contains($0)
+        }
+        notes.append(contentsOf: filtered.prefix(5))
+        return notes
+    }
 
     public struct Mapping: Sendable {
         public let spec: StoryDeclarativePluginSpec
@@ -296,7 +373,9 @@ private struct Preview {
     mutating func analyzeScript(_ source: String) {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if trimmed.contains("twintailPlugin") || explicitID == "twintailPlugin" || name == "twintailPlugin" { info = "浏览器流式补丁不在此运行。阅境使用原生流式连接与中断检测。"; return }
+        if trimmed.contains("twintailPlugin") || explicitID == "twintailPlugin" || name == "twintailPlugin" {
+            info = "检测到浏览器流式与 fetch 拦截补丁：面板按钮与事件钩子可载入，但原生模型连接不经过浏览器 fetch。"
+        }
         if capturedScriptSource == nil { capturedScriptSource = trimmed }
         var script = Script(trimmed)
         issues.formUnion(script.hostFeatures())
@@ -326,7 +405,7 @@ private struct Preview {
             rules.append(.onToolCall(toolName: tool.name, actions: body.actions, result: result))
         }
         let resolvedID = explicitID ?? "tavern:\(name)"
-        let hasRuntimeScript = (capturedScriptSource?.isEmpty == false)
+        let hasRuntimeScript = (format == .tavernHelperScript) && (capturedScriptSource?.isEmpty == false)
         let enabled = sourceEnabled && (!tools.isEmpty || !rules.isEmpty || hasRuntimeScript)
         let spec = Spec(id: resolvedID, name: name, enabled: enabled, tools: tools, rules: rules, scriptSource: capturedScriptSource)
         return .init(

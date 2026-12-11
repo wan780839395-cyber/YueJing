@@ -53,11 +53,11 @@ struct StoryModelReply: Sendable {
 }
 
 /// Byte-oriented framing: URLSession.AsyncBytes.lines would allocate an unbounded line first.
-struct StoryModelSSEParser {
-    enum Format { case stream, json }
-    static let maxBytes = StoryBuffer.maxBytes
+public struct StoryModelSSEParser: Sendable {
+    public enum Format: Sendable { case stream, json }
+    public static let maxBytes = StoryBuffer.maxBytes
 
-    let format: Format
+    public let format: Format
     private var total = 0
     private var line = Data()
     private var payload = Data() // One SSE event, or one bounded JSON response.
@@ -66,19 +66,19 @@ struct StoryModelSSEParser {
     private var stopped = false
     private let allowsTools: Bool
     private var calls: [Int: StoryToolCall] = [:]
-    var hasToolOutput: Bool { !calls.isEmpty }
+    public var hasToolOutput: Bool { !calls.isEmpty }
     private var toolStop = false
     private var errorEvent = false
-    private(set) var done = false
-    var hasTerminalStop: Bool { stopped || done }
-    private(set) var text = ""
+    public private(set) var done = false
+    public var hasTerminalStop: Bool { stopped || done }
+    public private(set) var text = ""
     private var inReasoning = false
     private var hasProse = false
 
-    init(format: Format, allowsTools: Bool = false) { self.format = format; self.allowsTools = allowsTools }
+    public init(format: Format, allowsTools: Bool = false) { self.format = format; self.allowsTools = allowsTools }
 
     /// True only when a complete event appended visible text.
-    mutating func feed(_ byte: UInt8) throws -> Bool {
+    public mutating func feed(_ byte: UInt8) throws -> Bool {
         guard total < Self.maxBytes else { throw StoryModelTransportError.responseTooLarge }
         total += 1
         if format == .json { payload.append(byte); return false }
@@ -193,7 +193,7 @@ struct StoryModelSSEParser {
         if inReasoning { text += "\n</thinking>\n\n"; inReasoning = false }
     }
 
-    mutating func finish() throws -> String {
+    public mutating func finish() throws -> String {
         try finishReply().text
     }
 

@@ -210,32 +210,142 @@ public struct StoryModelTransport: Sendable {
             try Task.checkCancellation()
             if reply.calls.isEmpty { return reply.text }
             guard round < 4 else { throw StoryModelTransportError.toolRoundLimit }
-            guard var payload = try JSONSerialization.jsonObject(with: next) as? [String: Any],
-                  var messages = payload["messages"] as? [[String: Any]], payload["tool_choice"] as? String != "none"
-            else { throw StoryModelTransportError.unsupportedTools }
-            let forced = (payload["tool_choice"] as? [String: Any])?["function"] as? [String: String]
-            let work = try reply.calls.map { call -> (StoryBoundTool, Data) in
-                let arguments = Data(call.arguments.utf8)
-                guard let tool = tools.first(where: { $0.name == call.name }), forced == nil || forced?["name"] == call.name
-                else { throw StoryModelTransportError.unsupportedTools }
-                guard (try? JSONSerialization.jsonObject(with: arguments)) is [String: Any] else { throw StoryModelTransportError.malformed }
-                return (tool, arguments)
-            }
-            messages.append(["role": "assistant", "content": reply.text, "tool_calls": reply.calls.map {
-                ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.arguments]] as [String: Any]
-            }])
-            for (call, (tool, args)) in zip(reply.calls, work) {
-                try Task.checkCancellation()
-                let output = try await tool.handle(args)
-                guard output.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-                messages.append(["role": "tool", "tool_call_id": call.id, "content": output])
-            }
-            payload["messages"] = messages
-            payload["tool_choice"] = "auto" // A forced first call must still allow a final text response.
-            next = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-            guard next.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+            next = try await appendToolRoundMessages(body: next, replyText: reply.text, calls: reply.calls, tools: tools)
         }
         throw StoryModelTransportError.toolRoundLimit
+    }
+
+    static func appendToolRoundMessages(
+        body: Data,
+        replyText: String,
+        calls: [StoryToolCall],
+        tools: [StoryBoundTool]
+    ) async throws -> Data {
+        guard var payload = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+              var messages = payload["messages"] as? [[String: Any]], payload["tool_choice"] as? String != "none"
+        else { throw StoryModelTransportError.unsupportedTools }
+        let forced = (payload["tool_choice"] as? [String: Any])?["function"] as? [String: String]
+        let work = try calls.map { call -> (StoryBoundTool, Data) in
+            let arguments = Data(call.arguments.utf8)
+            guard let tool = tools.first(where: { $0.name == call.name }), forced == nil || forced?["name"] == call.name
+            else { throw StoryModelTransportError.unsupportedTools }
+            guard (try? JSONSerialization.jsonObject(with: arguments)) is [String: Any] else { throw StoryModelTransportError.malformed }
+            return (tool, arguments)
+        }
+        messages.append(["role": "assistant", "content": replyText, "tool_calls": calls.map {
+            ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.arguments]] as [String: Any]
+        }])
+        for (call, (tool, args)) in zip(calls, work) {
+            try Task.checkCancellation()
+            let output = try await tool.handle(args)
+            guard output.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+            messages.append(["role": "tool", "tool_call_id": call.id, "content": output])
+        }
+        payload["messages"] = messages
+        payload["tool_choice"] = "auto" // A forced first call must still allow a final text response.
+        let next = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        guard next.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        return next
+    }
+
+    /// Streams raw upstream HTTP status + SSE/JSON byte chunks for the ST-Host virtual `/api/backends/...` bridge.
+    /// Vault credentials are attached strictly inside this native call and are never exposed to WebKit JS.
+    public static func streamRawExchange(
+        configuration: StoryModelConfiguration,
+        body: Data,
+        requireDirectApproval: Bool = false,
+        terminalGraceSeconds: Double = 4.0,
+        onHeaders: @escaping @Sendable (_ statusCode: Int, _ contentType: String) async -> Void,
+        onChunk: @escaping @Sendable (Data) async -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        struct VirtualTerminalGraceDone: Error {}
+        let request = try Self.request(
+            configuration: configuration,
+            body: body,
+            record: StoryModelVault.readRecord(matching: configuration),
+            requireDirectApproval: requireDirectApproval
+        )
+        let firstOutput = StoryFirstOutput()
+        do {
+            try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    defer { group.cancelAll() }
+                    let (doneSignal, signalCont) = AsyncStream<Void>.makeStream()
+                    defer { signalCont.finish() }
+
+                    group.addTask {
+                        for await _ in doneSignal {
+                            try await Task.sleep(for: .seconds(terminalGraceSeconds))
+                            throw VirtualTerminalGraceDone()
+                        }
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(request.timeoutInterval))
+                        if firstOutput.pending { throw URLError(.timedOut) }
+                    }
+                    group.addTask {
+                        let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                        let task = bytes.task
+                        defer { task.cancel() }
+                        try await withTaskCancellationHandler {
+                            guard let http = response as? HTTPURLResponse else {
+                                throw StoryModelTransportError.unsupportedResponse
+                            }
+                            let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? (http.mimeType ?? "application/json")
+                            let limit = (200..<300).contains(http.statusCode) ? StoryModelSSEParser.maxBytes : (128 * 1024)
+                            await onHeaders(http.statusCode, contentType)
+
+                            var total = 0
+                            var buffer = Data()
+                            var nextFlush = ContinuousClock.now
+                            var sawDone = false
+
+                            for try await byte in bytes {
+                                try Task.checkCancellation()
+                                guard total < limit else {
+                                    throw StoryModelTransportError.responseTooLarge
+                                }
+                                if total == 0 { firstOutput.mark() }
+                                total += 1
+                                buffer.append(byte)
+
+                                if !sawDone, byte == 10 || buffer.count >= 512 {
+                                    let tail = String(data: buffer.suffix(32), encoding: .utf8) ?? ""
+                                    if tail.contains("[DONE]") {
+                                        sawDone = true
+                                        signalCont.yield(())
+                                    }
+                                }
+
+                                let now = ContinuousClock.now
+                                if byte == 10 || buffer.count >= 1024 || now >= nextFlush {
+                                    let chunk = buffer
+                                    buffer.removeAll(keepingCapacity: true)
+                                    nextFlush = now.advanced(by: .milliseconds(45))
+                                    await onChunk(chunk)
+                                }
+                            }
+                            if !buffer.isEmpty {
+                                await onChunk(buffer)
+                            }
+                        } onCancel: { task.cancel() }
+                    }
+
+                    while try await group.next() != nil {
+                        group.cancelAll()
+                        return
+                    }
+                }
+            }
+        } catch is VirtualTerminalGraceDone {
+            // Stream cleanly completed after `[DONE]` and terminal grace expired.
+        } catch let transportError as StoryModelTransportError {
+            throw transportError
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            throw StoryModelConnectionError(error)
+        }
     }
 
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,

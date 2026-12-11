@@ -102,7 +102,8 @@ public struct StorySceneBrief: Sendable {
     let history: [StoryModelMessage]
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
-         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, regexMacros: [String: String] = [:]) {
+         regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, regexMacros: [String: String] = [:],
+         expandTemplate: (String) -> String = { $0 }) {
         let card = session.profile?.tavernCard
         regex = baseRegex.addingPresetRules(card?.regexRules ?? [], macros: regexMacros)
         sessionID = session.id; bookID = session.bookID; bookVersion = session.versionID
@@ -113,16 +114,24 @@ public struct StorySceneBrief: Sendable {
         var rows = [identity,canon] + memory.entries
         var messages = [StoryModelMessage(role:"user",content:identity.text + "\n原著依据（仅限开局节选，不代表所有人物知情）：\n" + canon.text)]
         // Keep identity and frozen canon at history[0]; card instructions and examples are not events.
-        if let text = card?.systemPrompt, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            messages.append(.init(role: "system", content: text))
+        if let rawText = card?.systemPrompt, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let text = expandTemplate(rawText)
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages.append(.init(role: "system", content: text))
+            }
         }
-        if includeCardExamples, let text = card?.mesExample, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            messages.append(.init(role: "user", content: "角色卡对白示例（非已发生事件）：\n" + text))
+        if includeCardExamples, let rawText = card?.mesExample, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let text = expandTemplate(rawText)
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages.append(.init(role: "user", content: "角色卡对白示例（非已发生事件）：\n" + text))
+            }
         }
         if let opening = session.customOpening, !opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let source = "本局序幕（分支开场白，非原著引文）"
             let cleanOpening = StoryThinkingExtractor.extract(from: opening).prose.trimmingCharacters(in: .whitespacesAndNewlines)
-            let promptOpening = regex.apply(.promptHistory, to: cleanOpening.isEmpty ? opening : cleanOpening, placement: .narration, depth: turns.count)
+            let expandedOpening = expandTemplate(cleanOpening.isEmpty ? opening : cleanOpening)
+            let sourcedOpening = regex.apply(.source, to: expandedOpening, placement: .narration, depth: turns.count)
+            let promptOpening = regex.apply(.promptHistory, to: sourcedOpening, placement: .narration, depth: turns.count)
             rows.append(.init(.branchState, opening, source))
             messages.append(.init(role: "user", content: source + "：\n" + promptOpening))
         }
@@ -132,18 +141,29 @@ public struct StorySceneBrief: Sendable {
             let depth = max(0, turnCount - 1 - offset)
             rows.append(.init(.recentAction,turn.action,"最近回合内的玩家意图，不证明成功",sequence:turn.sequence))
             rows.append(.init(.recentNarration,turn.narration,"最近回合已保存的分支正文",sequence:turn.sequence))
-            messages += [.init(role: "user", content: regex.apply(.promptHistory, to: turn.action, placement: .action, depth: depth)),
-                         .init(role: "assistant", content: regex.apply(.promptHistory, to: turn.narration, placement: .narration, depth: depth))]
+            let sourcedAction = regex.apply(.source, to: turn.action, placement: .action, depth: depth)
+            let sourcedNarration = regex.apply(.source, to: turn.narration, placement: .narration, depth: depth)
+            messages += [.init(role: "user", content: regex.apply(.promptHistory, to: sourcedAction, placement: .action, depth: depth)),
+                         .init(role: "assistant", content: regex.apply(.promptHistory, to: sourcedNarration, placement: .narration, depth: depth))]
         }
         var actionSlot = messages.count
-        rows.append(.init(.playerAction,action,"本轮行动，结果尚未发生")); messages.append(.init(role:"user",content:action))
-        if let text = card?.postHistoryInstructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            messages.append(.init(role: "system", content: text))
+        if !action.isEmpty {
+            let sourcedCurrentAction = regex.apply(.source, to: action, placement: .action, depth: 0)
+            let promptCurrentAction = regex.apply(.promptHistory, to: sourcedCurrentAction, placement: .action, depth: 0)
+            rows.append(.init(.playerAction, sourcedCurrentAction, "本轮行动，结果尚未发生"))
+            messages.append(.init(role: "user", content: promptCurrentAction))
+        }
+        if let rawText = card?.postHistoryInstructions, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let text = expandTemplate(rawText)
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages.append(.init(role: "system", content: text))
+            }
         }
         if let depth = card?.depthPrompt {
+            let expandedPrompt = expandTemplate(depth.prompt)
             // Keep identity/canon first: depth counts visible messages, never moves the frozen context.
             let slot = messages.count - min(max(0, depth.depth), messages.count - 1)
-            messages.insert(.init(role: depth.role, content: depth.prompt), at: slot)
+            messages.insert(.init(role: depth.role, content: expandedPrompt), at: slot)
             if slot <= actionSlot { actionSlot += 1 }
         }
         actionIndex = actionSlot; entries = rows; history = messages

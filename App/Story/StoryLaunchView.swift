@@ -2643,6 +2643,7 @@ struct StoryLaunchView: View {
             }
             do {
                 try await store.deleteStorySession(id: target.id)
+                StoryCharacterAutoPortraitCoordinator.shared.cancel(sessionID: target.id)
                 guard !Task.isCancelled,
                       activeDeleteRequestID == requestID,
                       isRouteActive,

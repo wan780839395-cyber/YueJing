@@ -277,7 +277,7 @@ struct StoryWorldBookManagerSheet: View {
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .accessibilityHidden(true)
-            TextField("", text: $searchText)
+            TextField("搜索关键词、设定内容或分组名", text: $searchText)
                 .font(.subheadline)
                 .foregroundStyle(appearance.foreground)
                 .textInputAutocapitalization(.never)
@@ -614,42 +614,63 @@ private struct StoryWorldBookEntryEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("触发关键词（逗号分隔）") {
-                    TextField("", text: $keywordsText)
+                Section {
+                    TextField("例如：青云宗, 灵石, 师尊", text: $keywordsText)
+                        .foregroundStyle(appearance.foreground)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .accessibilityLabel("触发关键词")
                     Toggle("常驻生效（无须关键词触发）", isOn: $isConstant)
+                        .tint(appearance.accent)
                     Toggle("仅作防穿帮红线（禁止剧透）", isOn: $spoilerGuard)
+                        .tint(appearance.accent)
                         .accessibilityIdentifier("story.worldBook.editor.spoilerGuard")
                     Toggle("启用此条目", isOn: $isEnabled)
+                        .tint(appearance.accent)
+                } header: {
+                    Text("触发关键词（逗号分隔）").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
-                Section("设定内容") {
+                Section {
                     TextEditor(text: $contentText)
                         .frame(minHeight: 140)
                         .font(.subheadline)
+                        .foregroundStyle(appearance.foreground)
+                        .scrollContentBackground(.hidden)
+                } header: {
+                    Text("设定内容").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
 
-                Section("注入参数") {
+                Section {
                     if defaultSessionID != nil && existing == nil {
                         Toggle("仅作用于当前剧场", isOn: $bindToSession)
+                            .tint(appearance.accent)
                     }
                     Stepper("优先级：\(priority)", value: $priority, in: -100...999)
                     Stepper("扫描轮数：\(scanDepth)", value: $scanDepth, in: 1...30)
+                } header: {
+                    Text("注入参数").foregroundStyle(appearance.secondary)
                 }
+                .listRowBackground(appearance.surface)
             }
+            .scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
             .storyKeyboardDismissible()
             .navigationTitle(existing == nil ? "新增世界书条目" : "编辑世界书条目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .foregroundStyle(appearance.secondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         commitSave()
                     }
+                    .foregroundStyle(appearance.accent)
                     .disabled(!canSave)
                 }
             }

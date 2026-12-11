@@ -15,6 +15,8 @@ public enum StoryTavernHostEvent: String, CaseIterable, Sendable {
 public struct StoryTavernScriptResult: Equatable, Sendable {
     public let variableUpdates: [String: String]
     public let removedVariables: Set<String>
+    public let localStorageUpdates: [String: String]
+    public let removedLocalStorageKeys: Set<String>
     public let injectedPrompts: [String]
     public let logs: [String]
     public let errorMessage: String?
@@ -22,12 +24,16 @@ public struct StoryTavernScriptResult: Equatable, Sendable {
     public init(
         variableUpdates: [String: String] = [:],
         removedVariables: Set<String> = [],
+        localStorageUpdates: [String: String] = [:],
+        removedLocalStorageKeys: Set<String> = [],
         injectedPrompts: [String] = [],
         logs: [String] = [],
         errorMessage: String? = nil
     ) {
         self.variableUpdates = variableUpdates
         self.removedVariables = removedVariables
+        self.localStorageUpdates = localStorageUpdates
+        self.removedLocalStorageKeys = removedLocalStorageKeys
         self.injectedPrompts = injectedPrompts
         self.logs = logs
         self.errorMessage = errorMessage
@@ -82,21 +88,23 @@ public enum StoryTavernScriptRuntime {
         eventName: String = "generation_started",
         eventPayload: String? = nil,
         variables: [String: String] = [:],
+        localStorage: [String: String] = [:],
         chatMessages: [(role: String, content: String)] = [],
         worldBookEntries: [(name: String, content: String, keywords: [String])] = [],
         timeoutSeconds: TimeInterval = 1.5
     ) -> StoryTavernScriptResult {
         let execution = Execution(timeout: timeoutSeconds)
-        return start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, .init(sessionID: sessionID), execution)()
+        return start(scriptSource, eventName, eventPayload, variables, localStorage, chatMessages, worldBookEntries, .init(sessionID: sessionID), execution)()
     }
 
     /// Resolve JS generation promises on this run, without blocking a JS thread or sharing its context with the host.
     public static func run(scriptSource: String, eventName: String = "generation_started", eventPayload: String? = nil,
-                           variables: [String: String] = [:], chatMessages: [(role: String, content: String)] = [],
+                           variables: [String: String] = [:], localStorage: [String: String] = [:],
+                           chatMessages: [(role: String, content: String)] = [],
                            worldBookEntries: [(name: String, content: String, keywords: [String])] = [],
                            hostContext: HostContext, timeoutSeconds: TimeInterval = 1.5) async -> StoryTavernScriptResult {
         let execution = Execution(timeout: timeoutSeconds)
-        let finish = start(scriptSource, eventName, eventPayload, variables, chatMessages, worldBookEntries, hostContext, execution)
+        let finish = start(scriptSource, eventName, eventPayload, variables, localStorage, chatMessages, worldBookEntries, hostContext, execution)
         defer { execution.requests.removeAll() }
         while let generate = hostContext.generateRaw, !execution.requests.isEmpty, execution.error == nil,
               !execution.timedOut, !Task.isCancelled {
@@ -116,7 +124,8 @@ public enum StoryTavernScriptRuntime {
     }
 
     private static func start(_ scriptSource: String, _ eventName: String, _ eventPayload: String?,
-                              _ variables: [String: String], _ chatMessages: [(role: String, content: String)],
+                              _ variables: [String: String], _ localStorage: [String: String],
+                              _ chatMessages: [(role: String, content: String)],
                               _ worldBookEntries: [(name: String, content: String, keywords: [String])],
                               _ host: HostContext, _ execution: Execution) -> () -> StoryTavernScriptResult {
         let trimmed = scriptSource.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,6 +142,8 @@ public enum StoryTavernScriptRuntime {
 
         // Mutable branch-local state collected during this single isolated run.
         var currentVars = variables
+        var currentLS = localStorage
+        var removedLSKeys = Set<String>()
         var globals = host.globalVariables ?? [:]
         var removedKeys = Set<String>()
         var injectedMap: [String: StoryHostPromptInjection] = [:]
@@ -140,23 +151,75 @@ public enum StoryTavernScriptRuntime {
         var orderedInjectKeys: [String] = []
         var logs: [String] = []
 
-        // 1. Safe empty browser shims (no real DOM, no network, no storage).
+        // 1. Safe browser & storage shims (persisted localStorage snapshot, no network).
         let bootstrapJS = """
         var window = {};
         var self = window;
         var globalThis = window;
+        var performance = { now: function() { return Date.now(); } };
+        window.performance = performance;
+        if (typeof atob !== 'function') {
+            var __b64c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+            var atob = function(str) {
+                var s = String(str || '').replace(/=+$/, '');
+                var out = '';
+                for (var bc = 0, bs = 0, buf, idx = 0; (buf = s.charAt(idx++)); ~buf && (bs = bc % 4 ? bs * 64 + buf : buf, bc++ % 4) ? (out += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)))) : 0) {
+                    buf = __b64c.indexOf(buf);
+                }
+                return out;
+            };
+            var btoa = function(str) {
+                var s = String(str || ''), out = '';
+                for (var block = 0, charCode, i = 0, map = __b64c; s.charAt(i | 0) || ((map = '='), i % 1); out += map.charAt(63 & (block >> (8 - (i % 1) * 8)))) {
+                    charCode = s.charCodeAt(i += 3 / 4);
+                    if (charCode > 0xFF) throw new Error('btoa failed');
+                    block = (block << 8) | charCode;
+                }
+                return out;
+            };
+        }
+        if (typeof TextEncoder !== 'function') {
+            var TextEncoder = function() {};
+            TextEncoder.prototype.encode = function(str) {
+                var utf8 = unescape(encodeURIComponent(String(str || '')));
+                var arr = new Uint8Array(utf8.length);
+                for (var i = 0; i < utf8.length; i++) arr[i] = utf8.charCodeAt(i);
+                return arr;
+            };
+        }
+        if (typeof TextDecoder !== 'function') {
+            var TextDecoder = function() {};
+            TextDecoder.prototype.decode = function(bytes) {
+                if (!bytes) return '';
+                var s = '';
+                for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+                try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
+            };
+        }
+        window.atob = atob; window.btoa = btoa;
+        window.TextEncoder = TextEncoder; window.TextDecoder = TextDecoder;
         var document = {
+            head: { appendChild: function(){}, querySelector: function() { return null; } },
+            body: { appendChild: function(){}, querySelector: function() { return null; } },
+            documentElement: { clientWidth: 390, clientHeight: 844 },
             querySelector: function() { return null; },
             querySelectorAll: function() { return []; },
             getElementById: function() { return null; },
-            createElement: function() { return { style: {}, setAttribute: function(){}, appendChild: function(){} }; },
+            createElement: function() { return { style: {}, classList: { add: function(){}, remove: function(){}, toggle: function(){} }, setAttribute: function(){}, appendChild: function(){}, addEventListener: function(){} }; },
             addEventListener: function() {},
             removeEventListener: function() {}
         };
         window.document = document;
         window.addEventListener = function() {};
         window.removeEventListener = function() {};
-        window.localStorage = { getItem: function() { return null; }, setItem: function() {}, removeItem: function() {} };
+        window.localStorage = {
+            getItem: function(k) { return __yj_lsGet(String(k)); },
+            setItem: function(k, v) { __yj_lsSet(String(k), String(v == null ? '' : v)); },
+            removeItem: function(k) { __yj_lsRemove(String(k)); },
+            clear: function() { __yj_lsClear(); },
+            key: function(i) { var ks = __yj_lsKeys(); return ks[i] !== undefined ? ks[i] : null; },
+            get length() { return __yj_lsKeys().length; }
+        };
         var localStorage = window.localStorage;
         var fetch = function() { throw new Error('Network access is disabled in YueJing script sandbox'); };
         var XMLHttpRequest = function() { throw new Error('Network access is disabled in YueJing script sandbox'); };
@@ -172,6 +235,19 @@ public enum StoryTavernScriptRuntime {
             name = __yj_eventKey(name);
             if (!__yj_listeners[name]) __yj_listeners[name] = [];
             __yj_listeners[name].push(fn);
+        }
+        function eventMakeFirst(name, fn) {
+            if (typeof name !== 'string' || typeof fn !== 'function') return;
+            name = __yj_eventKey(name);
+            if (!__yj_listeners[name]) __yj_listeners[name] = [];
+            __yj_listeners[name].unshift(fn);
+        }
+        function eventOff(name, fn) {
+            if (typeof name !== 'string') return;
+            name = __yj_eventKey(name);
+            if (!__yj_listeners[name]) return;
+            if (typeof fn === 'function') __yj_listeners[name] = __yj_listeners[name].filter(function(f) { return f !== fn; });
+            else __yj_listeners[name] = [];
         }
         function eventOnce(name, fn) {
             if (typeof name !== 'string' || typeof fn !== 'function') return;
@@ -209,30 +285,112 @@ public enum StoryTavernScriptRuntime {
         }
         context.setObject(logBlock, forKeyedSubscript: "__yj_log" as NSString)
 
-        // 2. Variable bridges
-        let getVarBlock: @convention(block) (String) -> String? = { key in
-            currentVars[key]
+        let lsGetBlock: @convention(block) (String) -> String? = { key in currentLS[key] }
+        let lsSetBlock: @convention(block) (String, String) -> Void = { key, value in
+            currentLS[key] = value
+            removedLSKeys.remove(key)
+        }
+        let lsRemoveBlock: @convention(block) (String) -> Void = { key in
+            currentLS.removeValue(forKey: key)
+            removedLSKeys.insert(key)
+        }
+        let lsClearBlock: @convention(block) () -> Void = {
+            removedLSKeys.formUnion(currentLS.keys)
+            currentLS.removeAll()
+        }
+        let lsKeysBlock: @convention(block) () -> [String] = { Array(currentLS.keys) }
+        context.setObject(lsGetBlock, forKeyedSubscript: "__yj_lsGet" as NSString)
+        context.setObject(lsSetBlock, forKeyedSubscript: "__yj_lsSet" as NSString)
+        context.setObject(lsRemoveBlock, forKeyedSubscript: "__yj_lsRemove" as NSString)
+        context.setObject(lsClearBlock, forKeyedSubscript: "__yj_lsClear" as NSString)
+        context.setObject(lsKeysBlock, forKeyedSubscript: "__yj_lsKeys" as NSString)
+
+        // 2. Variable bridges (JSON-aware + dotted StoryVariablePath compatible)
+        func jsValueToStored(_ val: JSValue) -> (raw: String, anyObj: Any)? {
+            if val.isNull || val.isUndefined { return nil }
+            if val.isString {
+                let s = val.toString() ?? ""
+                return (s, s)
+            }
+            if val.isBoolean {
+                let b = val.toBool()
+                return (b ? "true" : "false", b)
+            }
+            if val.isNumber, let n = val.toNumber() {
+                return (n.stringValue, n)
+            }
+            if let obj = val.toObject(), JSONSerialization.isValidJSONObject(obj),
+               let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                return (jsonStr, obj)
+            }
+            let s = val.toString() ?? ""
+            return (s, s)
+        }
+        func swiftAnyToStored(_ value: Any) -> String {
+            if let s = value as? String { return s }
+            if let b = value as? Bool { return b ? "true" : "false" }
+            if let n = value as? NSNumber { return n.stringValue }
+            if JSONSerialization.isValidJSONObject(value),
+               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+               let jsonStr = String(data: data, encoding: .utf8) {
+                return jsonStr
+            }
+            return String(describing: value)
+        }
+        func hydratedMap(_ vars: [String: String]) -> [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, raw) in vars {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+                   let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: []) {
+                    out[k] = obj
+                } else {
+                    out[k] = raw
+                }
+            }
+            return out
+        }
+
+        let getVarBlock: @convention(block) (String) -> Any? = { key in
+            let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let raw = StoryVariablePath.read(k, in: currentVars) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+               let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: []) {
+                return obj
+            }
+            return raw
         }
         let setVarBlock: @convention(block) (String, JSValue) -> Void = { key, val in
             let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !k.isEmpty else { return }
-            if val.isNull || val.isUndefined {
-                currentVars.removeValue(forKey: k)
-                removedKeys.insert(k)
+            if let converted = jsValueToStored(val) {
+                if let root = StoryVariablePath.write(converted.anyObj, at: k, in: &currentVars) {
+                    removedKeys.remove(root)
+                }
             } else {
-                currentVars[k] = val.toString()
-                removedKeys.remove(k)
+                if k.contains("."), let root = StoryVariablePath.write(nil, at: k, in: &currentVars) {
+                    _ = root
+                } else {
+                    currentVars.removeValue(forKey: k)
+                    removedKeys.insert(k)
+                }
             }
         }
-        let getVariablesBlock: @convention(block) () -> [String: String] = {
-            currentVars
+        let getVariablesBlock: @convention(block) () -> [String: Any] = {
+            hydratedMap(currentVars)
         }
         let insertOrAssignVarsBlock: @convention(block) ([String: Any]) -> Void = { dict in
             for (k, v) in dict {
                 let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.isEmpty else { continue }
-                currentVars[key] = String(describing: v)
-                removedKeys.remove(key)
+                if let root = StoryVariablePath.write(v, at: key, in: &currentVars) {
+                    removedKeys.remove(root)
+                } else {
+                    currentVars[key] = swiftAnyToStored(v)
+                    removedKeys.remove(key)
+                }
             }
         }
         let replaceVarsBlock: @convention(block) ([String: Any]) -> Void = { dict in
@@ -240,20 +398,32 @@ public enum StoryTavernScriptRuntime {
             var next: [String: String] = [:]
             for (k, v) in dict {
                 let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !key.isEmpty { next[key] = String(describing: v) }
+                if !key.isEmpty { next[key] = swiftAnyToStored(v) }
             }
             removedKeys.formUnion(oldKeys.subtracting(next.keys))
             currentVars = next
         }
 
         if host.globalVariables != nil {
-            let snapshot: @convention(block) () -> [String: String] = { globals }
+            let snapshot: @convention(block) () -> [String: Any] = { hydratedMap(globals) }
             context.setObject(snapshot, forKeyedSubscript: "__yj_globals" as NSString)
             if let publish = host.onSetGlobalVariable {
                 let update: @convention(block) (String, JSValue) -> Void = { key, value in
-                    let text = value.isNull || value.isUndefined ? nil : value.toString()
-                    globals[key] = text
-                    mutations.append { publish(key, text) }
+                    let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !k.isEmpty else { return }
+                    let converted = jsValueToStored(value)
+                    if k.contains(".") {
+                        var mutableGlobals = globals
+                        if let root = StoryVariablePath.write(converted?.anyObj, at: k, in: &mutableGlobals) {
+                            let newRoot = mutableGlobals[root]
+                            globals[root] = newRoot
+                            mutations.append { publish(root, newRoot) }
+                        }
+                    } else {
+                        let text = converted?.raw
+                        globals[k] = text
+                        mutations.append { publish(k, text) }
+                    }
                 }
                 context.setObject(update, forKeyedSubscript: "__yj_setGlobal" as NSString)
             }
@@ -395,8 +565,18 @@ public enum StoryTavernScriptRuntime {
                 return next;
             },
             substituteParams: function(text) {
-                return String(text).replace(/\\{\\{(getvar|getglobalvar)::([^{}]+)\\}\\}/gi, (_, type, key) =>
-                    (type.toLowerCase() === 'getvar' ? getVar(key) : this.getGlobalVar(key)) || '');
+                return String(text || '').replace(/\\{\\{(user|char|getvar::[^{}]+|getglobalvar::[^{}]+|xbgetvar::[^{}]+|var::[^{}]+)\\}\\}/gi, function(raw, body) {
+                    const lower = body.toLowerCase();
+                    if (lower === 'user') return 'User';
+                    if (lower === 'char') return 'Character';
+                    const sep = body.indexOf('::');
+                    if (sep < 0) return raw;
+                    const kind = lower.slice(0, sep);
+                    const key = body.slice(sep + 2);
+                    const val = kind === 'getglobalvar' ? window.TavernHelper.getGlobalVar(key) : getVar(key);
+                    if (val === undefined || val === null) return '';
+                    return typeof val === 'string' ? val : JSON.stringify(val);
+                });
             },
             getLorebookEntries: getWorldbook,
             getVar: getVar,
@@ -417,9 +597,11 @@ public enum StoryTavernScriptRuntime {
             getContext: function() {
                 return {
                     eventTypes: tavern_events,
-                    eventSource: { on: eventOn, once: eventOnce },
+                    event_types: tavern_events,
+                    eventSource: { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, off: eventOff, removeListener: eventOff },
                     chat: getChatMessages(),
                     variables: getVariables(),
+                    extensionSettings: window.extension_settings || {},
                     setExtensionPrompt: setExtensionPrompt
                 };
             }
@@ -453,9 +635,14 @@ public enum StoryTavernScriptRuntime {
             if let id = host.sessionID {
                 StoryHostPromptInjectionStore.apply(injections, removing: removedPromptIDs, sessionID: id)
             }
-            return StoryTavernScriptResult(variableUpdates: currentVars.filter { variables[$0.key] != $0.value },
-                                          removedVariables: removedKeys, injectedPrompts: injections.map(\.content),
-                                          logs: logs)
+            return StoryTavernScriptResult(
+                variableUpdates: currentVars.filter { variables[$0.key] != $0.value },
+                removedVariables: removedKeys,
+                localStorageUpdates: currentLS.filter { localStorage[$0.key] != $0.value },
+                removedLocalStorageKeys: removedLSKeys,
+                injectedPrompts: injections.map(\.content),
+                logs: logs
+            )
         }
     }
 }

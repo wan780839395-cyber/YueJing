@@ -27,6 +27,8 @@ public struct StoryWorldBook: Sendable {
         public var injectionDepth: Int?
         public var injectionRole: String?
         public var caseSensitive: Bool?, matchWholeWords: Bool?, recursive: Bool?
+        public var delayUntilRecursion: Bool?, excludeRecursion: Bool?, useProbability: Bool?
+        public var groupWeight: Int?, groupOverride: Bool?
     }
 
     public struct Entry: Sendable {
@@ -156,14 +158,15 @@ public struct StoryWorldBook: Sendable {
         var attempted = Set<Int>(), accepted = Set<Int>()
         var claimedGroups = Set<String>(), result = References()
         var previous: [String] = []
-        for round in 0..<3 {
+        for round in 0..<6 {
             var next: [String] = []
-            var candidates: [(index: Int, sticky: Bool, score: Int)] = []
-            var winners: [String: (index: Int, sticky: Bool, score: Int)] = [:]
+            var candidates: [(index: Int, sticky: Bool, overrideGroup: Bool, score: Int, weight: Int)] = []
+            var winners: [String: (index: Int, sticky: Bool, overrideGroup: Bool, score: Int, weight: Int)] = [:]
             for index in ordered where !attempted.contains(index) {
                 let entry = entries[index], trigger = entry.triggers
                 guard entry.content.count <= remaining, turns.count >= trigger.delay else { continue }
                 if trigger.effectiveScoringGroups.contains(where: { claimedGroups.contains($0) }) { continue }
+                if round == 0, trigger.delayUntilRecursion == true { continue }
                 var sticky = false
                 if let id = entry.recordID, let start = lastActivation[id], turns.count >= start {
                     // Distances are measured in completed branch turns. A sticky of N covers
@@ -184,32 +187,53 @@ public struct StoryWorldBook: Sendable {
                 } else {
                     guard trigger.recursive != false, !entry.preventRecursion else { continue }
                     let scores = previous.lazy.compactMap(entry.score)
-                    guard let hits = (trigger.effectiveScoringGroups.isEmpty ? scores.first : scores.max()) else { continue }
-                    score = hits
+                    if let hits = (trigger.effectiveScoringGroups.isEmpty ? scores.first : scores.max()) {
+                        score = hits
+                    } else if entry.constant && trigger.delayUntilRecursion == true {
+                        score = 0
+                    } else { continue }
                 }
-                let candidate = (index: index, sticky: sticky, score: score)
+                let candidate = (
+                    index: index,
+                    sticky: sticky,
+                    overrideGroup: trigger.groupOverride == true,
+                    score: score,
+                    weight: trigger.groupWeight ?? 100
+                )
                 candidates.append(candidate)
                 for group in trigger.effectiveScoringGroups {
-                    // Higher score wins this pass; on equal scores preserve existing priority/order.
-                    if let best = winners[group], (best.sticky != sticky ? best.sticky : best.score >= score) { continue }
+                    if let best = winners[group] {
+                        if best.sticky != sticky {
+                            if best.sticky { continue }
+                        } else if best.overrideGroup != candidate.overrideGroup {
+                            if best.overrideGroup { continue }
+                        } else if best.score != score {
+                            if best.score > score { continue }
+                        } else if best.weight >= candidate.weight {
+                            continue
+                        }
+                    }
                     winners[group] = candidate
                 }
             }
-            for (index, sticky, _) in candidates {
+            for (index, sticky, _, _, _) in candidates {
                 let entry = entries[index], size = entry.content.count
                 if !entry.triggers.effectiveScoringGroups.isEmpty {
                     guard entry.triggers.effectiveScoringGroups.allSatisfy({ winners[$0]?.index == index }) else { continue }
                 }
                 guard size <= remaining else { continue }
                 attempted.insert(index)
-                guard sticky || (entry.probability > 0 && (entry.probability == 100 || rollPercent() < entry.probability)) else { continue }
+                let rollEnabled = entry.triggers.useProbability != false
+                guard sticky || !rollEnabled || (entry.probability > 0 && (entry.probability == 100 || rollPercent() < entry.probability)) else { continue }
                 for group in entry.triggers.effectiveScoringGroups { claimedGroups.insert(group) }
                 if !sticky, let id = entry.recordID, entry.triggers.sticky > 0 || entry.triggers.cooldown > 0 {
                     result.newActivations.insert(id)
                 }
                 accepted.insert(index)
                 remaining -= size
-                if entry.triggers.recursive != false { next.append(entry.content) }
+                if entry.triggers.recursive != false && entry.triggers.excludeRecursion != true {
+                    next.append(entry.content)
+                }
             }
             if next.isEmpty || remaining == 0 { break }
             previous = next
@@ -236,9 +260,9 @@ public extension StoryWorldBookEntry {
 
     private static func mapSillyTavernPosition(_ token: String?) -> StoryWorldBook.Position {
         switch token {
-        case "before_char", "before_preset", "0": return .beforePreset
+        case "before_char", "before_preset", "em_top", "0", "5": return .beforePreset
         case "after_char", "after_preset", "1": return .afterPreset
-        case "an_bottom", "after_history", "at_depth", "3", "4": return .afterHistory
+        case "an_bottom", "after_history", "at_depth", "em_bottom", "3", "4", "6": return .afterHistory
         default: return .beforeHistory
         }
     }
@@ -284,6 +308,11 @@ public extension StoryWorldBookEntry {
             entry.triggers.caseSensitive = row["caseSensitive"] as? Bool ?? row["case_sensitive"] as? Bool ?? ext?["case_sensitive"] as? Bool ?? book?["case_sensitive"] as? Bool
             entry.triggers.matchWholeWords = row["matchWholeWords"] as? Bool ?? row["match_whole_words"] as? Bool ?? ext?["match_whole_words"] as? Bool ?? book?["match_whole_words"] as? Bool
             entry.triggers.recursive = row["recursive"] as? Bool ?? book?["recursive_scanning"] as? Bool ?? book?["recursive"] as? Bool
+            entry.triggers.delayUntilRecursion = row["delayUntilRecursion"] as? Bool ?? row["delay_until_recursion"] as? Bool ?? ext?["delay_until_recursion"] as? Bool
+            entry.triggers.excludeRecursion = row["excludeRecursion"] as? Bool ?? row["exclude_recursion"] as? Bool ?? ext?["exclude_recursion"] as? Bool
+            entry.triggers.useProbability = row["useProbability"] as? Bool ?? row["use_probability"] as? Bool ?? ext?["use_probability"] as? Bool
+            entry.triggers.groupWeight = row["groupWeight"] as? Int ?? row["group_weight"] as? Int ?? ext?["group_weight"] as? Int
+            entry.triggers.groupOverride = row["groupOverride"] as? Bool ?? row["group_override"] as? Bool ?? ext?["group_override"] as? Bool
             entry.triggers.sticky = max(0, row["sticky"] as? Int ?? ext?["sticky"] as? Int ?? 0)
             entry.triggers.cooldown = max(0, row["cooldown"] as? Int ?? ext?["cooldown"] as? Int ?? 0)
             entry.triggers.delay = max(0, row["delay"] as? Int ?? ext?["delay"] as? Int ?? 0)

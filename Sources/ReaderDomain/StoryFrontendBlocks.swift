@@ -197,12 +197,56 @@ public enum StoryImmersiveTemplateRenderer {
 
 public enum StorySTscriptCommand: Equatable, Sendable {
     case getGlobalVariable(String), setGlobalVariable(key: String, value: String), addVariable(key: String, delta: String), incVariable(String), decVariable(String)
+    case addGlobalVariable(key: String, delta: String), incGlobalVariable(String), decGlobalVariable(String)
     case getChatMessages(String?), getLorebook(String?), getPreset(String?)
     case setInput(String), appendInput(String), send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
+    case setLorebook(title: String, content: String), setPresetEntryEnabled(identifier: String, enabled: Bool)
+    case inject(id: String, content: String, position: String, depth: Int), flushInject(String?)
+    case gen(String), genRaw(String)
 }
 
 /// Parse one bridge message into data; no evaluation, network, submission or DB access.
 public enum StorySTscriptCommandParser {
+    /// Splits unquoted `|` pipeline segments while respecting single/double quotes and `{{...}}`.
+    public static func splitCommands(_ script: String) -> [StorySTscriptCommand] {
+        var segments: [String] = []
+        var current = ""
+        var quote: Character? = nil
+        var escaped = false
+        for ch in script {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                current.append(ch)
+                if ch == q { quote = nil }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                quote = ch
+                current.append(ch)
+                continue
+            }
+            if ch == "|" {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { segments.append(trimmed) }
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { segments.append(tail) }
+        return segments.compactMap(parse)
+    }
+
     public static func parse(_ script: String) -> StorySTscriptCommand? {
         let words = script.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         guard let verb = words.first else { return nil }
@@ -213,19 +257,56 @@ public enum StorySTscriptCommandParser {
         case "/send": return .send(args)
         case "/echo": return .echo(args)
         case "/trigger": return .trigger(args)
+        case "/gen": return .gen(args)
+        case "/genraw": return .genRaw(args)
+        case "/flushinject": return .flushInject(args.isEmpty ? nil : args)
+        case "/inject":
+            var position = "after_prompt"
+            var depth = 4
+            var id = "stscript_inject"
+            var bodyParts: [String] = []
+            for part in args.split(whereSeparator: \.isWhitespace) {
+                let tok = String(part)
+                if tok.hasPrefix("id=") { id = String(tok.dropFirst(3)) }
+                else if tok.hasPrefix("position=") || tok.hasPrefix("pos=") {
+                    let val = tok.hasPrefix("position=") ? String(tok.dropFirst(9)) : String(tok.dropFirst(4))
+                    position = val == "chat" ? "in_chat" : (val == "before" ? "before_prompt" : val)
+                } else if tok.hasPrefix("depth="), let d = Int(tok.dropFirst(6)) {
+                    depth = max(0, d)
+                } else {
+                    bodyParts.append(tok)
+                }
+            }
+            let content = bodyParts.joined(separator: " ")
+            return content.isEmpty ? nil : .inject(id: id, content: content, position: position, depth: depth)
+        case "/setlore", "/setworldbook", "/upsertlore":
+            let parts = args.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { return nil }
+            let title = String(parts[0]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let content = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!title.isEmpty && !content.isEmpty) ? .setLorebook(title: title, content: content) : nil
+        case "/setpreset":
+            let parts = args.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { return nil }
+            let identifier = String(parts[0]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let rawFlag = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let enabled = ["true", "1", "on", "yes"].contains(rawFlag)
+            return identifier.isEmpty ? nil : .setPresetEntryEnabled(identifier: identifier, enabled: enabled)
         case "/getchatmessages": return .getChatMessages(args.isEmpty ? nil : args)
         case "/getlorebook", "/getworldbook": return .getLorebook(args.isEmpty ? nil : args)
         case "/getpreset": return .getPreset(args.isEmpty ? nil : args)
-        case "/getvar", "/xbgetvar", "/getglobalvar", "/incvar", "/decvar":
+        case "/getvar", "/xbgetvar", "/getglobalvar", "/incvar", "/decvar", "/incglobalvar", "/decglobalvar":
             let key = args.hasPrefix("key=") ? String(args.dropFirst(4)) : args
             guard !key.isEmpty else { return nil }
             switch verb.lowercased() {
             case "/getglobalvar": return .getGlobalVariable(key)
             case "/incvar": return .incVariable(key)
             case "/decvar": return .decVariable(key)
+            case "/incglobalvar": return .incGlobalVariable(key)
+            case "/decglobalvar": return .decGlobalVariable(key)
             default: return .getVariable(key)
             }
-        case "/setvar", "/xbsetvar", "/sendas", "/setglobalvar", "/addvar":
+        case "/setvar", "/xbsetvar", "/sendas", "/setglobalvar", "/addvar", "/addglobalvar":
             let asName = verb.lowercased() == "/sendas"
             let prefix = asName ? "name=" : "key="
             let rest = args.hasPrefix(prefix) ? args.dropFirst(prefix.count) : args[...]
@@ -240,6 +321,7 @@ public enum StorySTscriptCommandParser {
             let value = tail.trimmingCharacters(in: .whitespacesAndNewlines)
             if verb.lowercased() == "/setglobalvar" { return .setGlobalVariable(key: String(key), value: value) }
             if verb.lowercased() == "/addvar" { return .addVariable(key: String(key), delta: value) }
+            if verb.lowercased() == "/addglobalvar" { return .addGlobalVariable(key: String(key), delta: value) }
             return asName ? .sendAs(name: String(key), text: value) : .setVariable(key: String(key), value: value)
         default: return nil
         }

@@ -18,9 +18,6 @@ struct StoryConfigCenterView: View {
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
-    @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
-    @AppStorage(StoryFateDiceSettings.showRollBadgeKey) private var fateDiceShowBadge = true
-    @AppStorage(StoryFateDiceSettings.modeKey) private var fateDiceModeRaw = StoryFateDiceMode.hybrid.rawValue
     @State private var textModelName: String?
     @State private var summaryModelName: String?
     @State private var imageModelName: String?
@@ -234,7 +231,7 @@ struct StoryConfigCenterView: View {
         let activeStyle = imageStyleStore.selectedPreset
         let illustrationBadge = "\(autoGenerateImages ? "自动" : "手动") · \(activeStyle.name)"
         return StoryConfigGroupCard(
-            title: "1. 模型与生图规则",
+            title: "模型与生图",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -260,7 +257,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "sparkles.rectangle.stack",
                         title: "正文生图与导演规则",
-                        subtitle: "默认主画风 · 自动生图 · 锚点配图 · 并发/顺序 · 参考图",
+                        subtitle: "主画风 · 自动配图 · 参考图与并发策略",
                         badgeText: illustrationBadge,
                         isHighlighted: autoGenerateImages || activeStyle.id != "default"
                     )
@@ -274,7 +271,7 @@ struct StoryConfigCenterView: View {
     private var presetGroupSection: some View {
         let densityName = StoryReadingDensity.resolved(from: readingDensityRaw).displayName
         return StoryConfigGroupCard(
-            title: "2. 叙事预设与阅读表现",
+            title: "叙事与阅读",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -285,7 +282,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "slider.horizontal.3",
                         title: "全局叙事预设",
-                        subtitle: "导入或保存预设后自动默认启用，对所有故事生效",
+                        subtitle: "导入或切换后默认对所有故事生效",
                         badgeText: presetSummaryText,
                         isHighlighted: activePresetName != nil
                     )
@@ -302,7 +299,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "textformat.size",
                         title: "阅读表现与排版",
-                        subtitle: "默认留白行距 · 台词与旁白分层 · 思维链显示偏好",
+                        subtitle: "行距留白 · 台词分层 · 思维链折叠",
                         badgeText: showThinkingChain ? "\(densityName) · CoT开" : densityName,
                         isHighlighted: showThinkingChain
                     )
@@ -312,66 +309,17 @@ struct StoryConfigCenterView: View {
 
                 StoryConfigRowDivider(appearance: appearance)
 
-                Toggle(isOn: $fateDiceEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("命运骰子判定")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(appearance.foreground)
-                        Text("默认关闭；开启后发送前将当前行动、上一幕结尾（至多400字）与境界交给选定裁判或摘要模型判定，可能产生少量调用费用")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                }
-                .tint(appearance.accent)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .accessibilityIdentifier("story.config.fateDice.enabled")
-
-                if fateDiceEnabled {
-                    StoryConfigRowDivider(appearance: appearance)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("判定方式")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Picker("判定方式", selection: $fateDiceModeRaw) {
-                            Text("AI 胜算 + 骰子微调").tag(StoryFateDiceMode.hybrid.rawValue)
-                            Text("纯 AI 写实无骰").tag(StoryFateDiceMode.aiRealismOnly.rawValue)
-                        }
-                        .pickerStyle(.segmented)
-                        .accessibilityIdentifier("story.config.fateDice.mode")
-                        Text("只约束战果与真实代价，不覆盖预设文风、前端与选项格式")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-
-                    StoryConfigRowDivider(appearance: appearance)
-
-                    Toggle(isOn: $fateDiceShowBadge) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("明骰战报徽章")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(appearance.foreground)
-                            Text("关闭后改为暗骰纯剧情，不显示检定结果胶囊")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.secondary)
-                        }
-                    }
-                    .tint(appearance.accent)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .accessibilityIdentifier("story.config.fateDice.showBadge")
-                }
+                StoryFateDiceSettingsRows(
+                    appearance: appearance,
+                    accessibilityPrefix: "story.config.fateDice"
+                )
             }
         }
     }
 
     private var tavernAndExtensionGroupSection: some View {
         StoryConfigGroupCard(
-            title: "3. 扩展、工坊与导入",
+            title: "扩展与酒馆工坊",
             appearance: appearance
         ) {
             VStack(spacing: 0) {
@@ -789,7 +737,7 @@ struct StoryConfigCenterView: View {
                 let textConfig = try? StoryModelVault.load()
                 let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
                 let imageConfig = try? StoryImageModelVault.load()
-                let plugins = StoryDeclarativePluginSettings.loadAll()
+                let plugins = StoryDeclarativePluginSettings.loadLight()
                 return (
                     text: Self.nonEmptyTrimmed(textConfig?.model),
                     summary: Self.nonEmptyTrimmed(summaryConfig?.model),
@@ -848,25 +796,36 @@ private struct StoryConfigReadinessHeroCard: View {
     let extensionSummaryText: String
     let isExtensionActive: Bool
 
-    private var configuredRoleCount: Int {
-        [textModelName, summaryModelName, imageModelName]
-            .compactMap { $0 }
-            .count
+    private var readyPillCount: Int {
+        [
+            textModelName != nil,
+            imageModelName != nil,
+            activePresetName != nil,
+            isExtensionActive
+        ].filter { $0 }.count
+    }
+
+    private var conversationSummary: String {
+        guard let textModelName else { return "主对话未配置" }
+        if let summaryModelName {
+            return "\(textModelName) · 摘:\(summaryModelName)"
+        }
+        return textModelName
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("配置总览")
+                    Text("书阁状态")
                         .font(.system(.headline, design: .serif).weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Text(textModelName != nil ? "主对话已就绪，可随时开局续写" : "请先配置主对话模型接口以启用 AI 续写")
+                    Text(textModelName != nil ? "模型就绪，可随时开启故事" : "先配置主对话模型即可开启续写")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                 }
                 Spacer(minLength: 6)
-                Text("\(configuredRoleCount)/3 模型")
+                Text("\(readyPillCount)/4 就绪")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(textModelName != nil ? appearance.accent : appearance.sealAccent)
                     .padding(.horizontal, 9)
@@ -885,27 +844,26 @@ private struct StoryConfigReadinessHeroCard: View {
                 spacing: 8
             ) {
                 readinessCell(
-                    label: "主对话模型",
-                    value: textModelName ?? "未配置",
+                    icon: "cpu",
+                    label: "对话与摘要",
+                    value: conversationSummary,
                     isReady: textModelName != nil
                 )
                 readinessCell(
-                    label: "摘要模型",
-                    value: summaryModelName ?? "跟随主对话",
-                    isReady: summaryModelName != nil
-                )
-                readinessCell(
-                    label: "生图模型",
+                    icon: "paintpalette",
+                    label: "生图服务",
                     value: imageModelName ?? "未配置",
                     isReady: imageModelName != nil
                 )
                 readinessCell(
-                    label: "全局预设",
-                    value: activePresetName ?? "未启用",
+                    icon: "theatermasks",
+                    label: "叙事预设",
+                    value: activePresetName ?? "原生默认",
                     isReady: activePresetName != nil
                 )
                 readinessCell(
-                    label: "扩展与循环任务",
+                    icon: "puzzlepiece.extension",
+                    label: "扩展宿主",
                     value: extensionSummaryText,
                     isReady: isExtensionActive
                 )
@@ -917,27 +875,27 @@ private struct StoryConfigReadinessHeroCard: View {
             LinearGradient(
                 colors: [
                     appearance.surface,
-                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.22 : 0.3)
+                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.16 : 0.22)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             ),
-            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.7), lineWidth: 0.65)
                 .allowsHitTesting(false)
         }
         .accessibilityIdentifier("story.config.readinessHero")
     }
 
-    private func readinessCell(label: String, value: String, isReady: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func readinessCell(icon: String, label: String, value: String, isReady: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
-                Circle()
-                    .fill(isReady ? appearance.accent : appearance.secondary.opacity(0.4))
-                    .frame(width: 5.5, height: 5.5)
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isReady ? appearance.accent : appearance.secondary.opacity(0.65))
                     .accessibilityHidden(true)
                 Text(label)
                     .font(.caption2.weight(.medium))
@@ -951,14 +909,14 @@ private struct StoryConfigReadinessHeroCard: View {
                 .truncationMode(.middle)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            appearance.subtleSurface.opacity(appearance.isDarkSurface ? 0.65 : 0.78),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            appearance.page.opacity(appearance.isDarkSurface ? 0.55 : 0.72),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
                     isReady ? appearance.accent.opacity(0.24) : appearance.edge.opacity(0.45),
                     lineWidth: 0.6
@@ -1085,5 +1043,119 @@ private struct StoryConfigBookPickerRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Shared Fate-Dice configuration rows for both the pre-launch Config Center and the live Theater settings sheet.
+@MainActor
+struct StoryFateDiceSettingsRows: View {
+    let appearance: LibraryAppearance
+    let accessibilityPrefix: String
+
+    @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
+    @AppStorage(StoryFateDiceSettings.executionModeKey) private var fateDiceExecutionModeRaw = StoryFateDiceExecutionMode.inlineSingleRequest.rawValue
+    @AppStorage(StoryFateDiceSettings.modeKey) private var fateDiceModeRaw = StoryFateDiceMode.hybrid.rawValue
+    @AppStorage(StoryFateDiceSettings.showRollBadgeKey) private var fateDiceShowBadge = true
+    @State private var showFineTuning = false
+
+    private var isSeparatePrecheck: Bool {
+        fateDiceExecutionModeRaw == StoryFateDiceExecutionMode.separatePrecheck.rawValue
+    }
+
+    private var activeSummaryText: String {
+        let timing = isSeparatePrecheck ? "独立裁判前置" : "单次合并(0额外请求)"
+        let mode = fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue ? "纯AI写实" : "胜算+暗骰"
+        let badge = fateDiceShowBadge ? "显式战报" : "隐藏暗骰"
+        return "\(timing) · \(mode) · \(badge)"
+    }
+
+    var body: some View {
+        Toggle(isOn: $fateDiceEnabled) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("命运骰子判定")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Text(fateDiceEnabled ? activeSummaryText : "默认关闭；开启后约束战果代价，减少无脑爽文感")
+                    .font(.caption2)
+                    .foregroundStyle(fateDiceEnabled ? appearance.accent : appearance.secondary)
+            }
+        }
+        .tint(appearance.accent)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .accessibilityIdentifier("\(accessibilityPrefix).enabled")
+
+        if fateDiceEnabled {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showFineTuning.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(showFineTuning ? "收起骰子细调" : "展开细调（判定时机 / 模式 / 战报）")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(appearance.secondary)
+                    Spacer(minLength: 4)
+                    Image(systemName: showFineTuning ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.secondary.opacity(0.75))
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, showFineTuning ? 6 : 10)
+            }
+            .buttonStyle(.plain)
+
+            if showFineTuning {
+                StoryConfigRowDivider(appearance: appearance)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("执行时机")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Picker("执行时机", selection: $fateDiceExecutionModeRaw) {
+                        Text("单次合并（0额外请求）").tag(StoryFateDiceExecutionMode.inlineSingleRequest.rawValue)
+                        Text("独立裁判前置").tag(StoryFateDiceExecutionMode.separatePrecheck.rawValue)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("\(accessibilityPrefix).executionMode")
+                    Text(isSeparatePrecheck
+                         ? "发送前先请求快速裁判模型；适合高速小模型"
+                         : "推荐：由主对话 AI 单次完成写实判定并附暗骰")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("判定方式")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Picker("判定方式", selection: $fateDiceModeRaw) {
+                        Text("AI 胜算 + 骰子微调").tag(StoryFateDiceMode.hybrid.rawValue)
+                        Text("纯 AI 写实无骰").tag(StoryFateDiceMode.aiRealismOnly.rawValue)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("\(accessibilityPrefix).mode")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                StoryConfigRowDivider(appearance: appearance)
+
+                Toggle(isOn: $fateDiceShowBadge) {
+                    Text("显示明骰战报徽章")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                }
+                .tint(appearance.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .accessibilityIdentifier("\(accessibilityPrefix).showBadge")
+            }
+        }
     }
 }
