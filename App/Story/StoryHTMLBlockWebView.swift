@@ -1378,8 +1378,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
     let onHeightChange: @MainActor (CGFloat) -> Void
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
-    static let heightMessageName = "yjHeight"
-    static let stscriptMessageName = "yjSTscript"
+    nonisolated static let heightMessageName = "yjHeight"
+    nonisolated static let stscriptMessageName = "yjSTscript"
 
     func makeCoordinator() -> Coordinator {
         Coordinator(

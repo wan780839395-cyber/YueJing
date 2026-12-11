@@ -1046,12 +1046,16 @@ struct StoryTavernCompatibilityAlignmentTests {
             });
             """
         ))
-        var ctx = StoryPluginContext(sessionID: UUID(), action: "探查", values: [:])
-        ctx.macroVariables = ["stat_data": #"{"hp":10}"#]
-        plugin.beforePromptBuild(&ctx)
+        let host = StoryPluginHost()
+        let attempt = host.beforePromptBuild(
+            sessionID: UUID(),
+            action: "探查",
+            plugins: [plugin],
+            variables: ["stat_data": #"{"hp":10}"#]
+        )
 
-        #expect(ctx.pendingVariables["seen_global"] == "金丹")
-        #expect(StoryVariablePath.read("stat_data.hp", in: ctx.pendingVariables) == "15")
+        #expect(attempt.context.pendingVariables["seen_global"] == "金丹")
+        #expect(StoryVariablePath.read("stat_data.hp", in: attempt.context.pendingVariables) == "15")
         #expect(StoryGlobalVariablesStore.get("realm") == "元婴")
     }
 
