@@ -153,7 +153,7 @@ public final class StoryPluginExecutionLogCenter: ObservableObject {
         persist()
     }
 
-    public static func recordDetached(_ entry: StoryPluginExecutionEntry) {
+    public nonisolated static func recordDetached(_ entry: StoryPluginExecutionEntry) {
         Task { @MainActor in
             shared.record(entry)
         }
