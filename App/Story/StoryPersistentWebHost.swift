@@ -978,11 +978,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     // MARK: - WKScriptMessageHandler
 
-    nonisolated func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        let body = message.body
-        Task { @MainActor [weak self] in
-            self?.handleBridgeMessage(body)
-        }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        handleBridgeMessage(message.body)
     }
 
     private func handleBridgeMessage(_ rawBody: Any) {
