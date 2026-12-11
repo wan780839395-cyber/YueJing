@@ -89,12 +89,17 @@ public enum StoryTavernScriptRuntime {
         eventPayload: String? = nil,
         variables: [String: String] = [:],
         localStorage: [String: String] = [:],
+        globalVariables: [String: String]? = nil,
+        onSetGlobalVariable: (@Sendable (String, String?) -> Void)? = nil,
         chatMessages: [(role: String, content: String)] = [],
         worldBookEntries: [(name: String, content: String, keywords: [String])] = [],
         timeoutSeconds: TimeInterval = 1.5
     ) -> StoryTavernScriptResult {
         let execution = Execution(timeout: timeoutSeconds)
-        return start(scriptSource, eventName, eventPayload, variables, localStorage, chatMessages, worldBookEntries, .init(sessionID: sessionID), execution)()
+        var resolvedHost = HostContext(sessionID: sessionID)
+        resolvedHost.globalVariables = globalVariables
+        resolvedHost.onSetGlobalVariable = onSetGlobalVariable
+        return start(scriptSource, eventName, eventPayload, variables, localStorage, chatMessages, worldBookEntries, resolvedHost, execution)()
     }
 
     /// Resolve JS generation promises on this run, without blocking a JS thread or sharing its context with the host.

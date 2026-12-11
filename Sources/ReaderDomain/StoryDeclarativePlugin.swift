@@ -123,20 +123,18 @@ struct StoryDeclarativePlugin: StoryPlugin {
         let storedLS = StoryPluginWebStorageStore.shared.loadLocalStorage()
         let mergedVars = context.macroVariables.merging(context.pendingVariables) { _, new in new }
         let globalSnapshot = StoryGlobalVariablesStore.load()
-        var preHost = StoryTavernScriptRuntime.HostContext(sessionID: context.sessionID)
-        preHost.globalVariables = globalSnapshot
-        preHost.onSetGlobalVariable = { key, value in
-            StoryGlobalVariablesStore.set(value, forKey: key)
-        }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
             sessionID: context.sessionID,
             eventName: "generation_started",
             variables: mergedVars,
             localStorage: storedLS,
+            globalVariables: globalSnapshot,
+            onSetGlobalVariable: { key, value in
+                StoryGlobalVariablesStore.set(value, forKey: key)
+            },
             chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
-            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) },
-            hostContext: preHost
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
         )
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
         persistLocalStorageChanges(from: result, initial: storedLS)
@@ -202,11 +200,6 @@ struct StoryDeclarativePlugin: StoryPlugin {
         let storedLS = StoryPluginWebStorageStore.shared.loadLocalStorage()
         let mergedVars = context.macroVariables.merging(context.pendingVariables) { _, new in new }
         let globalSnapshot = StoryGlobalVariablesStore.load()
-        var postHost = StoryTavernScriptRuntime.HostContext(sessionID: context.sessionID)
-        postHost.globalVariables = globalSnapshot
-        postHost.onSetGlobalVariable = { key, value in
-            StoryGlobalVariablesStore.set(value, forKey: key)
-        }
         let result = StoryTavernScriptRuntime.run(
             scriptSource: scriptSource,
             sessionID: context.sessionID,
@@ -214,9 +207,12 @@ struct StoryDeclarativePlugin: StoryPlugin {
             eventPayload: narration,
             variables: mergedVars,
             localStorage: storedLS,
+            globalVariables: globalSnapshot,
+            onSetGlobalVariable: { key, value in
+                StoryGlobalVariablesStore.set(value, forKey: key)
+            },
             chatMessages: context.chatMessages.map { (role: $0.role, content: $0.content) },
-            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) },
-            hostContext: postHost
+            worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
         )
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
         persistLocalStorageChanges(from: result, initial: storedLS)
