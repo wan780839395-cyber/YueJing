@@ -1367,6 +1367,7 @@ struct StoryTavernWorkshopView: View {
 
     private func stageLabel(_ stage: StoryRegexPipeline.Stage) -> String {
         switch stage {
+        case .source: return "永久源码改写"
         case .promptHistory: return "历史提示词"
         case .display: return "仅展示"
         }
