@@ -1253,12 +1253,16 @@ struct StorySessionTheaterView: View {
         }
     }
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
+        withObservers(withHostOverlayAndLifecycle(withForkAndToolAlerts(content)))
+    }
+
+    private func withForkAndToolAlerts<Content: View>(_ content: Content) -> some View {
         content
         .confirmationDialog(
             pendingForkTarget.map { target in
                 target.afterSequence == 0 ? "从开篇后另走一路？" : "从第 \(target.afterSequence) 幕后另走一路？"
             } ?? "从此处另走一路？",
-            isPresented: Binding(
+            isPresented: Binding<Bool>(
                 get: { pendingForkTarget != nil },
                 set: { presented in
                     if !presented { pendingForkTarget = nil }
@@ -1284,7 +1288,7 @@ struct StorySessionTheaterView: View {
         }
         .alert(
             "当前渠道不支持工具调用",
-            isPresented: Binding(
+            isPresented: Binding<Bool>(
                 get: { toolCallingUnsupportedAlertMessage != nil },
                 set: { presented in
                     if !presented { toolCallingUnsupportedAlertMessage = nil }
@@ -1303,6 +1307,10 @@ struct StorySessionTheaterView: View {
         } message: {
             Text(toolCallingUnsupportedAlertMessage ?? "当前模型渠道不支持工具调用，建议关闭工具模式或更换支持工具调用的渠道。")
         }
+    }
+
+    private func withHostOverlayAndLifecycle<Content: View>(_ content: Content) -> some View {
+        content
         .onChange(of: isPresentingMemorySheet) { presented in
             if !presented {
                 highlightedMemoryTurnID = nil
@@ -1340,7 +1348,7 @@ struct StorySessionTheaterView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .sheet(item: Binding(
+        .sheet(item: Binding<StoryHostPopupRequest?>(
             get: {
                 guard let req = hostPopupCenter.activePopup,
                       req.sessionID == session.id,
@@ -1368,6 +1376,16 @@ struct StorySessionTheaterView: View {
             StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: session.id)
             refreshSettingsBadgeSnapshot()
         }
+        .onDisappear {
+            isViewActive = false
+            cancelAllAsyncWork()
+            StoryPersistentWebHostPool.shared.release(sessionID: session.id)
+            StoryLiveWKWebViewPool.shared.clear()
+        }
+    }
+
+    private func withObservers<Content: View>(_ content: Content) -> some View {
+        content
         .onReceive(StoryCharacterAutoPortraitCoordinator.shared.$lastUpdatedToken.dropFirst()) { _ in refreshSettingsBadgeSnapshot() }
         .onChange(of: globalPresetID) { _ in
             handleLiveSettingsDidChange(clearPendingDraft: true)
@@ -1382,12 +1400,6 @@ struct StorySessionTheaterView: View {
                 handleLiveSettingsDidChange(clearPendingDraft: false)
                 refreshStateAnchorAndShifts()
             }
-        }
-        .onDisappear {
-            isViewActive = false
-            cancelAllAsyncWork()
-            StoryPersistentWebHostPool.shared.release(sessionID: session.id)
-            StoryLiveWKWebViewPool.shared.clear()
         }
         .onChange(of: session.id) { _ in
             resetForSessionChange()
