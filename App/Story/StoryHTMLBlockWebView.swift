@@ -1627,7 +1627,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             if message.name == StorySandboxedWKWebView.stscriptMessageName {
                 guard let dict = message.body as? [String: Any] else { return }
                 if let relayEvent = dict["relayEvent"] as? String, !relayEvent.isEmpty,
-                   let sessionID = currentEntry?.sessionID {
+                   let sessionID = currentEntry?.key.sessionID {
                     var payloadJSON: String?
                     if let payload = dict["payload"],
                        !(payload is NSNull),

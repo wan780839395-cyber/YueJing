@@ -694,11 +694,8 @@ struct StoryTavernCompatibilityAlignmentTests {
 
     @Test func scriptRuntimePolyfillsLocalStorageMakeFirstAndExecutionLogs() async throws {
         let suiteName = "dev.yuejing.tests.pluginstore.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defaults.removePersistentDomain(forName: suiteName)
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("WebStorage-\(UUID().uuidString)", isDirectory: true)
         defer {
-            defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: tempDir)
         }
 
@@ -733,7 +730,10 @@ struct StoryTavernCompatibilityAlignmentTests {
 
         let sid = UUID()
         let summary = await MainActor.run {
-            let center = StoryPluginExecutionLogCenter(defaults: defaults)
+            let suiteDefaults = UserDefaults(suiteName: suiteName)!
+            suiteDefaults.removePersistentDomain(forName: suiteName)
+            defer { suiteDefaults.removePersistentDomain(forName: suiteName) }
+            let center = StoryPluginExecutionLogCenter(defaults: suiteDefaults)
             center.record(StoryPluginExecutionEntry(
                 sessionID: sid,
                 pluginID: "p1",
