@@ -146,7 +146,7 @@ public enum StoryFateDiceJudge {
         let swing = mode == .hybrid ? min(15, max(-15, luck)) : 0
         let outcome = mode == .hybrid ? (swing >= 7 ? "顺风微偏" : swing <= -7 ? "逆风遇阻" : "平稳交锋") : "纯AI写实"
         let realmText = profile?.realm?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let difficultyText = profile?.difficulty.title ?? "常规"
+        let difficultyText = profile?.difficulty?.title ?? "常规"
         let statsLine = (profile?.attributes.flatMap { $0.enabled ? $0.summaryLine : nil } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var anchors: [String] = []
         if !realmText.isEmpty { anchors.append("当前境界：\(realmText)") }
