@@ -834,12 +834,16 @@ extension StoryCharacterVisualStore {
 
     public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet]) -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
         let matched = matchedSheets(for: prompt, in: sheets)
-        let ranked = matched.enumerated().map { index, sheet in
-            let position = sheet.matchTerms.compactMap { prompt.range(of: $0, options: .caseInsensitive)?.lowerBound }.min() ?? prompt.endIndex
+        let ranked: [(index: Int, position: String.Index, path: String?)] = matched.enumerated().map { index, sheet in
+            let hits: [String.Index] = sheet.matchTerms.compactMap { term in
+                prompt.range(of: term, options: .caseInsensitive)?.lowerBound
+            }
+            let position = hits.min() ?? prompt.endIndex
             return (index, position, sheet.referenceImagePath)
-        }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
+        }
+        let sorted = ranked.sorted { $0.position == $1.position ? $0.index < $1.index : $0.position < $1.position }
         var seen = Set<String>()
-        let paths = Array(ranked.compactMap { $0.2 }.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(2))
+        let paths = Array(sorted.compactMap(\.path).filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(2))
         return (applyConsistencyDetailed(to: prompt, sheets: matched), paths, matched)
     }
 
