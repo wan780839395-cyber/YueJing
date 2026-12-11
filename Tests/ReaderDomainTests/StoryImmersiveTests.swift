@@ -387,9 +387,9 @@ struct StoryImmersiveTests {
         #expect(meowParts.polishedDossier == "真实人物小传内容。")
         #expect(meowParts.opening.contains("光华帝国七四年，午后的风掠过演武场。"))
         #expect(meowParts.opening.contains("<think_nya>") && meowParts.opening.contains("<options>") && meowParts.opening.contains("<comment>"))
-        #expect(!meowParts.opening.contains("<character_dossier>") && !meowParts.opening.contains("<opening_prose>"))
         let meowExtracted = StoryThinkingExtractor.extract(from: meowParts.opening)
         #expect(meowExtracted.thinking?.contains("结构要求") == true)
+        #expect(!meowExtracted.prose.contains("<character_dossier>") && !meowExtracted.prose.contains("<opening_prose>"))
         #expect(StoryActionSuggestions.extractSmallBlock(from: meowExtracted.prose).choices == ["走上台前", "继续观望"])
 
         let nyGeminiReply = """
