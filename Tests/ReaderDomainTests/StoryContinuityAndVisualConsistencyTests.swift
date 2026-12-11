@@ -426,10 +426,39 @@ extension StoryContinuityAndVisualConsistencyTests {
         try bytes.write(to: reference)
         let sheet = StoryCharacterVisualSheet(name: "青", appearanceAnchor: "silver hair", referenceImagePath: reference.path)
         let config = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/images/generations")!, model: "fixture")
+        for size in ["", "512x512", "1024x1024"] {
+            var variant = config; variant.size = size
+            #expect(StoryImageGenerator.portraitConfiguration(for: variant).size == "768x1024")
+        }
+        var vertical = config; vertical.size = "900x1200"
+        #expect(StoryImageGenerator.portraitConfiguration(for: vertical) == vertical)
+        actor Sizes {
+            var seen: [String] = []
+            func add(_ size: String) { seen.append(size) }
+        }
+        let fallback = Sizes()
+        _ = try await StoryImageGenerator.generateCharacterPortrait(for: .init(name: "Test"), stylePrompt: "ink", configuration: config, sessionID: UUID(), effectiveTurnIndex: 0, directory: dir, defaults: defaults) { request in
+            let data = try #require(request.httpBody)
+            let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let size = try #require(body["size"] as? String)
+            await fallback.add(size)
+            if size == "768x1024" { throw StoryModelTransportError.http(400) }
+            return Data(#"{"data":[{"b64_json":"BAUG"}]}"#.utf8)
+        }
+        #expect(await fallback.seen == ["768x1024", "1024x1024"])
+        let denied = Sizes()
+        do {
+            _ = try await StoryImageGenerator.generateCharacterPortrait(for: .init(name: "Denied"), stylePrompt: "ink", configuration: config, sessionID: UUID(), effectiveTurnIndex: 0, directory: dir, defaults: defaults) { _ in
+                await denied.add("call"); throw StoryModelTransportError.http(403)
+            }
+            Issue.record("Unexpected success for denied portrait")
+        } catch StoryModelTransportError.http(403) { }
+        #expect(await denied.seen == ["call"])
         let result = try await StoryImageGenerator.generateCharacterPortrait(for: sheet, stylePrompt: "ink", configuration: config, sessionID: id, effectiveTurnIndex: 5, directory: dir, defaults: defaults) { request in
             let data = try #require(request.httpBody)
             let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
             let refs = json["reference_images"] as? [String] ?? []
+            #expect(json["size"] as? String == "768x1024")
             await attempts.record(refs)
             #expect((json["prompt"] as? String)?.contains("silver hair") == true)
             if !refs.isEmpty { throw StoryModelTransportError.http(422) }

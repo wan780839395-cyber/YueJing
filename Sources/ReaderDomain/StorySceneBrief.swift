@@ -121,8 +121,10 @@ public struct StorySceneBrief: Sendable {
         }
         if let opening = session.customOpening, !opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let source = "本局序幕（分支开场白，非原著引文）"
+            let cleanOpening = StoryThinkingExtractor.extract(from: opening).prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            let promptOpening = regex.apply(.promptHistory, to: cleanOpening.isEmpty ? opening : cleanOpening, placement: .narration, depth: turns.count)
             rows.append(.init(.branchState, opening, source))
-            messages.append(.init(role: "user", content: source + "：\n" + opening))
+            messages.append(.init(role: "user", content: source + "：\n" + promptOpening))
         }
         if !memory.entries.isEmpty { messages.append(.init(role:"user",content:memory.text(for: session.roleName))) }
         let turnCount = turns.count

@@ -330,6 +330,7 @@ struct StoryReadingDisplaySubpage: View {
     var isImmersiveReading: Bool? = nil
     var onToggleImmersive: (() -> Void)? = nil
 
+    @AppStorage(StoryTurnFoldPolicy.storageKey) private var foldRecentTurns = StoryTurnFoldPolicy.defaultLimit
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
     @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
@@ -425,6 +426,19 @@ struct StoryReadingDisplaySubpage: View {
                         }
                         .padding(14)
 
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("自动折叠旧幕正文与前端").font(.subheadline.weight(.semibold))
+                            Picker("保留最近几幕展开", selection: Binding(get: { StoryTurnFoldPolicy.normalizedLimit(foldRecentTurns) }, set: { foldRecentTurns = $0 })) {
+                                ForEach(StoryTurnFoldPolicy.options, id: \.self) { limit in
+                                    Text(limit == 0 ? "不折叠" : (limit == 5 ? "5 幕（默认）" : "\(limit) 幕")).tag(limit)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("story.settings.foldRecentTurns")
+                        }
+                        .padding(14)
                         StoryConfigRowDivider(appearance: appearance)
 
                         HStack(spacing: 12) {

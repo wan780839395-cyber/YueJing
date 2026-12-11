@@ -2164,24 +2164,9 @@ struct StoryTurnNarrationContentView: View {
     @ViewBuilder
     private func segmentedContentBlock(renderHTMLPanels: Bool) -> some View {
         let segments = precomputedSegments ?? StoryFrontendBlockParser.split(renderedNarration)
-        let hasStructuredSegment: Bool = {
-            if let precomputed = precomputedHasStructuredSegment, renderHTMLPanels {
-                return precomputed
-            }
-            return segments.contains { segment in
-                switch segment {
-                case .prose:
-                    return false
-                case .html(let htmlFragment):
-                    return renderHTMLPanels && !Self.isBlankHTMLFragment(htmlFragment)
-                case .details, .comment:
-                    return true
-                }
-            }
-        }()
-
-        if !hasStructuredSegment {
-            StoryFormattedProseView(text: renderedNarration, style: style)
+        // Never fall back to the whole source: the cached list may have removed a script-only panel.
+        if segments.count == 1, case .prose(let text) = segments[0] {
+            StoryFormattedProseView(text: text, style: style)
         } else {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
@@ -2216,6 +2201,15 @@ struct StoryTurnNarrationContentView: View {
         return (textChunks.joined(), prompts)
     }
 
+    private func htmlPanel(_ html: String, index: Int) -> some View {
+        StoryHTMLBlockWebView(html: html, style: style, interactiveBridgeEnabled: interactiveBridgeEnabled,
+                              branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
+                              globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+                              latestFloor: interactiveBridgeEnabled ? latestFloor : 0, badgeTitle: "前端视图",
+                              badgeIcon: "rectangle.3.group", accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                              onBridgeCommand: onBridgeCommand)
+    }
+
     @ViewBuilder
     private func segmentView(_ segment: StoryProseSegment, index: Int, renderHTMLPanels: Bool) -> some View {
         switch segment {
@@ -2225,49 +2219,20 @@ struct StoryTurnNarrationContentView: View {
                 StoryFormattedProseView(text: trimmed, style: style)
             }
         case .html(let htmlFragment):
-            if Self.isBlankHTMLFragment(htmlFragment) {
-                EmptyView()
-            } else if renderHTMLPanels {
-                let extracted = Self.extractInlineImagePrompts(fromHTML: htmlFragment)
-                if extracted.prompts.isEmpty {
-                    StoryHTMLBlockWebView(
-                        html: htmlFragment,
-                        style: style,
-                        interactiveBridgeEnabled: interactiveBridgeEnabled,
-                        branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
-                        globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
-                        latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
-                        badgeTitle: "前端视图",
-                        badgeIcon: "rectangle.3.group",
-                        accessibilityID: "story.turn.html.\(turnSequence).\(index)",
-                        onBridgeCommand: onBridgeCommand
-                    )
+            let extracted = Self.extractInlineImagePrompts(fromHTML: htmlFragment)
+            if !Self.isBlankHTMLFragment(extracted.cleanedHTML) {
+                if renderHTMLPanels {
+                    htmlPanel(extracted.cleanedHTML, index: index)
                 } else {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !Self.isBlankHTMLFragment(extracted.cleanedHTML) {
-                            StoryHTMLBlockWebView(
-                                html: extracted.cleanedHTML,
-                                style: style,
-                                interactiveBridgeEnabled: interactiveBridgeEnabled,
-                                branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
-                                globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
-                                latestFloor: interactiveBridgeEnabled ? latestFloor : 0,
-                                badgeTitle: "前端视图",
-                                badgeIcon: "rectangle.3.group",
-                                accessibilityID: "story.turn.html.\(turnSequence).\(index)",
-                                onBridgeCommand: onBridgeCommand
-                            )
-                        }
-                        ForEach(Array(extracted.prompts.enumerated()), id: \.offset) { _, prompt in
-                            StoryInlineImageCard(prompt: prompt, style: style)
-                        }
+                    StoryCollapsedHistoricalHTMLCard(source: htmlFragment, style: style, floorLimit: floorLimit,
+                                                     renderingEnabled: blockRenderEnabled) {
+                        htmlPanel(extracted.cleanedHTML, index: index)
                     }
+                    .id("\(turnSequence):\(index)")
                 }
-            } else {
-                let trimmed = htmlFragment.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    StoryFormattedProseView(text: trimmed, style: style)
-                }
+            }
+            ForEach(Array(extracted.prompts.enumerated()), id: \.offset) { _, prompt in
+                StoryInlineImageCard(prompt: prompt, style: style)
             }
         case .details(let summary, let body):
             StoryDetailsDisclosureCard(
@@ -2286,6 +2251,34 @@ struct StoryTurnNarrationContentView: View {
                 )
             }
         }
+    }
+}
+
+@MainActor private struct StoryCollapsedHistoricalHTMLCard<Panel: View>: View {
+    let source: String, style: StoryResolvedStyle, floorLimit: Int, renderingEnabled: Bool
+    @ViewBuilder let panel: () -> Panel
+    private enum Mode { case folded, panel, source }
+    @State private var mode: Mode = .folded
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(renderingEnabled ? "历史前端面板已收起（保留最近 \(floorLimit) 幕自动渲染）" : "前端渲染已关闭")
+                .font(.footnote).foregroundStyle(style.secondary)
+            HStack {
+                if renderingEnabled {
+                    Button(mode == .panel ? "收起交互视图" : "展开交互视图") { mode = mode == .panel ? .folded : .panel }
+                }
+                Button(mode == .source ? "收起源码" : "查看源码") { mode = mode == .source ? .folded : .source }
+            }
+            .buttonStyle(.bordered).font(.caption)
+            if mode == .panel && renderingEnabled { panel() }
+            if mode == .source {
+                ScrollView { Text(verbatim: source).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
+                    .frame(maxHeight: 260)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        .background(style.subtleSurface, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 

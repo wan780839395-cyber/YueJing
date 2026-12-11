@@ -544,26 +544,199 @@ public enum StoryImmersiveOpeningGenerator {
         try completedOpening(await completion(draft.configuration, draft.body)).opening
     }
 
+    private static let thinkingBlockToken = try! NSRegularExpression(
+        pattern: #"`{3,}|<!--\s*</think>\s*-->|</?(?:thinking|think|thought_process|think_nya~?|report_nya~?)(?:\s+[^>]*)?>"#,
+        options: .caseInsensitive
+    )
+    private static let auxiliaryReasoningPair = try! NSRegularExpression(
+        pattern: #"(?is)<(thought|reasoning|analysis|scratchpad|cot)(?:\s+[^>]*)?>.*?</\1\s*>"#
+    )
+    private static let inlineCodeSpan = try! NSRegularExpression(pattern: #"`[^`\r\n]+`"#)
+    private static let dossierOpenRegex = try! NSRegularExpression(pattern: #"(?i)<character_dossier(?:\s+[^>]*)?>"#)
+    private static let dossierCloseRegex = try! NSRegularExpression(pattern: #"(?i)</character_dossier\s*>"#)
+    private static let proseOpenRegex = try! NSRegularExpression(pattern: #"(?i)<opening_prose(?:\s+[^>]*)?>"#)
+    private static let proseCloseRegex = try! NSRegularExpression(pattern: #"(?i)</opening_prose\s*>"#)
+    private static let emptyProseWrapperRegex = try! NSRegularExpression(pattern: #"(?is)</?(?:game|opening_prose)(?:\s+[^>]*)?>"#)
+
+    private struct OpeningTagPair {
+        let open: Range<String.Index>
+        let close: Range<String.Index>?
+        let body: Range<String.Index>
+    }
+
+    private static func mergedRanges(_ ranges: [Range<String.Index>]) -> [Range<String.Index>] {
+        let valid = ranges.filter { !$0.isEmpty }.sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<String.Index>] = []
+        for r in valid {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+
+    private static func removingRanges(_ removals: [Range<String.Index>], from text: String, within bounds: Range<String.Index>? = nil) -> String {
+        let domain = bounds ?? (text.startIndex..<text.endIndex)
+        let sorted = mergedRanges(removals.compactMap { r -> Range<String.Index>? in
+            let lower = max(r.lowerBound, domain.lowerBound), upper = min(r.upperBound, domain.upperBound)
+            return lower < upper ? lower..<upper : nil
+        })
+        guard !sorted.isEmpty else { return String(text[domain]) }
+        var result = ""
+        var cursor = domain.lowerBound
+        for r in sorted {
+            if cursor < r.lowerBound { result += text[cursor..<r.lowerBound] }
+            cursor = max(cursor, r.upperBound)
+        }
+        if cursor < domain.upperBound { result += text[cursor..<domain.upperBound] }
+        return result
+    }
+
+    private static func scanThinkingAndExcludedRanges(in text: String, allowUnclosedThinking: Bool) -> (thinking: [Range<String.Index>], excluded: [Range<String.Index>]) {
+        var thinking: [Range<String.Index>] = [], fences: [Range<String.Index>] = []
+        var active: (name: String, start: String.Index)?
+        var nesting = 0, fence = 0, fenceStart: String.Index?
+        let full = NSRange(text.startIndex..., in: text)
+
+        for match in thinkingBlockToken.matches(in: text, range: full) {
+            guard let range = Range(match.range, in: text) else { continue }
+            let token = text[range]
+            if token.first == "`" {
+                if fence == 0 {
+                    fence = token.count; fenceStart = range.lowerBound
+                } else if token.count >= fence {
+                    if let start = fenceStart { fences.append(start..<range.upperBound) }
+                    fence = 0; fenceStart = nil
+                }
+                continue
+            }
+            guard fence == 0 else { continue }
+            let normalized = token.lowercased()
+            if normalized.hasPrefix("<!--") {
+                if let open = active, ["think", "think_nya", "report_nya"].contains(open.name), nesting == 1 {
+                    thinking.append(open.start..<range.upperBound)
+                    active = nil; nesting = 0
+                }
+                continue
+            }
+            let closing = normalized.hasPrefix("</")
+            let rawInner = normalized.dropFirst(closing ? 2 : 1).dropLast()
+            let tagName = rawInner.split(whereSeparator: \.isWhitespace).first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "~")) } ?? ""
+            if closing {
+                guard let open = active, tagName == open.name else { continue }
+                nesting -= 1
+                if nesting == 0 { thinking.append(open.start..<range.upperBound); active = nil }
+            } else if let open = active {
+                if tagName == open.name { nesting += 1 }
+            } else {
+                nesting = 1; active = (tagName, range.lowerBound)
+            }
+        }
+        if allowUnclosedThinking, let open = active { thinking.append(open.start..<text.endIndex) }
+        if let start = fenceStart { fences.append(start..<text.endIndex) }
+
+        var excluded = thinking + fences
+        let mergedFences = mergedRanges(fences)
+        for aux in [auxiliaryReasoningPair, inlineCodeSpan] {
+            for match in aux.matches(in: text, range: full) {
+                guard let r = Range(match.range, in: text), !mergedFences.contains(where: { $0.overlaps(r) }) else { continue }
+                excluded.append(r)
+            }
+        }
+        return (mergedRanges(thinking), mergedRanges(excluded))
+    }
+
+    private static func findTagPairs(open openRegex: NSRegularExpression, close closeRegex: NSRegularExpression, in text: String, excluded: [Range<String.Index>]) -> [OpeningTagPair] {
+        let full = NSRange(text.startIndex..., in: text)
+        let opens = openRegex.matches(in: text, range: full).compactMap { Range($0.range, in: text) }.filter { r in !excluded.contains { $0.overlaps(r) } }
+        let closes = closeRegex.matches(in: text, range: full).compactMap { Range($0.range, in: text) }.filter { r in !excluded.contains { $0.overlaps(r) } }
+        return opens.enumerated().map { idx, open in
+            let nextOpen = idx + 1 < opens.count ? opens[idx + 1].lowerBound : text.endIndex
+            let close = closes.first { $0.lowerBound >= open.upperBound && $0.lowerBound < nextOpen }
+            return OpeningTagPair(open: open, close: close, body: open.upperBound..<(close?.lowerBound ?? nextOpen))
+        }
+    }
+
+    private static func isPlaceholderTagBody(_ raw: Substring) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "..." || trimmed == "…"
+    }
+
+    private static func bestTagPair(in pairs: [OpeningTagPair], text: String) -> OpeningTagPair? {
+        pairs.first { !isPlaceholderTagBody(text[$0.body]) } ?? pairs.first
+    }
+
+    private static func trimPartialOpeningTagSuffix(_ preview: String) -> String {
+        guard let last = preview.lastIndex(of: "<") else { return preview }
+        let fragment = preview[last...].lowercased()
+        let partials = ["<character_dossier>", "</character_dossier>", "<opening_prose>", "</opening_prose>", "<think_nya>", "<think_nya~>", "<report_nya>", "<report_nya~>", "<thinking>", "<think>", "<thought_process>", "<game>", "</game>"]
+        if partials.contains(where: { $0.hasPrefix(fragment) }) { return String(preview[..<last]) }
+        return preview
+    }
+
+    private static func hasNonEmptyStoryProse(_ text: String, excluding ranges: [Range<String.Index>]) -> Bool {
+        let stripped = removingRanges(ranges, from: text)
+        let withoutWrappers = emptyProseWrapperRegex.stringByReplacingMatches(in: stripped, range: NSRange(stripped.startIndex..., in: stripped), withTemplate: "")
+        return !withoutWrappers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func openingParts(_ text: String, final: Bool) -> (opening: String, polishedDossier: String?) {
-        let dossierTag = "<character_dossier>", proseTag = "<opening_prose>"
+        let (thinkingRanges, excludedRanges) = scanThinkingAndExcludedRanges(in: text, allowUnclosedThinking: !final)
+        let dossierPairs = findTagPairs(open: dossierOpenRegex, close: dossierCloseRegex, in: text, excluded: excludedRanges)
+        let prosePairs = findTagPairs(open: proseOpenRegex, close: proseCloseRegex, in: text, excluded: excludedRanges)
+        let chosenProse = bestTagPair(in: prosePairs, text: text)
+
         var dossier: String?
-        if let start = text.range(of: dossierTag, options: .caseInsensitive),
-           let end = text.range(of: "</character_dossier>", options: .caseInsensitive, range: start.upperBound..<text.endIndex) {
-            let body = text[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-            dossier = body.isEmpty ? nil : String(body.prefix(300))
+        var dossierRemovalRanges: [Range<String.Index>] = []
+        if let pair = bestTagPair(in: dossierPairs, text: text) {
+            if let close = pair.close {
+                let body = text[pair.body].trimmingCharacters(in: .whitespacesAndNewlines)
+                dossier = body.isEmpty ? nil : String(body.prefix(300))
+                dossierRemovalRanges.append(pair.open.lowerBound..<close.upperBound)
+            } else if !final {
+                dossierRemovalRanges.append(pair.open.lowerBound..<text.endIndex)
+            } else if let prose = chosenProse, pair.open.upperBound <= prose.open.lowerBound {
+                let body = text[pair.open.upperBound..<prose.open.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                dossier = body.isEmpty ? nil : String(body.prefix(300))
+                dossierRemovalRanges.append(pair.open.lowerBound..<prose.open.lowerBound)
+            } else {
+                dossierRemovalRanges.append(pair.open.lowerBound..<text.endIndex)
+            }
         }
-        let opening: Substring
-        if let start = text.range(of: proseTag, options: .caseInsensitive) {
-            let tail = text[start.upperBound...]
-            opening = tail[..<(tail.range(of: "</opening_prose>", options: .caseInsensitive)?.lowerBound ?? tail.endIndex)]
-        } else if text.range(of: dossierTag, options: .caseInsensitive) != nil {
+
+        let allDossierClosed = dossierPairs.compactMap { p -> Range<String.Index>? in
+            guard let close = p.close else { return nil }
+            return p.open.lowerBound..<close.upperBound
+        }
+        dossierRemovalRanges = mergedRanges(dossierRemovalRanges + allDossierClosed)
+
+        if let prose = chosenProse {
+            if final {
+                let bodySub = String(text[prose.body])
+                guard hasNonEmptyStoryProse(bodySub, excluding: []) else { return ("", dossier) }
+                let removals = dossierRemovalRanges + [prose.open] + (prose.close.map { [$0] } ?? [])
+                let cleaned = removingRanges(removals, from: text).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (cleaned, dossier)
+            }
+            let rawSlice = prose.open.upperBound..<(prose.close?.lowerBound ?? text.endIndex)
+            let partialSlice = removingRanges(thinkingRanges + dossierRemovalRanges, from: text, within: rawSlice)
+            let preview = trimPartialOpeningTagSuffix(partialSlice).trimmingCharacters(in: .newlines)
+            return (preview, dossier)
+        }
+
+        if !final {
+            let previewRaw = removingRanges(thinkingRanges + dossierRemovalRanges, from: text)
+            let preview = trimPartialOpeningTagSuffix(previewRaw).trimmingCharacters(in: .newlines)
+            return (hasNonEmptyStoryProse(preview, excluding: []) ? preview : "", dossier)
+        }
+
+        guard hasNonEmptyStoryProse(text, excluding: thinkingRanges + dossierRemovalRanges) else {
             return ("", dossier)
-        } else { opening = text[...] }
-        if !final, let last = opening.lastIndex(of: "<") {
-            let fragment = opening[last...].lowercased()
-            if [dossierTag, proseTag, "</opening_prose>"].contains(where: { $0.hasPrefix(fragment) }) { return (String(opening[..<last]), dossier) }
         }
-        return (String(opening), dossier)
+        let cleaned = removingRanges(dossierRemovalRanges, from: text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, dossier)
     }
 
     private static func completedOpening(_ raw: String) throws -> (opening: String, polishedDossier: String?) {

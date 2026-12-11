@@ -1,5 +1,16 @@
 import Foundation
 
+/// Turn positions are zero-based display indices; sequence IDs need not be contiguous.
+public enum StoryTurnFoldPolicy {
+    public static let storageKey = "story.theater.foldRecentTurns", defaultLimit = 5
+    public static let options = [3, 5, 10, 0]
+    public static func normalizedLimit(_ value: Int) -> Int { options.contains(value) ? value : defaultLimit }
+    public static func shouldFold(turnPosition: Int, totalCount: Int, keepRecentCount: Int, isManuallyExpanded: Bool) -> Bool {
+        let recent = normalizedLimit(keepRecentCount)
+        return !isManuallyExpanded && recent > 0 && turnPosition >= 0 && turnPosition < totalCount && totalCount - turnPosition > recent
+    }
+}
+
 public enum StoryProseSegment: Equatable, Sendable {
     case prose(String), html(String), details(summary: String, body: String), comment(String)
 }

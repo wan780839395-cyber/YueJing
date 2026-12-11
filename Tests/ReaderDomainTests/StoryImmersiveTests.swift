@@ -280,6 +280,14 @@ struct StoryImmersiveTests {
     }
 
     @Test func frontendBlocksTemplatesAndBridgeStayDataOnly() {
+        typealias Fold = StoryTurnFoldPolicy
+        #expect(Fold.options == [3, 5, 10, 0] && Fold.defaultLimit == 5 && Fold.normalizedLimit(-1) == 5)
+        for limit in [3, 5, 10] {
+            #expect(Fold.shouldFold(turnPosition: 0, totalCount: limit + 1, keepRecentCount: limit, isManuallyExpanded: false))
+            #expect(!Fold.shouldFold(turnPosition: 1, totalCount: limit + 1, keepRecentCount: limit, isManuallyExpanded: false))
+            #expect(!Fold.shouldFold(turnPosition: 0, totalCount: limit + 1, keepRecentCount: limit, isManuallyExpanded: true))
+        }
+        #expect(!Fold.shouldFold(turnPosition: 0, totalCount: 100, keepRecentCount: 0, isManuallyExpanded: false))
         #expect(StorySTscriptCommandParser.parse("/setglobalvar key=phase dawn") == .setGlobalVariable(key: "phase", value: "dawn"))
         #expect(StorySTscriptCommandParser.parse("/getglobalvar phase") == .getGlobalVariable("phase"))
         #expect(StorySTscriptCommandParser.parse("/addvar coins 2") == .addVariable(key: "coins", delta: "2"))
@@ -342,6 +350,72 @@ struct StoryImmersiveTests {
         #expect(brief.history.contains { $0.content.contains("非原著引文") && $0.content.contains("一封信滑进门缝。") })
         let child = try await f.service.forkStory(sessionID: s.id, after: 0, expectedCount: 0)
         #expect(child.profile == profile && child.customOpening == saved.customOpening)
+    }
+
+    @Test func openingPartsIgnoreThinkingPlaceholdersAndPreservePresetSectionsAcrossPresets() async throws {
+        typealias G = StoryImmersiveOpeningGenerator
+        let meowssiahReply = """
+        <think_nya>
+        结构要求：
+        1. `<character_dossier>...</character_dossier>`（人物小传）
+        2. `<opening_prose>...</opening_prose>`，并在末尾附上 `<options>`、`<summary>`、`<comment>`。
+        </think_nya><character_dossier>真实人物小传内容。</character_dossier>
+
+        <game>
+        <opening_prose>
+        光华帝国七四年，午后的风掠过演武场。
+        </opening_prose>
+        </game>
+
+        <options>
+        <option>走上台前</option>
+        <option>继续观望</option>
+        </options>
+
+        <summary>演武场初遇。</summary>
+
+        <comment>喵呜~ 序幕写好啦！</comment>
+        """
+        for prefix in ["<think_nya>1. `<character_dossier>...</character_dossier>`",
+                       "<think_nya><opening_prose>...</opening_prose></think_nya><character_dossier>小传"] {
+            #expect(G.openingParts(prefix, final: false).opening.isEmpty)
+        }
+        let streamingProse = "<think_nya><opening_prose>...</opening_prose></think_nya><character_dossier>真实小传</character_dossier><game><opening_prose>\n夜雨初落"
+        #expect(G.openingParts(streamingProse, final: false).opening == "夜雨初落")
+
+        let meowParts = G.openingParts(meowssiahReply, final: true)
+        #expect(meowParts.polishedDossier == "真实人物小传内容。")
+        #expect(meowParts.opening.contains("光华帝国七四年，午后的风掠过演武场。"))
+        #expect(meowParts.opening.contains("<think_nya>") && meowParts.opening.contains("<options>") && meowParts.opening.contains("<comment>"))
+        #expect(!meowParts.opening.contains("<character_dossier>") && !meowParts.opening.contains("<opening_prose>"))
+        let meowExtracted = StoryThinkingExtractor.extract(from: meowParts.opening)
+        #expect(meowExtracted.thinking?.contains("结构要求") == true)
+        #expect(StoryActionSuggestions.extractSmallBlock(from: meowExtracted.prose).choices == ["走上台前", "继续观望"])
+
+        let nyGeminiReply = """
+        <thinking>先规划：<character_dossier>...</character_dossier><opening_prose>...</opening_prose></thinking>
+        <character_dossier>沉静敏捷的信使。</character_dossier>
+        雨水顺着檐角滴落。
+        <small>1️⃣ 推开木门\n2️⃣ 绕到后窗\ntips: 留心门缝</small>
+        """
+        let nyParts = G.openingParts(nyGeminiReply, final: true)
+        #expect(nyParts.polishedDossier == "沉静敏捷的信使。")
+        #expect(nyParts.opening.contains("雨水顺着檐角滴落。") && nyParts.opening.contains("<small>"))
+        #expect(StoryActionSuggestions.extractSmallBlock(from: StoryThinkingExtractor.extract(from: nyParts.opening).prose).choices == ["推开木门", "绕到后窗"])
+
+        let cotThoughtReply = "<thought>草稿：<opening_prose>...</opening_prose></thought><character_dossier>守夜人。</character_dossier><opening_prose>火把熄灭了。<thought>不对劲。</thought></opening_prose>"
+        let thoughtParts = G.openingParts(cotThoughtReply, final: true)
+        #expect(thoughtParts.polishedDossier == "守夜人。" && thoughtParts.opening.contains("火把熄灭了。<thought>不对劲。</thought>"))
+
+        #expect(G.openingParts("<think_nya>只有思考</think_nya><character_dossier>只有小传</character_dossier>", final: true).opening.isEmpty)
+        #expect(G.openingParts("<think_nya>思考</think_nya><opening_prose>   </opening_prose>", final: true).opening.isEmpty)
+
+        let f = try EPUBLibraryFixture(); defer { f.remove() }
+        let book = try await f.install(f.archive()).book
+        let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "月", premise: "", customOpening: meowParts.opening)
+        let brief = StorySceneBrief(session: session, turns: [], memory: .empty, action: "上前")
+        let openingMsg = try #require(brief.history.first { $0.content.contains("非原著引文") }?.content)
+        #expect(openingMsg.contains("光华帝国七四年") && !openingMsg.contains("结构要求"))
     }
 
     @Test func smallBlocksSeparateProseChoicesAndTips() {

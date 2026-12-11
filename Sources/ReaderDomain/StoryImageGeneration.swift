@@ -263,8 +263,18 @@ public enum StoryImageGenerator {
         return try await StoryImageGenerationLimiter.shared.run(operation)
     }
 
+    public static func portraitConfiguration(for configuration: StoryImageModelConfiguration) -> StoryImageModelConfiguration {
+        let size = configuration.size.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sides = size.lowercased().split(whereSeparator: { $0 == "x" || $0 == "×" })
+        let square = sides.count == 2 && Int(sides[0]).map { $0 > 0 && $0 == Int(sides[1]) } == true
+        guard size.isEmpty || square else { return configuration }
+        var portrait = configuration; portrait.size = "768x1024"
+        return portrait
+    }
+
     public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String, profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
         var parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
+                     "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
                      "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
         func add(_ label: String, _ value: String) {
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -290,7 +300,14 @@ public enum StoryImageGenerator {
         let wasStored = try StoryCharacterVisualStore.beginPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, automatic: automatic, defaults: defaults)
         defer { StoryCharacterVisualStore.endPortrait(sheet, sessionID: sessionID) }
         let prompt = characterPortraitPrompt(for: sheet, stylePrompt: stylePrompt, profile: profile, stylePreset: stylePreset)
-        let data = try await generate(request: .init(prompt: prompt, referenceImagePaths: sheet.referenceImagePath.map { [$0] } ?? []), configuration: configuration, fetch: fetch)
+        let portrait = portraitConfiguration(for: configuration)
+        let paths = sheet.referenceImagePath.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+        let operation: @Sendable () async throws -> Data = {
+            let refs = loadReferenceImageData(from: paths)
+            return try await perform(prompt: prompt, configuration: portrait, fetch: fetch, references: refs,
+                                     fallbackSize: paths.isEmpty && portrait.size != configuration.size ? configuration.size : nil)
+        }
+        let data = try await (fetch != nil ? operation() : StoryImageGenerationLimiter.shared.run(operation))
         try Task.checkCancellation()
         if automatic, !StoryImageRuntimeSettings.autoGenerateEnabled(defaults: defaults) { throw CancellationError() }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -325,7 +342,7 @@ public enum StoryImageGenerator {
     }
 
     private static func perform(prompt: String, configuration: StoryImageModelConfiguration,
-                                fetch: Fetch?, probeKey: String? = nil, references: [Data] = []) async throws -> Data {
+                                fetch: Fetch?, probeKey: String? = nil, references: [Data] = [], fallbackSize: String? = nil) async throws -> Data {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
         guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
@@ -341,7 +358,7 @@ public enum StoryImageGenerator {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let chat = endpoint.path.hasSuffix("/chat/completions")
-        func body(including images: [Data]) throws -> Data {
+        func body(including images: [Data], size: String) throws -> Data {
             let urls = images.prefix(2).map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
             var json: [String: Any] = ["model": configuration.model]
             if chat {
@@ -358,20 +375,24 @@ public enum StoryImageGenerator {
                 json["stream"] = false
             } else {
                 json["prompt"] = prompt
-                json["size"] = configuration.size
+                json["size"] = size
                 json["quality"] = configuration.quality
                 json["style"] = configuration.style
                 if !urls.isEmpty { json["reference_images"] = urls }
             }
             return try JSONSerialization.data(withJSONObject: json)
         }
-        request.httpBody = try body(including: references)
+        request.httpBody = try body(including: references, size: configuration.size)
         let response: Data
         do { response = try await send(request) }
         catch StoryModelTransportError.http(let status) where !references.isEmpty && [400, 413, 415, 422].contains(status) {
             // Only replay a rejected POST, never an ambiguous network failure or failed CDN download.
             try Task.checkCancellation()
-            request.httpBody = try body(including: [])
+            request.httpBody = try body(including: [], size: configuration.size)
+            response = try await send(request)
+        } catch StoryModelTransportError.http(let status) where !chat && references.isEmpty && fallbackSize != nil && [400, 422].contains(status) {
+            try Task.checkCancellation()
+            request.httpBody = try body(including: [], size: fallbackSize ?? configuration.size)
             response = try await send(request)
         }
         try Task.checkCancellation()

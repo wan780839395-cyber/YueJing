@@ -16,8 +16,8 @@
       "name": "stHostBridgeBroadcastsEventsAndRunsGenerateRawAndMutations"
     },
     {
-      "file": "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
-      "name": "healthChecksGateHTTPAndSanitizeFailures"
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "openingPartsIgnoreThinkingPlaceholdersAndPreservePresetSectionsAcrossPresets"
     },
     {
       "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
@@ -96,8 +96,8 @@
       "name": "runtimeRecordFreezesSamplingAndExplicitHistoryWindow"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
     }
   ],
   "build_timeout_seconds": 900,
