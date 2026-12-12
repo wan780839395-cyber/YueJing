@@ -117,7 +117,7 @@ class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Send
 
 // Classify only system error codes. Never surface the failing URL, userInfo or server body.
 enum StoryModelConnectionError: LocalizedError, Equatable {
-    case ats, tlsHandshake, tlsCertificate, dns, timeout, unreachable
+    case ats, tlsHandshake, tlsCertificate, dns, timeout, connectionLost, unreachable
 
     init(_ error: Error) {
         let ns = error as NSError
@@ -138,6 +138,9 @@ enum StoryModelConnectionError: LocalizedError, Equatable {
              .clientCertificateRejected, .clientCertificateRequired: self = .tlsCertificate
         case .cannotFindHost, .dnsLookupFailed: self = .dns
         case .timedOut: self = .timeout
+        case .networkConnectionLost, .badServerResponse, .zeroByteResource,
+             .cannotDecodeRawData, .cannotDecodeContentData, .cannotParseResponse:
+            self = .connectionLost
         default: self = .unreachable
         }
     }
@@ -157,8 +160,34 @@ enum StoryModelConnectionError: LocalizedError, Equatable {
         case .tlsCertificate: return "服务端证书校验未通过，请检查服务端 HTTPS 证书及系统时间/信任设置。"
         case .dns: return "无法解析主机名，请检查地址与 DNS。"
         case .timeout: return "连接或响应超时，未自动重发。"
-        case .unreachable: return "无法连接服务或连接已中断，请检查网络、地址和端口；未自动重发。"
+        case .connectionLost: return "连接中途断开或响应异常，未收到完整可用的回复；未自动重发。"
+        case .unreachable: return "无法连接服务，请检查网络、地址和端口；未自动重发。"
         }
+    }
+}
+
+/// Recognize a complete SSE data line across arbitrary URLSession or WebKit chunk boundaries.
+struct StorySSEDoneLine {
+    private static let prefix = Array("data:".utf8)
+    private static let terminal = Array("[DONE]".utf8)
+    private var cursor = 0
+
+    mutating func feed(_ byte: UInt8) -> Bool {
+        let prefix = Self.prefix, terminal = Self.terminal
+        if byte == 10 || byte == 13 {
+            defer { cursor = 0 }
+            return cursor == prefix.count + terminal.count
+        }
+        guard cursor >= 0 else { return false }
+        if cursor < prefix.count {
+            cursor = byte == prefix[cursor] ? cursor + 1 : -1
+        } else if (cursor == prefix.count || cursor == prefix.count + terminal.count), byte == 32 || byte == 9 {
+            return false
+        } else {
+            let index = cursor - prefix.count
+            cursor = index < terminal.count && terminal[index] == byte ? cursor + 1 : -1
+        }
+        return false
     }
 }
 
@@ -205,6 +234,18 @@ public struct StoryModelTransport: Sendable {
         return request
     }
 
+    /// The frozen preview keeps its first-token setting. The actual exchange also considers
+    /// the final wire body (including plugin edits); non-streaming replies have no first token.
+    static func exchangeRequest(configuration: StoryModelConfiguration, body: Data, record: StoryModelVault.Record?,
+                                requireDirectApproval: Bool = false) throws -> URLRequest {
+        var outgoing = try request(configuration: configuration, body: body, record: record, requireDirectApproval: requireDirectApproval)
+        let payload = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        if payload?["stream"] as? Bool != true {
+            outgoing.timeoutInterval = max(outgoing.timeoutInterval, configuration.runtime.totalTimeoutSeconds)
+        }
+        return outgoing
+    }
+
     /// Re-read authorization for the frozen preview, never from the draft itself.
     public static func complete(
         configuration: StoryModelConfiguration,
@@ -222,11 +263,13 @@ public struct StoryModelTransport: Sendable {
     }
 
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
-                         tools: [StoryBoundTool], onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
+                         tools: [StoryBoundTool], completedRounds: Int = 0,
+                         onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
         let accumulator = StoryToolRoundAccumulator()
         return try await conversation(
             body: body,
             tools: tools,
+            completedRounds: completedRounds,
             onRoundComplete: { roundText in
                 accumulator.appendCompletedRound(roundText)
             }
@@ -244,12 +287,13 @@ public struct StoryModelTransport: Sendable {
         try await conversation(body: body, tools: tools, onRoundComplete: { _ in }, send: send)
     }
 
-    static func conversation(body: Data, tools: [StoryBoundTool],
+    static func conversation(body: Data, tools: [StoryBoundTool], completedRounds: Int = 0,
                              onRoundComplete: (String) -> Void,
                              send: (Data) async throws -> StoryModelReply) async throws -> String {
+        guard (0...4).contains(completedRounds) else { throw StoryModelTransportError.toolRoundLimit }
         var next = body
         var accumulatedText = ""
-        for round in 0...4 {
+        for round in completedRounds...4 {
             try Task.checkCancellation()
             let reply = try await send(next)
             try Task.checkCancellation()
@@ -307,7 +351,7 @@ public struct StoryModelTransport: Sendable {
     ) async throws {
         try Task.checkCancellation()
         struct VirtualTerminalGraceDone: Error {}
-        let request = try Self.request(
+        let request = try Self.exchangeRequest(
             configuration: configuration,
             body: body,
             record: StoryModelVault.readRecord(matching: configuration),
@@ -349,6 +393,7 @@ public struct StoryModelTransport: Sendable {
                             var buffer = Data()
                             var nextFlush = ContinuousClock.now
                             var sawDone = false
+                            var line = StorySSEDoneLine()
 
                             for try await byte in bytes {
                                 try Task.checkCancellation()
@@ -359,12 +404,9 @@ public struct StoryModelTransport: Sendable {
                                 total += 1
                                 buffer.append(byte)
 
-                                if !sawDone, byte == 10 || buffer.count >= 512 {
-                                    let tail = String(data: buffer.suffix(32), encoding: .utf8) ?? ""
-                                    if tail.contains("[DONE]") {
-                                        sawDone = true
-                                        signalCont.yield(())
-                                    }
+                                if !sawDone, line.feed(byte) {
+                                    sawDone = true
+                                    signalCont.yield(())
                                 }
 
                                 let now = ContinuousClock.now
@@ -402,7 +444,7 @@ public struct StoryModelTransport: Sendable {
                                  allowsTools: Bool, terminalGraceSeconds: Double = 4.0,
                                  onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
-        let request = try Self.request(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
+        let request = try Self.exchangeRequest(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
         let firstOutput = StoryFirstOutput()
         do {
             return try await StoryModelSessionPolicy.withDeadline(seconds: max(10, configuration.runtime.totalTimeoutSeconds)) {

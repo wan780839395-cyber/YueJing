@@ -174,10 +174,17 @@ public enum StoryIllustrationDirector {
         }
     }
 
+    /// Returns a fixed explanation without disclosing any prompt, model, or session data.
+    public static func skipReason(for draft: StoryGenerationDraft) -> String? {
+        if let reason = draft.illustrationDirectorSkipReason { return reason }
+        guard StoryInlineImageGuidance.mode() == .directorAPI else { return "导演模式已关闭" }
+        guard StoryInlineImageGuidance.autoIllustrate() else { return "已关闭回合后自动配图" }
+        return nil
+    }
+
     /// Automatic background path after a generated turn. It yields to preset-owned image instructions and settings.
     public static func run(draft: StoryGenerationDraft, turn: StoryTurn, service: LibraryService) async throws -> StoryTurn? {
-        guard draft.permitsIllustrationDirector, StoryInlineImageGuidance.mode() == .directorAPI,
-              StoryInlineImageGuidance.autoIllustrate() else { return nil }
+        guard skipReason(for: draft) == nil else { return nil }
         guard turn.id == draft.id else { throw StoryTurnError.staleCount }
         guard try await service.store.canIllustrate(sessionID: draft.session.id, expected: turn) else { return nil }
         let configuration = try resolveModel()

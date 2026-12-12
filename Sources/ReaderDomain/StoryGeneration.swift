@@ -110,6 +110,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     public var model: String { configuration.model }
     public let diceRuling: StoryFateDiceRollResult?
     public let permitsIllustrationDirector: Bool
+    public let illustrationDirectorSkipReason: String?
     public let presetName: String?
     let presetID: String?
     public let messages: [StoryModelMessage]
@@ -132,7 +133,11 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     }
     public let regex: StoryRegexPipeline
     let pluginAttempt: StoryPluginAttempt
+    let generationType: StoryGenerationType
     public var replacingTurnID: UUID? = nil
+    var virtualGenerationType: StoryGenerationType {
+        generationType == .normal && replacingTurnID != nil ? .regenerate : generationType
+    }
     // Set only on the post-completion copy, never on the preview/request.
     var recallClips: [StoryRecallClip] = []
     var memoryWithoutSidecar: [StoryMemoryFact]?
@@ -234,7 +239,13 @@ enum StoryGenerationBuilder {
         let info = hits.ordinary.mapValues { $0.filter { !secrets.contains($0.content) } }
         let hostItems = StoryHostPromptInjectionStore.load(sessionID: session.id).sorted { $0.order < $1.order }
         var definitions = hostItems.map(\.content)
-        definitions += worldBook.entries.filter { worldBook.isEnabled($0) }.map(\.content)
+        if tavern.illustrationMode == .directorAPI {
+            definitions += hits.ordinary.values.flatMap { $0.map(\.content) }
+            definitions += hits.atDepth.map { $0.message.content }
+            definitions += hits.guarded
+        } else {
+            definitions += worldBook.entries.filter { worldBook.isEnabled($0) }.map(\.content)
+        }
         for task in preset?.scheduledTasks ?? [] where !task.disabled {
             definitions.append(task.commands)
             definitions += task.scaffold.map(\.text)
@@ -599,12 +610,16 @@ enum StoryGenerationBuilder {
             attempt.context.pendingVariables[k] = v
         }
         let committedAction = action.isEmpty ? raw : brief.regex.apply(.source, to: action, placement: .action, depth: 0)
-        return .init(id: UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: tavern.illustrationMode == .directorAPI && builtInAllowed, presetName: preset?.summary.name, presetID: preset?.summary.id,
+        let skipReason: String? = tavern.illustrationMode != .directorAPI ? "本轮未启用导演模式"
+            : (builtInAllowed ? nil : "本轮已有配图指令，导演已避让")
+        return .init(id: UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: skipReason == nil,
+                     illustrationDirectorSkipReason: skipReason, presetName: preset?.summary.name, presetID: preset?.summary.id,
                      messages: messages, parameters: parameters, omittedTurns: turns.count - recent.count,
                      sceneBrief: brief, session: session, expectedCount: turns.count, action: committedAction, memoryRevision: memory.revision,
                      globalVariableUpdates: globalVariables.filter { originalGlobals[$0.key] != $0.value }, worldBookActivations: hits.newActivations,
                      body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: macroVariables,
-                         inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt)
+                         inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt,
+                     generationType: tavern.generationType)
     }
 }
 
@@ -699,6 +714,7 @@ extension LibraryService {
                         sessionID: sessionID,
                         configuration: config,
                         body: body,
+                        generationType: draft.virtualGenerationType,
                         nativeToolNames: nativeToolNames,
                         requireDirectApproval: approval,
                         onPartial: partial
@@ -748,7 +764,7 @@ extension LibraryService {
                         StoryToolCall(id: $0.id, name: $0.name, arguments: $0.arguments)
                     }
                     let nextBody = try await StoryModelTransport.appendToolRoundMessages(
-                        body: bytes,
+                        body: virtualResult.reconciledBody ?? bytes,
                         replyText: virtualResult.text,
                         calls: mappedCalls,
                         tools: tools
@@ -759,6 +775,7 @@ extension LibraryService {
                         body: nextBody,
                         requireDirectApproval: requireDirectApproval,
                         tools: tools,
+                        completedRounds: 1,
                         onPartial: { roundPartial in
                             await forwardPartial(virtualPrefix + roundPartial)
                         }

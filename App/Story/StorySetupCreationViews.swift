@@ -1044,6 +1044,40 @@ struct StoryPersonalityCompassCard: View {
 
 // MARK: - 4-Page Fullscreen Character Creation Wizard Chrome & Sections
 
+enum StoryBuildSection: String, Hashable {
+    case attributes = "属性"
+    case traits = "特质"
+    case keepsakes = "开局奇物"
+    case companion = "同行者"
+}
+
+@MainActor
+struct StoryBuildDisclosure<Content: View>: View {
+    let section: StoryBuildSection
+    @Binding var expanded: Set<StoryBuildSection>
+    let summary: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        DisclosureGroup(isExpanded: Binding(
+            get: { expanded.contains(section) },
+            set: { visible in
+                if visible { expanded.insert(section) } else { expanded.remove(section) }
+            }
+        )) {
+            content().padding(.top, 6)
+        } label: {
+            HStack {
+                Text(section.rawValue).font(.headline)
+                Spacer()
+                Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(minHeight: 44)
+        }
+        .id(section)
+    }
+}
+
 enum StorySetupWizardPage: Int, CaseIterable, Equatable, Identifiable {
     case bookAndIdentity = 0
     case personality = 1
@@ -1052,6 +1086,15 @@ enum StorySetupWizardPage: Int, CaseIterable, Equatable, Identifiable {
 
     var id: Int { rawValue }
     var stepNumber: Int { rawValue + 1 }
+
+    var shortTitle: String {
+        switch self {
+        case .bookAndIdentity: return "身份"
+        case .personality: return "性情"
+        case .raceAndOrigin: return "出身"
+        case .buildAndLaunch: return "整备"
+        }
+    }
 
     var title: String {
         switch self {
@@ -1175,8 +1218,8 @@ struct StorySetupWizardTopBar: View {
                                         : (isReached ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.45))
                                 )
                                 .frame(height: isCurrent ? 5 : 4)
-                            Text(page.title)
-                                .font(.system(size: 10, weight: isCurrent ? .bold : .medium))
+                            Text(page.shortTitle)
+                                .font(.caption.weight(isCurrent ? .bold : .medium))
                                 .foregroundStyle(isCurrent ? appearance.accent : appearance.secondary)
                                 .lineLimit(1)
                         }

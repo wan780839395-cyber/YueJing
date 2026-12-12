@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -232,11 +233,12 @@ final class StoryPersistentWebHostPool {
     func ensureBridgeRegistered() {
         guard !didRegisterBridge else { return }
         didRegisterBridge = true
-        StoryVirtualGenerationBridge.shared.register { sessionID, configuration, body, nativeToolNames, requireDirectApproval, onPartial in
+        StoryVirtualGenerationBridge.shared.registerTurnExecutor { sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial in
             try await StoryPersistentWebHostPool.shared.executeVirtualGeneration(
                 sessionID: sessionID,
                 configuration: configuration,
                 body: body,
+                generationType: generationType,
                 nativeToolNames: nativeToolNames,
                 requireDirectApproval: requireDirectApproval,
                 onPartial: onPartial
@@ -288,6 +290,7 @@ final class StoryPersistentWebHostPool {
         sessionID: UUID,
         configuration: StoryModelConfiguration,
         body: Data,
+        generationType: StoryGenerationType,
         nativeToolNames: Set<String>,
         requireDirectApproval: Bool,
         onPartial: @escaping @Sendable (String) async -> Void
@@ -296,6 +299,7 @@ final class StoryPersistentWebHostPool {
         return try await host.performVirtualGeneration(
             configuration: configuration,
             body: body,
+            generationType: generationType,
             nativeToolNames: nativeToolNames,
             requireDirectApproval: requireDirectApproval,
             onPartial: onPartial
@@ -487,6 +491,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private struct VirtualRequestContext {
+        let turnReqID: String
         let configuration: StoryModelConfiguration
         let originalBody: Data
         let nativeToolNames: Set<String>
@@ -494,6 +499,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         var disablesNativeToolLoop = false
         var conflictNotice: String?
         var lastUpstreamError: Error?
+        var latestBackendRequestID: String?
+        var reconciledBody: Data?
+        var deadline: Task<Void, Never>?
+        var backendStreamTasks: [String: Task<Void, Never>] = [:]
     }
 
     let sessionID: UUID
@@ -505,7 +514,36 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var loadedFingerprint: String?
     private var inFlightBootTask: Task<Void, Never>?
     private var bootContinuation: CheckedContinuation<Void, Never>?
-    private var pendingHookContinuation: CheckedContinuation<Void, Never>?
+    private var pendingHookContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingPhaseID: String?
+    private var hostBusy = false
+    private var hostWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var tornDown = false
+    private var hasCardScripts = false
+
+    // Serializes snapshot mutation across actor suspension points without blocking WebKit callbacks.
+    private func acquireHost() async -> Bool {
+        guard !tornDown, !Task.isCancelled else { return false }
+        if !hostBusy { hostBusy = true; return true }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                hostWaiters.append((id, continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let index = self.hostWaiters.firstIndex(where: { $0.id == id }) else { return }
+                self.hostWaiters.remove(at: index).continuation.resume(returning: false)
+            }
+        }
+    }
+
+    private func releaseHost() {
+        if hostWaiters.isEmpty { hostBusy = false }
+        else { hostWaiters.removeFirst().continuation.resume(returning: true) }
+    }
+    private var bootTimeout: Task<Void, Never>?
+    private var hookTimeout: Task<Void, Never>?
     private var isPageLoaded = false
     private var externalAllowedOnBoot = StoryPluginBridgeSettings.allowsExternalNetwork()
 
@@ -530,7 +568,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     // Virtual fetch & turn driver tracking
     private var activeVirtualRequestContext: VirtualRequestContext?
     private var activeVirtualTurns: [String: ActiveVirtualTurn] = [:]
-    private var upstreamTasks: [String: Task<Void, Never>] = [:]
+    private var externalFetchTasks: [String: Task<Void, Never>] = [:]
 
     init(sessionID: UUID) {
         self.sessionID = sessionID
@@ -550,19 +588,28 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         wv.uiDelegate = self
     }
 
-    func teardown() {
-        for (_, task) in upstreamTasks { task.cancel() }
-        upstreamTasks.removeAll()
+    private func finishPageWaiters(error: Error) {
+        loadedFingerprint = nil
+        for task in externalFetchTasks.values { task.cancel() }
+        externalFetchTasks.removeAll()
         inFlightBootTask?.cancel()
         inFlightBootTask = nil
-        for (_, turn) in activeVirtualTurns {
-            turn.continuation.resume(returning: nil)
+        if let ctx = activeVirtualRequestContext {
+            finishBackendStreams(turnReqID: ctx.turnReqID, abort: true)
         }
+        isPageLoaded = false
+        let turns = activeVirtualTurns
         activeVirtualTurns.removeAll()
-        pendingHookContinuation?.resume()
-        pendingHookContinuation = nil
-        bootContinuation?.resume()
-        bootContinuation = nil
+        for turn in turns.values { turn.continuation.resume(throwing: error) }
+        finishHook(timedOut: true)
+        finishBoot()
+    }
+
+    func teardown() {
+        tornDown = true
+        for waiter in hostWaiters { waiter.continuation.resume(returning: false) }
+        hostWaiters.removeAll()
+        finishPageWaiters(error: CancellationError())
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -590,10 +637,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
+    private func runScriptIgnoringResult(_ script: String) {
+        webView.evaluateJavaScript(script + "\n; void 0;", completionHandler: nil)
+    }
+
     func reclaimToBackgroundIfNeeded() {
         isInteractivePresented = false
         interactiveNoticeHandler = nil
-        webView.evaluateJavaScript("window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();", completionHandler: nil)
+        runScriptIgnoringResult("window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();")
         if let bg = backgroundContainer {
             attach(to: bg, interactive: false)
         }
@@ -610,7 +661,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
           }
         })(\(lit));
         """
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        runScriptIgnoringResult(js)
     }
 
     func emitCustomEvent(eventName: String, payloadJSON: String? = nil) {
@@ -618,7 +669,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let nameLit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(eventName)
         let argLiteral = payloadJSON ?? "null"
         let js = "window.__stEventSource && window.__stEventSource.emit && window.__stEventSource.emit(\(nameLit), \(argLiteral));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        runScriptIgnoringResult(js)
     }
 
     // MARK: - Lifecycle Hook Entry Points
@@ -631,6 +682,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         service: LibraryService,
         phase: HookPhase
     ) async -> (preset: StoryPresetVersion?, updatedTurns: [StoryTurn]) {
+        guard await acquireHost() else { return (preset, []) }
+        defer { releaseHost() }
+        guard !tornDown, !Task.isCancelled else { return (preset, []) }
+        hasCardScripts = session.profile?.tavernCard?.helperScripts?.contains { $0.enabled && !$0.content.isEmpty } == true
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
         let hookTasks: [StoryPresetScheduledTask] = masterEnabled ? (preset?.scheduledTasks ?? []).filter {
             $0.autoEnabled && !$0.disabled && !$0.buttonActivated && $0.scaffold.isEmpty
@@ -671,6 +726,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         )
 
         if loadedFingerprint != fingerprint || !isPageLoaded {
+            guard !Task.isCancelled, !tornDown else { return (preset, []) }
             await ensureBooted(
                 fingerprint: fingerprint,
                 session: session,
@@ -769,6 +825,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     func prewarmIfNeeded(session: StorySession, presetID: String?, service: LibraryService) async {
+        guard await acquireHost() else { return }
+        defer { releaseHost() }
+        guard !tornDown, !Task.isCancelled else { return }
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
         var preset: StoryPresetVersion?
         if let presetID {
@@ -807,6 +866,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     func ensureBootstrappedForInteractiveSheet(service: LibraryService) async {
+        guard await acquireHost() else { return }
+        defer { releaseHost() }
+        guard !tornDown, !Task.isCancelled else { return }
         self.activeService = service
         let sessions = (try? await service.store.storySessions()) ?? []
         guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
@@ -850,42 +912,51 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     func performVirtualGeneration(
         configuration: StoryModelConfiguration,
         body: Data,
+        generationType: StoryGenerationType,
         nativeToolNames: Set<String>,
         requireDirectApproval: Bool,
         onPartial: @escaping @Sendable (String) async -> Void
     ) async throws -> StoryVirtualGenerationResult? {
-        guard StoryPluginBridgeSettings.isVirtualFetchBridgeActive(),
-              isPageLoaded else {
+        guard await acquireHost() else { throw CancellationError() }
+        defer { releaseHost() }
+        try Task.checkCancellation()
+        guard !tornDown else { throw CancellationError() }
+        guard StoryPluginBridgeSettings.isVirtualFetchBridgeActive(), isPageLoaded,
+              hasCardScripts || !Self.enabledPluginInputs().isEmpty else { return nil }
+
+        // Sample the live settings in the same WebKit round trip as the hook check.
+        let hookedSource = try? await webView.evaluateJavaScript("""
+            (() => {
+              if (typeof window.fetch !== 'function' || window.fetch === window.__stOrigFetch) return null;
+              const source = window.oai_settings?.chat_completion_source;
+              return typeof source === 'string' ? source : 'custom';
+            })()
+            """)
+        guard let source = hookedSource as? String else { return nil }
+        let pluginBody = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(
+            body, generationType: generationType, chatCompletionSource: source
+        )
+        guard let bodyString = String(data: pluginBody, encoding: .utf8) else {
             return nil
         }
-        let plugins = Self.enabledPluginInputs()
-        guard !plugins.isEmpty else { return nil }
 
-        // Check quickly in 1 frame whether any script wrapped `window.fetch`
-        let hookedCheck = try? await webView.evaluateJavaScript("Boolean(typeof window.fetch === 'function' && window.fetch !== window.__stOrigFetch)")
-        guard (hookedCheck as? Bool) == true else {
-            return nil
-        }
-
-        guard let bodyString = String(data: body, encoding: .utf8) else {
-            return nil
-        }
-
+        try Task.checkCancellation()
+        guard isPageLoaded else { throw StoryModelTransportError.network }
+        guard activeVirtualRequestContext == nil else { throw StoryGenerationError.busy }
         let turnReqID = "vturn_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.activeVirtualRequestContext = VirtualRequestContext(
+            turnReqID: turnReqID,
             configuration: configuration,
             originalBody: body,
             nativeToolNames: nativeToolNames,
             requireDirectApproval: requireDirectApproval
         )
+        var completed = false
         defer {
-            if self.activeVirtualTurns[turnReqID] != nil {
-                self.activeVirtualTurns.removeValue(forKey: turnReqID)
-            }
-            self.activeVirtualRequestContext = nil
+            finishBackendStreams(turnReqID: turnReqID, abort: !completed)
         }
 
-        return try await withTaskCancellationHandler {
+        let result = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<StoryVirtualGenerationResult?, Error>) in
                 self.activeVirtualTurns[turnReqID] = ActiveVirtualTurn(
                     onPartial: onPartial,
@@ -895,38 +966,92 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     accumulatedRaw: "",
                     continuation: cont
                 )
+                let timeout = max(10, configuration.runtime.totalTimeoutSeconds) + 5
+                self.activeVirtualRequestContext?.deadline = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(timeout))
+                    guard !Task.isCancelled else { return }
+                    self?.abortVirtualTurn(turnReqID, error: URLError(.timedOut))
+                }
                 let reqLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
                 let bodyLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(bodyString)
-                let js = "window.__stExecuteTurnFetch && window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral));"
-                self.webView.evaluateJavaScript(js) { [weak self] _, err in
-                    if let err, let self, let entry = self.activeVirtualTurns.removeValue(forKey: turnReqID) {
-                        entry.continuation.resume(throwing: err)
+                // WebKit must receive a primitive, not the async function's Promise.
+                let js = """
+                (() => {
+                  if (typeof window.__stExecuteTurnFetch !== 'function') return false;
+                  void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral));
+                  return true;
+                })()
+                """
+                self.webView.evaluateJavaScript(js) { [weak self] value, error in
+                    guard let self else { return }
+                    if error != nil {
+                        self.abortVirtualTurn(turnReqID, error: StoryModelTransportError.network)
+                    } else if (value as? Bool) != true {
+                        self.fallbackIfNotStarted(turnReqID)
                     }
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                for (_, task) in self.upstreamTasks { task.cancel() }
-                self.upstreamTasks.removeAll()
-                let reqLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
-                _ = try? await self.webView.evaluateJavaScript("window.__stAbortAllVirtualFetches && window.__stAbortAllVirtualFetches(\(reqLiteral));")
-                if let entry = self.activeVirtualTurns.removeValue(forKey: turnReqID) {
-                    entry.continuation.resume(throwing: CancellationError())
-                }
+                self?.abortVirtualTurn(turnReqID, error: CancellationError())
             }
+        }
+        try Task.checkCancellation()
+        completed = result != nil
+        return result
+    }
+
+    private func fallbackIfNotStarted(_ turnReqID: String) {
+        guard let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
+        // Never replay a request that may already have reached the upstream service.
+        guard ctx.latestBackendRequestID == nil else {
+            abortVirtualTurn(turnReqID, error: StoryModelTransportError.network)
+            return
+        }
+        activeVirtualTurns.removeValue(forKey: turnReqID)?.continuation.resume(returning: nil)
+    }
+
+    private func abortVirtualTurn(_ turnReqID: String, error: Error) {
+        guard let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
+        finishBackendStreams(turnReqID: turnReqID, abort: true)
+        entry.continuation.resume(throwing: error)
+    }
+
+    private func finishBackendStreams(turnReqID: String, abort: Bool) {
+        guard let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
+        activeVirtualRequestContext = nil
+        ctx.deadline?.cancel()
+        for task in ctx.backendStreamTasks.values { task.cancel() }
+        if isPageLoaded && (abort || !ctx.backendStreamTasks.isEmpty) {
+            let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
+            runScriptIgnoringResult("window.__stAbortAllVirtualFetches && window.__stAbortAllVirtualFetches(\(literal));")
         }
     }
 
     // MARK: - WKNavigationDelegate & Boot / Phase Dispatch
 
-    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.isPageLoaded = true
-            self.bootContinuation?.resume()
-            self.bootContinuation = nil
+            self.isPageLoaded = false
+            self.finishPageWaiters(error: StoryModelTransportError.network)
         }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor [weak self] in
+            guard let self, self.bootContinuation != nil else { return }
+            self.isPageLoaded = true
+            self.finishBoot()
+        }
+    }
+
+    private func finishBoot() {
+        bootTimeout?.cancel()
+        bootTimeout = nil
+        let pending = bootContinuation
+        bootContinuation = nil
+        pending?.resume()
     }
 
     private func ensureBooted(
@@ -943,10 +1068,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         while let running = inFlightBootTask {
             await running.value
         }
-        guard loadedFingerprint != fingerprint || !isPageLoaded else { return }
+        guard !tornDown, !Task.isCancelled, activeVirtualRequestContext == nil,
+              loadedFingerprint != fingerprint || !isPageLoaded else { return }
+        hasCardScripts = plugins.contains { $0.id.hasPrefix("card-script::") }
         self.externalAllowedOnBoot = allowExternalNet
         let bootTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.activeVirtualRequestContext == nil else { return }
             await self.reloadHostHTML(
                 session: session,
                 preset: preset,
@@ -957,6 +1084,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 modelName: modelName,
                 allowExternalNet: allowExternalNet
             )
+            guard !Task.isCancelled, self.isPageLoaded else { return }
             self.loadedFingerprint = fingerprint
         }
         inFlightBootTask = bootTask
@@ -988,21 +1116,21 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             allowExternalNet: allowExternalNet
         )
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            self.bootContinuation?.resume()
+            self.finishBoot()
             self.bootContinuation = cont
             self.webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard let self, let pending = self.bootContinuation else { return }
-                self.bootContinuation = nil
+            self.bootTimeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self, self.bootContinuation != nil else { return }
                 self.isPageLoaded = true
-                pending.resume()
+                self.finishBoot()
             }
         }
+        guard !Task.isCancelled, isPageLoaded else { return }
         // Give initial synchronous/microtask plugin registrations a tick before resolving
-        await waitForHookDrain(timeoutNanoseconds: 1_500_000_000) {
-            let js = "window.__stBootPluginsOnce && window.__stBootPluginsOnce();"
-            self.webView.evaluateJavaScript(js, completionHandler: nil)
+        await waitForHookDrain(timeoutNanoseconds: 1_500_000_000) { phaseLiteral in
+            let js = "window.__stBootPluginsOnce && window.__stBootPluginsOnce(\(phaseLiteral));"
+            self.runScriptIgnoringResult(js)
         }
     }
 
@@ -1034,29 +1162,36 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               let jsonStr = String(data: data, encoding: .utf8) else {
             return false
         }
-        return await waitForHookDrain(timeoutNanoseconds: 4_500_000_000) {
+        return await waitForHookDrain(timeoutNanoseconds: 4_500_000_000) { phaseLiteral in
             let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(jsonStr)
-            let js = "window.__stDispatchHostPhase && window.__stDispatchHostPhase(\(literal));"
-            self.webView.evaluateJavaScript(js, completionHandler: nil)
+            let js = "window.__stDispatchHostPhase && window.__stDispatchHostPhase(\(literal), \(phaseLiteral));"
+            self.runScriptIgnoringResult(js)
         }
     }
 
     @discardableResult
-    private func waitForHookDrain(timeoutNanoseconds: UInt64, trigger: () -> Void) async -> Bool {
-        var didTimeOut = false
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            self.pendingHookContinuation?.resume()
+    private func waitForHookDrain(timeoutNanoseconds: UInt64, trigger: (String) -> Void) async -> Bool {
+        guard isPageLoaded, !Task.isCancelled, !tornDown else { return true }
+        let phaseID = UUID().uuidString
+        return await withCheckedContinuation { cont in
+            self.pendingPhaseID = phaseID
             self.pendingHookContinuation = cont
-            trigger()
-            Task { @MainActor [weak self] in
+            self.hookTimeout = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                guard let self, let pending = self.pendingHookContinuation else { return }
-                self.pendingHookContinuation = nil
-                didTimeOut = true
-                pending.resume()
+                guard !Task.isCancelled, self?.pendingPhaseID == phaseID else { return }
+                self?.finishHook(timedOut: true)
             }
+            trigger(StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(phaseID))
         }
-        return didTimeOut
+    }
+
+    private func finishHook(timedOut: Bool) {
+        pendingPhaseID = nil
+        hookTimeout?.cancel()
+        hookTimeout = nil
+        let pending = pendingHookContinuation
+        pendingHookContinuation = nil
+        pending?.resume(returning: timedOut)
     }
 
     // MARK: - WKScriptMessageHandler
@@ -1071,15 +1206,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
         switch type {
         case "hookDone":
-            pendingHookContinuation?.resume()
-            pendingHookContinuation = nil
+            guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID else { return }
+            finishHook(timedOut: false)
 
         case "scriptError":
-            if let pluginID = dict["pluginID"] as? String,
-               let msg = dict["message"] as? String, !msg.isEmpty {
-                pluginErrorsByID[pluginID] = msg
-                interactiveNoticeHandler?("脚本报错：\(msg)")
-            }
+            guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID,
+                  let pluginID = dict["pluginID"] as? String else { return }
+            let summary = dict["kind"] as? String == "load" ? "扩展脚本加载失败" : "扩展事件执行失败"
+            pluginErrorsByID[pluginID] = summary
+            interactiveNoticeHandler?(summary)
 
         case "syncWebStorage":
             if let items = dict["items"] as? [String: Any] {
@@ -1287,17 +1422,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             handleVirtualBackendFetch(dict)
 
         case "virtualBackendAbort":
-            if let reqID = dict["reqId"] as? String, let task = upstreamTasks.removeValue(forKey: reqID) {
-                task.cancel()
+            if let turnReqID = dict["turnReqId"] as? String,
+               activeVirtualRequestContext?.turnReqID == turnReqID,
+               let reqID = dict["reqId"] as? String {
+                activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)?.cancel()
             }
 
         case "virtualExternalFetch":
             handleVirtualExternalFetch(dict)
 
         case "virtualTurnNotHooked":
-            if let turnReqID = dict["turnReqId"] as? String,
-               let turn = activeVirtualTurns.removeValue(forKey: turnReqID) {
-                turn.continuation.resume(returning: nil)
+            if let turnReqID = dict["turnReqId"] as? String {
+                fallbackIfNotStarted(turnReqID)
             }
 
         case "virtualTurnChunk":
@@ -1318,7 +1454,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func handleVirtualBackendFetch(_ dict: [String: Any]) {
         guard let reqID = dict["reqId"] as? String else { return }
-        guard let ctx = activeVirtualRequestContext else {
+        guard let ctx = activeVirtualRequestContext,
+              let turnReqID = dict["turnReqId"] as? String, turnReqID == ctx.turnReqID,
+              activeVirtualTurns[turnReqID] != nil, ctx.backendStreamTasks[reqID] == nil else {
             sendJSStreamError(reqID: reqID, message: "No active story generation context.")
             return
         }
@@ -1336,14 +1474,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if let notice = reconciled.conflictNotice {
             updatedCtx.conflictNotice = notice
         }
+        updatedCtx.latestBackendRequestID = reqID
+        updatedCtx.reconciledBody = reconciled.mergedBody
+        updatedCtx.lastUpstreamError = nil
         activeVirtualRequestContext = updatedCtx
 
         let config = ctx.configuration
         let approval = ctx.requireDirectApproval
         let dispatchHeaders: @MainActor @Sendable (Int, String) -> Void = { [weak self] status, contentType in
+            guard self?.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) == true else { return }
             self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType)
         }
         let dispatchChunk: @MainActor @Sendable (String) -> Void = { [weak self] b64 in
+            guard self?.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) == true else { return }
             self?.sendJSStreamChunk(reqID: reqID, base64Chunk: b64)
         }
         let task = Task { @MainActor [weak self] in
@@ -1359,15 +1502,24 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                         await dispatchChunk(chunkData.base64EncodedString())
                     }
                 )
-                self?.upstreamTasks.removeValue(forKey: reqID)
-                self?.sendJSStreamEnd(reqID: reqID)
+                guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
+                self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
+                self.sendJSStreamEnd(reqID: reqID)
             } catch {
-                self?.upstreamTasks.removeValue(forKey: reqID)
-                self?.activeVirtualRequestContext?.lastUpstreamError = error
-                self?.sendJSStreamError(reqID: reqID, message: error.localizedDescription)
+                guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
+                self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
+                if self.activeVirtualRequestContext?.latestBackendRequestID == reqID {
+                    self.activeVirtualRequestContext?.lastUpstreamError = error
+                }
+                self.sendJSStreamError(reqID: reqID, message: StoryAuxiliaryModelFailure.safeMessage(for: error))
             }
         }
-        upstreamTasks[reqID] = task
+        activeVirtualRequestContext?.backendStreamTasks[reqID] = task
+    }
+
+    private func ownsBackendStream(turnReqID: String, reqID: String) -> Bool {
+        activeVirtualRequestContext?.turnReqID == turnReqID &&
+            activeVirtualRequestContext?.backendStreamTasks[reqID] != nil && activeVirtualTurns[turnReqID] != nil
     }
 
     private func handleVirtualExternalFetch(_ dict: [String: Any]) {
@@ -1424,14 +1576,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     }
                 }
                 let b64 = data.prefix(8 * 1024 * 1024).base64EncodedString()
-                self?.upstreamTasks.removeValue(forKey: reqID)
+                guard !Task.isCancelled else { return }
+                self?.externalFetchTasks.removeValue(forKey: reqID)
                 self?.sendJSExternalResponse(reqID: reqID, status: status, headers: respHeaders, bodyBase64: b64)
             } catch {
-                self?.upstreamTasks.removeValue(forKey: reqID)
-                self?.sendJSExternalError(reqID: reqID, message: error.localizedDescription)
+                guard !Task.isCancelled else { return }
+                self?.externalFetchTasks.removeValue(forKey: reqID)
+                self?.sendJSExternalError(reqID: reqID, message: StoryAuxiliaryModelFailure.safeMessage(for: error))
             }
         }
-        upstreamTasks[reqID] = task
+        externalFetchTasks[reqID] = task
     }
 
     private func handleVirtualTurnChunk(_ dict: [String: Any]) {
@@ -1443,27 +1597,29 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         guard (200..<300).contains(status), !chunkText.isEmpty else { return }
 
         entry.streamedContentType = contentType
+        let tail = entry.accumulatedRaw.suffix(7)
+        let sample = (tail.count == 7 ? "x" : "") + String(tail) + chunkText
+        let isStream = entry.parser != nil || StoryVirtualResponseParser.isEventStream(sample, contentType: contentType)
         entry.accumulatedRaw += chunkText
-        let isStream = contentType.lowercased().contains("event-stream") || entry.accumulatedRaw.contains("data:")
         if isStream {
-            if entry.parser == nil {
-                entry.parser = StoryModelSSEParser(format: .stream, allowsTools: entry.allowsTools)
-            }
+            let input = entry.parser == nil ? entry.accumulatedRaw : chunkText
+            var parser = entry.parser ?? StoryModelSSEParser(format: .stream, allowsTools: entry.allowsTools)
             var shouldEmitPartial = false
-            if var parser = entry.parser {
-                for byte in chunkText.utf8 {
-                    if let appended = try? parser.feed(byte), appended {
-                        shouldEmitPartial = true
-                    }
+            do {
+                for byte in input.utf8 {
+                    if try parser.feed(byte) { shouldEmitPartial = true }
                 }
+            } catch {
+                // Preserve the preview only. Final validation replays the full transformed response.
                 entry.parser = parser
-                let currentText = parser.text
                 activeVirtualTurns[turnReqID] = entry
-                if shouldEmitPartial, !currentText.isEmpty {
-                    let partial = entry.onPartial
-                    Task { await partial(currentText) }
-                }
                 return
+            }
+            entry.parser = parser
+            let currentText = parser.text
+            if shouldEmitPartial, !currentText.isEmpty {
+                let partial = entry.onPartial
+                Task { await partial(currentText) }
             }
         }
         activeVirtualTurns[turnReqID] = entry
@@ -1492,11 +1648,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
 
         let effectiveRaw = fullText.isEmpty ? entry.accumulatedRaw : fullText
-        if let parsed = StoryVirtualResponseParser.parse(
-            rawBody: effectiveRaw,
-            contentType: contentType,
-            allowsTools: !(ctx?.disablesNativeToolLoop ?? false) && entry.allowsTools
-        ) {
+        do {
+            let parsed = try StoryVirtualResponseParser.validatedResponse(
+                rawBody: effectiveRaw,
+                contentType: contentType,
+                allowsTools: !(ctx?.disablesNativeToolLoop ?? false) && entry.allowsTools
+            )
             StoryPluginExecutionLogCenter.shared.record(.init(
                 sessionID: sessionID,
                 pluginID: "virtual-fetch-bridge",
@@ -1510,29 +1667,28 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 text: parsed.text,
                 rawCalls: parsed.toolCalls,
                 disablesNativeToolLoop: ctx?.disablesNativeToolLoop ?? false,
-                conflictNotice: ctx?.conflictNotice
+                conflictNotice: ctx?.conflictNotice,
+                reconciledBody: ctx?.reconciledBody
             ))
-            return
+        } catch {
+            // An incomplete reply is recoverable preview text, never a committed turn.
+            if let preview = entry.parser?.text, !preview.isEmpty {
+                Task { @MainActor in
+                    await entry.onPartial(preview)
+                    entry.continuation.resume(throwing: error)
+                }
+            } else {
+                entry.continuation.resume(throwing: error)
+            }
         }
-
-        if let parserText = entry.parser?.text, !parserText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            entry.continuation.resume(returning: StoryVirtualGenerationResult(
-                text: parserText,
-                rawCalls: [],
-                disablesNativeToolLoop: ctx?.disablesNativeToolLoop ?? false,
-                conflictNotice: ctx?.conflictNotice
-            ))
-            return
-        }
-
-        entry.continuation.resume(throwing: StoryModelTransportError.empty)
     }
 
     private func handleVirtualTurnError(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
               let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
-        let message = (dict["message"] as? String) ?? "虚拟 fetch 执行异常"
+        // Plugin exceptions may contain endpoint details or raw response data.
         let upstreamError = activeVirtualRequestContext?.lastUpstreamError
+        let message = upstreamError.map { StoryAuxiliaryModelFailure.safeMessage(for: $0) } ?? "虚拟 fetch 执行异常"
         StoryPluginExecutionLogCenter.shared.record(.init(
             sessionID: sessionID,
             pluginID: "virtual-fetch-bridge",
@@ -1550,24 +1706,24 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private func sendJSStreamHeaders(reqID: String, status: Int, contentType: String) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
         let ct = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(contentType)
-        webView.evaluateJavaScript("window.__stVirtualStreamHeaders && window.__stVirtualStreamHeaders(\(r), \(status), \(ct));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualStreamHeaders && window.__stVirtualStreamHeaders(\(r), \(status), \(ct));")
     }
 
     private func sendJSStreamChunk(reqID: String, base64Chunk: String) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
         let b = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(base64Chunk)
-        webView.evaluateJavaScript("window.__stVirtualStreamChunk && window.__stVirtualStreamChunk(\(r), \(b));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualStreamChunk && window.__stVirtualStreamChunk(\(r), \(b));")
     }
 
     private func sendJSStreamEnd(reqID: String) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
-        webView.evaluateJavaScript("window.__stVirtualStreamEnd && window.__stVirtualStreamEnd(\(r));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualStreamEnd && window.__stVirtualStreamEnd(\(r));")
     }
 
     private func sendJSStreamError(reqID: String, message: String) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
         let m = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(message)
-        webView.evaluateJavaScript("window.__stVirtualStreamError && window.__stVirtualStreamError(\(r), \(m));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualStreamError && window.__stVirtualStreamError(\(r), \(m));")
     }
 
     private func sendJSExternalResponse(reqID: String, status: Int, headers: [String: String], bodyBase64: String) {
@@ -1575,20 +1731,20 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let hdrData = (try? JSONSerialization.data(withJSONObject: headers)) ?? Data("{}".utf8)
         let hdrJSON = String(data: hdrData, encoding: .utf8) ?? "{}"
         let b = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(bodyBase64)
-        webView.evaluateJavaScript("window.__stVirtualExtResponse && window.__stVirtualExtResponse(\(r), \(status), \(hdrJSON), \(b));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualExtResponse && window.__stVirtualExtResponse(\(r), \(status), \(hdrJSON), \(b));")
     }
 
     private func sendJSExternalError(reqID: String, message: String) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
         let m = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(message)
-        webView.evaluateJavaScript("window.__stVirtualExtError && window.__stVirtualExtError(\(r), \(m));", completionHandler: nil)
+        runScriptIgnoringResult("window.__stVirtualExtError && window.__stVirtualExtError(\(r), \(m));")
     }
 
     private func resolveHostCallRaw(callId: String, rawJSON: String, error: String?) async {
         guard !callId.isEmpty else { return }
         let cLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(callId)
         let eLiteral = error.map { StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral($0) } ?? "null"
-        _ = try? await webView.evaluateJavaScript("window.__stResolveHostCall && window.__stResolveHostCall(\(cLiteral), \(rawJSON), \(eLiteral));")
+        _ = try? await webView.evaluateJavaScript("window.__stResolveHostCall && window.__stResolveHostCall(\(cLiteral), \(rawJSON), \(eLiteral)); void 0;")
     }
 
     private func handleGenerateRaw(
@@ -1709,7 +1865,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let nameLit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(loaded.summary.name)
         _ = try? await webView.evaluateJavaScript("""
             if (window.__stApplyActivePresetPayload) {
-              window.__stApplyActivePresetPayload(\(nameLit), \(oaiJSON));
+              void window.__stApplyActivePresetPayload(\(nameLit), \(oaiJSON));
             }
         """)
         await resolveHostCallRaw(callId: callId, rawJSON: "true", error: nil)
@@ -2073,8 +2229,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         plugins: [PluginInput],
         allowExternalNet: Bool
     ) -> String {
-        let taskSig = hookTasks.map { "\($0.id):\($0.commands.count)" }.joined(separator: ",")
-        let pluginSig = plugins.map { "\($0.id):\($0.source.count)" }.joined(separator: ",")
+        func digest(_ text: String) -> String {
+            Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
+        }
+        let taskSig = hookTasks.map { "\($0.id):\(digest($0.commands))" }.joined(separator: ",")
+        let pluginSig = plugins.map { "\($0.id):\(digest($0.source))" }.joined(separator: ",")
         return "\(presetID ?? "nil")|\(taskSig)|\(pluginSig)|ext:\(allowExternalNet)"
     }
 
@@ -2225,6 +2384,27 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             const pendingStreams = {};
             const pendingExt = {};
             const abortControllersByTurn = {};
+            const turnBySignal = new WeakMap();
+            const turnHeader = 'X-YueJing-Virtual-Turn';
+            // Only synchronous wrappers can inherit this scope. A delayed retry must carry
+            // its original signal or virtual header, never borrow a different active turn.
+            let dispatchingTurn = null;
+            function ownerOfBackendRequest(input, init, signal) {
+              const headers = new Headers((init && init.headers) || (input && input.headers) || {});
+              const header = headers.get(turnHeader);
+              const owner = signal && turnBySignal.get(signal);
+              if (owner && header && owner !== header) return null;
+              return owner || header || dispatchingTurn;
+            }
+
+            function fetchBodyText(body) {
+              if (typeof body === 'string') return body;
+              if (body instanceof Uint8Array || body instanceof ArrayBuffer) {
+                return new TextDecoder('utf-8').decode(body);
+              }
+              if (body instanceof URLSearchParams) return body.toString();
+              return null;
+            }
 
             function b64ToUint8(b64) {
               const bin = atob(b64 || '');
@@ -2236,6 +2416,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             window.__stVirtualStreamHeaders = function(reqId, status, contentType) {
               const entry = pendingStreams[reqId];
               if (!entry || entry.resolved) return;
+              const headers = { 'Content-Type': contentType || 'application/json' };
+              if (status === 204 || status === 205 || status === 304) {
+                delete pendingStreams[reqId];
+                entry.resolve(new Response(null, { status, headers }));
+                return;
+              }
+              if (status < 200 || status > 599) {
+                window.__stVirtualStreamError(reqId, 'Invalid response status');
+                return;
+              }
               entry.resolved = true;
               const stream = new ReadableStream({
                 start: function(controller) {
@@ -2253,10 +2443,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   }
                 }
               });
-              entry.resolve(new Response(stream, {
-                status: status,
-                headers: { 'Content-Type': contentType || 'application/json' }
-              }));
+              entry.resolve(new Response(stream, { status, headers }));
             };
 
             window.__stVirtualStreamChunk = function(reqId, b64) {
@@ -2337,14 +2524,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               }
               if (isMainBackendURL(urlStr)) {
                 const reqId = 'vreq_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-                let bodyText = '{}';
-                if (init && typeof init.body === 'string') {
-                  bodyText = init.body;
-                } else if (input && typeof input.clone === 'function') {
+                const signal = (init && init.signal) || (input && input.signal);
+                const turnReqId = ownerOfBackendRequest(input, init, signal);
+                const turn = abortControllersByTurn[turnReqId];
+                let bodyText = fetchBodyText(init && init.body);
+                if (bodyText == null && input && typeof input.clone === 'function') {
                   try { bodyText = await input.clone().text(); } catch (_) {}
+                }
+                if (!turn || abortControllersByTurn[turnReqId] !== turn || turn.signal.aborted || (signal && signal.aborted)) {
+                  throw new DOMException('Aborted', 'AbortError');
                 }
                 return new Promise(function(resolve, reject) {
                   pendingStreams[reqId] = {
+                    turnReqId: turnReqId,
                     resolve: resolve,
                     reject: reject,
                     resolved: false,
@@ -2353,18 +2545,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     ended: false,
                     errored: null
                   };
-                  if (init && init.signal) {
-                    if (init.signal.aborted) {
-                      delete pendingStreams[reqId];
-                      reject(new DOMException('Aborted', 'AbortError'));
-                      return;
-                    }
-                    init.signal.addEventListener('abort', function() {
-                      postBridge({ type: 'virtualBackendAbort', reqId: reqId });
+                  if (signal) {
+                    signal.addEventListener('abort', function() {
+                      if (!pendingStreams[reqId]) return;
+                      postBridge({ type: 'virtualBackendAbort', turnReqId: turnReqId, reqId: reqId });
                       window.__stVirtualStreamError(reqId, 'Aborted');
                     }, { once: true });
                   }
-                  postBridge({ type: 'virtualBackendFetch', reqId: reqId, url: urlStr, body: bodyText });
+                  postBridge({ type: 'virtualBackendFetch', turnReqId: turnReqId, reqId: reqId, body: bodyText ?? '{}' });
                 });
               }
               if (lower.indexOf('/proxy/') >= 0 || lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0) {
@@ -2381,8 +2569,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     Object.keys(init.headers).forEach(function(k) { hdrs[k] = String(init.headers[k]); });
                   }
                 }
-                const bodyStr = (init && init.body != null) ? (typeof init.body === 'string' ? init.body : String(init.body)) : null;
+                const bodyStr = (init && init.body != null) ? (fetchBodyText(init.body) ?? String(init.body)) : null;
                 return new Promise(function(resolve, reject) {
+                  delete hdrs[turnHeader];
+                  Object.keys(hdrs).forEach(k => { if (k.toLowerCase() === turnHeader.toLowerCase()) delete hdrs[k]; });
                   pendingExt[reqId] = { resolve: resolve, reject: reject };
                   postBridge({ type: 'virtualExternalFetch', reqId: reqId, url: urlStr, method: method, headers: hdrs, body: bodyStr });
                 });
@@ -3102,8 +3292,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             };
 
             let pluginsBooted = false;
-            window.__stBootPluginsOnce = async function() {
-              if (pluginsBooted) { postBridge({ type: 'hookDone' }); return; }
+            window.__stBootPluginsOnce = async function(phaseID) {
+              if (pluginsBooted) { postBridge({ type: 'hookDone', phaseID }); return; }
               pluginsBooted = true;
               try { window.TavernHelper.appendInexistentScriptButtons(); } catch (_) {}
               const items = \(scriptsArrayJSON);
@@ -3121,18 +3311,17 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   }
                 } catch (err) {
                   postBridge({
-                    type: 'scriptError',
-                    pluginID: String(entry.id || ''),
-                    message: (err && err.message) ? String(err.message) : String(err || '脚本异常')
+                    type: 'scriptError', phaseID, kind: 'load',
+                    pluginID: String(entry.id || '')
                   });
                 }
               }
               await stEventSource.emit(stEventTypes.APP_READY);
               await new Promise(function(r) { setTimeout(r, 30); });
-              postBridge({ type: 'hookDone' });
+              postBridge({ type: 'hookDone', phaseID });
             };
 
-            window.__stDispatchHostPhase = async function(stateJSON) {
+            window.__stDispatchHostPhase = async function(stateJSON, phaseID) {
               try {
                 const s = JSON.parse(stateJSON || '{}');
                 if (typeof s.presetName === 'string') presetName = s.presetName;
@@ -3172,25 +3361,33 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 }
                 syncPresetEntriesToHost();
               } catch (e) {
-                postBridge({ type: 'scriptError', pluginID: 'persistent-host', message: String(e && e.message ? e.message : e) });
+                postBridge({ type: 'scriptError', phaseID, kind: 'event', pluginID: 'persistent-host' });
               }
-              postBridge({ type: 'hookDone' });
+              postBridge({ type: 'hookDone', phaseID });
             };
 
-            window.__stExecuteTurnFetch = async function(turnReqId, originalBodyJSON) {
-              if (typeof window.fetch !== 'function' || window.fetch === window.__stOrigFetch) {
-                postBridge({ type: 'virtualTurnNotHooked', turnReqId: turnReqId });
-                return;
-              }
-              const ac = typeof AbortController === 'function' ? new AbortController() : null;
-              if (ac) abortControllersByTurn[turnReqId] = ac;
+            window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON) {
               try {
-                const res = await window.fetch('/api/backends/chat-completions/generate', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json' },
-                  body: originalBodyJSON,
-                  signal: ac ? ac.signal : undefined
-                });
+                if (typeof window.fetch !== 'function' || window.fetch === window.__stOrigFetch) {
+                  postBridge({ type: 'virtualTurnNotHooked', turnReqId: turnReqId });
+                  return;
+                }
+                const ac = new AbortController();
+                abortControllersByTurn[turnReqId] = ac;
+                turnBySignal.set(ac.signal, turnReqId);
+                let pending;
+                dispatchingTurn = turnReqId;
+                try {
+                  pending = window.fetch('/api/backends/chat-completions/generate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json', [turnHeader]: turnReqId },
+                    body: pluginBodyJSON,
+                    signal: ac.signal
+                  });
+                } finally {
+                  dispatchingTurn = null;
+                }
+                const res = await pending;
                 const status = res.status || 200;
                 const ct = (res.headers && res.headers.get ? res.headers.get('content-type') : '') || 'text/event-stream';
                 let fullText = '';
@@ -3217,12 +3414,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 postBridge({ type: 'syncWebStorage', items: persistedStorage });
                 syncPresetEntriesToHost();
                 postBridge({ type: 'virtualTurnDone', turnReqId: turnReqId, status: status, contentType: ct, fullText: fullText });
-              } catch (err) {
-                postBridge({
-                  type: 'virtualTurnError',
-                  turnReqId: turnReqId,
-                  message: (err && err.message) ? String(err.message) : String(err || '虚拟 fetch 异常')
-                });
+              } catch {
+                postBridge({ type: 'virtualTurnError', turnReqId: turnReqId });
               } finally {
                 delete abortControllersByTurn[turnReqId];
               }
@@ -3234,6 +3427,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 try { ac.abort(); } catch (_) {}
                 delete abortControllersByTurn[turnReqId];
               }
+              // A plugin may have omitted the original AbortSignal when rebuilding the request.
+              Object.keys(pendingStreams).forEach(function(reqId) {
+                if (pendingStreams[reqId]?.turnReqId === turnReqId) {
+                  window.__stVirtualStreamError(reqId, 'Aborted');
+                }
+              });
             };
           })();
           </script>

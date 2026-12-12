@@ -8,6 +8,15 @@ import UIKit
 /// Draggable, edge-docking quick-access orb styled in the 「浑仪书阁」 visual system.
 /// Keeps a minimal translucent footprint, remembers its edge and vertical fraction,
 /// and expands an extensible quick-action menu without blocking the bottom composer or keyboard.
+private struct StoryDeckButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
 @MainActor
 struct StoryTheaterFloatingQuickOrb: View {
     let style: StoryResolvedStyle
@@ -15,6 +24,7 @@ struct StoryTheaterFloatingQuickOrb: View {
     let hasVariables: Bool
     let isVariablesExpanded: Bool
     let isBusy: Bool
+    var shouldDock = false
     var scriptButtons: [String] = []
     let onOpenCharacterDeck: () -> Void
     let onOpenExtensionsAndTasks: () -> Void
@@ -25,6 +35,8 @@ struct StoryTheaterFloatingQuickOrb: View {
     @AppStorage("story.floatingOrb.verticalFraction") private var verticalFraction: Double = 0.56
 
     @State private var isExpanded = false
+    @State private var showAllScripts = false
+    private var tucked: Bool { shouldDock && !isExpanded && !isDragging }
     @State private var dragTranslation: CGSize = .zero
     @State private var isDragging = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -50,8 +62,10 @@ struct StoryTheaterFloatingQuickOrb: View {
                 ? (safeWidth - edgeInset - orbSize / 2)
                 : (edgeInset + orbSize / 2)
 
-            let currentX = min(max(baseX + dragTranslation.width, edgeInset + orbSize / 2), safeWidth - edgeInset - orbSize / 2)
+            let currentX = tucked ? (dockRight ? safeWidth - orbSize / 2 : orbSize / 2)
+                : min(max(baseX + dragTranslation.width, edgeInset + orbSize / 2), safeWidth - edgeInset - orbSize / 2)
             let currentY = min(max(baseY + dragTranslation.height, minY), maxY)
+            let menuHeight = min(max(130, safeHeight - 120), CGFloat(174 + min(scriptButtons.count, 4) * 50 + (scriptButtons.count > 4 ? 54 : 0)))
 
             ZStack {
                 if isExpanded {
@@ -63,12 +77,10 @@ struct StoryTheaterFloatingQuickOrb: View {
                 }
 
                 if isExpanded {
-                    quickMenuPanel
+                    quickMenuPanel(height: menuHeight)
                         .position(
-                            x: dockRight
-                                ? max(100, currentX - 122)
-                                : min(safeWidth - 100, currentX + 122),
-                            y: min(max(currentY, minY + 60), maxY - 24)
+                            x: dockRight ? max(100, currentX - 122) : min(safeWidth - 100, currentX + 122),
+                            y: min(max(currentY, menuHeight / 2 + 8), safeHeight - menuHeight / 2 - 8)
                         )
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.86, anchor: dockRight ? .trailing : .leading).combined(with: .opacity))
                         .zIndex(2)
@@ -161,15 +173,29 @@ struct StoryTheaterFloatingQuickOrb: View {
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
             .shadow(color: Color.black.opacity(style.isDark ? 0.42 : 0.18), radius: 8, x: 0, y: 3)
-            .contentShape(Circle())
+            .scaleEffect(tucked ? 0.38 : 1, anchor: dockRight ? .trailing : .leading)
+            .opacity(tucked ? 0.5 : 1)
+            .frame(width: orbSize, height: orbSize)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .scaleEffect(isDragging ? 1.08 : 1.0)
+        .buttonStyle(StoryDeckButtonStyle())
+        .onChange(of: shouldDock) { dock in if dock { collapseMenu() } }
+        .scaleEffect(isDragging && !reduceMotion ? 1.08 : 1.0)
         .accessibilityLabel(isExpanded ? "收起悬浮快捷菜单" : "展开剧场悬浮快捷菜单")
         .accessibilityIdentifier("story.floatingOrb.button")
     }
 
-    private var quickMenuPanel: some View {
+    private func quickMenuPanel(height: CGFloat) -> some View {
+        ScrollView {
+            quickMenuContent
+        }
+        .frame(width: 184, height: height)
+        .background(style.surface, in: RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .accessibilityIdentifier("story.floatingOrb.menu")
+    }
+
+    private var quickMenuContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             quickMenuRow(
                 icon: "person.crop.rectangle.stack",
@@ -210,7 +236,14 @@ struct StoryTheaterFloatingQuickOrb: View {
             if !scriptButtons.isEmpty {
                 Divider()
                     .overlay(goldRim.opacity(0.22))
-                ForEach(scriptButtons.prefix(4), id: \.self) { buttonTitle in
+                if scriptButtons.count > 4 {
+                    Button(showAllScripts ? "只看前四项" : "全部脚本 · \(scriptButtons.count)") { showAllScripts.toggle() }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(StoryDeckButtonStyle())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(style.accent)
+                }
+                ForEach(scriptButtons.prefix(showAllScripts ? scriptButtons.count : 4), id: \.self) { buttonTitle in
                     quickMenuRow(
                         icon: "bolt.circle",
                         title: buttonTitle,
@@ -226,18 +259,6 @@ struct StoryTheaterFloatingQuickOrb: View {
             }
         }
         .padding(10)
-        .frame(width: 176)
-        .background(
-            style.surface.opacity(style.isDark ? 0.95 : 0.98),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(goldRim.opacity(0.45), lineWidth: 0.9)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: Color.black.opacity(style.isDark ? 0.46 : 0.18), radius: 12, x: 0, y: 5)
-        .accessibilityIdentifier("story.floatingOrb.menu")
     }
 
     private func quickMenuRow(
@@ -284,7 +305,7 @@ struct StoryTheaterFloatingQuickOrb: View {
             .background(style.subtleSurface.opacity(style.isDark ? 0.55 : 0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StoryDeckButtonStyle())
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
         .accessibilityIdentifier(accessibilityID)
@@ -311,6 +332,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
     let session: StorySession
     let appearance: LibraryAppearance
     let style: StoryResolvedStyle
+    var turns: [StoryTurn] = []
     let onCallCharacter: (String) -> Void
     let onOpenProfileEditor: () -> Void
     let onOpenVisualManager: () -> Void
@@ -355,6 +377,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
     @State private var visualSheets: [StoryCharacterVisualSheet] = []
     @State private var focusedIndex: Int = 0
+    @State private var latestMention: [String: Int] = [:]
     @State private var fanDragOffset: CGFloat = 0
     @State private var drawnCardID: String? = nil
     @State private var isDrawnCardFlipped: Bool = false
@@ -458,6 +481,14 @@ struct StoryHandFanCharacterDeckOverlay: View {
         .onAppear {
             reloadVisualSheets()
         }
+        .task(id: deckCards[safeFocusedIndex].id) {
+            let card = deckCards[safeFocusedIndex]
+            guard latestMention[card.id] == nil else { return }
+            let names = ([card.displayName] + (card.visualSheet?.aliases ?? [])).filter { !$0.isEmpty }
+            let sequence = await Self.findLastMention(names: names, turns: turns)
+            guard !Task.isCancelled else { return }
+            latestMention[card.id] = sequence
+        }
         .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
             reloadVisualSheets()
         }
@@ -490,7 +521,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.16), in: Capsule())
                 }
-                Text(drawnCard == nil ? "左右滑动选牌 · 轻点抽出并翻面" : "双击或点「翻面」查看背面档案")
+                Text(drawnCard == nil ? "轻扫选牌 · 上抽细看" : "双击翻面 · 从顶部下滑归位")
                     .font(.caption2)
                     .foregroundStyle(Color.white.opacity(0.75))
             }
@@ -509,7 +540,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     .padding(.vertical, 7)
                     .background(Color.white.opacity(0.16), in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StoryDeckButtonStyle())
             .accessibilityIdentifier("story.handDeck.openVisuals")
 
             Button {
@@ -532,7 +563,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .allowsHitTesting(false)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StoryDeckButtonStyle())
             .accessibilityLabel("收起角色手牌")
             .accessibilityIdentifier("story.handDeck.close")
         }
@@ -540,9 +571,21 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
     // MARK: - Poker Hand Fan Stage
 
+    nonisolated private static func findLastMention(names: [String], turns: [StoryTurn]) async -> Int {
+        for turn in turns.reversed() {
+            if Task.isCancelled { return 0 }
+            let prose = StoryThinkingExtractor.extract(from: turn.narration).prose
+            if names.contains(where: { prose.localizedCaseInsensitiveContains($0) || turn.action.localizedCaseInsensitiveContains($0) }) {
+                return turn.sequence
+            }
+        }
+        return 0
+    }
+
     private func handFanStage(availableSize: CGSize) -> some View {
         let cards = deckCards
         let activeIdx = safeFocusedIndex
+        let window = max(0, activeIdx - 2)..<min(cards.count, activeIdx + 3)
         let maxFanWidthByHeight = max(168, (availableSize.height * 0.50) * (3.0 / 4.0))
         let miniWidth = min(maxFanWidthByHeight, min(250, max(168, availableSize.width * 0.56)))
         let miniHeight = miniWidth * (4.0 / 3.0)
@@ -558,7 +601,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             .font(.system(.headline, design: .serif).weight(.bold))
                             .foregroundStyle(Color.white)
                             .lineLimit(1)
-                        Text(cardSubtitle(for: focusedCard))
+                        let last = latestMention[focusedCard.id] ?? 0
+                        Text(last > 0 ? "\(cardBadgeTitle(for: focusedCard)) · 第 \(last) 幕提及" : cardSubtitle(for: focusedCard))
                             .font(.caption2)
                             .foregroundStyle(Color.white.opacity(0.8))
                             .lineLimit(1)
@@ -574,7 +618,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             .padding(.vertical, 7)
                             .background(goldAccent, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StoryDeckButtonStyle())
                     .accessibilityIdentifier("story.handDeck.drawFocused")
                 }
                 .padding(.horizontal, 16)
@@ -590,7 +634,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
             // Curved Poker-Hand Arc
             ZStack {
-                ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
+                ForEach(window, id: \.self) { index in
+                    let card = cards[index]
                     let delta = CGFloat(index - activeIdx) + dragDelta
                     let absDelta = abs(delta)
                     let isFocused = (index == activeIdx)
@@ -622,9 +667,15 @@ struct StoryHandFanCharacterDeckOverlay: View {
             .gesture(
                 DragGesture(minimumDistance: 10)
                     .onChanged { value in
-                        fanDragOffset = value.translation.width
+                        if !reduceMotion { fanDragOffset = min(spreadStep, max(-spreadStep, value.translation.width)) }
                     }
                     .onEnded { value in
+                        if value.translation.height < -48, abs(value.translation.height) > abs(value.translation.width),
+                           cards.indices.contains(activeIdx) {
+                            fanDragOffset = 0
+                            drawCard(cards[activeIdx])
+                            return
+                        }
                         let stepThreshold = max(36, spreadStep * 0.72)
                         let predicted = value.predictedEndTranslation.width * 0.55 + value.translation.width * 0.45
                         let rawShift = Int((-predicted / stepThreshold).rounded())
@@ -712,6 +763,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 drawnCardBack(card, tint: tint)
             }
             .frame(width: cardWidth)
+            .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+                // On the back, leave the scrollable dossier alone except for the header.
+                guard !isDrawnCardFlipped || value.startLocation.y < 64,
+                      value.translation.height > 64, value.translation.height > abs(value.translation.width) * 1.4 else { return }
+                returnDrawnCardToHand()
+            })
             .accessibilityIdentifier("story.handDeck.drawnCard")
 
             HStack(spacing: 10) {
@@ -722,10 +779,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         Image(systemName: "chevron.left")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Color.white)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .background(Color.black.opacity(0.55), in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StoryDeckButtonStyle())
                     .accessibilityLabel("上一张角色卡")
                 }
 
@@ -745,7 +802,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                                 .allowsHitTesting(false)
                         }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StoryDeckButtonStyle())
                 .accessibilityIdentifier("story.handDeck.returnToHand")
 
                 Button {
@@ -759,7 +816,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .padding(.vertical, 9)
                         .background(tint, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StoryDeckButtonStyle())
                 .accessibilityIdentifier("story.handDeck.flipDrawn")
 
                 if deckCards.count > 1 {
@@ -769,10 +826,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Color.white)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .background(Color.black.opacity(0.55), in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StoryDeckButtonStyle())
                     .accessibilityLabel("下一张角色卡")
                 }
             }
@@ -835,7 +892,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             .padding(.vertical, 6)
                             .background(tint, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StoryDeckButtonStyle())
                     .accessibilityIdentifier("story.handDeck.callCharacter")
 
                     Spacer(minLength: 4)
@@ -859,7 +916,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     .padding(.vertical, 5)
                     .background(Color.black.opacity(0.5), in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StoryDeckButtonStyle())
             .padding(12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -919,7 +976,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .padding(.vertical, 4)
                         .background(tint.opacity(0.16), in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(StoryDeckButtonStyle())
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -965,9 +1022,13 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         dossierRow(label: "当前羁绊", value: "\(sheet.favorabilityTier.displayTitle) · \(sheet.favorabilityTier.promptDescription)")
                         dossierRow(label: "最新印象", value: sheet.favorabilityImpression)
                         dossierRow(label: "变动原因", value: sheet.favorabilityReason)
-                        dossierRow(label: "外貌锚点", value: sheet.appearanceTokens)
-                        dossierRow(label: "常驻装束", value: sheet.outfitTokens)
-                        dossierRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
+                        dossierRow(label: "最近变化", value: sheet.lastChangeNote)
+                        DisclosureGroup("更多形象设定") {
+                            dossierRow(label: "外貌锚点", value: sheet.appearanceTokens)
+                            dossierRow(label: "常驻装束", value: sheet.outfitTokens)
+                            dossierRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
+                        }
+                        .font(.caption).frame(minHeight: 44)
                     }
                 }
             }
@@ -999,7 +1060,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .padding(.vertical, 6)
                         .background(tint.opacity(0.15), in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StoryDeckButtonStyle())
                     .disabled(generatingPortraitID != nil)
                     .accessibilityIdentifier("story.handDeck.regeneratePortrait")
 
@@ -1016,7 +1077,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                                 .padding(.vertical, 6)
                                 .background(appearance.subtleSurface, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StoryDeckButtonStyle())
                         .accessibilityIdentifier("story.handDeck.editProfile")
                     }
                 }

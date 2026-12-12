@@ -63,6 +63,7 @@ struct StoryLaunchView: View {
     @State private var wizardPage: StorySetupWizardPage = .bookAndIdentity
     @State private var wizardTransitionForward = true
     @State private var isOpeningPreviewExpanded = false
+    @State private var expandedBuildSections: Set<StoryBuildSection> = [.attributes]
     @State private var profileIdentity: String = ""
     @State private var profilePersonality: String = ""
     @State private var profileBackground: String = ""
@@ -1279,8 +1280,49 @@ struct StoryLaunchView: View {
     }
 
     private var wizardPage4Content: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    buildPreview(proxy: proxy)
+                    buildSections
+                }
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+                .padding(.vertical, 12)
+            }
+            .storyKeyboardDismissible()
+        }
+    }
+
+    private func buildPreview(proxy: ScrollViewProxy) -> some View {
+        let identity = [profileRace, profileOrigin].filter { !$0.isEmpty }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(trimmedRoleName.isEmpty ? "未命名角色" : trimmedRoleName)
+                .font(.system(.title3, design: .serif).weight(.bold))
+            Text(identity.isEmpty ? "尚未填写出身 · 可选" : identity).font(.subheadline)
+            Text("特质 \(pickedTraits.count + rolledTraits.count) · 奇物 \(pickedKeepsakes.count + rolledKeepsakes.count) · \(openingCompanion.enabled ? "结伴出发" : "独自出发")")
+                .font(.caption).foregroundStyle(appearance.secondary)
+            if selectedBook == nil || trimmedRoleName.isEmpty {
+                Button("补全选书与身份") { navigateWizard(to: .bookAndIdentity) }
+            } else if openingCompanion.enabled && openingCompanion.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("补充同行者姓名") {
+                    expandedBuildSections.insert(.companion)
+                    proxy.scrollTo(StoryBuildSection.companion, anchor: .top)
+                }
+            } else if profileRace.isEmpty || profileOrigin.isEmpty {
+                Button("补充出身（可选）") { navigateWizard(to: .raceAndOrigin) }
+            }
+            if isDeconstructingWorld {
+                Text("世界情报正在整理，可继续整备。")
+                    .font(.caption).foregroundStyle(appearance.secondary)
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var buildSections: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StoryBuildDisclosure(section: .attributes, expanded: $expandedBuildSections, summary: profileDifficulty.title) {
                 VStack(alignment: .leading, spacing: 12) {
                     StoryCharacterAttributesAllocatorView(
                         attributes: $profileAttributes,
@@ -1300,7 +1342,9 @@ struct StoryLaunchView: View {
                         .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
-
+            }
+            StoryBuildDisclosure(section: .traits, expanded: $expandedBuildSections,
+                                 summary: "已选 \(pickedTraits.count + rolledTraits.count)") {
                 StoryCharacterTraitsBuildPanel(
                     difficulty: profileDifficulty,
                     ledger: currentBuildLedger,
@@ -1310,7 +1354,9 @@ struct StoryLaunchView: View {
                     misfortuneCompensation: $misfortuneCompensation,
                     appearance: appearance
                 )
-
+            }
+            StoryBuildDisclosure(section: .keepsakes, expanded: $expandedBuildSections,
+                                 summary: "已选 \(pickedKeepsakes.count + rolledKeepsakes.count)") {
                 StoryCharacterKeepsakesBuildPanel(
                     difficulty: profileDifficulty,
                     ledger: currentBuildLedger,
@@ -1320,12 +1366,12 @@ struct StoryLaunchView: View {
                     rollTicketsSpent: $rollTicketsSpent,
                     appearance: appearance
                 )
-
-                StoryOpeningCompanionCard(
-                    companion: $openingCompanion,
-                    appearance: appearance
-                )
-
+            }
+            StoryBuildDisclosure(section: .companion, expanded: $expandedBuildSections,
+                                 summary: openingCompanion.enabled ? openingCompanion.name : "未启用") {
+                StoryOpeningCompanionCard(companion: $openingCompanion, appearance: appearance)
+            }
+            Group {
                 DisclosureGroup(isExpanded: $isOpeningPreviewExpanded) {
                     immersiveOpeningSection
                         .padding(.top, 10)
@@ -1357,13 +1403,10 @@ struct StoryLaunchView: View {
                     startErrorCard(message: startErrorMessage)
                 }
             }
-            .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 8)
-            .padding(.bottom, 28)
         }
-        .storyKeyboardDismissible()
+        .tint(appearance.accent)
+        .padding(.bottom, 16)
     }
-
 
     private var bookSelectionSection: some View {
         let titleCounts = Dictionary(grouping: model.books, by: \.title).mapValues(\.count)

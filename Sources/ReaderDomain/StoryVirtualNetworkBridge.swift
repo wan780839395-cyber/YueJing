@@ -54,6 +54,28 @@ public enum StoryToolCoordinationGuard {
         "api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers"
     ]
 
+    private static let virtualMetadataKeys: Set<String> = [
+        "type", "chat_completion_source", "custom_prompt_post_processing", "stream_openai",
+        "group_names", "char_name", "user_name"
+    ]
+
+    /// Decorate only the copy seen by the virtual ST fetch hook, never the confirmed wire body.
+    public static func prepareVirtualPluginRequestBody(
+        _ originalBody: Data,
+        generationType: StoryGenerationType = .normal,
+        chatCompletionSource: String = "custom"
+    ) -> Data {
+        guard var body = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
+            return originalBody
+        }
+        if body["type"] == nil { body["type"] = generationType.rawValue }
+        if body["chat_completion_source"] == nil {
+            let source = chatCompletionSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            body["chat_completion_source"] = source.isEmpty ? "custom" : source
+        }
+        return (try? JSONSerialization.data(withJSONObject: body)) ?? originalBody
+    }
+
     public static func nativeToolNames(fromBody body: Data) -> Set<String> {
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let tools = root["tools"] as? [[String: Any]] else {
@@ -67,14 +89,8 @@ public enum StoryToolCoordinationGuard {
         pluginBody: Data,
         nativeToolNames: Set<String>
     ) -> StoryToolCoordinationResult {
-        guard let originalObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
-            return StoryToolCoordinationResult(
-                mergedBody: pluginBody,
-                disablesNativeToolLoop: !nativeToolNames.isEmpty,
-                nativeToolsPreserved: false,
-                conflictNotice: nil
-            )
-        }
+        // Even a malformed original must not let an unfiltered plugin payload reach the network.
+        let originalObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] ?? [:]
         guard var merged = (try? JSONSerialization.jsonObject(with: pluginBody)) as? [String: Any] else {
             return StoryToolCoordinationResult(
                 mergedBody: originalBody,
@@ -86,6 +102,10 @@ public enum StoryToolCoordinationGuard {
 
         for blocked in disallowedCredentialKeys {
             merged.removeValue(forKey: blocked)
+        }
+        // Strip only top-level ST additions. An explicitly configured vendor field wins on collision.
+        for key in virtualMetadataKeys {
+            merged[key] = originalObj[key]
         }
         if (merged["messages"] as? [[String: Any]])?.isEmpty != false,
            let origMessages = originalObj["messages"] {
@@ -134,7 +154,7 @@ public enum StoryToolCoordinationGuard {
             nativePreserved = false
         }
 
-        let finalData = (try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])) ?? pluginBody
+        let finalData = (try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])) ?? originalBody
         return StoryToolCoordinationResult(
             mergedBody: finalData,
             disablesNativeToolLoop: disablesNativeLoop,
@@ -183,39 +203,54 @@ public enum StoryVirtualResponseParser {
         contentType: String?,
         allowsTools: Bool
     ) -> Outcome? {
+        guard let result = try? validatedResponse(rawBody: rawBody, contentType: contentType, allowsTools: allowsTools) else { return nil }
+        // Keep the optional plugin-facing adapter's legacy reasoning envelope.
+        let text = result.text.replacingOccurrences(of: "<thinking>\n", with: "<think>\n")
+            .replacingOccurrences(of: "\n</thinking>\n\n", with: "\n</think>\n")
+        return Outcome(text: text, toolCalls: result.toolCalls)
+    }
+
+    public static func isEventStream(_ text: String, contentType: String?) -> Bool {
+        if contentType?.lowercased().hasPrefix("text/event-stream") == true { return true }
+        return text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
+            .contains { $0.hasPrefix("data:") || $0.hasPrefix("\u{feff}data:") }
+    }
+
+    /// Protocol failures are terminal. Only a separate plugin envelope may use permissive extraction.
+    public static func validatedResponse(
+        rawBody: String, contentType: String?, allowsTools: Bool
+    ) throws -> Outcome {
+        guard rawBody.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryModelTransportError.responseTooLarge }
         let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let looksLikeSSE = rawBody.contains("data:") || (contentType?.lowercased().contains("event-stream") ?? false)
-        let format: StoryModelSSEParser.Format = looksLikeSSE ? .stream : .json
-
-        if format == .stream || trimmed.hasPrefix("{") {
-            var parser = StoryModelSSEParser(format: format, allowsTools: allowsTools)
-            do {
-                for byte in rawBody.utf8 {
-                    _ = try parser.feed(byte)
-                }
-                let reply = try parser.finishReply()
-                let calls = reply.calls.map { ParsedCall(id: $0.id, name: $0.name, arguments: $0.arguments) }
-                if !reply.text.isEmpty || !calls.isEmpty {
-                    return Outcome(text: reply.text, toolCalls: calls)
-                }
-            } catch {
-                // Fall through to permissive extraction below if a plugin emitted custom JSON/text.
+        guard !trimmed.isEmpty else { throw StoryModelTransportError.empty }
+        let stream = isEventStream(rawBody, contentType: contentType)
+        if !stream {
+            guard trimmed.hasPrefix("{") else { return Outcome(text: rawBody, toolCalls: []) }
+            guard let root = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any] else {
+                throw StoryModelTransportError.malformed
             }
-        }
-
-        if let data = trimmed.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let text = extractTextFromJSON(root), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let choices = root["choices"] as? [[String: Any]]
+            let choice = choices?.first
+            let message = choice?["message"] as? [String: Any]
+            // Some plugins synthesize a standalone JSON message with no finish_reason.
+            let standalone = choices?.count == 1 && choice?["finish_reason"] == nil && choice?["delta"] == nil
+                && message?["tool_calls"] == nil && message?["function_call"] == nil && message?["refusal"] == nil
+            if root["error"] == nil, root["choices"] == nil || standalone,
+               let text = extractTextFromJSON(root), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return Outcome(text: text, toolCalls: [])
             }
         }
-
-        if !looksLikeSSE && !trimmed.hasPrefix("{") {
-            return Outcome(text: rawBody, toolCalls: [])
+        var parser = StoryModelSSEParser(format: stream ? .stream : .json, allowsTools: allowsTools)
+        for byte in rawBody.utf8 { _ = try parser.feed(byte) }
+        if stream, !parser.hasTerminalStop {
+            // Some proxies close after a single line ending on the final data: [DONE].
+            // Supply only the missing SSE separator, never synthesize a terminal event.
+            _ = try parser.feed(10)
+            _ = try parser.feed(10)
         }
-        return nil
+        let reply = try parser.finishReply()
+        let calls = reply.calls.map { ParsedCall(id: $0.id, name: $0.name, arguments: $0.arguments) }
+        return Outcome(text: reply.text, toolCalls: calls)
     }
 
     private static func extractTextFromJSON(_ root: [String: Any]) -> String? {
@@ -251,13 +286,16 @@ public struct StoryVirtualGenerationResult: Sendable {
     public let rawCalls: [StoryVirtualResponseParser.ParsedCall]
     public let disablesNativeToolLoop: Bool
     public let conflictNotice: String?
+    public let reconciledBody: Data?
 
     public init(
         text: String,
         rawCalls: [StoryVirtualResponseParser.ParsedCall] = [],
         disablesNativeToolLoop: Bool = false,
-        conflictNotice: String? = nil
+        conflictNotice: String? = nil,
+        reconciledBody: Data? = nil
     ) {
+        self.reconciledBody = reconciledBody
         self.text = text
         self.rawCalls = rawCalls
         self.disablesNativeToolLoop = disablesNativeToolLoop
@@ -280,10 +318,26 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
         _ onPartial: @escaping @Sendable (String) async -> Void
     ) async throws -> StoryVirtualGenerationResult?
 
+    public typealias TurnExecutor = @Sendable (
+        _ sessionID: UUID,
+        _ configuration: StoryModelConfiguration,
+        _ body: Data,
+        _ generationType: StoryGenerationType,
+        _ nativeToolNames: Set<String>,
+        _ requireDirectApproval: Bool,
+        _ onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> StoryVirtualGenerationResult?
+
     private let lock = NSLock()
-    private var registeredExecutor: Executor?
+    private var registeredExecutor: TurnExecutor?
 
     public func register(_ executor: @escaping Executor) {
+        registerTurnExecutor { sessionID, configuration, body, _, names, approval, partial in
+            try await executor(sessionID, configuration, body, names, approval, partial)
+        }
+    }
+
+    public func registerTurnExecutor(_ executor: @escaping TurnExecutor) {
         lock.withLock { registeredExecutor = executor }
     }
 
@@ -295,12 +349,13 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
         sessionID: UUID,
         configuration: StoryModelConfiguration,
         body: Data,
+        generationType: StoryGenerationType = .normal,
         nativeToolNames: Set<String>,
         requireDirectApproval: Bool,
         onPartial: @escaping @Sendable (String) async -> Void
     ) async throws -> StoryVirtualGenerationResult? {
         let executor = lock.withLock { registeredExecutor }
         guard let executor else { return nil }
-        return try await executor(sessionID, configuration, body, nativeToolNames, requireDirectApproval, onPartial)
+        return try await executor(sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial)
     }
 }

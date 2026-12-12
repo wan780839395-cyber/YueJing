@@ -254,13 +254,20 @@ public enum StoryImageGenerator {
     }
 
     public static func generate(prompt: String, referenceImagePaths: [String], referenceImageData: [Data], configuration: StoryImageModelConfiguration, fetch: Fetch? = nil) async throws -> Data {
+        try await generate(prompt: prompt, referenceImagePaths: referenceImagePaths, referenceImageData: referenceImageData,
+                           configuration: configuration, onQueueStateChange: nil, fetch: fetch)
+    }
+
+    public static func generate(prompt: String, referenceImagePaths: [String], referenceImageData: [Data],
+                                configuration: StoryImageModelConfiguration,
+                                onQueueStateChange: (@Sendable (Bool) async -> Void)?, fetch: Fetch? = nil) async throws -> Data {
         let operation: @Sendable () async throws -> Data = {
             var seen = Set<Data>()
             let images = (referenceImageData + loadReferenceImageData(from: Array(referenceImagePaths.prefix(2)))).filter { !$0.isEmpty && seen.insert($0).inserted }
             return try await perform(prompt: prompt, configuration: configuration, fetch: fetch, references: images)
         }
         if fetch != nil { return try await operation() }
-        return try await StoryImageGenerationLimiter.shared.run(operation)
+        return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange, operation)
     }
 
     public static func portraitConfiguration(for configuration: StoryImageModelConfiguration) -> StoryImageModelConfiguration {

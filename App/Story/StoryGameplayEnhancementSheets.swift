@@ -875,7 +875,7 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
                     } else {
                         back()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .rotation3DEffect(.degrees(180), axis: (x: 0, y: 1, z: 0))
+                            .rotation3DEffect(.degrees(reduceMotion ? 0 : 180), axis: (x: 0, y: 1, z: 0))
                     }
                 }
             }
@@ -4891,7 +4891,7 @@ struct StoryExtensionsAndStateHubSheet: View {
     enum Tab: String, CaseIterable, Identifiable {
         case presetTasks = "预设任务"
         case charactersAndState = "人物与随身"
-        case importedScripts = "已导入脚本"
+        case importedScripts = "本局运行"
 
         var id: String { rawValue }
     }
@@ -4914,6 +4914,7 @@ struct StoryExtensionsAndStateHubSheet: View {
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
     @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+    @State private var resolvedPresetName: String?
     @State private var isPresentingUniversalHost = false
 
     var body: some View {
@@ -5003,6 +5004,12 @@ struct StoryExtensionsAndStateHubSheet: View {
                     }
                 }
             }
+            .task(id: presetID) {
+                resolvedPresetName = nil
+                if let presetID, let service, let preset = try? await service.store.storyPreset(id: presetID), !Task.isCancelled {
+                    resolvedPresetName = preset.summary.name
+                }
+            }
             .sheet(isPresented: $isPresentingUniversalHost) {
                 let aggregatedButtons = importedPlugins.filter(\.enabled).flatMap { plugin in
                     pluginMetadataMap[plugin.id]?.scriptButtons ?? []
@@ -5072,13 +5079,15 @@ struct StoryExtensionsAndStateHubSheet: View {
     private var importedScriptsTabContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                StoryWorkshopRunSummary(sessionID: sessionID, presetName: resolvedPresetName,
+                                        enabledCount: importedPlugins.filter(\.enabled).count, appearance: appearance)
                 Button {
                     isPresentingUniversalHost = true
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "puzzlepiece.extension.fill")
                             .font(.footnote.weight(.semibold))
-                        Text("打开通用扩展宿主 (#extensions_settings)")
+                        Text("打开本局扩展面板")
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -5143,7 +5152,9 @@ struct StoryExtensionsAndStateHubSheet: View {
                 format: $0.format
             )
         }
-        let latestLog = pluginLogCenter.latestEntry(forPluginID: plugin.id, sessionID: sessionID)
+        let latestLog = pluginLogCenter.entries.first {
+            $0.pluginID == plugin.id && $0.sessionID == sessionID && $0.phase != .importCheck
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -5152,7 +5163,7 @@ struct StoryExtensionsAndStateHubSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                     HStack(spacing: 6) {
-                        Text(hasScript ? "包含可执行脚本 · ST-Host 宿主支持" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
+                        Text(hasScript ? "扩展脚本" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary)
                             .lineLimit(1)
@@ -5181,12 +5192,18 @@ struct StoryExtensionsAndStateHubSheet: View {
                 .tint(appearance.accent)
             }
 
+            NavigationLink {
+                StoryPluginRunDetail(plugin: plugin, sessionID: sessionID, appearance: appearance)
+            } label: {
+                Label("运行详情与最近回执", systemImage: "list.bullet.rectangle")
+                    .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
             if let tier, tier == .partialWithBrowserNetworkHook {
                 let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
-                Text(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))
-                    .font(.caption2)
-                    .foregroundStyle(bridgeActive ? appearance.accent : appearance.sealAccent)
-                    .lineLimit(2)
+                DisclosureGroup("高级详情") {
+                    Text(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))
+                        .font(.caption).foregroundStyle(bridgeActive ? appearance.accent : appearance.sealAccent)
+                }
             }
 
             if hasScript {

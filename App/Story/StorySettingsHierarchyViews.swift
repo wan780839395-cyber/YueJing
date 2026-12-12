@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -216,7 +217,37 @@ struct StoryIllustrationSettingsSubpage: View {
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @State private var maxConcurrentImages: Int = StoryImageRuntimeSettings.maxConcurrent()
+    @Environment(\.storyCurrentSessionID) private var currentSessionID
+    @ObservedObject private var directorActivity = StoryDirectorActivity.shared
+    @AppStorage(StoryInlineImageGuidance.autoIllustrateKey) private var automaticDirection = true
+    @AppStorage(StoryInlineImageGuidance.modeKey) private var mode = StoryInlineImageGuidance.mode().rawValue
+    @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var followChat = false
+    @State private var inlineModel: String?
+    @State private var directorModel: String?
+    @State private var imageModel: String?
     @State private var isPresentingImageStylePicker = false
+
+    private func refreshRoutes() {
+        if StoryFeatureModelRouting.profileID(for: .illustrationDirector) != nil {
+            directorModel = StoryModelVault.resolveFeatureConfiguration(for: .illustrationDirector).map { "专用 · \($0.model)" }
+        } else if let summary = try? StoryModelVault.loadSummaryConfiguration() {
+            directorModel = "摘要 · \(summary.model)"
+        } else if followChat, let chat = try? StoryModelVault.load() {
+            directorModel = "主对话 · \(chat.model)"
+        } else {
+            directorModel = nil
+        }
+        inlineModel = (try? StoryModelVault.load())?.model
+        imageModel = (try? StoryImageModelVault.load())?.model
+    }
+
+    private var directorRoute: String {
+        switch StoryInlineImageGuidance.Mode(rawValue: mode) {
+        case .directorAPI: return directorModel ?? "未配置导演模型"
+        case .inline: return inlineModel.map { "主对话直出 · \($0)" } ?? "未配置主对话模型"
+        case .off, nil: return "未开启镜头提炼，仍可手动配图"
+        }
+    }
 
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
@@ -226,6 +257,40 @@ struct StoryIllustrationSettingsSubpage: View {
         let activeStyle = imageStyleStore.selectedPreset
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                StoryConfigGroupCard(title: "从文字到画面", appearance: appearance) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: Binding(
+                            get: { mode == StoryInlineImageGuidance.Mode.directorAPI.rawValue && automaticDirection },
+                            set: { automaticDirection = $0 }
+                        )) {
+                            Label("① 导演提炼镜头", systemImage: "viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .disabled(mode != StoryInlineImageGuidance.Mode.directorAPI.rawValue)
+                        .accessibilityIdentifier("story.settings.inlineImageGuidance.autoIllustrate")
+                        Text(directorRoute).font(.caption).foregroundStyle(appearance.secondary)
+                        if let sid = currentSessionID, let reason = directorActivity.latestSkipBySession[sid] {
+                            Text("本局最近跳过：\(reason)").font(.caption).foregroundStyle(appearance.sealAccent)
+                        }
+                        HStack {
+                            Image(systemName: "arrow.down")
+                            Text("镜头卡片 · 可先提炼，稍后手动绘制")
+                        }
+                        .font(.caption2).foregroundStyle(appearance.secondary)
+                        Toggle(isOn: $autoGenerateImages) {
+                            Label("② 自动绘制画面", systemImage: "photo.artframe")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .accessibilityIdentifier("story.settings.autoGenerateImages")
+                        Text(imageModel.map { "生图 · \($0)" } ?? "未配置生图模型")
+                            .font(.caption).foregroundStyle(appearance.secondary)
+                        if !autoGenerateImages {
+                            Text("只显示已缓存的画面；新镜头需手动生成。")
+                                .font(.caption).foregroundStyle(appearance.secondary)
+                        }
+                    }
+                    .padding(14)
+                }
                 StoryConfigGroupCard(title: "画风与绘图执行", appearance: appearance) {
                     VStack(spacing: 0) {
                         Button {
@@ -246,39 +311,6 @@ struct StoryIllustrationSettingsSubpage: View {
 
                         StoryConfigRowDivider(appearance: appearance)
 
-                        HStack(spacing: 12) {
-                            Image(systemName: "photo.artframe")
-                                .font(.footnote.weight(.semibold))
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 30, height: 30)
-                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                        .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
-                                }
-                                .accessibilityHidden(true)
-                            Toggle(isOn: $autoGenerateImages) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("正文自动生图")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(appearance.foreground)
-                                    Text("关闭后不自动触发网络绘图；本地画廊已缓存插画仍即时展示，未缓存可手动点「生成画面」")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .tint(appearance.accent)
-                            .onChange(of: autoGenerateImages) { newValue in
-                                StoryImageRuntimeSettings.setAutoGenerateEnabled(newValue)
-                            }
-                            .accessibilityIdentifier("story.settings.autoGenerateImages")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-
-                        StoryConfigRowDivider(appearance: appearance)
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
@@ -320,7 +352,8 @@ struct StoryIllustrationSettingsSubpage: View {
                 StoryConfigGroupCard(title: "锚点配图与导演规则", appearance: appearance) {
                     StoryInlineImageGuidanceSettingsCard(
                         appearance: appearance,
-                        accessibilityPrefix: "story.settings.inlineImageGuidance"
+                        accessibilityPrefix: "story.settings.inlineImageGuidance",
+                        showsDirectorToggle: false
                     )
                     .padding(14)
                 }
@@ -342,9 +375,12 @@ struct StoryIllustrationSettingsSubpage: View {
             StoryImageStylePickerSheet(appearance: appearance)
         }
         .onAppear {
+            refreshRoutes()
             imageStyleStore.reload()
             maxConcurrentImages = StoryImageRuntimeSettings.maxConcurrent()
         }
+        .onChange(of: followChat) { _ in refreshRoutes() }
+        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in refreshRoutes() }
         .accessibilityIdentifier("story.settings.illustrationSubpage")
     }
 }

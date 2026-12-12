@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -3076,13 +3077,13 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         var updatedAt: Date
     }
 
-    struct GenerationKey: Hashable {
+    struct GenerationKey: Hashable, Sendable {
         let sessionID: UUID?
         let normalizedPrompt: String
     }
 
     enum GenerationStatus: Equatable {
-        case generating
+        case queued, generating
         case failed(String)
     }
 
@@ -3118,7 +3119,7 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
     ) {
         let key = generationKey(sessionID: sessionID, prompt: promptToUse)
         guard !key.normalizedPrompt.isEmpty else { return }
-        if !forceRestart, activeGenerationTasks[key] != nil {
+        if !forceRestart, activeGenerationTasks[key] != nil || cachedItem(for: sessionID, prompt: promptToUse) != nil {
             return
         }
         if forceRestart {
@@ -3148,17 +3149,23 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
                 var refData: [Data] = []
                 if refPaths.isEmpty,
                    StoryInlineImageGuidance.batchMode() == .sequential,
+                   StoryInlineImageGuidance.reuseSceneReference(),
                    let sid = sessionID,
                    let prevItem = self.items(for: sid).first,
                    prevItem.id != existingGalleryItemID,
                    let jpeg = prevItem.image.jpegData(compressionQuality: 0.78) {
                     refData.append(jpeg)
                 }
+                let updateQueue: @MainActor @Sendable (Bool) -> Void = { [weak self] queued in
+                    guard let self, self.activeGenerationTasks[key]?.id == runID else { return }
+                    self.generationStatuses[key] = queued ? .queued : .generating
+                }
                 let data = try await StoryImageGenerator.generate(
                     prompt: promptToUse,
                     referenceImagePaths: refPaths,
                     referenceImageData: refData,
-                    configuration: configuration
+                    configuration: configuration,
+                    onQueueStateChange: { queued in await updateQueue(queued) }
                 )
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else {
@@ -3190,11 +3197,11 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
             } catch is CancellationError {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .illustration, durationMs: durationMs)
-                if self.activeGenerationTasks[key]?.id == runID,
-                   self.generationStatuses[key] == .generating {
+                if self.activeGenerationTasks[key]?.id == runID {
                     self.generationStatuses.removeValue(forKey: key)
                 }
             } catch {
+                guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else { return }
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .illustration, error: error, durationMs: durationMs)
                 if let sid = sessionID {
@@ -3255,28 +3262,18 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadingSessionIDs.remove(sessionID)
-                self.loadedSessionIDs.insert(sessionID)
-                guard !loaded.isEmpty else { return }
                 var existingIDs = Set(self.items.map(\.id))
-                var appended = false
+                var merged = self.items
                 for entry in loaded {
+                    guard existingIDs.insert(entry.record.id).inserted else { continue }
                     self.fileNamesByID[entry.record.id] = entry.record.fileName
-                    guard !existingIDs.contains(entry.record.id) else { continue }
-                    existingIDs.insert(entry.record.id)
-                    self.items.append(
-                        Item(
-                            id: entry.record.id,
-                            sessionID: entry.record.sessionID ?? sessionID,
-                            prompt: entry.record.prompt,
-                            image: entry.image,
-                            updatedAt: entry.record.updatedAt
-                        )
-                    )
-                    appended = true
+                    merged.append(Item(id: entry.record.id, sessionID: entry.record.sessionID ?? sessionID,
+                                       prompt: entry.record.prompt, image: entry.image, updatedAt: entry.record.updatedAt))
                 }
-                if appended {
-                    self.items.sort { $0.updatedAt > $1.updatedAt }
+                if merged.count != self.items.count {
+                    self.items = merged.sorted { $0.updatedAt > $1.updatedAt }
                 }
+                self.loadedSessionIDs.insert(sessionID)
             }
         }
     }
@@ -3415,6 +3412,7 @@ struct StoryInlineImageCard: View {
     @State private var activeGenerateID: UUID?
     @State private var generateTask: Task<Void, Never>?
     @State private var hasAutoTriggered = false
+    @State private var cardVisible = false
     @State private var momentVariantIndex = 0
 
     private static let momentFramingVariants: [String] = [
@@ -3666,6 +3664,7 @@ struct StoryInlineImageCard: View {
             }
         }
         .onAppear {
+            cardVisible = true
             if let sid = sessionID {
                 visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
                 worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
@@ -3674,17 +3673,23 @@ struct StoryInlineImageCard: View {
             syncFromGalleryStore(for: composedPrompt)
             attemptAutoGenerateIfReady()
         }
-        .onReceive(StoryGeneratedImageGalleryStore.shared.$items) { _ in
-            syncFromGalleryStore(for: composedPrompt)
+        // @Published emits in willSet. Read a coherent snapshot only after the store mutation.
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$items.dropFirst()) { _ in
+            Task { @MainActor in syncFromGalleryStore(for: composedPrompt) }
         }
-        .onReceive(StoryGeneratedImageGalleryStore.shared.$generationStatuses) { _ in
-            syncFromGalleryStore(for: composedPrompt)
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$generationStatuses.dropFirst()) { _ in
+            Task { @MainActor in syncFromGalleryStore(for: composedPrompt) }
         }
-        .onReceive(StoryGeneratedImageGalleryStore.shared.$loadedSessionIDs) { _ in
-            syncFromGalleryStore(for: composedPrompt)
-            attemptAutoGenerateIfReady()
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$loadedSessionIDs.dropFirst()) { loaded in
+            guard let sid = sessionID, loaded.contains(sid) else { return }
+            Task { @MainActor in
+                guard sessionID == sid, cardVisible else { return }
+                syncFromGalleryStore(for: composedPrompt)
+                attemptAutoGenerateIfReady()
+            }
         }
         .onDisappear {
+            cardVisible = false
             // Keep auto-queued generation tasks alive in StoryGeneratedImageGalleryStore
             // so scrolling a long chapter never aborts or drops pending illustrations.
         }
@@ -3897,33 +3902,29 @@ struct StoryInlineImageCard: View {
 
     private func syncFromGalleryStore(for targetPrompt: String) {
         let store = StoryGeneratedImageGalleryStore.shared
+        let status = store.generationStatus(for: sessionID, prompt: targetPrompt)
         if let cached = store.cachedItem(for: sessionID, prompt: targetPrompt) {
-            if galleryItemID != cached.id || lastGeneratedComposedPrompt != targetPrompt || generatedImage == nil {
+            if galleryItemID != cached.id || lastGeneratedComposedPrompt != targetPrompt || generatedImage !== cached.image {
                 generatedImage = cached.image
                 galleryItemID = cached.id
                 lastGeneratedComposedPrompt = targetPrompt
             }
-            if isGenerating { isGenerating = false }
-            if isQueued { isQueued = false }
-            if errorMessage != nil { errorMessage = nil }
             hasAutoTriggered = true
-            return
         }
-        switch store.generationStatus(for: sessionID, prompt: targetPrompt) {
-        case .generating:
-            if !isGenerating { isGenerating = true }
-            if isQueued { isQueued = false }
-            if errorMessage != nil { errorMessage = nil }
+        switch status {
+        case .queued, .generating:
+            isGenerating = true
+            isQueued = status == .queued
+            errorMessage = nil
             hasAutoTriggered = true
         case .failed(let message):
-            if isGenerating { isGenerating = false }
-            if isQueued { isQueued = false }
-            if errorMessage != message { errorMessage = message }
+            isGenerating = false
+            isQueued = false
+            errorMessage = message
         case nil:
-            if isGenerating && generateTask == nil {
-                isGenerating = false
-                isQueued = false
-            }
+            isGenerating = false
+            isQueued = false
+            if lastGeneratedComposedPrompt == targetPrompt { errorMessage = nil }
         }
     }
 
@@ -4425,12 +4426,14 @@ private struct StoryGalleryDetailSheet: View {
 struct StoryInlineImageGuidanceSettingsCard: View {
     let appearance: LibraryAppearance
     var accessibilityPrefix: String = "story.settings.inlineImageGuidance"
+    var showsDirectorToggle = true
 
     @State private var selectedMode: StoryInlineImageGuidance.Mode = StoryInlineImageGuidance.mode()
     @State private var selectedBatchMode: StoryIllustrationBatchMode = StoryInlineImageGuidance.batchMode()
     @State private var maxImagesPerTurn: Int = StoryInlineImageGuidance.count()
     @State private var customPromptText: String = StoryInlineImageGuidance.prompt()
     @State private var autoIllustrate: Bool = StoryInlineImageGuidance.autoIllustrate()
+    @AppStorage(StoryInlineImageGuidance.reuseSceneReferenceKey) private var reuseSceneReference = false
     @State private var sendReferenceImages: Bool = StoryInlineImageGuidance.sendReferenceImages()
     @State private var includeSceneFacts: Bool = StoryInlineImageGuidance.includeSceneFacts()
     @State private var isPromptEditorExpanded = false
@@ -4546,7 +4549,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(appearance.foreground)
                         Spacer(minLength: 4)
-                        Text(selectedBatchMode == .sequential ? "后图参考前图更连贯" : "独立并发更快")
+                        Text(selectedBatchMode == .sequential ? (reuseSceneReference ? "可沿用上一场景" : "不发送上一场景") : "独立并发更快")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary)
                     }
@@ -4558,7 +4561,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                                 selectedBatchMode = batch
                                 StoryInlineImageGuidance.setBatchMode(batch)
                             } label: {
-                                Text(batch == .concurrent ? "独立并发" : "独立顺序 · 参考前图")
+                                Text(batch == .concurrent ? "独立并发" : "顺序绘制")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(isSelected ? primaryButtonForeground : appearance.foreground)
                                     .frame(maxWidth: .infinity, minHeight: 30)
@@ -4572,21 +4575,30 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                         }
                     }
 
-                    Toggle(isOn: $autoIllustrate) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("回合后自动正文配图")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(appearance.foreground)
-                            Text("关闭后可随时在每幕底部手动点「为此幕配图」按需插入")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.secondary)
+                    if selectedBatchMode == .sequential {
+                        Toggle(isOn: $reuseSceneReference) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("无角色参考时沿用上一场景构图")
+                                Text("开启后会把本局上一张场景图发送给绘图服务。")
+                                    .foregroundStyle(appearance.secondary)
+                            }
+                            .font(.caption)
                         }
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("\(accessibilityPrefix).reuseSceneReference")
                     }
-                    .tint(appearance.accent)
-                    .onChange(of: autoIllustrate) { newValue in
-                        StoryInlineImageGuidance.setAutoIllustrate(newValue)
+                    if showsDirectorToggle {
+                        Toggle(isOn: $autoIllustrate) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("回合后自动正文配图").font(.caption.weight(.medium))
+                                Text("关闭后可随时在每幕底部手动配图。")
+                                    .font(.caption2).foregroundStyle(appearance.secondary)
+                            }
+                        }
+                        .tint(appearance.accent)
+                        .onChange(of: autoIllustrate) { StoryInlineImageGuidance.setAutoIllustrate($0) }
+                        .accessibilityIdentifier("\(accessibilityPrefix).autoIllustrate")
                     }
-                    .accessibilityIdentifier("\(accessibilityPrefix).autoIllustrate")
 
                     Toggle(isOn: $sendReferenceImages) {
                         VStack(alignment: .leading, spacing: 2) {

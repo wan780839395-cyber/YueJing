@@ -3,6 +3,15 @@ import ReaderDomain
 import SwiftUI
 import UIKit
 
+@MainActor
+final class StoryDirectorActivity: ObservableObject {
+    static let shared = StoryDirectorActivity()
+    @Published private(set) var latestSkipBySession: [UUID: String] = [:]
+    func recordSkip(_ reason: String, sessionID: UUID) {
+        latestSkipBySession[sessionID] = reason
+    }
+}
+
 /// Native iOS 16.6 SwiftUI Story Theater for an active `StorySession`.
 /// Presents book-first long-form typography with clear chapter/prose hierarchy.
 /// New turns are exclusively generated via user-confirmed BYOK model requests;
@@ -165,6 +174,18 @@ struct StorySessionTheaterView: View {
     @State private var activeRecipe: StoryVisualRecipe = StoryResolvedStyle.celestialDefaultRecipe
     @State private var modelConfig: StoryModelConfiguration?
     @State private var pendingDraft: StoryGenerationDraft?
+    private struct GenerationIntent {
+        let sessionID: UUID
+        let action: String
+        let type: StoryGenerationType
+        let replacingTurnID: UUID?
+    }
+    @State private var pendingIntent: GenerationIntent?
+    @State private var failedIntents: [UUID: GenerationIntent] = [:]
+    @State private var isCheckingCommit = false
+    @State private var isShowingProgressDetails = false
+    @State private var awayFromBottom = false
+    @State private var scrollViewportHeight: CGFloat = 0
     @State private var pendingDraftPreparedConfig: StoryModelConfiguration?
     @State private var isPreparingDraft = false
     @State private var isGeneratingRemote = false
@@ -219,8 +240,16 @@ struct StorySessionTheaterView: View {
     @State private var chatChangedHookID = UUID()
     @State private var postReplyHookTask: Task<Void, Never>?
     @State private var postReplyHookID = UUID()
+    private struct DirectorJob {
+        let sessionID: UUID
+        let turnID: UUID
+        let draft: StoryGenerationDraft?
+        let hook: Task<Void, Never>?
+    }
+    @State private var directorQueue: [DirectorJob] = []
     @State private var directorTask: Task<Void, Never>?
     @State private var directorRunID = UUID()
+    @State private var activeDirectorTarget: UUID?
     @State private var illustratingTurnID: UUID?
     @State private var isIllustratingOpening = false
     @State private var autoIllustratedOpeningSignatures: Set<String> = []
@@ -581,6 +610,7 @@ struct StorySessionTheaterView: View {
             if !shouldShowOnboardingOverlay && !isDeletingSession {
                 StoryTheaterFloatingQuickOrb(style: style, characterCount: floatingDeckCharacterCount,
                     hasVariables: !branchVariables.isEmpty, isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded, isBusy: isBusyWithTurn,
+                    shouldDock: isActionFocused || isImmersiveReading || isPreparingDraft || isGeneratingRemote,
                     scriptButtons: hostLiveState.scriptButtonsBySession[session.id] ?? [],
                     onOpenCharacterDeck: { dismissKeyboard(); isPresentingCharacterDeck = true },
                     onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
@@ -591,6 +621,7 @@ struct StorySessionTheaterView: View {
                     })
                 if isPresentingCharacterDeck {
                     StoryHandFanCharacterDeckOverlay(session: effectiveSession, appearance: appearance, style: style,
+                        turns: turns,
                         onCallCharacter: { name in isPresentingCharacterDeck = false; callCharacter(name) },
                         onOpenProfileEditor: { isPresentingCharacterDeck = false; isPresentingCharacterProfile = true },
                         onOpenVisualManager: { isPresentingCharacterDeck = false; isPresentingCharacterVisuals = true },
@@ -714,9 +745,10 @@ struct StorySessionTheaterView: View {
                     Color.clear
                         .frame(height: bottomSpacerHeight)
                         .id("story.theater.bottom")
-                        .onAppear {
-                            if hasRestoredInitialAnchor {
-                                persistLastAnchor("bottom")
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear.preference(key: TheaterBottomKey.self,
+                                    value: geo.frame(in: .named("story.theater.viewport")).maxY)
                             }
                         }
                 }
@@ -745,26 +777,29 @@ struct StorySessionTheaterView: View {
                     }
                 }
             }
+            .coordinateSpace(name: "story.theater.viewport")
+            .background {
+                GeometryReader { geo in
+                    Color.clear.onAppear { scrollViewportHeight = geo.size.height }
+                        .onChange(of: geo.size.height) { scrollViewportHeight = $0 }
+                }
+            }
+            .onPreferenceChange(TheaterBottomKey.self) { bottom in
+                Task { @MainActor in
+                    guard scrollViewportHeight > 0 else { return }
+                    let away = bottom > scrollViewportHeight + 60
+                    if awayFromBottom != away {
+                        awayFromBottom = away
+                        if !away && hasRestoredInitialAnchor { persistLastAnchor("bottom") }
+                    }
+                }
+            }
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in
                 if let settling = anchorSettleTask {
                     settling.cancel(); anchorSettleTask = nil; hasRestoredInitialAnchor = true
                 }
             })
-            .onChange(of: isActionFocused) { focused in
-                guard focused, !turns.isEmpty else { return }
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 180_000_000)
-                    guard !Task.isCancelled, isActionFocused else { return }
-                    if reduceMotion {
-                        proxy.scrollTo("story.theater.bottom", anchor: UnitPoint.bottom)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo("story.theater.bottom", anchor: UnitPoint.bottom)
-                        }
-                    }
-                }
-            }
             .onChange(of: turns.count) { _ in
                 triggerLoadTavernState()
                 refreshStateAnchorAndShifts()
@@ -802,24 +837,16 @@ struct StorySessionTheaterView: View {
                     anchorSettleTask = nil
                 }
             }
-            .onChange(of: isGeneratingRemote) { generating in
-                if generating {
-                    scrollToBottom(proxy: proxy)
-                } else {
-                    persistLastAnchor("bottom")
-                }
-            }
             .overlay(alignment: .bottomTrailing) {
                 StoryJumpToBottomButton(
-                    anchorStore: scrollAnchorHolder.store,
-                    turnCount: turns.count,
-                    lastTwoTurnIDs: turns.suffix(2).map { $0.id.uuidString },
+                    shouldShow: awayFromBottom && hasRestoredInitialAnchor,
                     style: style,
                     reduceMotion: reduceMotion
                 ) {
                     scrollToBottom(proxy: proxy)
                     persistLastAnchor("bottom")
                 }
+                .padding(.bottom, isImmersiveReading ? bottomSpacerHeight : 0)
             }
         }
     }
@@ -882,11 +909,14 @@ struct StorySessionTheaterView: View {
                 draft: draft,
                 appearance: appearance,
                 onConfirm: { confirmed in
+                    guard pendingDraft?.id == confirmed.id, let intent = pendingIntent else { return }
                     let preparedConfig = pendingDraftPreparedConfig
+                    pendingIntent = nil
                     pendingDraftPreparedConfig = nil
                     pendingDraft = nil
                     startRemoteGeneration(
                         draft: confirmed,
+                        intent: intent,
                         requireDirectApproval: false,
                         preparedConfig: preparedConfig
                     )
@@ -1156,7 +1186,8 @@ struct StorySessionTheaterView: View {
             StoryTavernWorkshopView(
                 model: model,
                 appearance: appearance,
-                sessionID: session.id
+                sessionID: session.id,
+                activePresetName: activePresetName
             )
         }
         .sheet(isPresented: $isPresentingConfigCenter, onDismiss: {
@@ -1462,8 +1493,15 @@ struct StorySessionTheaterView: View {
                 submitBannerRetryAction = nil
             }
         }
+        .onChange(of: isPresentingRequestLog) { presented in
+            if presented { isShowingProgressDetails = false }
+        }
         .onReceive(StoryAuxiliaryModelNoticeCenter.shared.$queuedFailuresBySession) { failuresBySession in
             let list = failuresBySession[session.id] ?? []
+            let ids = Set(list.map(\.id))
+            if failedIntents.keys.contains(where: { !ids.contains($0) }) {
+                failedIntents = failedIntents.filter { ids.contains($0.key) }
+            }
             if queuedFailureCount != list.count {
                 queuedFailureCount = list.count
             }
@@ -1710,7 +1748,16 @@ struct StorySessionTheaterView: View {
         triggerLoadTavernState()
         refreshActionSuggestions()
         refreshSettingsBadgeSnapshot(debounced: true)
-        if clearPendingDraft && pendingDraft != nil {
+        if clearPendingDraft {
+            if isPreparingDraft {
+                activePrepareID = nil
+                prepareTask?.cancel()
+                prepareTask = nil
+                isPreparingDraft = false
+                pendingFateDiceBadge = nil
+                setSubmitBanner("配置已更改，已停止准备旧请求。请重新发送。")
+            }
+            pendingIntent = nil
             pendingDraftPreparedConfig = nil
             pendingDraft = nil
         }
@@ -1990,10 +2037,7 @@ struct StorySessionTheaterView: View {
                     store: streamingHolder.store,
                     roleName: session.roleName,
                     style: resolvedStyle,
-                    showThinkingChain: prefs.showThinking,
-                    onCancel: {
-                        cancelRemoteGeneration(showBanner: true)
-                    }
+                    showThinkingChain: prefs.showThinking
                 )
                 .transition(.opacity)
             }
@@ -2016,20 +2060,16 @@ struct StorySessionTheaterView: View {
         let style = resolvedStyle
         let latestFloor = max(turns.count, turns.last?.sequence ?? turns.count)
         return VStack(alignment: .leading, spacing: 14) {
-            // Ornamental act divider
             HStack(spacing: 10) {
+                Text("第 \(turn.sequence) 幕")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(style.accent)
                 Rectangle()
-                    .fill(style.edge.opacity(0.65))
-                    .frame(height: 0.6)
-                Text("✦ 第 \(turn.sequence) 幕 ✦")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(isRemoteModel ? style.accent : style.secondary)
-                Rectangle()
-                    .fill(style.edge.opacity(0.65))
-                    .frame(height: 0.6)
+                    .fill(style.edge.opacity(0.7))
+                    .frame(height: 0.5)
             }
-            .padding(.vertical, 2)
-            .accessibilityHidden(true)
+            .padding(.vertical, 4)
+            .accessibilityAddTraits(.isHeader)
 
             playerActionBlock(text: turn.action, subtitle: session.roleName)
                 .accessibilityIdentifier("story.turn.action.\(turn.sequence)")
@@ -2050,9 +2090,7 @@ struct StorySessionTheaterView: View {
                         Image(systemName: isRemoteModel ? "sparkles" : "archivebox")
                             .font(.system(size: 10, weight: .semibold))
                             .accessibilityHidden(true)
-                        Text(isRemoteModel
-                             ? "AI 演绎 · \(remoteModel!) · 第 \(turn.sequence) 幕"
-                             : "历史离线记录 · 第 \(turn.sequence) 幕")
+                        Text(isRemoteModel ? "AI 演绎 · \(remoteModel ?? "")" : "历史离线记录")
                             .font(.caption2.weight(.medium))
                             .lineLimit(1)
                     }
@@ -2113,18 +2151,8 @@ struct StorySessionTheaterView: View {
                 )
                 turnFooterActionRow(turn: turn, isLatest: turn.id == turns.last?.id, style: style)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 20)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(style.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
-                    .strokeBorder(
-                        isRemoteModel ? style.accent.opacity(0.26) : style.edge.opacity(0.75),
-                        lineWidth: 0.75
-                    )
-                    .allowsHitTesting(false)
-            }
             .accessibilityIdentifier("story.turn.narration.\(turn.sequence)")
         }
     }
@@ -2275,51 +2303,77 @@ struct StorySessionTheaterView: View {
     }
 
     private func triggerManualIllustrate(_ turn: StoryTurn) {
-        guard !isBusyWithTurn, !isRegeneratingTurn, illustratingTurnID == nil,
+        guard !isBusyWithTurn, !isRegeneratingTurn else { return }
+        enqueueDirector(turn: turn, draft: nil, hook: nil)
+    }
+
+    private func enqueueDirector(turn: StoryTurn, draft: StoryGenerationDraft?, hook: Task<Void, Never>?) {
+        guard isViewActive, isRouteActive, activeDirectorTarget != turn.id,
+              !directorQueue.contains(where: { $0.turnID == turn.id }) else { return }
+        if let draft, let reason = StoryIllustrationDirector.skipReason(for: draft) {
+            StoryDirectorActivity.shared.recordSkip(reason, sessionID: session.id)
+            return
+        }
+        directorQueue.append(.init(sessionID: session.id, turnID: turn.id, draft: draft, hook: hook))
+        startNextDirectorJob()
+    }
+
+    private func startNextDirectorJob() {
+        guard directorTask == nil, !directorQueue.isEmpty, isViewActive, isRouteActive,
               let service = model.service else { return }
-        let currentSession = effectiveSession
-        let targetSessionID = session.id
+        let job = directorQueue.removeFirst()
         let runID = UUID()
         directorRunID = runID
-        illustratingTurnID = turn.id
-        submitBannerMessage = nil
-        directorTask?.cancel()
+        activeDirectorTarget = job.turnID
         directorTask = Task { @MainActor in
-            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.director.manual")
+            let token = StoryActiveRequestLifecycle.shared.begin(reason: "story.director.turn")
             defer {
-                StoryActiveRequestLifecycle.shared.end(lifecycleToken)
+                StoryActiveRequestLifecycle.shared.end(token)
                 if directorRunID == runID {
+                    activeDirectorTarget = nil
                     illustratingTurnID = nil
                     directorTask = nil
+                    startNextDirectorJob()
                 }
             }
+            await job.hook?.value
+            guard !Task.isCancelled, directorRunID == runID, isViewActive, isRouteActive,
+                  session.id == job.sessionID, let turn = turns.first(where: { $0.id == job.turnID }) else { return }
+            guard StoryIllustrationDirector.canIllustrateProse(turn.narration) else {
+                StoryDirectorActivity.shared.recordSkip("已有插图或没有可配图段落", sessionID: job.sessionID)
+                return
+            }
+            illustratingTurnID = turn.id
             do {
-                let updated = try await StoryIllustrationDirector.runManual(
-                    session: currentSession,
-                    turn: turn,
-                    service: service
-                )
-                guard !Task.isCancelled,
-                      directorRunID == runID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
+                let updated: StoryTurn
+                if let draft = job.draft {
+                    // The domain rechecks the saved turn and its recall lock before making a request.
+                    guard let result = try await StoryIllustrationDirector.run(draft: draft, turn: turn, service: service) else {
+                        guard !Task.isCancelled, directorRunID == runID else { return }
+                        let reason = StoryIllustrationDirector.skipReason(for: draft) ?? "本幕已锁定或已无可配图段落"
+                        StoryDirectorActivity.shared.recordSkip(reason, sessionID: job.sessionID)
+                        return
+                    }
+                    updated = result
+                } else {
+                    updated = try await StoryIllustrationDirector.runManual(session: effectiveSession, turn: turn, service: service)
+                }
+                guard !Task.isCancelled, directorRunID == runID, isViewActive, isRouteActive,
+                      session.id == job.sessionID, turns.contains(where: { $0.id == turn.id }) else { return }
                 applyHookUpdatedTurns([updated])
-                StoryHaptics.success()
-                submitBannerMessage = "已为第 \(turn.sequence) 幕在对应段落下方插入插图卡片。"
+                if job.draft == nil {
+                    StoryHaptics.success()
+                    setSubmitBanner("第 \(turn.sequence) 幕已插入插图卡片。")
+                }
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled,
-                      directorRunID == runID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
-                setSubmitBanner(
-                    "导演模型为此幕配图失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
-                    retryTitle: "重试配图",
-                    retryAction: { triggerManualIllustrate(turn) }
-                )
+                guard !Task.isCancelled, directorRunID == runID, isViewActive, isRouteActive,
+                      session.id == job.sessionID, turns.contains(where: { $0.id == turn.id }) else { return }
+                let reason = (error as? StoryIllustrationDirector.Failure)?.errorDescription ?? StoryAuxiliaryModelFailure.safeMessage(for: error)
+                StoryDirectorActivity.shared.recordSkip(reason, sessionID: job.sessionID)
+                guard !isBusyWithTurn, submitBannerRetryAction == nil else { return }
+                setSubmitBanner("第 \(turn.sequence) 幕配图未完成：\(reason)", retryTitle: "重试配图") { triggerManualIllustrate(turn) }
             }
         }
     }
@@ -2338,8 +2392,6 @@ struct StorySessionTheaterView: View {
               StoryIllustrationDirector.canIllustrateProse(openingText) else {
             return
         }
-        let signature = "\(session.id.uuidString):\(openingText.count):\(openingText.prefix(64)):\(openingText.suffix(64))"
-        guard autoIllustratedOpeningSignatures.insert(signature).inserted else { return }
         runOpeningIllustration(openingText, automatic: true)
     }
 
@@ -2348,24 +2400,27 @@ struct StorySessionTheaterView: View {
     }
 
     private func runOpeningIllustration(_ openingText: String, automatic: Bool) {
-        guard !isBusyWithTurn, !isIllustratingOpening,
+        guard !isBusyWithTurn, directorTask == nil, !isIllustratingOpening, turns.isEmpty,
+              isViewActive, isRouteActive, displayedCustomOpening == openingText,
               let service = model.service else { return }
+        let signature = "\(session.id.uuidString):\(openingText.count):\(openingText.prefix(64)):\(openingText.suffix(64))"
+        if automatic, !autoIllustratedOpeningSignatures.insert(signature).inserted { return }
         let currentSession = effectiveSession
         let targetSessionID = session.id
         let runID = UUID()
         directorRunID = runID
         isIllustratingOpening = true
-        if !automatic {
-            submitBannerMessage = nil
-        }
-        directorTask?.cancel()
+        if !automatic { clearSubmitBanner() }
         directorTask = Task { @MainActor in
             let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: automatic ? "story.director.opening.auto" : "story.director.opening")
+            var saved = false
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if directorRunID == runID {
+                    if !saved { autoIllustratedOpeningSignatures.remove(signature) }
                     isIllustratingOpening = false
                     directorTask = nil
+                    startNextDirectorJob()
                 }
             }
             do {
@@ -2382,10 +2437,12 @@ struct StorySessionTheaterView: View {
                       !isGeneratingRemote,
                       turns.isEmpty,
                       session.id == targetSessionID else { return }
+                guard displayedCustomOpening == openingText else { return }
                 let updatedSession = try await service.updateStoryOpening(
                     sessionID: targetSessionID,
                     customOpening: result.text
                 )
+                saved = true
                 guard !Task.isCancelled,
                       directorRunID == runID,
                       isViewActive,
@@ -2546,16 +2603,15 @@ struct StorySessionTheaterView: View {
                 .multilineTextAlignment(.leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 18)
-        .padding(.trailing, 14)
-        .padding(.vertical, 12)
-        .background(style.accentSoft.opacity(0.72), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background(style.accentSoft.opacity(0.26), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+            Capsule()
                 .fill(style.accent)
-                .frame(width: 2.5)
-                .padding(.vertical, 10)
-                .padding(.leading, 8)
+                .frame(width: 2)
+                .padding(.vertical, 6)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
@@ -2563,10 +2619,9 @@ struct StorySessionTheaterView: View {
 
     private func immersiveFloatingDock(style: StoryResolvedStyle) -> some View {
         VStack(spacing: 10) {
-            if externalErrorMessage != nil || submitBannerMessage != nil || recoveredPartialProse != nil {
-                statusBanners(style: style)
+            if externalErrorMessage != nil || submitBannerMessage != nil || recoveredPartialProse != nil || queuedFailureCount > 0 || isPreparingDraft || isGeneratingRemote || directorTask != nil {
+                progressStrip(style: style)
                     .padding(.horizontal, LibraryAppearance.horizontalInset)
-                    .shadow(color: Color.black.opacity(style.isDark ? 0.3 : 0.1), radius: 10, x: 0, y: 3)
             }
 
             HStack(spacing: 10) {
@@ -2852,6 +2907,7 @@ struct StorySessionTheaterView: View {
                     if let retryTitle = submitBannerRetryTitle, let retryAction = submitBannerRetryAction {
                         Button {
                             StoryHaptics.selection()
+                            isShowingProgressDetails = false
                             clearSubmitBanner()
                             retryAction()
                         } label: {
@@ -3022,14 +3078,51 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func progressStrip(style: StoryResolvedStyle) -> some View {
+        StoryTurnProgressStrip(
+            store: streamingHolder.store, style: style, sessionID: session.id,
+            preparing: isPreparingDraft, generating: isGeneratingRemote, checking: isCheckingCommit,
+            directorRunning: illustratingTurnID != nil || isIllustratingOpening,
+            directorQueued: directorTask != nil || !directorQueue.isEmpty,
+            notice: externalErrorMessage ?? submitBannerMessage,
+            hasFragment: recoveredPartialProse != nil, failureCount: queuedFailureCount,
+            retryTitle: submitBannerRetryTitle,
+            onRetry: {
+                let retry = submitBannerRetryAction
+                clearSubmitBanner()
+                retry?()
+            },
+            onDetails: { isShowingProgressDetails = true },
+            onCancel: { cancelRemoteGeneration(showBanner: true) }
+        )
+        .sheet(isPresented: $isShowingProgressDetails) {
+            NavigationStack {
+                ScrollView {
+                    statusBanners(style: style).padding()
+                    if let partial = recoveredPartialProse {
+                        Text(partial).font(style.proseFont).foregroundStyle(style.foreground)
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
+                    }
+                }
+                .background(style.pageBackground)
+                .navigationTitle("本局进度")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { isShowingProgressDetails = false }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
     private var actionComposerBar: some View {
         let style = resolvedStyle
-        return VStack(alignment: .leading, spacing: 7) {
-            if externalErrorMessage != nil || submitBannerMessage != nil {
-                statusBanners(style: style)
-                    .padding(.horizontal, LibraryAppearance.horizontalInset)
-            }
-            if !quickActions.isEmpty {
+        return VStack(alignment: .leading, spacing: 5) {
+            progressStrip(style: style)
+                .padding(.horizontal, LibraryAppearance.horizontalInset)
+            if !quickActions.isEmpty && !isPreparingDraft && !isGeneratingRemote {
                 quickActionsBar(style: style)
             }
             configuredInputRow
@@ -3380,8 +3473,14 @@ struct StorySessionTheaterView: View {
         directorRunID = UUID()
         directorTask?.cancel()
         directorTask = nil
+        directorQueue.removeAll()
+        activeDirectorTarget = nil
+        isShowingProgressDetails = false
+        autoIllustratedOpeningSignatures.removeAll()
         illustratingTurnID = nil
         isIllustratingOpening = false
+        isCheckingCommit = false
+        pendingIntent = nil
         pendingDraft = nil
         pendingDraftPreparedConfig = nil
         pendingMemoryDraft = nil
@@ -3935,13 +4034,11 @@ struct StorySessionTheaterView: View {
                 }
             )
         case .chat:
+            let canRetry = failedIntents[failure.id] != nil
             setSubmitBanner(
                 "主对话续写失败：\(failure.message)",
-                retryTitle: trimmedAction.isEmpty ? nil : "重试发送",
-                retryAction: trimmedAction.isEmpty ? nil : {
-                    StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: session.id)
-                    triggerPrepareRemoteGeneration(forcePreview: false)
-                }
+                retryTitle: canRetry ? "重试发送" : nil,
+                retryAction: canRetry ? { retryFailureFromQueue(failure) } : nil
             )
         case .illustration, .deconstruction, .opening, .advisor, .script, .catalog:
             setSubmitBanner(
@@ -3965,10 +4062,23 @@ struct StorySessionTheaterView: View {
             StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: failure.sessionID)
             StoryCharacterAutoPortraitCoordinator.shared.retryFailedPortraits(sessionID: session.id)
         case .chat:
-            StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: failure.sessionID)
-            if !trimmedAction.isEmpty {
-                triggerPrepareRemoteGeneration(forcePreview: false)
+            guard let intent = failedIntents[failure.id], intent.sessionID == session.id else {
+                setSubmitBanner("原请求已失效，请核对行动后重新发送。")
+                return
             }
+            guard canSubmitBaseWithoutDraft, pendingDraft == nil else { return }
+            if let target = intent.replacingTurnID, turns.last?.id != target {
+                setSubmitBanner("最后一幕已变化，请从最新一幕重新选择生成。")
+                return
+            }
+            guard trimmedAction.isEmpty || trimmedAction == intent.action else {
+                setSubmitBanner("输入框已有新行动。请先保留或清空草稿，再从失败队列重试。")
+                return
+            }
+            actionDraftHolder.store.text = intent.action
+            failedIntents.removeValue(forKey: failure.id)
+            StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: session.id)
+            triggerPrepareRemoteGeneration(generationType: intent.type, replacingTurnID: intent.replacingTurnID)
         case .illustration, .deconstruction, .opening, .advisor, .script, .catalog:
             StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: failure.sessionID)
         }
@@ -4012,16 +4122,51 @@ struct StorySessionTheaterView: View {
     }
 
     private func cancelRemoteGeneration(showBanner: Bool) {
-        activeGenerateID = nil
+        guard activeGenerateID != nil, !isCheckingCommit else { return }
+        isCheckingCommit = true
         generateTask?.cancel()
-        generateTask = nil
-        isGeneratingRemote = false
-        streamingHolder.store.reset()
+        if showBanner { setSubmitBanner("正在停止并核对存档…") }
+    }
+
+    /// A scheduled task can still be running after the writer committed the turn. Read from a
+    /// fresh task, not the cancelled generation task, before deciding whether replay is safe.
+    private func resolveInterruptedGeneration(
+        service: LibraryService, draftID: UUID, requestID: UUID, intent: GenerationIntent, error: Error
+    ) async {
+        guard activeGenerateID == requestID, isViewActive, isRouteActive, session.id == intent.sessionID else { return }
+        isCheckingCommit = true
+        let partial = streamingHolder.store.latestNarration.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = intent.sessionID
+        let saved = await Task { try? await service.store.storyTurns(sessionID: target) }.value
+        guard activeGenerateID == requestID, isViewActive, isRouteActive, session.id == target else { return }
         clearBlockedSuggestion()
-        refreshActionSuggestions()
-        if showBanner {
-            submitBannerMessage = "已取消模型生成，未保存半回合，也不会自动重试。"
+        guard let saved else {
+            recoveredPartialProse = partial.isEmpty ? nil : partial
+            setSubmitBanner("暂时无法核对存档，请先刷新回合，避免重复发送。")
+            return
         }
+        let sorted = saved.sorted { $0.sequence < $1.sequence }
+        if sorted != turns { turns = sorted }
+        refreshActionSuggestions()
+        if let committed = sorted.first(where: { $0.id == draftID }) {
+            if trimmedAction == intent.action { actionDraftHolder.store.text = "" }
+            recoveredPartialProse = nil
+            triggerLoadPendingMemory()
+            setSubmitBanner("第 \(committed.sequence) 幕正文已保存，后续处理已停止。")
+            return
+        }
+        recoveredPartialProse = partial.isEmpty ? nil : partial
+        if error is CancellationError || Task.isCancelled {
+            setSubmitBanner("已停止生成，存档中没有本次回合。")
+            return
+        }
+        if Self.isToolCallingUnsupportedError(error) {
+            toolCallingUnsupportedAlertMessage = "当前模型渠道不支持工具调用，本次续写未保存。请关闭工具模式或更换模型后重试。"
+        }
+        let failure = StoryAuxiliaryModelFailure(kind: .chat, sessionID: target, taskName: "主对话续写", modelName: nil, error: error)
+        failedIntents[failure.id] = intent
+        StoryAuxiliaryModelNoticeCenter.shared.report(failure)
+        setSubmitBanner("本次生成未保存：\(failure.message)", retryTitle: "重试发送") { retryFailureFromQueue(failure) }
     }
 
     private func triggerPrepareRemoteGeneration(
@@ -4039,6 +4184,7 @@ struct StorySessionTheaterView: View {
         modelConfig = config
 
         let actionText = trimmedAction
+        let intent = GenerationIntent(sessionID: session.id, action: actionText, type: generationType, replacingTurnID: replacingTurnID)
         let expectedCount = turns.count
         let currentSession = effectiveSession
         let reqID = UUID()
@@ -4049,6 +4195,7 @@ struct StorySessionTheaterView: View {
         clearBlockedSuggestion()
         isActionFocused = false
         if isIllustratingOpening {
+            autoIllustratedOpeningSignatures.removeAll()
             directorRunID = UUID()
             directorTask?.cancel()
             directorTask = nil
@@ -4103,6 +4250,7 @@ struct StorySessionTheaterView: View {
                         service: service
                     )
                 }
+                guard !Task.isCancelled, activePrepareID == reqID else { return }
                 var diceRuling: StoryFateDiceRollResult? = nil
                 if fateDiceEnabled {
                     if StoryFateDiceSettings.executionMode() == .inlineSingleRequest {
@@ -4161,10 +4309,12 @@ struct StorySessionTheaterView: View {
                     prepareTask = nil
                     startRemoteGeneration(
                         draft: effectiveDraft,
+                        intent: intent,
                         requireDirectApproval: true,
                         preparedConfig: latestConfig
                     )
                 } else {
+                    pendingIntent = intent
                     pendingDraftPreparedConfig = latestConfig
                     pendingDraft = effectiveDraft
                 }
@@ -4242,10 +4392,11 @@ struct StorySessionTheaterView: View {
 
     private func startRemoteGeneration(
         draft: StoryGenerationDraft,
+        intent: GenerationIntent,
         requireDirectApproval: Bool,
         preparedConfig: StoryModelConfiguration? = nil
     ) {
-        guard isViewActive,
+        guard intent.sessionID == session.id, isViewActive,
               isRouteActive,
               !isGeneratingRemote,
               !isMemoryWorkBusy,
@@ -4281,7 +4432,8 @@ struct StorySessionTheaterView: View {
 
         activeGenerateID = reqID
         isGeneratingRemote = true
-        streamingHolder.store.begin(actionText: trimmedAction)
+        isCheckingCommit = false
+        streamingHolder.store.begin(actionText: intent.action)
         submitBannerMessage = nil
         clearBlockedSuggestion()
         atmospherePulse &+= 1
@@ -4294,6 +4446,7 @@ struct StorySessionTheaterView: View {
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if activeGenerateID == reqID {
+                    isCheckingCommit = false
                     isGeneratingRemote = false
                     activeGenerateID = nil
                     generateTask = nil
@@ -4326,13 +4479,17 @@ struct StorySessionTheaterView: View {
                 }
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: targetSessionID, role: .chat, durationMs: durationMs)
-                guard !Task.isCancelled,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
+                if Task.isCancelled {
+                    await resolveInterruptedGeneration(service: service, draftID: effectiveDraft.id, requestID: reqID,
+                                                       intent: intent, error: CancellationError())
+                    return
+                }
+                guard activeGenerateID == reqID, isViewActive, isRouteActive, session.id == targetSessionID else { return }
 
                 // Atomically swap out the streaming draft card and insert the committed turn
                 // in one MainActor transaction to avoid flicker and scroll jumping.
                 if activeGenerateID == reqID {
+                    isCheckingCommit = false
                     isGeneratingRemote = false
                     activeGenerateID = nil
                     generateTask = nil
@@ -4403,116 +4560,18 @@ struct StorySessionTheaterView: View {
                     applyHookUpdatedTurns(updatedTurns)
                     triggerLoadTavernState()
                 }
-                let hookTask = postReplyHookTask
-                if StoryInlineImageGuidance.mode() == .directorAPI,
-                   StoryInlineImageGuidance.autoIllustrate() {
-                    let directorDraft = effectiveDraft
-                    let directorTurn = newTurn
-                    let runID = UUID()
-                    directorRunID = runID
-                    directorTask?.cancel()
-                    directorTask = Task { @MainActor in
-                        let directorLifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.director.auto")
-                        defer {
-                            StoryActiveRequestLifecycle.shared.end(directorLifecycleToken)
-                            if directorRunID == runID {
-                                directorTask = nil
-                            }
-                        }
-                        if let hookTask {
-                            _ = await hookTask.value
-                        }
-                        guard !Task.isCancelled,
-                              directorRunID == runID,
-                              isViewActive,
-                              isRouteActive,
-                              session.id == targetSessionID else { return }
-                        let latestTurn = turns.first(where: { $0.id == directorTurn.id }) ?? directorTurn
-                        do {
-                            guard let updatedTurn = try await StoryIllustrationDirector.run(
-                                draft: directorDraft,
-                                turn: latestTurn,
-                                service: service
-                            ) else {
-                                return
-                            }
-                            guard !Task.isCancelled,
-                                  directorRunID == runID,
-                                  isViewActive,
-                                  isRouteActive,
-                                  session.id == targetSessionID else { return }
-                            applyHookUpdatedTurns([updatedTurn])
-                        } catch is CancellationError {
-                            return
-                        } catch {
-                            guard !Task.isCancelled,
-                                  directorRunID == runID,
-                                  isViewActive,
-                                  isRouteActive,
-                                  session.id == targetSessionID else { return }
-                            setSubmitBanner(
-                                "导演模型插图画面提炼未完成：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
-                                retryTitle: "重试配图",
-                                retryAction: {
-                                    triggerManualIllustrate(latestTurn)
-                                }
-                            )
-                        }
-                    }
+                if StoryInlineImageGuidance.mode() == .directorAPI {
+                    enqueueDirector(turn: newTurn, draft: effectiveDraft, hook: postReplyHookTask)
                 }
-            } catch is CancellationError {
-                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                StoryRequestLogCenter.shared.recordCancelled(sessionID: targetSessionID, role: .chat, durationMs: durationMs)
-                return
             } catch {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                StoryRequestLogCenter.shared.recordFailure(sessionID: targetSessionID, role: .chat, error: error, durationMs: durationMs)
-                StoryAuxiliaryModelNoticeCenter.shared.report(
-                    StoryAuxiliaryModelFailure(
-                        kind: .chat,
-                        sessionID: targetSessionID,
-                        taskName: "主对话续写",
-                        modelName: nil,
-                        error: error
-                    )
-                )
-                let capturedPartial = streamingHolder.store.narration.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !Task.isCancelled,
-                      activeGenerateID == reqID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == targetSessionID else { return }
-                if !capturedPartial.isEmpty {
-                    recoveredPartialProse = capturedPartial
+                if error is CancellationError || Task.isCancelled {
+                    StoryRequestLogCenter.shared.recordCancelled(sessionID: targetSessionID, role: .chat, durationMs: durationMs)
+                } else {
+                    StoryRequestLogCenter.shared.recordFailure(sessionID: targetSessionID, role: .chat, error: error, durationMs: durationMs)
                 }
-                if let store = model.service?.store {
-                    let refreshed = try? await store.storyTurns(sessionID: targetSessionID)
-                    guard !Task.isCancelled,
-                          activeGenerateID == reqID,
-                          isViewActive,
-                          isRouteActive,
-                          session.id == targetSessionID else { return }
-                    if let refreshed {
-                        let sorted = refreshed.sorted { $0.sequence < $1.sequence }
-                        if sorted.count != turns.count {
-                            turns = sorted
-                            refreshActionSuggestions()
-                            submitBannerMessage = "已保存的新回合正文已同步；若本局记忆待补记，可在右上角“更多 → 本局记忆”手动处理。"
-                            triggerLoadPendingMemory()
-                            return
-                        }
-                    }
-                }
-                if Self.isToolCallingUnsupportedError(error) {
-                    toolCallingUnsupportedAlertMessage = "当前模型渠道不支持工具调用，本次续写未保存。建议关闭工具模式，或前往模型配置更换支持工具调用的渠道后重试。"
-                }
-                setSubmitBanner(
-                    "主对话模型生成中断或失败（未保存半回合，不自动重试）：\(StoryAuxiliaryModelFailure.safeMessage(for: error))",
-                    retryTitle: trimmedAction.isEmpty ? nil : "重试发送",
-                    retryAction: trimmedAction.isEmpty ? nil : {
-                        triggerPrepareRemoteGeneration(forcePreview: false)
-                    }
-                )
+                await resolveInterruptedGeneration(service: service, draftID: effectiveDraft.id, requestID: reqID,
+                                                   intent: intent, error: error)
             }
         }
     }
@@ -7504,21 +7563,17 @@ private final class StoryScrollAnchorHolder: ObservableObject {
     let store = StoryScrollAnchorStore()
 }
 
+private struct TheaterBottomKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 @MainActor
 private struct StoryJumpToBottomButton: View {
-    @ObservedObject var anchorStore: StoryScrollAnchorStore
-    let turnCount: Int
-    let lastTwoTurnIDs: [String]
+    let shouldShow: Bool
     let style: StoryResolvedStyle
     let reduceMotion: Bool
     let onTap: () -> Void
-
-    private var shouldShow: Bool {
-        guard turnCount >= 3 else { return false }
-        let anchor = anchorStore.currentAnchorID
-        if anchor == "bottom" { return false }
-        return !lastTwoTurnIDs.contains(anchor)
-    }
 
     var body: some View {
         if shouldShow {
@@ -7841,6 +7896,7 @@ private final class StoryStreamingStore: ObservableObject {
     @Published var startedAt: Date?
 
     private var pendingNarration: String?
+    var latestNarration: String { pendingNarration ?? narration }
     private var lastPublishedAt: Date?
     private var flushTask: Task<Void, Never>?
     private static let throttleInterval: TimeInterval = 0.06
@@ -8014,12 +8070,84 @@ private final class StoryTurnRenderCacheHolder: ObservableObject {
 }
 
 @MainActor
+private struct StoryTurnProgressStrip: View {
+    @ObservedObject var store: StoryStreamingStore
+    @ObservedObject var gallery = StoryGeneratedImageGalleryStore.shared
+    let style: StoryResolvedStyle
+    let sessionID: UUID
+    let preparing: Bool, generating: Bool, checking: Bool
+    let directorRunning: Bool, directorQueued: Bool
+    let notice: String?
+    let hasFragment: Bool
+    let failureCount: Int
+    let retryTitle: String?
+    let onRetry: () -> Void
+    let onDetails: () -> Void
+    let onCancel: () -> Void
+
+    private var phase: String? {
+        if checking { return "核对存档…" }
+        if preparing { return notice == "正在判定局势…" ? "判定局势…" : "准备钩子与请求…" }
+        if generating { return store.narration.isEmpty ? "等待首字" : "写作中" }
+        if let notice { return notice }
+        if hasFragment { return "已保留中断片段" }
+        if directorRunning { return "导演提炼中" }
+        if directorQueued { return "正文已存 · 配图排队中" }
+        let images = gallery.generationStatuses.filter { $0.key.sessionID == sessionID }
+        if images.values.contains(.generating) { return "绘制中" }
+        if images.values.contains(.queued) { return "配图排队中" }
+        if failureCount > 0 { return "\(failureCount) 条待处理通知" }
+        return nil
+    }
+
+    var body: some View {
+        if let phase {
+            let hasDetails = notice != nil || hasFragment || failureCount > 0
+            HStack(spacing: 8) {
+                if preparing || generating || directorRunning || directorQueued {
+                    ProgressView().controlSize(.small).tint(style.accent)
+                }
+                Button(action: onDetails) {
+                    Text(phase).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(!hasDetails)
+                .foregroundStyle(style.foreground)
+                if generating {
+                    if let start = store.startedAt {
+                        TimelineView(.periodic(from: start, by: 1)) { context in
+                            Text("\(max(0, Int(context.date.timeIntervalSince(start))))s")
+                                .monospacedDigit().foregroundStyle(style.secondary)
+                                .accessibilityIdentifier("story.streaming.elapsed")
+                        }
+                    }
+                    Button("停止", action: onCancel)
+                        .disabled(checking)
+                        .foregroundStyle(style.sealAccent)
+                        .accessibilityLabel("取消本次模型生成")
+                        .accessibilityIdentifier("story.streaming.cancel")
+                } else if !preparing {
+                    if hasDetails { Button(hasFragment ? "片段" : "详情", action: onDetails) }
+                    if let retryTitle { Button(retryTitle, action: onRetry) }
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(style.accent)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(style.accentSoft, in: Capsule())
+            .accessibilityIdentifier("story.theater.progressStrip")
+        }
+    }
+}
+
+@MainActor
 private struct StoryStreamingDraftCard: View {
     @ObservedObject var store: StoryStreamingStore
     let roleName: String
     let style: StoryResolvedStyle
     let showThinkingChain: Bool
-    let onCancel: () -> Void
 
     var body: some View {
         let thinkingSplit = StoryThinkingExtractor.extract(from: store.narration, allowUnclosed: true)
@@ -8033,35 +8161,6 @@ private struct StoryStreamingDraftCard: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(style.accent)
-                        .scaleEffect(0.85)
-                    Text(thinkingSplit.isStreamingThinking ? "模型思考中（未落盘）" : "模型续写中（未落盘）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(style.accent)
-                    if let startedAt = store.startedAt {
-                        TimelineView(.periodic(from: .now, by: 0.2)) { context in
-                            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-                            Text(String(format: "%.1fs", elapsed))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(style.secondary)
-                                .accessibilityIdentifier("story.streaming.elapsed")
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    Button("取消") {
-                        onCancel()
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.sealAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(style.sealSoft, in: Capsule())
-                    .accessibilityLabel("取消本次模型生成")
-                    .accessibilityIdentifier("story.streaming.cancel")
-                }
-
                 if hasThinkingSection {
                     StoryThinkingChainCard(
                         thinking: thinkingSplit.thinking ?? "",
@@ -8103,15 +8202,8 @@ private struct StoryStreamingDraftCard: View {
                     .accessibilityIdentifier("story.streaming.text")
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 18)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(style.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: style.cardCornerRadius, style: .continuous)
-                    .strokeBorder(style.accent.opacity(0.55), lineWidth: 0.95)
-                    .allowsHitTesting(false)
-            }
         }
         .accessibilityIdentifier("story.streaming.card")
     }
@@ -8140,16 +8232,15 @@ private struct StoryStreamingDraftCard: View {
                 .multilineTextAlignment(.leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 18)
-        .padding(.trailing, 14)
-        .padding(.vertical, 12)
-        .background(style.accentSoft.opacity(0.72), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background(style.accentSoft.opacity(0.26), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+            Capsule()
                 .fill(style.accent)
-                .frame(width: 2.5)
-                .padding(.vertical, 10)
-                .padding(.leading, 8)
+                .frame(width: 2)
+                .padding(.vertical, 6)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)

@@ -585,6 +585,83 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(Array(messages.suffix(3)) == [.init(role: "assistant", content: "Aside"),
                                               .init(role: "user", content: "Explore"), .init(role: "system", content: "Closing note")])
 
+        var continuation = StoryTavernConfiguration()
+        continuation.generationType = .continue
+        let continued = try StoryGenerationBuilder.prepare(session: fork, turns: [], preset: nil,
+            action: "Continue", configuration: config, tavern: continuation)
+        #expect(continued.virtualGenerationType == .continue)
+
+        let cleanBody = Data(#"{"model":"m","messages":[{"role":"user","content":"original"}],"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"auto","stream":true}"#.utf8)
+        let decorated = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(cleanBody)
+        var edited = try #require(try JSONSerialization.jsonObject(with: decorated) as? [String: Any])
+        #expect(edited["type"] as? String == "normal")
+        #expect(edited["chat_completion_source"] as? String == "custom")
+        #expect((edited["messages"] as? [[String: String]])?.first?["content"] == "original")
+        #expect(StoryToolCoordinationGuard.nativeToolNames(fromBody: decorated) == ["ping"])
+        let metadata = ["type", "chat_completion_source", "custom_prompt_post_processing", "stream_openai",
+                        "group_names", "char_name", "user_name"]
+        for key in metadata { edited[key] = "plugin-only" }
+        edited["api_key"] = "discard"
+        edited["messages"] = [["role": "user", "content": "rewritten"]]
+        edited["temperature"] = 0.5
+        edited["reasoning_effort"] = "high"
+        edited["thinking"] = ["type": "enabled"]
+        edited["extra_body"] = ["type": "vendor"]
+        let rewritten = try JSONSerialization.data(withJSONObject: edited)
+        let result = StoryToolCoordinationGuard.reconcile(originalBody: cleanBody, pluginBody: rewritten, nativeToolNames: ["ping"])
+        let wire = try #require(try JSONSerialization.jsonObject(with: result.mergedBody) as? [String: Any])
+        for key in metadata + ["api_key"] { #expect(wire[key] == nil) }
+        #expect((wire["messages"] as? [[String: String]])?.first?["content"] == "rewritten")
+        #expect(wire["temperature"] as? Double == 0.5)
+        #expect(wire["reasoning_effort"] as? String == "high")
+        #expect((wire["thinking"] as? [String: String])?["type"] == "enabled")
+        #expect((wire["extra_body"] as? [String: String])?["type"] == "vendor")
+        #expect(wire["stream"] as? Bool == true)
+        #expect(wire["tool_choice"] as? String == "auto")
+        #expect((wire["tools"] as? [[String: Any]])?.first?["type"] as? String == "function")
+        #expect(result.nativeToolsPreserved && result.disablesNativeToolLoop == false)
+        let fallback = StoryToolCoordinationGuard.reconcile(originalBody: cleanBody, pluginBody: Data(), nativeToolNames: ["ping"])
+        #expect(fallback.mergedBody == cleanBody)
+
+        let explicit = Data(#"{"type":"vendor","chat_completion_source":"claude"}"#.utf8)
+        let prepared = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(explicit)
+        let existing = try #require(try JSONSerialization.jsonObject(with: prepared) as? [String: String])
+        #expect(existing == ["type": "vendor", "chat_completion_source": "claude"])
+        let restored = StoryToolCoordinationGuard.reconcile(originalBody: explicit, pluginBody: rewritten, nativeToolNames: [])
+        let restoredBody = try #require(try JSONSerialization.jsonObject(with: restored.mergedBody) as? [String: Any])
+        #expect(restoredBody["type"] as? String == "vendor")
+
+        let firstRound = StoryVirtualGenerationResult(text: "first", reconciledBody: result.mergedBody)
+        let continuedBody = try await StoryModelTransport.appendToolRoundMessages(
+            body: firstRound.reconciledBody ?? cleanBody, replyText: firstRound.text,
+            calls: [StoryToolCall(id: "one", name: "ping", arguments: "{}")],
+            tools: [StoryBoundTool(name: "ping") { _ in "ok" }]
+        )
+        let next = try #require(try JSONSerialization.jsonObject(with: continuedBody) as? [String: Any])
+        let nextMessages = try #require(next["messages"] as? [[String: Any]])
+        #expect(nextMessages.first?["content"] as? String == "rewritten")
+        #expect(nextMessages.last?["role"] as? String == "tool")
+        #expect(next["type"] == nil && next["chat_completion_source"] == nil)
+        let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+        #expect(throws: StoryModelTransportError.truncated) {
+            try StoryVirtualResponseParser.validatedResponse(rawBody: partial, contentType: nil, allowsTools: false)
+        }
+        for (reason, expected) in [("length", StoryModelTransportError.length), ("content_filter", .refusal)] {
+            let raw = #"{"choices":[{"message":{"content":"partial"},"finish_reason":"\#(reason)"}]}"#
+            #expect(throws: expected) {
+                try StoryVirtualResponseParser.validatedResponse(rawBody: raw, contentType: "application/json", allowsTools: false)
+            }
+        }
+        let plain = try StoryVirtualResponseParser.validatedResponse(rawBody: "note data: [DONE]", contentType: nil, allowsTools: false)
+        #expect(plain.text == "note data: [DONE]")
+        #expect(StoryVirtualResponseParser.isEventStream(": heartbeat\r\ndata: {}", contentType: nil))
+        var detector = StorySSEDoneLine()
+        var terminalCount = 0
+        for fragment in ["not data: [DONE]\n", "data: [DONE] extra\r\n", "data: {\"text\":\"[DONE]\"}\n", "da", "ta:\t[DO", "NE]  \r\n"] {
+            for byte in fragment.utf8 where detector.feed(byte) { terminalCount += 1 }
+        }
+        #expect(terminalCount == 1)
+
         let url = f.root.appendingPathComponent("bridge.json")
         let json = #"{"prompts":[{"identifier":"scene","role":"system","content":"Setting"},{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"scene","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}"#
         try Data(json.utf8).write(to: url)
@@ -1012,12 +1089,41 @@ struct StoryTavernCompatibilityAlignmentTests {
         tavern.regex = StoryRegexPipeline().addingPresetRules([sourceRule])
         let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
 
+        var directorSettings = StoryTavernConfiguration()
+        directorSettings.illustrationMode = .directorAPI
+        directorSettings.worldBook = StoryWorldBook(entries: [.init("插图提示词", keywords: ["指定镜头"])])
+        let inactive = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: nil,
+            action: "进门", configuration: config, tavern: directorSettings)
+        let active = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: nil,
+            action: "指定镜头", configuration: config, tavern: directorSettings)
+        #expect(inactive.permitsIllustrationDirector && inactive.illustrationDirectorSkipReason == nil)
+        #expect(active.permitsIllustrationDirector == false)
+        #expect(StoryIllustrationDirector.skipReason(for: active)?.contains("避让") == true)
+
         let d1 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "进门", configuration: config, tavern: tavern)
+        await #expect(throws: StoryModelTransportError.truncated) {
+            _ = try await f.service.runConfirmedStoryGeneration(d1) { _, _ in
+                try StoryVirtualResponseParser.validatedResponse(
+                    rawBody: "data: {\"choices\":[{\"delta\":{\"content\":\"残文\"}}]}\n\n", contentType: nil, allowsTools: false
+                ).text
+            }
+        }
+        #expect(try await f.store.storyTurns(sessionID: session.id).isEmpty)
         let t1 = try await f.service.runConfirmedStoryGeneration(d1) { _, _ in "看见旧词。" }
         #expect(t1.narration == "看见新词。")
 
         // Atomic regenerate keeps original turn intact if not committed; commits cleanly when runConfirmedStoryGeneration finishes.
         let d2 = try await f.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "重看", configuration: config, tavern: tavern, replacingLatestTurnID: t1.id)
+        for (draft, expectedType) in [(d1, "normal"), (d2, "regenerate")] {
+            let prepared = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(
+                draft.body, generationType: draft.virtualGenerationType, chatCompletionSource: "makersuite"
+            )
+            let original = try #require(try JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+            let plugin = try #require(try JSONSerialization.jsonObject(with: prepared) as? [String: Any])
+            #expect(original["type"] == nil && original["chat_completion_source"] == nil)
+            #expect(plugin["type"] as? String == expectedType)
+            #expect(plugin["chat_completion_source"] as? String == "makersuite")
+        }
         #expect((try await f.store.storyTurns(sessionID: session.id)).first?.id == t1.id)
         let t2 = try await f.service.runConfirmedStoryGeneration(d2) { _, _ in "改为他处旧词。" }
         let after = try await f.store.storyTurns(sessionID: session.id)
@@ -1115,10 +1221,49 @@ struct StoryTavernCompatibilityAlignmentTests {
         }
         #expect(completedRounds == ["<section>上半段"])
         #expect(combined == "<section>上半段下半段</section>")
+        var remaining = 0
+        do {
+            _ = try await StoryModelTransport.conversation(body: basePayload, tools: [tool], completedRounds: 1,
+                                                           onRoundComplete: { _ in }) { _ in
+                remaining += 1
+                return StoryModelReply(text: "", calls: [StoryToolCall(id: "call-\(remaining)", name: "ping", arguments: "{}")])
+            }
+            Issue.record("A virtual first round must count toward the five request limit")
+        } catch StoryModelTransportError.toolRoundLimit {
+            #expect(remaining == 4)
+        }
+        var slow = config
+        slow.runtime.firstTokenTimeoutSeconds = 17
+        slow.runtime.totalTimeoutSeconds = 430
+        let record = StoryModelVault.Record(endpoint: slow.endpoint.absoluteString, model: slow.model, apiKey: "", approvedLANEndpoint: nil)
+        for (json, expectedTimeout) in [(#"{"stream":false}"#, 430.0), ("{}", 430.0), (#"{"stream":true}"#, 17.0)] {
+            let outgoing = try StoryModelTransport.exchangeRequest(configuration: slow, body: Data(json.utf8), record: record)
+            #expect(outgoing.timeoutInterval == expectedTimeout)
+        }
 
         // Timeout errors must surface clear timeout wording, and large fetch-hook scripts must not
         // emit false "skip fetch" notices when the ST-Host virtual fetch bridge is active.
         #expect(StoryAuxiliaryModelFailure.safeMessage(for: StoryModelConnectionError.timeout).contains("超时"))
+        for code in [URLError.Code.networkConnectionLost, .badServerResponse, .zeroByteResource,
+                     .cannotDecodeRawData, .cannotDecodeContentData, .cannotParseResponse] {
+            let raw = URLError(code, userInfo: [
+                NSLocalizedDescriptionKey: "private-response",
+                NSURLErrorFailingURLStringErrorKey: "https://sensitive.invalid:8123/private"
+            ])
+            let failure = StoryModelConnectionError(raw)
+            #expect(failure == .connectionLost)
+            let safe = StoryAuxiliaryModelFailure.safeMessage(for: failure)
+            #expect(safe.contains("中途断开") && safe.contains("未自动重发"))
+            #expect(StoryAuxiliaryModelFailure.safeMessage(for: raw) == safe)
+            for token in ["https://", "sensitive.invalid", "8123", "private"] {
+                #expect(safe.contains(token) == false)
+            }
+        }
+        for code in [URLError.Code.cannotConnectToHost, .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff] {
+            let failure = StoryModelConnectionError(URLError(code))
+            #expect(failure == .unreachable)
+            #expect(StoryAuxiliaryModelFailure.safeMessage(for: failure).contains("无法连接"))
+        }
         #expect(StoryIllustrationDirector.canIllustrateProse("一段没有插图的序幕正文。"))
         #expect(!StoryIllustrationDirector.canIllustrateProse("已有\n[img: existing illustration]"))
         let bigFetchScript = "window.fetch = function(){}; " + String(repeating: "a", count: 520 * 1024)

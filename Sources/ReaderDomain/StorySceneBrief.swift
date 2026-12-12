@@ -72,6 +72,10 @@ public enum StoryInlineImageGuidance {
     }
     public static func count(defaults: UserDefaults = .standard) -> Int { min(4, max(1, defaults.integer(forKey: countKey))) }
 
+    public static let reuseSceneReferenceKey = "story.illustration.reuseSceneReference"
+    public static func reuseSceneReference(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: reuseSceneReferenceKey)
+    }
     public static let batchModeKey = "story.illustration.batchMode", sendReferenceImagesKey = "story.illustration.sendReferences"
     public static let includeSceneFactsKey = "story.illustration.includeSceneFacts", autoIllustrateKey = "story.illustration.auto"
     public static func batchMode(defaults: UserDefaults = .standard) -> StoryIllustrationBatchMode {

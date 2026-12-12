@@ -355,6 +355,7 @@ struct StoryTavernWorkshopView: View {
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
     var sessionTitle: String? = nil
+    var activePresetName: String? = nil
 
     @State private var activeTab: SectionTab = .worldBook
     @State private var worldBookEntries: [StoryWorldBookRecord] = []
@@ -404,6 +405,12 @@ struct StoryTavernWorkshopView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if let sessionID {
+                            StoryWorkshopRunSummary(sessionID: sessionID, presetName: activePresetName,
+                                                    enabledCount: enabledPluginCount, appearance: appearance)
+                        }
+                        Label("资源管理", systemImage: "tray.full")
+                            .font(.headline).foregroundStyle(appearance.foreground)
                         pluginsEntryCard
 
                         if let errorMessage {
@@ -2163,6 +2170,14 @@ struct StoryPluginListView: View {
                 )
             }
 
+            NavigationLink {
+                StoryPluginRunDetail(plugin: plugin, sessionID: sessionID, appearance: appearance)
+            } label: {
+                Image(systemName: "list.bullet.rectangle").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("\(plugin.name) 执行详情")
+            .buttonStyle(.plain)
+
             Toggle(
                 "",
                 isOn: Binding(
@@ -2211,7 +2226,9 @@ struct StoryPluginListView: View {
                 format: metadata.format
             )
         }()
-        let latestLog = pluginLogCenter.latestEntry(forPluginID: plugin.id, sessionID: sessionID)
+        let latestLog = pluginLogCenter.entries.first {
+            $0.pluginID == plugin.id && $0.phase != .importCheck && (sessionID == nil || $0.sessionID == sessionID)
+        }
 
         return HStack(alignment: .center, spacing: 12) {
             Image(systemName: matchedSuite != nil ? "sparkles.rectangle.stack" : "curlybraces.square")
@@ -2311,20 +2328,12 @@ struct StoryPluginListView: View {
                 }
 
                 let highlights = metadata?.unsupportedHighlights ?? []
-                if !highlights.isEmpty, matchedSuite == nil {
-                    Text("兼容说明：\(formattedDiagnosticList(highlights, limit: 3))")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(2)
-                } else if let metadata, !metadata.unmappedFeatures.isEmpty, matchedSuite == nil {
-                    Text(
-                        hasScriptSource
-                            ? "检测到宿主接口：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))（可通过「打开脚本面板」在 ST-Host 中运行）"
-                            : "检测到宿主接口：\(formattedDiagnosticList(metadata.unmappedFeatures, limit: 6))"
-                    )
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(2)
+                if matchedSuite == nil, !highlights.isEmpty || metadata?.unmappedFeatures.isEmpty == false {
+                    DisclosureGroup("高级详情") {
+                        Text(formattedDiagnosticList(highlights.isEmpty ? (metadata?.unmappedFeatures ?? []) : highlights, limit: 6))
+                            .font(.caption2).foregroundStyle(appearance.secondary)
+                    }
+                    .font(.caption)
                 }
             }
 
@@ -2402,10 +2411,10 @@ struct StoryPluginListView: View {
                 durationMs: durationMs,
                 promptInjectionsCount: promptCount,
                 variableUpdatesCount: varChanges,
-                detailSummary: "按钮「\(buttonName)」报错：\(error)"
+                detailSummary: "脚本按钮执行失败"
             ))
             importFeedbackMessage = nil
-            importErrorMessage = "脚本按钮「\(buttonName)」执行失败：\(error)"
+            importErrorMessage = "脚本按钮执行失败，请检查兼容设置。"
             return
         }
         if let sessionID,
@@ -2431,10 +2440,10 @@ struct StoryPluginListView: View {
                     engine: .jsCore,
                     status: .failed,
                     durationMs: durationMs,
-                    detailSummary: "按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
+                    detailSummary: "脚本变量写入失败"
                 ))
                 importFeedbackMessage = nil
-                importErrorMessage = "脚本按钮「\(buttonName)」变量写入失败：\(error.localizedDescription)"
+                importErrorMessage = "未能保存脚本变量，请稍后重试。"
                 return
             }
         }
@@ -4790,6 +4799,82 @@ struct StoryPluginCompatibilityBadgePill: View {
 }
 
 @MainActor
+struct StoryWorkshopRunSummary: View {
+    let sessionID: UUID
+    let presetName: String?
+    let enabledCount: Int
+    let appearance: LibraryAppearance
+    @ObservedObject var logs = StoryPluginExecutionLogCenter.shared
+
+    var body: some View {
+        let latest = logs.entries.first { $0.sessionID == sessionID && $0.phase != .importCheck }
+        VStack(alignment: .leading, spacing: 8) {
+            Label("本局运行", systemImage: "waveform.path.ecg").font(.headline)
+            Text("预设 · \(presetName ?? "未指定")").lineLimit(2)
+            Text("已启用 \(enabledCount) 个扩展 · 启用不代表本轮已执行")
+                .font(.caption).foregroundStyle(appearance.secondary)
+            if let latest {
+                StoryPluginLatestRunReceiptLine(entry: latest, appearance: appearance)
+            } else {
+                Text("本局还没有执行回执").font(.caption).foregroundStyle(appearance.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+@MainActor
+struct StoryPluginRunDetail: View {
+    let plugin: StoryDeclarativePluginSpec
+    let sessionID: UUID?
+    let appearance: LibraryAppearance
+    @ObservedObject var logs = StoryPluginExecutionLogCenter.shared
+
+    var body: some View {
+        let recent = logs.entries.filter { entry in
+            entry.pluginID == plugin.id && entry.phase != .importCheck && (sessionID == nil || entry.sessionID == sessionID)
+        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                StoryConfigGroupCard(title: sessionID == nil ? "跨局记录" : "本局运行", appearance: appearance) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(plugin.enabled ? "已启用" : "已停用", systemImage: plugin.enabled ? "checkmark.circle" : "pause.circle")
+                        if let latest = recent.first {
+                            Text("最近阶段 · \(latest.phase.title)")
+                            Text("最近回执 · \(latest.status.title)").foregroundStyle(appearance.secondary)
+                        } else {
+                            Text("暂无执行回执，尚不能确认生效。")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }
+                Text("最近执行").font(.headline)
+                ForEach(recent.prefix(12)) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.timestamp, style: .time).font(.caption2).foregroundStyle(appearance.secondary)
+                        StoryPluginLatestRunReceiptLine(entry: entry, appearance: appearance)
+                    }
+                }
+                DisclosureGroup("高级详情") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
+                        if let latest = recent.first { Text("执行引擎 · \(latest.engine.title)") }
+                        Text("仅显示阶段、状态与耗时，不展示脚本异常原文。")
+                    }
+                    .font(.caption).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                }
+            }.padding()
+        }
+        .background(appearance.page.ignoresSafeArea())
+        .foregroundStyle(appearance.foreground)
+        .navigationTitle(plugin.name)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
 struct StoryPluginLatestRunReceiptLine: View {
     let entry: StoryPluginExecutionEntry
     let appearance: LibraryAppearance
@@ -4809,7 +4894,7 @@ struct StoryPluginLatestRunReceiptLine: View {
             Circle()
                 .fill(statusColor)
                 .frame(width: 5, height: 5)
-            Text("最近·\(entry.phase.title)：\(entry.effectsSummary)")
+            Text("最近 · \(entry.phase.title) · \(entry.status.title)")
                 .font(.caption2)
                 .foregroundStyle(statusColor)
                 .lineLimit(1)
@@ -4832,8 +4917,7 @@ struct StoryPluginExecutionLogSection: View {
 
     private var filteredEntries: [StoryPluginExecutionEntry] {
         if let sessionID {
-            let scoped = entries.filter { $0.sessionID == nil || $0.sessionID == sessionID }
-            if !scoped.isEmpty { return Array(scoped.prefix(20)) }
+            return Array(entries.filter { $0.sessionID == sessionID }.prefix(20))
         }
         return Array(entries.prefix(20))
     }
@@ -4931,19 +5015,17 @@ struct StoryPluginExecutionLogSection: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(appearance.subtleSurface, in: Capsule())
-                Text(entry.engine.title)
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
                 Spacer(minLength: 4)
                 Text(entry.status.title)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(statusColor)
             }
             HStack(spacing: 6) {
-                Text(entry.detailSummary.isEmpty ? entry.effectsSummary : entry.detailSummary)
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
-                    .lineLimit(2)
+                DisclosureGroup("高级详情") {
+                    Text("\(entry.engine.title) · 注入 \(entry.promptInjectionsCount) · 变量 \(entry.variableUpdatesCount) · 工具 \(entry.toolCallsCount)")
+                        .font(.caption2).foregroundStyle(appearance.secondary)
+                }
+                .font(.caption)
                 Spacer(minLength: 4)
                 if entry.durationMs > 0 {
                     Text("\(entry.durationMs)ms")
