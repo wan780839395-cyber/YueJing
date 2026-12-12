@@ -1982,26 +1982,8 @@ struct StoryPluginListView: View {
 
             VStack(spacing: 0) {
                 if importedPlugins.isEmpty {
-                    HStack(alignment: .center, spacing: 12) {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(appearance.secondary)
-                            .frame(width: 32, height: 32)
-                            .background(
-                                appearance.subtleSurface,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("尚未导入第三方插件规则")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(appearance.foreground)
-                            Text("支持通过 URL 安装扩展、导入酒馆脚本/扩展包 (.json) 或脚本 (.js)，默认在常驻 ST-Host 与虚拟网络桥中运行。")
-                                .font(.caption)
-                                .foregroundStyle(appearance.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    StoryWorldEmptyState(motif: .plain, tint: appearance.accent, title: "尚未导入扩展",
+                                         subtitle: "你可以通过链接安装扩展，也可以从本地导入脚本或规则。")
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -4843,12 +4825,15 @@ struct StoryPluginRunDetail: View {
                         Label(plugin.enabled ? "已启用" : "已停用", systemImage: plugin.enabled ? "checkmark.circle" : "pause.circle")
                         if let latest = recent.first {
                             Text("最近阶段 · \(latest.phase.title)")
-                            Text("最近回执 · \(latest.status.title)").foregroundStyle(appearance.secondary)
+                            Text(latest.receiptSummary).font(.footnote).foregroundStyle(appearance.secondary)
                         } else {
                             Text("暂无执行回执，尚不能确认生效。")
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }
+                if let sessionID {
+                    StorySharedNetworkReceipt(sessionID: sessionID, appearance: appearance)
                 }
                 Text("最近执行").font(.headline)
                 ForEach(recent.prefix(12)) { entry in
@@ -4874,6 +4859,64 @@ struct StoryPluginRunDetail: View {
     }
 }
 
+/// Only fixed labels, timing and counts; never interpolate JS exceptions, payloads or endpoints.
+private extension StoryPluginExecutionEntry {
+    var receiptSummary: String {
+        guard let receipt = networkReceipt else {
+            if pluginID == "virtual-fetch-bridge" { return "网络链路 · 旧记录，统计 —" }
+            let counts = [("注入", promptInjectionsCount), ("变量", variableUpdatesCount), ("工具", toolCallsCount),
+                          ("预设", presetChangesCount), ("楼层", messageEditsCount)]
+                .filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }
+            let effect = counts.isEmpty ? "未记录独立改动" : counts.joined(separator: " · ")
+            let label = status == .noOp ? "阶段结束" : status.title
+            return "宿主事件 · \(phase.title) · \(label) · \(effect)"
+        }
+        let stages = receipt.stages
+        if let attempt = receipt.attempt {
+            var parts = ["网络链路 · 尝试 \(attempt)"]
+            if let change = receipt.comparison {
+                parts.append(change.bodyChanged ? "请求体有变" : "请求体未变")
+                if let before = change.messagesBefore, let after = change.messagesAfter {
+                    parts.append("消息 \(before)→\(after) 条")
+                } else { parts.append("消息 —") }
+                if let delta = change.netTextCharsDelta {
+                    parts.append("文本净变化 \(delta > 0 ? "+" : "")\(delta) 字")
+                } else { parts.append("文本净变化 —") }
+                parts.append(change.parametersChanged ? "参数有变" : "参数未变")
+            } else { parts.append("请求体回退 · 统计 —") }
+            if stages.contains(.responseReceived) { parts.append("收到响应头") }
+            if status == .failed { parts.append("请求未完成") }
+            return parts.joined(separator: " · ")
+        }
+        let entered = stages.contains(.enteredBackendBridge)
+        if stages.contains(.responseParsed) {
+            return entered ? "网络链路 · 已进入后端桥 · 回复已解析" : "网络链路 · 插件自行返回 · 未进入后端桥"
+        }
+        return entered ? "网络链路 · 后端桥处理未完成" : "网络链路 · 未进入后端桥 · 已回退或中止"
+    }
+}
+
+@MainActor
+struct StorySharedNetworkReceipt: View {
+    let sessionID: UUID
+    let appearance: LibraryAppearance
+    @ObservedObject var logs = StoryPluginExecutionLogCenter.shared
+    var body: some View {
+        let latest = logs.entries.first { $0.sessionID == sessionID && $0.networkReceipt != nil }
+        let attempt = logs.entries.first { $0.sessionID == sessionID && $0.networkReceipt?.attempt != nil }
+        VStack(alignment: .leading, spacing: 5) {
+            Text("本局共享链路 · 不归因于单个插件").font(.caption.weight(.semibold))
+            Text(latest?.receiptSummary ?? "网络链路 · —")
+            if let attempt, let latest, latest.networkReceipt?.stages.contains(.enteredBackendBridge) == true,
+               latest.id != attempt.id {
+                Text("最近后端尝试 · \(attempt.receiptSummary) · \(attempt.durationMs) ms")
+            }
+        }
+        .font(.footnote).foregroundStyle(appearance.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 @MainActor
 struct StoryPluginLatestRunReceiptLine: View {
     let entry: StoryPluginExecutionEntry
@@ -4894,10 +4937,10 @@ struct StoryPluginLatestRunReceiptLine: View {
             Circle()
                 .fill(statusColor)
                 .frame(width: 5, height: 5)
-            Text("最近 · \(entry.phase.title) · \(entry.status.title)")
+            Text(entry.receiptSummary)
                 .font(.caption2)
                 .foregroundStyle(statusColor)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
             if entry.durationMs > 0 {
                 Text("(\(entry.durationMs)ms)")
                     .font(.caption2.monospacedDigit())
@@ -5016,13 +5059,16 @@ struct StoryPluginExecutionLogSection: View {
                     .padding(.vertical, 1)
                     .background(appearance.subtleSurface, in: Capsule())
                 Spacer(minLength: 4)
-                Text(entry.status.title)
+                Text(entry.networkReceipt != nil ? "共享" : (entry.status == .noOp ? "阶段结束" : entry.status.title))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(statusColor)
             }
+            Text(entry.receiptSummary)
+                .font(.footnote).foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 DisclosureGroup("高级详情") {
-                    Text("\(entry.engine.title) · 注入 \(entry.promptInjectionsCount) · 变量 \(entry.variableUpdatesCount) · 工具 \(entry.toolCallsCount)")
+                    Text(entry.engine.title)
                         .font(.caption2).foregroundStyle(appearance.secondary)
                 }
                 .font(.caption)

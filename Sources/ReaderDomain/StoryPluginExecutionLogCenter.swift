@@ -69,6 +69,7 @@ public struct StoryPluginExecutionEntry: Codable, Equatable, Identifiable, Senda
     public let toolCallsCount: Int
     public let messageEditsCount: Int
     public let detailSummary: String
+    public let networkReceipt: StoryPluginNetworkReceipt?
 
     public init(
         id: UUID = UUID(),
@@ -85,8 +86,10 @@ public struct StoryPluginExecutionEntry: Codable, Equatable, Identifiable, Senda
         presetChangesCount: Int = 0,
         toolCallsCount: Int = 0,
         messageEditsCount: Int = 0,
-        detailSummary: String = ""
+        detailSummary: String = "",
+        networkReceipt: StoryPluginNetworkReceipt? = nil
     ) {
+        self.networkReceipt = networkReceipt
         self.id = id
         self.timestamp = timestamp
         self.sessionID = sessionID

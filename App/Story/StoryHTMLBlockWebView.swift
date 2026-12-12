@@ -1861,9 +1861,7 @@ struct StoryHTMLBlockWebView: View {
         _hasMeasured = State(initialValue: cached != nil)
     }
 
-    private var cardCornerRadius: CGFloat {
-        max(12, style.cardCornerRadius - 4)
-    }
+    private var cardCornerRadius: CGFloat { 16 }
 
     private var effectiveWebHeight: CGFloat {
         max(minHeight, min(measuredHeight, maxHeight))
@@ -1890,16 +1888,8 @@ struct StoryHTMLBlockWebView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            style.pageBackground.opacity(style.isDark ? 0.56 : 0.72),
-            in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-        )
+        .background(style.surface, in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                .strokeBorder(style.edge.opacity(0.68), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
         .onChange(of: html) { newHTML in
             if let cached = StoryHTMLHeightCache.height(for: newHTML) {
                 measuredHeight = cached
@@ -1920,8 +1910,8 @@ struct StoryHTMLBlockWebView: View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
                 Image(systemName: badgeIcon)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(style.accent)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(style.secondary)
                     .accessibilityHidden(true)
                 Text(badgeTitle)
                     .font(.caption2.weight(.semibold))
@@ -1954,8 +1944,8 @@ struct StoryHTMLBlockWebView: View {
                     .foregroundStyle(didCopySource ? style.accent : style.secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .frame(minHeight: 26)
-                    .background(style.subtleSurface.opacity(0.85), in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("复制 HTML 源码")
@@ -1965,8 +1955,7 @@ struct StoryHTMLBlockWebView: View {
             modeToggleControl
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(style.subtleSurface.opacity(style.isDark ? 0.54 : 0.62))
+        .padding(.vertical, 2)
     }
 
     private var modeToggleControl: some View {
@@ -1982,12 +1971,6 @@ struct StoryHTMLBlockWebView: View {
             .accessibilityIdentifier("story.htmlBlock.mode.source")
         }
         .padding(2)
-        .background(style.pageBackground.opacity(style.isDark ? 0.6 : 0.78), in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(style.edge.opacity(0.55), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
     }
 
     private func modeOptionButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -1997,9 +1980,9 @@ struct StoryHTMLBlockWebView: View {
                 .foregroundStyle(selected ? style.accent : style.secondary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .frame(minHeight: 24)
-                .background(selected ? style.accentSoft : Color.clear, in: Capsule())
-                .contentShape(Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .background(selected ? style.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -2675,7 +2658,7 @@ enum StoryProseRichText {
             }
         }
         if trailingCursor {
-            combined = combined + Text(" ▍").foregroundColor(style.accent)
+            combined = combined + Text(" •").foregroundColor(style.accent)
         }
         return combined
     }
@@ -2708,11 +2691,23 @@ enum StoryProseRichText {
 }
 
 @MainActor
-struct StoryProseParagraphView: View {
+struct StoryProseParagraphView: View, Equatable {
     let paragraph: String
     let style: StoryResolvedStyle
-    var trailingCursor: Bool = false
-    var selectable: Bool = true
+    let trailingCursor: Bool
+    let selectable: Bool
+
+    init(paragraph: String, style: StoryResolvedStyle, trailingCursor: Bool = false, selectable: Bool = true) {
+        self.paragraph = paragraph
+        self.style = style
+        self.trailingCursor = trailingCursor
+        self.selectable = selectable
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.paragraph == rhs.paragraph && lhs.style == rhs.style
+            && lhs.trailingCursor == rhs.trailingCursor && lhs.selectable == rhs.selectable
+    }
 
     private struct DialogueSegment {
         let speaker: String?
@@ -2740,7 +2735,7 @@ struct StoryProseParagraphView: View {
             let bodyText = StoryProseRichText.listItemBodyText(
                 listItem.body,
                 style: style,
-                trailingCursor: trailingCursor
+                trailingCursor: trailingCursor && selectable
             )
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 if isBullet {
@@ -2763,7 +2758,7 @@ struct StoryProseParagraphView: View {
             let richText = StoryProseRichText.inlineText(
                 from: spans,
                 style: style,
-                trailingCursor: trailingCursor
+                trailingCursor: trailingCursor && selectable
             )
             if StoryProseRichText.isPureInnerThought(spans) {
                 HStack(alignment: .top, spacing: 9) {
@@ -2781,7 +2776,7 @@ struct StoryProseParagraphView: View {
                     Rectangle()
                         .fill(style.edge.opacity(0.45))
                         .frame(height: 0.6)
-                    Text(trailingCursor ? "\(sceneHeader)▍" : sceneHeader)
+                    Text(trailingCursor ? "\(sceneHeader) •" : sceneHeader)
                         .font(.system(size: max(11, CGFloat(style.readingTypography.validated.fontSize) - 3.5), weight: .medium))
                         .foregroundStyle(style.accent)
                         .lineLimit(1)
@@ -2806,7 +2801,7 @@ struct StoryProseParagraphView: View {
                 let dialogueRichText = StoryProseRichText.inlineText(
                     from: dialogueSpans,
                     style: style,
-                    trailingCursor: trailingCursor
+                    trailingCursor: trailingCursor && selectable
                 )
                 HStack(alignment: .top, spacing: 9) {
                     RoundedRectangle(cornerRadius: 1, style: .continuous)
@@ -2888,7 +2883,9 @@ struct StoryProseParagraphView: View {
 
     @ViewBuilder
     private func renderedText(_ text: Text) -> some View {
-        if selectable {
+        if trailingCursor && !selectable {
+            StoryInkTailText(text: text, style: style)
+        } else if selectable {
             text
                 .font(style.proseFont)
                 .lineSpacing(style.proseLineSpacing)
@@ -2902,6 +2899,28 @@ struct StoryProseParagraphView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private struct StoryInkTailText: View {
+    let text: Text
+    let style: StoryResolvedStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var soft = false
+    var body: some View {
+        (text + Text(" •").foregroundColor(style.accent.opacity(soft && !reduceMotion ? 0.35 : 1)))
+            .font(style.proseFont)
+            .lineSpacing(style.proseLineSpacing)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .task(id: reduceMotion) {
+                guard !reduceMotion else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(660))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.55)) { soft.toggle() }
+                }
+            }
     }
 }
 
@@ -3413,6 +3432,37 @@ struct StoryInlineImageCard: View {
     @State private var generateTask: Task<Void, Never>?
     @State private var hasAutoTriggered = false
     @State private var cardVisible = false
+    @State private var requestedAspect: CGFloat?
+
+    private func imageAspect(_ size: String) -> CGFloat {
+        let parts = size.lowercased().replacingOccurrences(of: "×", with: "x").split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 else { return 1 }
+        return min(3, max(CGFloat(1) / 3, CGFloat(w) / CGFloat(h)))
+    }
+
+    private var illustrationFrame: some View {
+        let previousAspect = generatedImage.map { $0.size.width / max(1, $0.size.height) }
+        return RoundedRectangle(cornerRadius: 12).fill(style.subtleSurface)
+            .aspectRatio(requestedAspect ?? previousAspect ?? 1, contentMode: .fit)
+            .overlay {
+                if let generatedImage {
+                    StoryViewableIllustration(image: generatedImage, cornerRadius: 12)
+                        .id(ObjectIdentifier(generatedImage))
+                        .transition(.opacity)
+                        .opacity(isGenerating ? 0.66 : 1)
+                } else {
+                    Image(systemName: style.worldMotif.symbol).font(.title).foregroundStyle(style.accent.opacity(0.4))
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if errorMessage != nil && !isGenerating {
+                    Button("重试") { triggerGenerate(forceRestart: true) }
+                        .font(.caption.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 44)
+                        .background(style.surface, in: Capsule()).padding(8)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: generatedImage.map { ObjectIdentifier($0) })
+    }
     @State private var momentVariantIndex = 0
 
     private static let momentFramingVariants: [String] = [
@@ -3562,8 +3612,8 @@ struct StoryInlineImageCard: View {
                 .transition(.opacity)
             }
 
-            if let generatedImage {
-                StoryViewableIllustration(image: generatedImage, cornerRadius: 12)
+            if generatedImage != nil || isGenerating || requestedAspect != nil {
+                illustrationFrame
             }
 
             if isEditingPrompt {
@@ -3913,6 +3963,9 @@ struct StoryInlineImageCard: View {
         }
         switch status {
         case .queued, .generating:
+            if requestedAspect == nil, let config = try? StoryImageModelVault.load() {
+                requestedAspect = imageAspect(config.size)
+            }
             isGenerating = true
             isQueued = status == .queued
             errorMessage = nil
@@ -3964,6 +4017,7 @@ struct StoryInlineImageCard: View {
             return
         }
         let promptToUse = composedPrompt
+        if requestedAspect == nil { requestedAspect = imageAspect(config.size) }
         let existingIDForUpdate = (lastGeneratedComposedPrompt == promptToUse) ? galleryItemID : nil
         isGenerating = true
         isQueued = false
@@ -4011,19 +4065,9 @@ struct StoryImageGallerySheet: View {
                     ProgressView("正在读取本局插画…")
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                 } else if sessionItems.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo.stack")
-                            .font(.title2)
-                            .foregroundStyle(appearance.secondary.opacity(0.7))
-                            .accessibilityHidden(true)
-                        Text("本局暂无已生成插画")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(appearance.foreground)
-                        Text("在剧情正文的画面卡片中点击「生成画面」后，插画会自动收录至此。")
-                            .font(.caption)
-                            .foregroundStyle(appearance.secondary)
-                            .multilineTextAlignment(.center)
-                    }
+                    StoryWorldEmptyState(motif: .plain, tint: appearance.accent,
+                                         title: "第一幅画，还在故事里",
+                                         subtitle: "在正文的插图卡中生成画面，成图会自动收录到这里。")
                     .padding(.horizontal, 28)
                     .padding(.vertical, 56)
                     .frame(maxWidth: .infinity)

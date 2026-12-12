@@ -20,7 +20,6 @@ struct StoryOnboardingOverlayView: View {
     @State private var errorMessage: String?
     @State private var activeTask: Task<Void, Never>?
     @State private var atmospherePulse = 0
-    @State private var glowBreathing = false
     @State private var inferredGenre: StoryWorldGenre = .general
 
     var body: some View {
@@ -79,28 +78,9 @@ struct StoryOnboardingOverlayView: View {
     // MARK: - Backdrop
 
     private var backdropLayer: some View {
-        ZStack {
-            style.pageBackground
-                .ignoresSafeArea()
-
-            RadialGradient(
-                colors: [
-                    style.accent.opacity(style.isDark ? (glowBreathing ? 0.22 : 0.14) : (glowBreathing ? 0.14 : 0.08)),
-                    style.sealAccent.opacity(style.isDark ? 0.08 : 0.05),
-                    Color.clear
-                ],
-                center: .top,
-                startRadius: 20,
-                endRadius: 420
-            )
+        StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
             .ignoresSafeArea()
             .allowsHitTesting(false)
-            .accessibilityHidden(true)
-
-            StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-        }
     }
 
     // MARK: - Top Bar
@@ -109,7 +89,7 @@ struct StoryOnboardingOverlayView: View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
+                    Image(systemName: style.worldMotif.symbol)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(style.accent)
                         .accessibilityHidden(true)
@@ -197,7 +177,7 @@ struct StoryOnboardingOverlayView: View {
         )
         .overlay {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(style.accent.opacity(glowBreathing ? 0.65 : 0.3), lineWidth: 1.0)
+                .strokeBorder(style.accent.opacity(0.3), lineWidth: 1.0)
                 .allowsHitTesting(false)
         }
         .shadow(color: style.accent.opacity(style.isDark ? 0.24 : 0.14), radius: 18, x: 0, y: 6)

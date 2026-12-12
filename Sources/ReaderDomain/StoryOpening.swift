@@ -265,6 +265,17 @@ public enum StoryWorldGenre: String, CaseIterable, Codable, Equatable, Sendable 
             return exact
         }
         let lower = trimmed.lowercased()
+        let normalized = lower.filter { $0.isLetter || $0.isNumber }
+        switch normalized {
+        case "xianxia", "xuanhuan", "cultivation": return .xianxia
+        case "wuxia", "wuxiahistorical", "historical", "historicaldrama", "historicalfiction": return .wuxiaHistorical
+        case "urban", "urbanmodern", "modern", "urbanfantasy": return .urbanModern
+        case "westernfantasy", "highfantasy", "fantasy": return .westernFantasy
+        case "scifi", "scificyber", "sciencefiction", "cyberpunk": return .scifiCyber
+        case "mysterysuspense", "suspense", "cosmichorror", "cthulhu", "lovecraftian": return .mysterySuspense
+        case "general": return .general
+        default: break
+        }
         if lower.contains("修仙") || lower.contains("仙侠") || lower.contains("修真") || lower.contains("玄幻") || lower.contains("xianxia") || lower.contains("cultivation") {
             return .xianxia
         }
@@ -302,6 +313,22 @@ public enum StoryWorldGenre: String, CaseIterable, Codable, Equatable, Sendable 
             excerpt: combinedExcerpt,
             chapterTitles: chapterTitles
         )
+    }
+
+    /// Local ornament hints only. Never influence the book's canonical genre or model prompts.
+    public enum VisualMotif: String, Sendable {
+        case historicalCourt, eldritch
+    }
+
+    public static func visualMotif(bookTitle: String, excerpt: String, premise: String = "") -> VisualMotif? {
+        let sample = [String(bookTitle.prefix(160)), String(premise.prefix(512)), String(excerpt.prefix(1_536))]
+            .joined(separator: "\n").lowercased()
+        if ["克苏鲁", "旧日支配者", "外神", "奈亚拉托提普", "cthulhu", "lovecraft"].contains(where: { sample.contains($0) }) {
+            return .eldritch
+        }
+        let court = ["朝堂", "皇帝", "诏书", "御史", "史官", "皇城", "朝廷", "宫廷", "皇宫", "御前", "史传"]
+        if court.filter({ sample.contains($0) }).count >= 2 { return .historicalCourt }
+        return nil
     }
 
     /// World-authentic visual cues appended to image generation prompts so Western-trained image

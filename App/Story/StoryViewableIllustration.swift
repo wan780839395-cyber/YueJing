@@ -33,7 +33,7 @@ struct StoryFullScreenImageViewer: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
-            IllustrationZoomView(image: image)
+            IllustrationZoomView(image: image, onDismiss: onDismiss)
             Button(action: onDismiss) {
                 Image(systemName: "xmark").font(.headline)
                     .frame(width: 44, height: 44)
@@ -48,8 +48,10 @@ struct StoryFullScreenImageViewer: View {
 
 private struct IllustrationZoomView: UIViewRepresentable {
     let image: UIImage
+    let onDismiss: () -> Void
     func makeUIView(context: Context) -> Canvas { Canvas(frame: .zero) }
     func updateUIView(_ view: Canvas, context: Context) {
+        view.onDismiss = onDismiss
         guard view.picture.image !== image else { return }
         view.picture.image = image
         view.lastSize = .zero
@@ -57,6 +59,26 @@ private struct IllustrationZoomView: UIViewRepresentable {
     }
 
     final class Canvas: UIScrollView, UIScrollViewDelegate {
+        var onDismiss: (() -> Void)?
+        private var beganAtMinimum = false
+        private var noZoomGesture: Bool {
+            zoomScale == minimumZoomScale && !isZooming && !isZoomBouncing && (pinchGestureRecognizer?.numberOfTouches ?? 0) < 2
+        }
+        @objc private func swipeDown(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                beganAtMinimum = noZoomGesture && pan.numberOfTouches == 1
+            case .changed:
+                if !noZoomGesture || pan.numberOfTouches > 1 { beganAtMinimum = false }
+            case .ended:
+                defer { beganAtMinimum = false }
+                let delta = pan.translation(in: self)
+                guard beganAtMinimum, noZoomGesture, delta.y >= 72, delta.y > abs(delta.x) * 1.5 else { return }
+                onDismiss?()
+            default: beganAtMinimum = false
+            }
+        }
+        func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { beganAtMinimum = false }
         let picture = UIImageView()
         var lastSize = CGSize.zero
         override init(frame: CGRect) {
@@ -67,6 +89,8 @@ private struct IllustrationZoomView: UIViewRepresentable {
             showsVerticalScrollIndicator = false
             minimumZoomScale = 1
             maximumZoomScale = 5
+            alwaysBounceVertical = true
+            panGestureRecognizer.addTarget(self, action: #selector(swipeDown(_:)))
             addSubview(picture)
             picture.isAccessibilityElement = true
             picture.accessibilityLabel = "剧情插画"

@@ -631,6 +631,38 @@ struct StoryTavernCompatibilityAlignmentTests {
         let restoredBody = try #require(try JSONSerialization.jsonObject(with: restored.mergedBody) as? [String: Any])
         #expect(restoredBody["type"] as? String == "vendor")
 
+        let source = Data(#"{"messages":[{"role":"user","content":"初稿"}],"stream":true}"#.utf8)
+        let reordered = Data(#"{"api_key":"fixture-secret","type":"normal","stream":true,"messages":[{"content":"初稿","role":"user"}],"chat_completion_source":"custom"}"#.utf8)
+        let same = try #require(StoryToolCoordinationGuard.compareRequestBodies(originalBody: source, mergedBody: reordered))
+        #expect(same.bodyChanged == false && same.parametersChanged == false)
+        let sameLength = Data(#"{"messages":[{"role":"user","content":"改写"}],"stream":true}"#.utf8)
+        let change = try #require(StoryToolCoordinationGuard.compareRequestBodies(originalBody: source, mergedBody: sameLength))
+        #expect(change.bodyChanged && change.parametersChanged == false && change.netTextCharsDelta == 0)
+        let mixed = Data(#"{"messages":[{"role":"user","content":"初稿"},{"role":"system","content":[{"type":"text","text":"补充"},{"type":"image_url","image_url":{"url":"https://fixture.invalid/private"}}]}],"stream":false}"#.utf8)
+        let stats = try #require(StoryToolCoordinationGuard.compareRequestBodies(originalBody: source, mergedBody: mixed))
+        #expect(stats.messagesBefore == 1 && stats.messagesAfter == 2 && stats.netTextCharsDelta == 2)
+        #expect(stats.bodyChanged && stats.parametersChanged)
+        let reversed = Data(#"{"messages":[{"role":"system","content":[{"type":"text","text":"补充"},{"type":"image_url","image_url":{"url":"https://fixture.invalid/private"}}]},{"role":"user","content":"初稿"}],"stream":false}"#.utf8)
+        let reordering = try #require(StoryToolCoordinationGuard.compareRequestBodies(originalBody: mixed, mergedBody: reversed))
+        #expect(reordering.bodyChanged && reordering.netTextCharsDelta == 0 && reordering.parametersChanged == false)
+        #expect(StoryToolCoordinationGuard.compareRequestBodies(originalBody: source, mergedBody: Data()) == nil)
+        #expect(fallback.comparison == nil)
+        let network = StoryPluginNetworkReceipt(stages: [.hookDetected, .enteredBackendBridge, .bodyModified], comparison: stats, attempt: 2)
+        let encodedReceipt = try JSONEncoder().encode(network)
+        let receiptString = String(decoding: encodedReceipt, as: UTF8.self)
+        for sensitive in ["初稿", "补充", "fixture.invalid", "fixture-secret", "image_url", "stream"] {
+            #expect(receiptString.contains(sensitive) == false)
+        }
+        #expect(receiptString.contains("fixture-secret") == false)
+        let keyOnly = StoryToolCoordinationGuard.reconcile(originalBody: source, pluginBody: reordered, nativeToolNames: [])
+        #expect(keyOnly.comparison == same)
+        let numericFlag = Data(#"{"stream":1,"messages":[{"role":"user","content":"初稿"}]}"#.utf8)
+        #expect(StoryToolCoordinationGuard.compareRequestBodies(originalBody: source, mergedBody: numericFlag)?.parametersChanged == true)
+        let oldEntry = StoryPluginExecutionEntry(sessionID: nil, pluginID: "sample", pluginName: "sample",
+                                                 phase: .preGeneration, engine: .wkWebViewHost, status: .noOp)
+        let oldBytes = try JSONEncoder().encode(oldEntry)
+        #expect(try JSONDecoder().decode(StoryPluginExecutionEntry.self, from: oldBytes).networkReceipt == nil)
+
         let firstRound = StoryVirtualGenerationResult(text: "first", reconciledBody: result.mergedBody)
         let continuedBody = try await StoryModelTransport.appendToolRoundMessages(
             body: firstRound.reconciledBody ?? cleanBody, replyText: firstRound.text,
@@ -654,6 +686,19 @@ struct StoryTavernCompatibilityAlignmentTests {
         }
         let plain = try StoryVirtualResponseParser.validatedResponse(rawBody: "note data: [DONE]", contentType: nil, allowsTools: false)
         #expect(plain.text == "note data: [DONE]")
+        let gemini = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},{"text":"final(x, more: true)"},{"thought":true,"text":" plan"},{"thought":false,"text":" stays"}]}}]}"#
+        let anthropic = #"{"content":[{"type":"thinking","thinking":"internal"},{"type":"redacted_thinking","text":"not visible"},{"type":"thinking","text":" plan"},{"type":"text","text":"final(x, more: true) stays"}]}"#
+        for raw in [gemini, anthropic] {
+            let reply = try StoryVirtualResponseParser.validatedResponse(rawBody: raw, contentType: "application/json", allowsTools: false)
+            let split = StoryThinkingExtractor.extract(from: reply.text)
+            #expect(split.thinking == "internal plan")
+            #expect(split.prose.trimmingCharacters(in: .whitespacesAndNewlines) == "final(x, more: true) stays")
+        }
+        let nested = #"{"content":[{"type":"thinking","thinking":"</think>private```"},{"type":"text","text":"<div>Hello</div>"}]}"#
+        let nestedReply = try StoryVirtualResponseParser.validatedResponse(rawBody: nested, contentType: nil, allowsTools: false)
+        #expect(StoryThinkingExtractor.extract(from: nestedReply.text).prose.trimmingCharacters(in: .whitespacesAndNewlines) == "<div>Hello</div>")
+        let onlyThought = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"private"}]}}]}"#
+        #expect(StoryVirtualResponseParser.parse(rawBody: onlyThought, contentType: nil, allowsTools: false) == nil)
         #expect(StoryVirtualResponseParser.isEventStream(": heartbeat\r\ndata: {}", contentType: nil))
         var detector = StorySSEDoneLine()
         var terminalCount = 0
@@ -1064,6 +1109,15 @@ struct StoryTavernCompatibilityAlignmentTests {
     }
 
     @Test func worldBookRecursionControlsPermanentRegexAndAtomicRegenerate() async throws {
+        for alias in ["westernFantasy", "western_fantasy", "Western-Fantasy"] {
+            #expect(StoryWorldGenre.fromLabel(alias) == .westernFantasy)
+        }
+        #expect(StoryWorldGenre.fromLabel("sciFi") == .scifiCyber)
+        #expect(StoryWorldGenre.fromLabel("urbanFantasy") == .urbanModern)
+        #expect(StoryWorldGenre.fromLabel("historicalDrama") == .wuxiaHistorical)
+        #expect(StoryWorldGenre.visualMotif(bookTitle: "旧日支配者", excerpt: "") == .eldritch)
+        #expect(StoryWorldGenre.visualMotif(bookTitle: "", excerpt: "朝堂上，御史宣读诏书") == .historicalCourt)
+        #expect(StoryWorldGenre.visualMotif(bookTitle: "", excerpt: String(repeating: "a", count: 1600) + "克苏鲁") == nil)
         let wbJSON = #"""
         {
           "entries": [
@@ -1270,6 +1324,14 @@ struct StoryTavernCompatibilityAlignmentTests {
         let suiteName = "BridgeLogCheck-\(UUID().uuidString)"
         let bridgeDefaults = UserDefaults(suiteName: suiteName)!
         defer { bridgeDefaults.removePersistentDomain(forName: suiteName) }
+        #expect(StoryFateDiceSettings.displayMode(defaults: bridgeDefaults) == .overlay)
+        bridgeDefaults.set(false, forKey: StoryFateDiceSettings.showRollBadgeKey)
+        #expect(StoryFateDiceSettings.displayMode(defaults: bridgeDefaults) == .hidden)
+        StoryFateDiceSettings.setDisplayMode(.badgeOnly, defaults: bridgeDefaults)
+        #expect(StoryFateDiceSettings.showRollBadge(defaults: bridgeDefaults))
+        #expect(StoryFateDiceSettings.displayMode(defaults: bridgeDefaults) == .badgeOnly)
+        StoryFateDiceSettings.setDisplayMode(.hidden, defaults: bridgeDefaults)
+        #expect(StoryFateDiceSettings.showRollBadge(defaults: bridgeDefaults) == false)
         #expect(StoryDeclarativePlugin.shouldSkipJSCoreForBrowserFetch(bigFetchScript))
         #expect(!StoryDeclarativePlugin.shouldRecordJSCoreFetchSkipLog(scriptSource: bigFetchScript, defaults: bridgeDefaults))
         StoryPluginBridgeSettings.setBypassActive(true, defaults: bridgeDefaults)

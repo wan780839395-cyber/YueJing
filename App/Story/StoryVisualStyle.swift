@@ -47,6 +47,96 @@ enum StoryReadingDensity: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+enum StoryWorldMotif: String, CaseIterable, Sendable {
+    case cloud, bamboo, court, arch, orbit, editorial, mystery, plain
+
+    var symbol: String {
+        switch self {
+        case .cloud: return "cloud"
+        case .bamboo: return "leaf"
+        case .court: return "building.columns"
+        case .arch: return "moon.stars"
+        case .orbit: return "scope"
+        case .editorial: return "text.alignleft"
+        case .mystery: return "eye"
+        case .plain: return "book.closed"
+        }
+    }
+
+    fileprivate var recipe: StoryVisualRecipe {
+        let values: (String, String, String)
+        switch self {
+        case .cloud: values = ("inkPaper", "inkPetals", "calligraphicHeader")
+        case .bamboo: values = ("inkPaper", "rainFog", "classicSerif")
+        case .court: values = ("warmAmber", "inkPetals", "calligraphicHeader")
+        case .arch: values = ("noirBrass", "warmDust", "classicSerif")
+        case .orbit: values = ("deepOrbit", "starOrbit", "editorialSans")
+        case .editorial: values = ("default", "calm", "editorialSans")
+        case .mystery: values = ("crimsonMist", "embers", "classicSerif")
+        case .plain: return .standard
+        }
+        return StoryVisualRecipe(palette: values.0, atmosphere: values.1, typography: values.2) ?? .standard
+    }
+
+    fileprivate func colors(dark: Bool, eldritch: Bool) -> (name: String, page: Int, accent: Int) {
+        switch self {
+        case .cloud: return dark ? ("苍青夜墨", 0x112326, 0x8ECFC0) : ("月白宣纸", 0xF2F6F2, 0x22695D)
+        case .bamboo: return dark ? ("墨竹", 0x17221F, 0xF2937D) : ("江湖麻纸", 0xF3EFE3, 0x9B392A)
+        case .court: return dark ? ("黛褐朱印", 0x241D1A, 0xEFA582) : ("绢黄朱印", 0xF8EED8, 0x92352E)
+        case .arch: return dark ? ("藏蓝古金", 0x121D32, 0xE3BE7B) : ("羊皮古金", 0xF7F0DE, 0x79571D)
+        case .orbit: return dark ? ("深靛星图", 0x10192C, 0x78D7EE) : ("冷白星图", 0xF0F5FA, 0x176583)
+        case .editorial: return dark ? ("石墨夜刊", 0x1B1C20, 0xAFC5EA) : ("雾白日刊", 0xF4F5F5, 0x405D79)
+        case .mystery:
+            if eldritch { return dark ? ("幽海铜绿", 0x122122, 0x7AC8B7) : ("雾港铜绿", 0xECF1EC, 0x216356) }
+            return dark ? ("煤黑酒红", 0x211B22, 0xEC9FB0) : ("冷灰酒红", 0xF1EFF1, 0x8A354A)
+        case .plain: return ("素纸", 0, 0)
+        }
+    }
+}
+
+/// A bounded, local visual choice. The strict three-field recipe and book metadata stay unchanged.
+struct StoryWorldTheme: Equatable, Sendable {
+    let motif: StoryWorldMotif
+    let eldritch: Bool
+    let manual: StoryVisualRecipe?
+    var isAutoWorldTheme: Bool { manual == nil }
+    var recipe: StoryVisualRecipe { manual ?? motif.recipe }
+
+    static func resolve(session: StorySession, chapterTitles: [String] = []) -> Self {
+        let title = String(session.bookTitle.prefix(160))
+        let excerpt = String(session.opening.prefix(1536))
+        let premise = String(session.premise.prefix(512))
+        let chapters = chapterTitles.prefix(12).map { String($0.prefix(80)) }
+        let explicit = StoryWorldGenre.fromLabel(session.profile?.worldGenre)
+        let hint = StoryWorldGenre.visualMotif(bookTitle: title, excerpt: excerpt, premise: premise)
+        let genre: StoryWorldGenre
+        if let explicit, explicit != .general {
+            genre = explicit
+        } else {
+            let titleGenre = StoryImmersiveOpeningGenerator.inferWorldGenre(bookTitle: title, excerpt: "", chapterTitles: [])
+            let contentGenre = StoryImmersiveOpeningGenerator.inferWorldGenre(bookTitle: "", excerpt: premise + "\n" + excerpt, chapterTitles: chapters)
+            // Conflicting clues are not a reason to force a strong genre treatment.
+            if titleGenre != .general && contentGenre != .general && titleGenre != contentGenre { genre = .general }
+            else { genre = titleGenre == .general ? contentGenre : titleGenre }
+        }
+        let motif: StoryWorldMotif
+        if (explicit == nil || explicit == .general), hint != nil {
+            motif = hint == .eldritch ? .mystery : .court
+        } else {
+            switch genre {
+            case .xianxia: motif = .cloud
+            case .wuxiaHistorical: motif = hint == .historicalCourt ? .court : .bamboo
+            case .westernFantasy: motif = .arch
+            case .scifiCyber: motif = .orbit
+            case .urbanModern: motif = .editorial
+            case .mysterySuspense: motif = .mystery
+            case .general: motif = .plain
+            }
+        }
+        return .init(motif: motif, eldritch: hint == .eldritch, manual: StoryTheaterRecipeStore.load(sessionID: session.id))
+    }
+}
+
 /// Resolves a `StoryVisualRecipe` whitelist into concrete native iOS 16.6 SwiftUI
 /// colors, typography, atmosphere physics, and surface geometry while guaranteeing
 /// high legibility for long-form novel reading.
@@ -136,12 +226,62 @@ struct StoryResolvedStyle: Equatable {
     let customFontName: String?
     var readingDensity: StoryReadingDensity = .comfortable
     var dialogueLayeringEnabled: Bool = true
+    var worldMotif: StoryWorldMotif = .plain
+    var automaticName: String?
+    var isAutoWorldTheme: Bool { automaticName != nil }
+
+    @MainActor
+    static func resolve(world: StoryWorldTheme, base: LibraryAppearance,
+                        readingTypography: StoryReadingTypography = .default, customFontName: String? = nil,
+                        readingDensity: StoryReadingDensity = .comfortable, dialogueLayeringEnabled: Bool = true) -> Self {
+        var style = resolve(recipe: world.recipe, base: base, readingTypography: readingTypography,
+                            customFontName: customFontName, readingDensity: readingDensity,
+                            dialogueLayeringEnabled: dialogueLayeringEnabled)
+        style.worldMotif = world.motif
+        if let manual = world.manual {
+            switch manual.atmosphere {
+            case "inkPetals": style.worldMotif = .cloud
+            case "rainFog": style.worldMotif = .bamboo
+            case "starOrbit": style.worldMotif = .orbit
+            case "warmDust": style.worldMotif = .arch
+            case "embers": style.worldMotif = .mystery
+            default: style.worldMotif = .plain
+            }
+            return style
+        }
+        let dark = base.isDarkSurface
+        let colors = world.motif.colors(dark: dark, eldritch: world.eldritch)
+        style.automaticName = colors.name
+        guard world.motif != .plain else { return style }
+        func ink(_ hex: Int) -> Color {
+            Color(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
+                  blue: Double(hex & 255) / 255)
+        }
+        func paper(_ fraction: Double) -> Color {
+            func channel(_ shift: Int) -> Double {
+                let n = Double((colors.page >> shift) & 255) / 255
+                return n + (1 - n) * fraction
+            }
+            return Color(red: channel(16), green: channel(8), blue: channel(0))
+        }
+        let accent = ink(colors.accent)
+        let seal = ink(dark ? 0xF0A18C : 0x963C31)
+        return .init(recipe: world.recipe, palette: style.palette, atmosphere: style.atmosphere, typography: style.typography,
+                     isDark: dark, pageBackground: ink(colors.page), surface: paper(dark ? 0.05 : 0.55),
+                     subtleSurface: paper(dark ? 0.09 : 0.2), foreground: ink(dark ? 0xEDEBE5 : 0x212526),
+                     secondary: ink(dark ? 0xB4BEC6 : 0x50585A), accent: accent, accentSoft: accent.opacity(dark ? 0.18 : 0.10),
+                     sealAccent: seal, sealSoft: seal.opacity(dark ? 0.18 : 0.10), edge: accent.opacity(dark ? 0.30 : 0.22),
+                     readingTypography: style.readingTypography, customFontName: customFontName,
+                     readingDensity: readingDensity, dialogueLayeringEnabled: dialogueLayeringEnabled,
+                     worldMotif: world.motif, automaticName: colors.name)
+    }
 
     var isStandard: Bool {
         recipe == .standard
     }
 
     var shortLabel: String {
+        if let automaticName { return "随世界 · \(automaticName)" }
         if isStandard {
             return "默认风格"
         }
@@ -453,9 +593,8 @@ struct StoryResolvedStyle: Equatable {
 }
 
 /// Lightweight local UI persistence for per-session theater visual recipes.
-/// Distinguishes "no stored record" (`nil` -> V1 celestial default) from an explicit
-/// user/AI selection (including an explicit reset to `.standard`), never overwriting
-/// existing records on open.
+/// No stored record means local world matching. Explicit choices (including `.standard`)
+/// are respected until the reader restores automatic selection for this session.
 enum StoryTheaterRecipeStore {
     private static let keyPrefix = "dev.yuejing.ui.storyRecipe.v1."
 
@@ -477,6 +616,10 @@ enum StoryTheaterRecipeStore {
         )
     }
 
+    static func restoreAutomatic(sessionID: UUID) {
+        UserDefaults.standard.removeObject(forKey: keyPrefix + sessionID.uuidString)
+    }
+
     static func save(_ recipe: StoryVisualRecipe, sessionID: UUID) {
         let payload = StoredPayload(
             palette: recipe.palette,
@@ -489,239 +632,80 @@ enum StoryTheaterRecipeStore {
     }
 }
 
-/// Multi-physics native SwiftUI Canvas driven by `StoryResolvedStyle.atmosphere`.
-/// Uses explicit `CGFloat`/`Double` helpers to avoid Swift type-checker timeouts.
+/// Discontinuous corner strokes provide the frame; one small emblem carries the world identity.
+struct StoryWorldCornerOrnament: View {
+    let motif: StoryWorldMotif
+    let tint: Color
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            let stroke = min(12, min(w, h) * 0.22)
+            Path { path in
+                for x in [CGFloat.zero, w] {
+                    for y in [CGFloat.zero, h] {
+                        let dx: CGFloat = x == 0 ? 1 : -1
+                        let dy: CGFloat = y == 0 ? 1 : -1
+                        path.move(to: CGPoint(x: x + dx * stroke, y: y))
+                        path.addLine(to: CGPoint(x: x + dx * 2, y: y))
+                        path.move(to: CGPoint(x: x, y: y + dy * 2))
+                        path.addLine(to: CGPoint(x: x, y: y + dy * stroke))
+                    }
+                }
+            }
+            .stroke(tint, style: StrokeStyle(lineWidth: 0.9, lineCap: .round))
+            Image(systemName: motif.symbol)
+                .font(.system(size: min(14, w / 4), weight: .medium))
+                .foregroundStyle(tint)
+                .position(x: w / 2, y: 4)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct StoryWorldEmptyState: View {
+    let motif: StoryWorldMotif
+    let tint: Color
+    let title: String
+    let subtitle: String
+    var body: some View {
+        VStack(spacing: 10) {
+            StoryWorldCornerOrnament(motif: motif, tint: tint).frame(width: 64, height: 28)
+            Text(title).font(.system(.title3, design: .serif).weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// Drop-in replacement for the old timeline-backed theater canvas.
 struct StoryStyledAtmosphereCanvas: View {
     let style: StoryResolvedStyle
     let pulseToken: Int
     var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulseStartDate: Date?
-
-    private struct ParticleSeed {
-        let x: Double
-        let y: Double
-        let r: Double
-        let speed: Double
-        let phase: Double
-        let alt: Bool
-    }
-
-    private static let seeds: [ParticleSeed] = (0..<32).map { idx in
-        let d = Double(idx)
-        return ParticleSeed(
-            x: (sin(d * 12.9898) * 43758.5453).truncatingRemainder(dividingBy: 1.0).magnitude,
-            y: (sin(d * 78.233) * 19341.123).truncatingRemainder(dividingBy: 1.0).magnitude,
-            r: 1.4 + Double(idx % 4) * 0.9,
-            speed: 0.012 + Double(idx % 5) * 0.008,
-            phase: d * 0.81,
-            alt: idx % 3 == 0
-        )
-    }
-
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
-        Canvas { context, size in
-            drawFrame(in: context, size: size, time: 0, pulseElapsed: nil)
+        ZStack {
+            style.pageBackground
+            StoryPaperSurface(dark: style.isDark, tint: style.accent)
+            if !reduceTransparency && contrast != .increased && style.worldMotif != .plain {
+                Image(systemName: style.worldMotif.symbol)
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(style.accent.opacity(0.08))
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: style.pageBackground)
     }
 
-    private func drawFrame(in context: GraphicsContext, size: CGSize, time: Double, pulseElapsed: Double?) {
-        drawAmbientHalo(in: context, size: size, time: time)
-
-        switch style.atmosphere {
-        case .rainFog:
-            drawRainFog(in: context, size: size, time: time)
-        case .inkPetals:
-            drawInkPetals(in: context, size: size, time: time)
-        case .starOrbit:
-            drawStarOrbit(in: context, size: size, time: time)
-        case .warmDust:
-            drawWarmDust(in: context, size: size, time: time)
-        case .embers:
-            drawEmbers(in: context, size: size, time: time)
-        case .calm:
-            drawCalmMotes(in: context, size: size, time: time)
-        }
-
-        if let elapsed = pulseElapsed {
-            drawPulseEffect(in: context, size: size, elapsed: elapsed)
-        }
-    }
-
-    private func drawAmbientHalo(in context: GraphicsContext, size: CGSize, time: Double) {
-        let dx: CGFloat = CGFloat(sin(time * 0.20) * 20.0)
-        let center = CGPoint(x: size.width * 0.78 + dx, y: size.height * 0.16)
-        let radius: CGFloat = max(size.width, size.height) * 0.48
-        let a1: Double = style.isDark ? 0.17 : 0.11
-        let a2: Double = style.isDark ? 0.06 : 0.04
-        let grad = Gradient(colors: [style.accent.opacity(a1), style.sealAccent.opacity(a2), .clear])
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        context.fill(Path(ellipseIn: rect), with: .radialGradient(grad, center: center, startRadius: 6, endRadius: radius))
-    }
-
-    private func drawRainFog(in context: GraphicsContext, size: CGSize, time: Double) {
-        let fogCenter = CGPoint(x: size.width * 0.25 + CGFloat(sin(time * 0.15) * 35.0), y: size.height * 0.52)
-        let fogR: CGFloat = size.width * 0.65
-        let fogGrad = Gradient(colors: [style.sealAccent.opacity(0.11), .clear])
-        context.fill(
-            Path(ellipseIn: CGRect(x: fogCenter.x - fogR, y: fogCenter.y - fogR, width: fogR * 2, height: fogR * 2)),
-            with: .radialGradient(fogGrad, center: fogCenter, startRadius: 10, endRadius: fogR)
-        )
-
-        var rainPath = Path()
-        for s in Self.seeds {
-            let fall: Double = (s.y + time * (s.speed * 5.2)).truncatingRemainder(dividingBy: 1.0)
-            let x: CGFloat = CGFloat(s.x) * size.width - CGFloat(fall * 28.0)
-            let y: CGFloat = CGFloat(fall) * size.height
-            let len: CGFloat = CGFloat(10.0 + s.r * 3.5)
-            rainPath.move(to: CGPoint(x: x, y: y))
-            rainPath.addLine(to: CGPoint(x: x - 3.0, y: y + len))
-        }
-        context.stroke(rainPath, with: .color(style.secondary.opacity(0.24)), lineWidth: 0.9)
-    }
-
-    private func drawInkPetals(in context: GraphicsContext, size: CGSize, time: Double) {
-        // Distant ink mountain wash
-        var hill = Path()
-        hill.move(to: CGPoint(x: 0, y: size.height))
-        let step: CGFloat = max(24.0, size.width / 12.0)
-        var xPos: CGFloat = 0
-        while xPos <= size.width + step {
-            let wave: Double = sin(Double(xPos) * 0.01 + time * 0.12) * 20.0
-            let yPos: CGFloat = size.height * 0.80 + CGFloat(wave)
-            hill.addLine(to: CGPoint(x: xPos, y: yPos))
-            xPos += step
-        }
-        hill.addLine(to: CGPoint(x: size.width, y: size.height))
-        hill.closeSubpath()
-        context.fill(hill, with: .color(style.sealAccent.opacity(0.08)))
-
-        for s in Self.seeds.prefix(20) {
-            let yNorm: Double = (s.y + time * s.speed * 0.8).truncatingRemainder(dividingBy: 1.0)
-            let xDrift: CGFloat = CGFloat(sin(time * 0.7 + s.phase) * 22.0)
-            let px: CGFloat = CGFloat(s.x) * size.width + xDrift
-            let py: CGFloat = CGFloat(yNorm) * size.height
-            let w: CGFloat = CGFloat(s.r * 2.8)
-            let h: CGFloat = CGFloat(s.r * 0.9)
-            let color: Color = s.alt ? style.accent : style.sealAccent
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - w * 0.5, y: py - h * 0.5, width: w, height: h)),
-                with: .color(color.opacity(0.24))
-            )
-        }
-    }
-
-    private func drawStarOrbit(in context: GraphicsContext, size: CGSize, time: Double) {
-        let cx: CGFloat = size.width * 0.55
-        let cy: CGFloat = size.height * 0.34
-        let rx: CGFloat = min(size.width, size.height) * 0.44
-        let ry: CGFloat = rx * 0.34
-        let orbitRect = CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)
-        context.stroke(Path(ellipseIn: orbitRect), with: .color(style.accent.opacity(0.20)), lineWidth: 1.0)
-
-        let satAngle: Double = time * 0.35
-        let satX: CGFloat = cx + CGFloat(cos(satAngle)) * rx
-        let satY: CGFloat = cy + CGFloat(sin(satAngle)) * ry
-        context.fill(
-            Path(ellipseIn: CGRect(x: satX - 3.2, y: satY - 3.2, width: 6.4, height: 6.4)),
-            with: .color(style.sealAccent.opacity(0.85))
-        )
-
-        for s in Self.seeds {
-            let twinkle: Double = 0.35 + 0.65 * sin(time * 1.4 + s.phase)
-            let px: CGFloat = CGFloat(s.x) * size.width
-            let py: CGFloat = CGFloat(s.y) * size.height
-            let r: CGFloat = CGFloat(s.r * 0.75)
-            let color: Color = s.alt ? style.accent : style.foreground
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)),
-                with: .color(color.opacity(0.26 * twinkle))
-            )
-        }
-    }
-
-    private func drawWarmDust(in context: GraphicsContext, size: CGSize, time: Double) {
-        for s in Self.seeds.prefix(22) {
-            let rawY: Double = (s.y - time * s.speed * 0.7).truncatingRemainder(dividingBy: 1.0)
-            let normY: Double = rawY < 0 ? rawY + 1.0 : rawY
-            let px: CGFloat = CGFloat(s.x) * size.width + CGFloat(sin(time * 0.5 + s.phase) * 16.0)
-            let py: CGFloat = CGFloat(normY) * size.height
-            let r: CGFloat = CGFloat(s.r * 2.4)
-            let color: Color = s.alt ? style.accent : style.sealAccent
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)),
-                with: .color(color.opacity(0.14))
-            )
-        }
-    }
-
-    private func drawEmbers(in context: GraphicsContext, size: CGSize, time: Double) {
-        for s in Self.seeds.prefix(26) {
-            let rawY: Double = (s.y - time * s.speed * 1.9).truncatingRemainder(dividingBy: 1.0)
-            let normY: Double = rawY < 0 ? rawY + 1.0 : rawY
-            let px: CGFloat = CGFloat(s.x) * size.width + CGFloat(sin(time * 1.1 + s.phase) * 18.0)
-            let py: CGFloat = CGFloat(normY) * size.height
-            let glow: Double = 0.45 + 0.55 * sin(time * 2.2 + s.phase)
-            let r: CGFloat = CGFloat(s.r * 0.95)
-            let color: Color = s.alt ? style.sealAccent : style.accent
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)),
-                with: .color(color.opacity(0.36 * glow))
-            )
-        }
-    }
-
-    private func drawCalmMotes(in context: GraphicsContext, size: CGSize, time: Double) {
-        let baseAlpha: Double = style.isDark ? 0.16 : 0.10
-        for s in Self.seeds.prefix(18) {
-            let rawY: Double = (s.y - time * s.speed * 0.5).truncatingRemainder(dividingBy: 1.0)
-            let normY: Double = rawY < 0 ? rawY + 1.0 : rawY
-            let px: CGFloat = CGFloat(s.x) * size.width + CGFloat(sin(time * 0.45 + s.phase) * 12.0)
-            let py: CGFloat = CGFloat(normY) * size.height
-            let r: CGFloat = CGFloat(s.r)
-            let color: Color = s.alt ? style.sealAccent : style.accent
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)),
-                with: .color(color.opacity(baseAlpha))
-            )
-        }
-    }
-
-    private func drawPulseEffect(in context: GraphicsContext, size: CGSize, elapsed: Double) {
-        let duration: Double = 1.15
-        guard elapsed >= 0, elapsed < duration else { return }
-        let progress: Double = elapsed / duration
-        let eased: Double = 1.0 - pow(1.0 - progress, 3.0)
-        let alpha: Double = (1.0 - progress) * (style.isDark ? 0.38 : 0.28)
-
-        switch style.atmosphere {
-        case .inkPetals:
-            // Sweeping calligraphic slash arc
-            var slash = Path()
-            let endX: CGFloat = size.width * (0.15 + CGFloat(eased) * 0.72)
-            let endY: CGFloat = size.height * (0.72 - CGFloat(eased) * 0.46)
-            slash.move(to: CGPoint(x: size.width * 0.15, y: size.height * 0.72))
-            slash.addLine(to: CGPoint(x: endX, y: endY))
-            context.stroke(slash, with: .color(style.accent.opacity(alpha)), lineWidth: CGFloat(5.0 * (1.0 - progress * 0.6)))
-        case .rainFog:
-            // Subtle warm brass veil flash + ring
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(style.accent.opacity(alpha * 0.22)))
-            drawCenterRing(in: context, size: size, eased: eased, alpha: alpha)
-        default:
-            drawCenterRing(in: context, size: size, eased: eased, alpha: alpha)
-        }
-    }
-
-    private func drawCenterRing(in context: GraphicsContext, size: CGSize, eased: Double, alpha: Double) {
-        let diag: Double = hypot(Double(size.width), Double(size.height))
-        let radius: CGFloat = 20.0 + CGFloat(eased * diag * 0.52)
-        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.65)
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        context.stroke(Path(ellipseIn: rect), with: .color(style.accent.opacity(alpha)), lineWidth: 2.0)
-    }
 }
 
 /// Interactive style comparison & typography control sheet for the current story session.
@@ -729,6 +713,8 @@ struct StoryStyledAtmosphereCanvas: View {
 struct StoryStyleCompareSheet: View {
     @Binding var recipe: StoryVisualRecipe
     let appearance: LibraryAppearance
+    var automaticLabel: String? = nil
+    var onRestoreAutomatic: (() -> Void)? = nil
 
     @ObservedObject private var typographyStore = StoryTypographyObservableStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -737,6 +723,17 @@ struct StoryStyleCompareSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if let onRestoreAutomatic {
+                        Button {
+                            StoryHaptics.selection()
+                            onRestoreAutomatic()
+                        } label: {
+                            Label(automaticLabel ?? "恢复随世界观自动匹配", systemImage: "book.closed")
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .disabled(automaticLabel != nil)
+                        .accessibilityIdentifier("story.style.automaticWorld")
+                    }
                     StoryTypographySettingsSection(appearance: appearance, store: typographyStore)
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -802,7 +799,7 @@ struct StoryStyleCompareSheet: View {
                     }
 
                     dimensionSection(
-                        title: "动态氛围（Atmosphere）",
+                        title: "装帧纹样",
                         items: StoryResolvedStyle.AtmosphereKind.allCases.map { ($0.rawValue, $0.displayName) },
                         current: recipe.atmosphere
                     ) { newVal in

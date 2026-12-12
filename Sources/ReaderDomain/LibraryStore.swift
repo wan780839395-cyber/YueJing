@@ -112,6 +112,23 @@ public actor LibraryStore {
         try queue.read { db in try StoryRows.list(in: db) }
     }
 
+    /// One metadata-only read for the story shelf, including sessions without any turns.
+    public func storyLatestSequences() throws -> [UUID: Int] {
+        try queue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT s.id, COALESCE(MAX(t.sequence), 0) AS latest
+                FROM storySessions s LEFT JOIN storyTurns t ON t.sessionID = s.id
+                GROUP BY s.id
+                """)
+            var result: [UUID: Int] = [:]
+            for row in rows {
+                let raw: String = row["id"]
+                if let id = UUID(uuidString: raw) { result[id] = row["latest"] as Int }
+            }
+            return result
+        }
+    }
+
     /// A confirmed branch deletion is idempotent. Its turns and model origins cascade;
     /// its source book, reader position, sibling branches and shared preset are not owned here.
     public func deleteStorySession(id: UUID) throws {

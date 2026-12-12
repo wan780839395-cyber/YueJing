@@ -24,6 +24,18 @@ public enum StoryFateDiceExecutionMode: String, CaseIterable, Codable, Sendable 
 }
 
 public enum StoryFateDiceSettings {
+    public enum DisplayMode: String, CaseIterable, Sendable {
+        case overlay, badgeOnly, hidden
+    }
+    public static let displayModeKey = "story.fateDice.displayMode"
+    public static func displayMode(defaults: UserDefaults = .standard) -> DisplayMode {
+        if let raw = defaults.string(forKey: displayModeKey), let mode = DisplayMode(rawValue: raw) { return mode }
+        return showRollBadge(defaults: defaults) ? .overlay : .hidden
+    }
+    public static func setDisplayMode(_ mode: DisplayMode, defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: displayModeKey)
+        defaults.set(mode != .hidden, forKey: showRollBadgeKey)
+    }
     public static let modeKey = "story.fateDice.mode"
     public static func mode(defaults: UserDefaults = .standard) -> StoryFateDiceMode {
         defaults.string(forKey: modeKey).flatMap(StoryFateDiceMode.init(rawValue:)) ?? .hybrid

@@ -132,7 +132,7 @@ struct StorySessionTheaterView: View {
     let onNewStory: (String) -> Void
     var onRequestDelete: (() -> Void)? = nil
     var onForkedSession: ((StorySession) -> Void)? = nil
-    var onResolvedRecipeChange: ((StoryVisualRecipe) -> Void)? = nil
+    var onResolvedRecipeChange: ((StoryWorldTheme) -> Void)? = nil
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
     @StateObject private var scrollAnchorHolder = StoryScrollAnchorHolder()
@@ -150,7 +150,15 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingRequestLog = false
     @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
     @AppStorage(StoryFateDiceSettings.showRollBadgeKey) private var fateDiceShowBadge = true
-    @State private var pendingFateDiceBadge: String?
+    private struct DicePresentation {
+        let sessionID: UUID
+        let requestID: UUID
+        let result: StoryFateDiceRollResult
+    }
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var dicePresentation: DicePresentation?
+    @State private var justCommittedID: UUID?
+    @State private var sealTask: Task<Void, Never>?
     @State private var fateDiceBadgesByTurnID: [UUID: String] = [:]
     @State private var auxiliaryTaskRetryTask: Task<Void, Never>?
     @State private var renderPrewarmTask: Task<Void, Never>?
@@ -171,7 +179,13 @@ struct StorySessionTheaterView: View {
     @State private var activePresetName: String?
     @State private var isPresentingModelConfig = false
     @State private var isPresentingStyleSheet = false
-    @State private var activeRecipe: StoryVisualRecipe = StoryResolvedStyle.celestialDefaultRecipe
+    @State private var sessionTheme: StoryWorldTheme?
+    @State private var themeSessionID: UUID?
+    private var currentTheme: StoryWorldTheme {
+        if themeSessionID == session.id, let sessionTheme { return sessionTheme }
+        return StoryWorldTheme.resolve(session: effectiveSession)
+    }
+    private var activeRecipe: StoryVisualRecipe { currentTheme.recipe }
     @State private var modelConfig: StoryModelConfiguration?
     @State private var pendingDraft: StoryGenerationDraft?
     private struct GenerationIntent {
@@ -362,10 +376,17 @@ struct StorySessionTheaterView: View {
         canSubmitBaseWithoutDraft && !trimmedAction.isEmpty
     }
 
-    private var isAtmospherePaused: Bool {
+    private var isAtmospherePaused: Bool { isGeneratingRemote || blocksDicePresentation }
+
+    private var blocksDicePresentation: Bool {
         !isViewActive
             || !isRouteActive
-            || isGeneratingRemote
+            || scenePhase != .active
+            || isDeletingSession
+            || isPresentingCharacterDeck
+            || isShowingProgressDetails
+            || isPresentingRequestLog
+            || hostPopupCenter.activePopup != nil
             || shouldShowOnboardingOverlay
             || isPresentingPresetPicker
             || isPresentingModelConfig
@@ -391,7 +412,7 @@ struct StorySessionTheaterView: View {
 
     private var resolvedStyle: StoryResolvedStyle {
         StoryResolvedStyle.resolve(
-            recipe: activeRecipe,
+            world: currentTheme,
             base: appearance,
             readingTypography: typographyStore.settings,
             customFontName: typographyStore.resolvedCustomPostScriptName,
@@ -478,6 +499,15 @@ struct StorySessionTheaterView: View {
                 )
             )
         )
+        // Navigation bars are hidden in the theater; let the presentation drive status bar contrast.
+        // Leave system-following appearances unpinned so switching schemes still propagates.
+        .preferredColorScheme(theaterScheme(style))
+    }
+
+    private func theaterScheme(_ style: StoryResolvedStyle) -> ColorScheme? {
+        guard isRouteActive else { return nil }
+        if !style.isAutoWorldTheme, style.colorSchemeOverride != nil { return style.isDark ? .dark : .light }
+        return appearance.appAppearance == .ink ? .dark : nil
     }
 
     private var edgeBackGesture: some Gesture {
@@ -607,6 +637,14 @@ struct StorySessionTheaterView: View {
                 }
             }
 
+            if let dice = dicePresentation, !blocksDicePresentation,
+               dice.sessionID == session.id, activeGenerateID == dice.requestID {
+                StoryFateDiceRollOverlay(result: dice.result, style: style) {
+                    if dicePresentation?.requestID == dice.requestID { dicePresentation = nil }
+                }
+                .id(dice.requestID)
+                .zIndex(15)
+            }
             if !shouldShowOnboardingOverlay && !isDeletingSession {
                 StoryTheaterFloatingQuickOrb(style: style, characterCount: floatingDeckCharacterCount,
                     hasVariables: !branchVariables.isEmpty, isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded, isBusy: isBusyWithTurn,
@@ -672,32 +710,8 @@ struct StorySessionTheaterView: View {
     }
 
     private func theaterBackdrop(style: StoryResolvedStyle) -> some View {
-        ZStack {
-            style.pageBackground
-                .ignoresSafeArea()
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
-
-            LinearGradient(
-                colors: [
-                    style.accent.opacity(style.isDark ? 0.14 : 0.09),
-                    style.sealAccent.opacity(style.isDark ? 0.06 : 0.04),
-                    Color.clear
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+        StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse, isPaused: isAtmospherePaused)
             .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: activeRecipe)
-
-            StoryStyledAtmosphereCanvas(
-                style: style,
-                pulseToken: atmospherePulse,
-                isPaused: isAtmospherePaused
-            )
-            .ignoresSafeArea()
-        }
     }
 
     private func theaterScrollColumn(style: StoryResolvedStyle) -> some View {
@@ -772,7 +786,7 @@ struct StorySessionTheaterView: View {
                 if reduceMotion {
                     toggleChrome()
                 } else {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
                         toggleChrome()
                     }
                 }
@@ -859,7 +873,7 @@ struct StorySessionTheaterView: View {
     private func theaterBottomComposer(style: StoryResolvedStyle) -> some View {
         VStack(spacing: 0) {
             LinearGradient(
-                colors: [style.pageBackground.opacity(0), style.pageBackground.opacity(0.94)],
+                colors: [style.pageBackground.opacity(0), style.surface],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -895,6 +909,7 @@ struct StorySessionTheaterView: View {
                         NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
                     }
                 )
+                .preferredColorScheme(appearance.controlColorScheme)
             }
         .sheet(isPresented: $isPresentingModelConfig) {
             StoryModelConfigSheet(appearance: appearance) { updated in
@@ -903,6 +918,7 @@ struct StorySessionTheaterView: View {
                     submitBannerMessage = nil
                 }
             }
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(item: $pendingDraft) { draft in
             StoryGenerationConfirmSheet(
@@ -927,6 +943,7 @@ struct StorySessionTheaterView: View {
                     submitBannerMessage = "已取消发送，未发起网络请求。"
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
     }
 
@@ -938,8 +955,14 @@ struct StorySessionTheaterView: View {
                     get: { activeRecipe },
                     set: { applyExplicitRecipe($0) }
                 ),
-                appearance: appearance
+                appearance: appearance,
+                automaticLabel: resolvedStyle.isAutoWorldTheme ? resolvedStyle.shortLabel : nil,
+                onRestoreAutomatic: {
+                    StoryTheaterRecipeStore.restoreAutomatic(sessionID: session.id)
+                    restoreRecipeForCurrentSession()
+                }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingMemorySheet) {
             StoryMemoryRepairSheet(
@@ -998,6 +1021,7 @@ struct StorySessionTheaterView: View {
                     }
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingOpeningEditor) {
             StoryOpeningEditorSheet(
@@ -1030,12 +1054,14 @@ struct StorySessionTheaterView: View {
                     }
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .background {
             StorySettingsSheetHost(
                 store: settingsPresentationHolder.store,
                 appearance: appearance,
                 style: resolvedStyle,
+                currentSequence: turns.last?.sequence ?? 0,
                 activePresetName: activePresetName,
                 modelName: modelConfig?.model,
                 pendingMemoryCount: pendingMemoryTurns.count,
@@ -1130,6 +1156,7 @@ struct StorySessionTheaterView: View {
                     retryFailureFromQueue(failure)
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingRecapSheet) {
             StoryRecapTimelineSheet(
@@ -1138,6 +1165,7 @@ struct StorySessionTheaterView: View {
                 sessionTitle: session.roleName,
                 entries: StoryTurnSummaryRecap.entries(from: turns)
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingWorldBookManager, onDismiss: {
             handleLiveSettingsDidChange(clearPendingDraft: true)
@@ -1149,6 +1177,7 @@ struct StorySessionTheaterView: View {
                 sessionTitle: session.roleName,
                 preferredBookID: session.bookID
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(item: $editingTurn) { turn in
             StoryTurnEditSheet(
@@ -1158,6 +1187,7 @@ struct StorySessionTheaterView: View {
                     await saveEditedTurn(turn, action: newAction, narration: newNarration)
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingBranchGraph) {
             StoryBranchGraphSheet(
@@ -1170,6 +1200,7 @@ struct StorySessionTheaterView: View {
                     onForkedSession?(targetSession)
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingImageGallery) {
             StoryImageGallerySheet(
@@ -1177,6 +1208,7 @@ struct StorySessionTheaterView: View {
                 appearance: appearance,
                 defaultWorldGenre: resolvedWorldGenre
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .environment(\.storyCurrentSessionID, session.id)
         .environment(\.storyWorldGenre, resolvedWorldGenre)
@@ -1189,6 +1221,7 @@ struct StorySessionTheaterView: View {
                 sessionID: session.id,
                 activePresetName: activePresetName
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingConfigCenter, onDismiss: {
             handleLiveSettingsDidChange(clearPendingDraft: true)
@@ -1207,6 +1240,7 @@ struct StorySessionTheaterView: View {
                     handleLiveSettingsDidChange(clearPendingDraft: true)
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
     }
 
@@ -1230,6 +1264,7 @@ struct StorySessionTheaterView: View {
             StoryCharacterProfileSheet(
                 session: effectiveSession,
                 appearance: appearance,
+                turns: turns,
                 onCallCharacter: callCharacter,
                 onOpenVisuals: {
                     let targetSessionID = session.id
@@ -1249,6 +1284,7 @@ struct StorySessionTheaterView: View {
                 syncedSession = updated
                 submitBannerMessage = "已更新「\(updated.roleName)」角色卡册，后续回合将立即生效。"
             }
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingCharacterVisuals) {
             StoryCharacterVisualManagerSheet(
@@ -1258,6 +1294,7 @@ struct StorySessionTheaterView: View {
                 defaultWorldGenre: resolvedWorldGenre,
                 protagonistProfile: effectiveSession.profile
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingActionTemplates) {
             StoryActionTemplatesSheet(
@@ -1268,6 +1305,7 @@ struct StorySessionTheaterView: View {
                 actionDraftHolder.store.text = StoryActionTemplateStore.insert(templateText, into: actionDraftHolder.store.text, mode: mode)
                 focusComposerForDraftEdit()
             }
+            .preferredColorScheme(appearance.controlColorScheme)
         }
         .sheet(isPresented: $isPresentingExtensionsHub) {
             StoryExtensionsAndStateHubSheet(
@@ -1285,6 +1323,7 @@ struct StorySessionTheaterView: View {
                     runManualStageSummary()
                 }
             )
+            .preferredColorScheme(appearance.controlColorScheme)
         }
     }
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
@@ -1356,9 +1395,8 @@ struct StorySessionTheaterView: View {
                 pendingMemoryDraft = nil
             }
         }
-        .onChange(of: activeRecipe) { recipe in
-            atmospherePulse &+= 1
-            onResolvedRecipeChange?(recipe)
+        .onChange(of: effectiveSession.profile?.worldGenre) { _ in
+            restoreRecipeForCurrentSession()
         }
         .onReceive(actionDraftHolder.store.$text) { _ in
             if blockedSuggestionChoice != nil || blockedSuggestionScope != nil {
@@ -1395,6 +1433,7 @@ struct StorySessionTheaterView: View {
             }
         )) { req in
             StoryHostPopupModalSheet(request: req, appearance: appearance)
+                .preferredColorScheme(appearance.controlColorScheme)
                 .presentationDetents([.medium, .large])
         }
         .onAppear {
@@ -1433,6 +1472,12 @@ struct StorySessionTheaterView: View {
     private func withObservers<Content: View>(_ content: Content) -> some View {
         content
         .onReceive(StoryCharacterAutoPortraitCoordinator.shared.$lastUpdatedToken.dropFirst()) { _ in refreshSettingsBadgeSnapshot() }
+        .onChange(of: blocksDicePresentation) { blocked in
+            if blocked { dicePresentation = nil }
+        }
+        .onReceive(settingsPresentationHolder.store.$isPresented) { presented in
+            if presented { dicePresentation = nil }
+        }
         .onChange(of: globalPresetID) { _ in
             handleLiveSettingsDidChange(clearPendingDraft: true)
             triggerChatChangedHooksIfNeeded()
@@ -1754,7 +1799,6 @@ struct StorySessionTheaterView: View {
                 prepareTask?.cancel()
                 prepareTask = nil
                 isPreparingDraft = false
-                pendingFateDiceBadge = nil
                 setSubmitBanner("配置已更改，已停止准备旧请求。请重新发送。")
             }
             pendingIntent = nil
@@ -2064,9 +2108,7 @@ struct StorySessionTheaterView: View {
                 Text("第 \(turn.sequence) 幕")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(style.accent)
-                Rectangle()
-                    .fill(style.edge.opacity(0.7))
-                    .frame(height: 0.5)
+                StoryCommitRule(active: justCommittedID == turn.id, style: style)
             }
             .padding(.vertical, 4)
             .accessibilityAddTraits(.isHeader)
@@ -2678,7 +2720,7 @@ struct StorySessionTheaterView: View {
             isImmersiveReading.toggle()
             isImmersiveChromeVisible = false
         } else {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
                 isImmersiveReading.toggle()
                 isImmersiveChromeVisible = false
             }
@@ -2691,7 +2733,7 @@ struct StorySessionTheaterView: View {
             isImmersiveReading = false
             isImmersiveChromeVisible = false
         } else {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
                 isImmersiveReading = false
                 isImmersiveChromeVisible = false
             }
@@ -3114,6 +3156,7 @@ struct StorySessionTheaterView: View {
                 }
                 .presentationDetents([.medium, .large])
             }
+            .preferredColorScheme(style.isDark ? .dark : .light)
         }
     }
 
@@ -3130,12 +3173,7 @@ struct StorySessionTheaterView: View {
         }
         .padding(.top, 9)
         .padding(.bottom, 11)
-        .background(resolvedStyle.surface.opacity(0.98))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(resolvedStyle.edge.opacity(0.78))
-                .frame(height: 0.6)
-        }
+        .background(style.surface)
     }
 
     private func quickActionsBar(style: StoryResolvedStyle) -> some View {
@@ -3403,24 +3441,22 @@ struct StorySessionTheaterView: View {
     }
 
     private func restoreRecipeForCurrentSession() {
-        let resolved = StoryTheaterRecipeStore.load(sessionID: session.id)
-            ?? StoryResolvedStyle.celestialDefaultRecipe
-        activeRecipe = resolved
+        let resolved = StoryWorldTheme.resolve(session: effectiveSession)
+        themeSessionID = session.id
+        sessionTheme = resolved
         onResolvedRecipeChange?(resolved)
     }
 
-    private func applyExplicitRecipe(_ recipe: StoryVisualRecipe, animated: Bool = false) {
+    private func applyExplicitRecipe(_ recipe: StoryVisualRecipe) {
         StoryTheaterRecipeStore.save(recipe, sessionID: session.id)
-        if animated && !reduceMotion {
-            withAnimation(.easeInOut(duration: 0.45)) {
-                activeRecipe = recipe
-            }
-        } else {
-            activeRecipe = recipe
-        }
+        restoreRecipeForCurrentSession()
     }
 
     private func cancelAllAsyncWork() {
+        dicePresentation = nil
+        sealTask?.cancel()
+        sealTask = nil
+        justCommittedID = nil
         anchorSettleTask?.cancel(); anchorSettleTask = nil
         loadGeneration = UUID()
         memoryPendingGeneration = UUID()
@@ -4121,8 +4157,20 @@ struct StorySessionTheaterView: View {
         modelConfig = try? StoryModelVault.load()
     }
 
+    private func markCommitted(_ turnID: UUID) {
+        sealTask?.cancel()
+        justCommittedID = turnID
+        StoryHaptics.commitSuccess()
+        sealTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(850))
+            guard !Task.isCancelled, justCommittedID == turnID else { return }
+            justCommittedID = nil
+        }
+    }
+
     private func cancelRemoteGeneration(showBanner: Bool) {
         guard activeGenerateID != nil, !isCheckingCommit else { return }
+        dicePresentation = nil
         isCheckingCommit = true
         generateTask?.cancel()
         if showBanner { setSubmitBanner("正在停止并核对存档…") }
@@ -4135,6 +4183,7 @@ struct StorySessionTheaterView: View {
     ) async {
         guard activeGenerateID == requestID, isViewActive, isRouteActive, session.id == intent.sessionID else { return }
         isCheckingCommit = true
+        if dicePresentation?.requestID == requestID { dicePresentation = nil }
         let partial = streamingHolder.store.latestNarration.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = intent.sessionID
         let saved = await Task { try? await service.store.storyTurns(sessionID: target) }.value
@@ -4151,6 +4200,7 @@ struct StorySessionTheaterView: View {
         if let committed = sorted.first(where: { $0.id == draftID }) {
             if trimmedAction == intent.action { actionDraftHolder.store.text = "" }
             recoveredPartialProse = nil
+            markCommitted(committed.id)
             triggerLoadPendingMemory()
             setSubmitBanner("第 \(committed.sequence) 幕正文已保存，后续处理已停止。")
             return
@@ -4273,7 +4323,6 @@ struct StorySessionTheaterView: View {
                         }
                     }
                 }
-                pendingFateDiceBadge = diceRuling?.badgeText
                 let draft = try await service.prepareStoryGeneration(
                     session: currentSession,
                     expectedCount: expectedCount,
@@ -4437,14 +4486,16 @@ struct StorySessionTheaterView: View {
         submitBannerMessage = nil
         clearBlockedSuggestion()
         atmospherePulse &+= 1
-        StoryHaptics.impact(.medium)
         generateTask?.cancel()
+        dicePresentation = nil
 
         generateTask = Task { @MainActor in
+            guard activeGenerateID == reqID, session.id == targetSessionID else { return }
             let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.generate")
             let startedAt = ProcessInfo.processInfo.systemUptime
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
+                if dicePresentation?.requestID == reqID { dicePresentation = nil }
                 if activeGenerateID == reqID {
                     isCheckingCommit = false
                     isGeneratingRemote = false
@@ -4454,6 +4505,14 @@ struct StorySessionTheaterView: View {
                 }
             }
             do {
+                try Task.checkCancellation()
+                if let result = effectiveDraft.diceRuling, fateDiceEnabled,
+                   StoryFateDiceSettings.displayMode() == .overlay, !blocksDicePresentation,
+                   !settingsPresentationHolder.store.isPresented {
+                    dicePresentation = DicePresentation(sessionID: targetSessionID, requestID: reqID, result: result)
+                } else {
+                    StoryHaptics.impact(.medium)
+                }
                 let onPartial: @Sendable (String) async -> Void = { cumulativeText in
                     await MainActor.run {
                         guard !Task.isCancelled,
@@ -4461,6 +4520,7 @@ struct StorySessionTheaterView: View {
                               isViewActive,
                               isRouteActive,
                               session.id == targetSessionID else { return }
+                        if !cumulativeText.isEmpty, dicePresentation?.requestID == reqID { dicePresentation = nil }
                         streamingHolder.store.update(narration: cumulativeText)
                     }
                 }
@@ -4501,9 +4561,8 @@ struct StorySessionTheaterView: View {
                     turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
-                if let badge = pendingFateDiceBadge {
+                if let badge = effectiveDraft.diceRuling?.badgeText {
                     fateDiceBadgesByTurnID[newTurn.id] = badge
-                    pendingFateDiceBadge = nil
                 }
                 if swipeTurnSequence == newTurn.sequence {
                     if !swipeCandidates.contains(newTurn.narration) {
@@ -4518,7 +4577,7 @@ struct StorySessionTheaterView: View {
                 actionDraftHolder.store.text = ""
                 recoveredPartialProse = nil
                 atmospherePulse &+= 1
-                StoryHaptics.success()
+                markCommitted(newTurn.id)
                 refreshActionSuggestions()
                 triggerLoadPendingMemory()
                 refreshSettingsBadgeSnapshot()
@@ -6848,6 +6907,7 @@ private struct StoryOpeningEditorSheet: View {
 private struct StoryTheaterSettingsSheet: View {
     let appearance: LibraryAppearance
     let style: StoryResolvedStyle
+    let currentSequence: Int
     let activePresetName: String?
     let modelName: String?
     let imageModelName: String?
@@ -6893,7 +6953,7 @@ private struct StoryTheaterSettingsSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 24) {
                     sessionOverviewStrip
 
                     StoryConfigGroupCard(title: "本局档案与画廊", appearance: appearance) {
@@ -7076,7 +7136,8 @@ private struct StoryTheaterSettingsSheet: View {
                         appearance: appearance,
                         onOpenVisualStyle: onOpenVisualStyle,
                         isImmersiveReading: isImmersiveReading,
-                        onToggleImmersive: onToggleImmersive
+                        onToggleImmersive: onToggleImmersive,
+                        themeLabel: style.shortLabel
                     )
                 case .illustrationRules:
                     StoryIllustrationSettingsSubpage(appearance: appearance)
@@ -7085,84 +7146,43 @@ private struct StoryTheaterSettingsSheet: View {
                 }
             }
         }
+        .preferredColorScheme(appearance.controlColorScheme)
         .accessibilityIdentifier("story.settings.sheet")
     }
 
     private var sessionOverviewStrip: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("本局运行概况")
-                    .font(.system(.subheadline, design: .serif).weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 4)
-                if isImmersiveReading {
-                    Text("专注阅读")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(appearance.accentSoft, in: Capsule())
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(currentSequence > 0 ? "本局 · 第 \(currentSequence) 幕" : "本局 · 序幕")
+                    .font(.system(.title2, design: .serif).weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                StoryWorldCornerOrnament(motif: style.worldMotif, tint: appearance.accent).frame(width: 42, height: 24)
+            }
+            Text("主对话  \(modelName ?? "未配置")").font(.subheadline)
+            Text("叙事预设  \(activePresetName ?? "原生默认")").font(.subheadline)
+            Button(action: onOpenVisualStyle) {
+                Label(style.shortLabel, systemImage: "textformat").font(.subheadline).frame(minHeight: 44)
+            }
+            .foregroundStyle(appearance.accent)
+            if queuedFailureCount > 0 || modelName == nil {
+                Button(action: queuedFailureCount > 0 ? onOpenRequestLog : onOpenModelConfig) {
+                    Label(queuedFailureCount > 0 ? "查看 \(queuedFailureCount) 条待处理通知" : "配置主对话模型", systemImage: "exclamationmark.circle")
+                        .font(.footnote.weight(.semibold)).frame(minHeight: 44)
+                        .padding(.horizontal, 12).background(Color.orange.opacity(0.13), in: Capsule())
                 }
-            }
-
-            HStack(spacing: 8) {
-                overviewPill(icon: "cpu", title: modelName ?? "未配主模型", active: modelName != nil)
-                overviewPill(icon: "slider.horizontal.3", title: activePresetName ?? "原生默认", active: activePresetName != nil)
-                overviewPill(icon: "photo.stack", title: "\(generatedImageCount) 张插画", active: generatedImageCount > 0)
+                .foregroundStyle(appearance.isDarkSurface ? Color.orange : Color(red: 0.53, green: 0.28, blue: 0.02))
             }
         }
-        .padding(13)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [
-                    appearance.surface,
-                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.14 : 0.2)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.65)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func overviewPill(icon: String, title: String, active: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(active ? appearance.accent : appearance.secondary)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.caption2.weight(active ? .semibold : .regular))
-                .foregroundStyle(active ? appearance.foreground : appearance.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.page.opacity(appearance.isDarkSurface ? 0.55 : 0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(active ? appearance.accent.opacity(0.22) : appearance.edge.opacity(0.45), lineWidth: 0.55)
-                .allowsHitTesting(false)
-        }
     }
 
     // MARK: - Level-2 Subpages
 
     private var sessionProgressSubpage: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 24) {
                 StoryConfigGroupCard(title: "剧情记录与分支", appearance: appearance) {
                     VStack(spacing: 0) {
                         Button(action: onOpenMemory) {
@@ -7256,7 +7276,7 @@ private struct StoryTheaterSettingsSheet: View {
 
     private var extensionsAndWorkshopSubpage: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 24) {
                 StoryConfigGroupCard(title: "扩展脚本与酒馆配置", appearance: appearance) {
                     VStack(spacing: 0) {
                         Button(action: onOpenExtensionsHub) {
@@ -7332,9 +7352,10 @@ private struct StoryTheaterFloatingStatusBar: View {
         )
         .overlay {
             Capsule()
-                .strokeBorder(style.edge.opacity(0.75), lineWidth: 0.85)
+                .strokeBorder(style.edge.opacity(0.48), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
+        .shadow(color: Color.black.opacity(style.isDark ? 0.14 : 0.07), radius: 5, y: 2)
     }
 
     private var backButton: some View {
@@ -7422,7 +7443,7 @@ private struct StoryTheaterFloatingStatusBar: View {
                 }
             }
             .frame(width: 36, height: 36)
-            .background(style.subtleSurface.opacity(0.75), in: Circle())
+            .background(style.subtleSurface, in: Circle())
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Circle())
         }
@@ -7587,11 +7608,12 @@ private struct StoryJumpToBottomButton: View {
                 .foregroundStyle(style.accent)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(style.surface.opacity(0.95), in: Capsule())
+                .background(style.surface, in: Capsule())
                 .overlay {
                     Capsule()
-                        .strokeBorder(style.accent.opacity(0.28), lineWidth: 0.75)
+                        .strokeBorder(style.edge.opacity(0.48), lineWidth: 0.5)
                 }
+                .shadow(color: Color.black.opacity(style.isDark ? 0.14 : 0.07), radius: 5, y: 2)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("回到底部")
@@ -7632,6 +7654,7 @@ private struct StorySettingsSheetHost: View {
     @ObservedObject var store: StorySettingsPresentationStore
     let appearance: LibraryAppearance
     let style: StoryResolvedStyle
+    let currentSequence: Int
     let activePresetName: String?
     let modelName: String?
     let pendingMemoryCount: Int
@@ -7667,6 +7690,7 @@ private struct StorySettingsSheetHost: View {
                 StoryTheaterSettingsSheet(
                     appearance: appearance,
                     style: style,
+                    currentSequence: currentSequence,
                     activePresetName: activePresetName,
                     modelName: modelName,
                     imageModelName: store.badgeSnapshot.imageModelName,
@@ -7785,14 +7809,10 @@ private struct StoryActionComposerInputRow: View {
             Button(action: onOpenTemplates) {
                 Image(systemName: "text.badge.star")
                     .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 42)
+                    .foregroundStyle(style.secondary)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: style.accent,
-                surface: style.subtleSurface,
-                border: style.edge.opacity(0.8),
-                cornerRadius: 18
-            ))
+            .buttonStyle(.plain)
             .disabled(isBusyWithTurn)
             .accessibilityLabel("快捷行动模板与常用指令收藏")
             .accessibilityIdentifier("story.action.templates")
@@ -7814,19 +7834,12 @@ private struct StoryActionComposerInputRow: View {
             .padding(.vertical, 10)
             .background(style.subtleSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(
-                        isActionFocused.wrappedValue ? style.accent.opacity(0.85) : style.edge.opacity(0.85),
-                        lineWidth: isActionFocused.wrappedValue ? 1.25 : 0.75
-                    )
-                    .allowsHitTesting(false)
+                if isActionFocused.wrappedValue {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(style.accent.opacity(0.72), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
             }
-            .shadow(
-                color: isActionFocused.wrappedValue ? style.accent.opacity(style.isDark ? 0.22 : 0.14) : .clear,
-                radius: 8,
-                x: 0,
-                y: 2
-            )
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActionFocused.wrappedValue)
             .accessibilityIdentifier("story.action.input")
 
@@ -7850,40 +7863,76 @@ private struct StoryActionComposerInputRow: View {
                     Button(action: onPreviewRequest) {
                         Image(systemName: "eye")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 40, height: 44)
+                            .foregroundStyle(style.secondary)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .buttonStyle(AppControlButtonStyle(
-                        foreground: style.accent,
-                        surface: style.accentSoft,
-                        border: style.accent.opacity(0.35),
-                        cornerRadius: 20
-                    ))
+                    .buttonStyle(.plain)
                     .disabled(!canSubmit)
                     .accessibilityLabel("预览本次发送清单")
                     .accessibilityIdentifier("story.action.previewRequest")
                 }
-                Button(action: onSend) {
-                    Group {
-                        if isPreparingDraft || isGeneratingRemote {
-                            ProgressView()
-                                .tint(primaryButtonForeground)
-                        } else {
-                            Image(systemName: isDirectSend ? "bolt.fill" : "arrow.up")
-                                .font(.subheadline.weight(.bold))
-                        }
-                    }
-                    .frame(width: 44, height: 44)
-                }
-                .buttonStyle(AppControlButtonStyle(
-                    foreground: primaryButtonForeground,
-                    surface: style.accent,
-                    cornerRadius: 22
-                ))
-                .disabled(!canSubmit)
+                StoryInkSendKey(enabled: canSubmit, busy: isPreparingDraft || isGeneratingRemote,
+                                direct: isDirectSend, style: style, action: onSend)
                 .accessibilityLabel(isDirectSend ? "直接发送本幕行动" : "预览请求并确认向模型发送")
                 .accessibilityIdentifier("story.action.generateRemote")
             }
         }
+    }
+}
+
+private struct StoryCommitRule: View {
+    let active: Bool
+    let style: StoryResolvedStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var revealed = false
+    var body: some View {
+        Rectangle().fill(style.edge.opacity(0.7)).frame(height: 0.5)
+            .overlay(alignment: .trailing) {
+                if active {
+                    Rectangle().fill(style.accent).frame(height: 0.7)
+                        .scaleEffect(x: revealed || reduceMotion ? 1 : 0, anchor: .leading)
+                    Image(systemName: style.worldMotif.symbol).font(.caption).foregroundStyle(style.sealAccent)
+                        .padding(4).background(style.pageBackground)
+                        .opacity(revealed || reduceMotion ? 1 : 0)
+                }
+            }
+            .task(id: active) {
+                revealed = false
+                guard active, !reduceMotion else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.24)) { revealed = true }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct StoryInkPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.95 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isPressed)
+    }
+}
+
+@MainActor
+private struct StoryInkSendKey: View {
+    let enabled: Bool, busy: Bool, direct: Bool
+    let style: StoryResolvedStyle
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: busy ? "pencil.tip" : (direct ? "bolt.fill" : "arrow.up"))
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(enabled ? style.primaryButtonForeground : style.accent)
+                .frame(width: 46, height: 46)
+                .background(enabled ? style.accent : style.accentSoft, in: Circle())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: enabled)
+        }
+        .buttonStyle(StoryInkPressStyle())
+        .disabled(!enabled || busy)
     }
 }
 
@@ -8147,6 +8196,8 @@ private struct StoryStreamingDraftCard: View {
     @ObservedObject var store: StoryStreamingStore
     let roleName: String
     let style: StoryResolvedStyle
+    @State private var hasRevealedProse = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let showThinkingChain: Bool
 
     var body: some View {
@@ -8189,15 +8240,16 @@ private struct StoryStreamingDraftCard: View {
                                 .font(style.chapterHeadingFont)
                                 .foregroundStyle(style.foreground)
                         }
-                        ForEach(Array(streamed.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
-                            let isLast = idx == streamed.paragraphs.count - 1
-                            StoryProseParagraphView(
-                                paragraph: paragraph,
-                                style: style,
-                                trailingCursor: isLast,
-                                selectable: false
-                            )
+                        ForEach(streamed.paragraphs.indices, id: \.self) { idx in
+                            StoryProseParagraphView(paragraph: streamed.paragraphs[idx], style: style,
+                                                    trailingCursor: idx == streamed.paragraphs.count - 1, selectable: false)
+                                .equatable()
                         }
+                    }
+                    .opacity(hasRevealedProse || reduceMotion ? 1 : 0)
+                    .onAppear {
+                        guard !hasRevealedProse else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { hasRevealedProse = true }
                     }
                     .accessibilityIdentifier("story.streaming.text")
                 }
@@ -8398,6 +8450,8 @@ private struct StoryRecapTimelineSheet: View {
                 appearance: appearance,
                 accessibilityPrefix: "story.settings.fateDice"
             )
+            StoryConfigRowDivider(appearance: appearance)
+            StoryHapticSettingsRow(appearance: appearance)
         }
     }
 }
@@ -8429,6 +8483,7 @@ private struct StoryTurnRenderPreferences {
     let onRowAppear: (StoryTurn) -> Void
     @ViewBuilder let row: (StoryTurn) -> Row
     @AppStorage(StoryTurnFoldPolicy.storageKey) private var foldRecentLimit = StoryTurnFoldPolicy.defaultLimit
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var manuallyExpandedTurnIDs: Set<UUID> = []
 
     init(turns: [StoryTurn], appearance: LibraryAppearance, onRowAppear: @escaping (StoryTurn) -> Void, @ViewBuilder row: @escaping (StoryTurn) -> Row) {
@@ -8463,6 +8518,7 @@ private struct StoryTurnRenderPreferences {
                 }.id(turn.id).onAppear { onRowAppear(turn) }
             }
         }
+        .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: manuallyExpandedTurnIDs)
         .onChange(of: foldRecentLimit) { _ in manuallyExpandedTurnIDs.removeAll() }
     }
 }

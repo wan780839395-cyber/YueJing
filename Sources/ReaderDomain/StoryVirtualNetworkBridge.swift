@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// User-facing toggles for SillyTavern-compatible script runtime openness.
@@ -39,7 +40,33 @@ public enum StoryPluginBridgeSettings {
     }
 }
 
+/// No user text, endpoint, identity, parameter values or fingerprints leave the comparison.
+public struct StoryPluginNetworkReceipt: Codable, Equatable, Sendable {
+    public enum Stage: String, Codable, Sendable {
+        case hookDetected, enteredBackendBridge, bodyModified, bodyUnchanged
+        case responseReceived, responseParsed, fallbackOrFailed
+    }
+    public struct Comparison: Codable, Equatable, Sendable {
+        public let messagesBefore: Int?
+        public let messagesAfter: Int?
+        public let netTextCharsDelta: Int?
+        public let bodyChanged: Bool
+        public let parametersChanged: Bool
+    }
+    public let stages: [Stage]
+    public let comparison: Comparison?
+    /// A one-based index local to this turn. Nil denotes a turn-wide observation only.
+    public let attempt: Int?
+
+    public init(stages: [Stage], comparison: Comparison? = nil, attempt: Int? = nil) {
+        self.stages = stages
+        self.comparison = comparison
+        self.attempt = attempt
+    }
+}
+
 public struct StoryToolCoordinationResult: Sendable, Equatable {
+    public let comparison: StoryPluginNetworkReceipt.Comparison?
     public let mergedBody: Data
     public let disablesNativeToolLoop: Bool
     public let nativeToolsPreserved: Bool
@@ -58,6 +85,59 @@ public enum StoryToolCoordinationGuard {
         "type", "chat_completion_source", "custom_prompt_post_processing", "stream_openai",
         "group_names", "char_name", "user_name"
     ]
+
+    public static func compareRequestBodies(originalBody: Data, mergedBody: Data) -> StoryPluginNetworkReceipt.Comparison? {
+        guard let before = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any],
+              let after = (try? JSONSerialization.jsonObject(with: mergedBody)) as? [String: Any] else { return nil }
+        return compare(before, after)
+    }
+
+    private static func compare(_ original: [String: Any], _ merged: [String: Any]) -> StoryPluginNetworkReceipt.Comparison {
+        let excluded = virtualMetadataKeys.union(disallowedCredentialKeys).union([
+            "authorization", "api-key", "x-api-key", "headers", "access_token", "token", "password", "endpoint", "url"
+        ])
+        func parameters(_ object: [String: Any]) -> [String: Any] {
+            object.filter { $0.key != "messages" && !excluded.contains($0.key.lowercased()) }
+        }
+        func textCount(_ messages: [[String: Any]]?) -> Int? {
+            guard let messages else { return nil }
+            var count = 0
+            for message in messages {
+                guard let content = message["content"], !(content is NSNull) else { continue }
+                if let text = content as? String { count += text.count; continue }
+                guard let parts = content as? [[String: Any]] else { return nil }
+                for part in parts {
+                    guard let type = part["type"] as? String else { return nil }
+                    if type == "text" || type == "input_text" || type == "output_text" {
+                        guard let text = part["text"] as? String else { return nil }
+                        count += text.count
+                    }
+                }
+            }
+            return count
+        }
+        let before = original["messages"] as? [[String: Any]]
+        let after = merged["messages"] as? [[String: Any]]
+        let delta = textCount(before).flatMap { prior in textCount(after).map { $0 - prior } }
+        let changed = !sameJSON(parameters(original), parameters(merged))
+        return .init(messagesBefore: before?.count, messagesAfter: after?.count, netTextCharsDelta: delta,
+                     bodyChanged: changed || !sameJSON(original["messages"], merged["messages"]), parametersChanged: changed)
+    }
+
+    /// Compare JSON values, not serialized bytes. Dictionary order is immaterial; array order isn't.
+    private static func sameJSON(_ lhs: Any?, _ rhs: Any?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil), (is NSNull, is NSNull): return true
+        case let (a as String, b as String): return a == b
+        case let (a as NSNumber, b as NSNumber):
+            return (CFGetTypeID(a) == CFBooleanGetTypeID()) == (CFGetTypeID(b) == CFBooleanGetTypeID()) && a == b
+        case let (a as [String: Any], b as [String: Any]):
+            return a.count == b.count && a.allSatisfy { sameJSON($0.value, b[$0.key]) }
+        case let (a as [Any], b as [Any]):
+            return a.count == b.count && zip(a, b).allSatisfy { sameJSON($0.0, $0.1) }
+        default: return false
+        }
+    }
 
     /// Decorate only the copy seen by the virtual ST fetch hook, never the confirmed wire body.
     public static func prepareVirtualPluginRequestBody(
@@ -90,9 +170,11 @@ public enum StoryToolCoordinationGuard {
         nativeToolNames: Set<String>
     ) -> StoryToolCoordinationResult {
         // Even a malformed original must not let an unfiltered plugin payload reach the network.
-        let originalObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] ?? [:]
+        let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any]
+        let originalObj = original ?? [:]
         guard var merged = (try? JSONSerialization.jsonObject(with: pluginBody)) as? [String: Any] else {
             return StoryToolCoordinationResult(
+                comparison: nil,
                 mergedBody: originalBody,
                 disablesNativeToolLoop: false,
                 nativeToolsPreserved: !nativeToolNames.isEmpty,
@@ -154,9 +236,11 @@ public enum StoryToolCoordinationGuard {
             nativePreserved = false
         }
 
-        let finalData = (try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])) ?? originalBody
+        let finalData = try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+        let comparison: StoryPluginNetworkReceipt.Comparison? = finalData == nil ? nil : original.map { compare($0, merged) }
         return StoryToolCoordinationResult(
-            mergedBody: finalData,
+            comparison: comparison,
+            mergedBody: finalData ?? originalBody,
             disablesNativeToolLoop: disablesNativeLoop,
             nativeToolsPreserved: nativePreserved,
             conflictNotice: notice
@@ -253,6 +337,28 @@ public enum StoryVirtualResponseParser {
         return Outcome(text: reply.text, toolCalls: calls)
     }
 
+    /// Only explicit provider metadata separates reasoning. Never guess from language or prose syntax.
+    private static func splitStructuredText(_ parts: [[String: Any]]) -> String? {
+        var thinking = "", prose = ""
+        for part in parts {
+            let type = part["type"] as? String
+            if type == "redacted_thinking" { continue }
+            let flag = part["thought"] as? NSNumber
+            let isThought = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            if isThought || type == "thinking" {
+                thinking += (part["thinking"] as? String) ?? (part["text"] as? String) ?? ""
+            } else if let text = part["text"] as? String {
+                prose += text
+            }
+        }
+        guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !thinking.isEmpty else { return prose }
+        // Delimiters inside the reasoning must not close the wrapper or start a Markdown fence.
+        let safe = thinking.replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: "`", with: "&#96;")
+        return "<think>\n\(safe)\n</think>\n" + prose
+    }
+
     private static func extractTextFromJSON(_ root: [String: Any]) -> String? {
         if let choices = root["choices"] as? [[String: Any]], let first = choices.first {
             if let message = first["message"] as? [String: Any],
@@ -266,14 +372,12 @@ public enum StoryVirtualResponseParser {
             if let text = first["text"] as? String { return text }
         }
         if let content = root["content"] as? [[String: Any]] {
-            let texts = content.compactMap { $0["text"] as? String }
-            if !texts.isEmpty { return texts.joined() }
+            return splitStructuredText(content)
         }
         if let candidates = root["candidates"] as? [[String: Any]],
            let content = candidates.first?["content"] as? [String: Any],
            let parts = content["parts"] as? [[String: Any]] {
-            let texts = parts.compactMap { $0["text"] as? String }
-            if !texts.isEmpty { return texts.joined() }
+            return splitStructuredText(parts)
         }
         if let content = root["content"] as? String { return content }
         if let reply = root["reply"] as? String { return reply }

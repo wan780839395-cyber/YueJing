@@ -490,8 +490,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let model: String?
     }
 
+    private struct NetworkAttempt {
+        let index: Int
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let comparison: StoryPluginNetworkReceipt.Comparison?
+        var received = false
+        var httpFailure = false
+    }
+
     private struct VirtualRequestContext {
         let turnReqID: String
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var attemptCount = 0
+        var attempts: [String: NetworkAttempt] = [:]
         let configuration: StoryModelConfiguration
         let originalBody: Data
         let nativeToolNames: Set<String>
@@ -780,9 +791,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
 
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedUptime) * 1000)
+        if plugins.count + hookTasks.count > 1, injectionCount > 0 || variableChangeCount > 0 || presetChangeCount > 0 || messageEditCount > 0 {
+            StoryPluginExecutionLogCenter.shared.record(.init(
+                sessionID: session.id, pluginID: "host-phase-total", pluginName: "宿主事件 · 阶段合计",
+                phase: phase.logPhase, engine: .wkWebViewHost, status: timedOut ? .timedOut : .effective,
+                durationMs: durationMs, promptInjectionsCount: injectionCount, variableUpdatesCount: variableChangeCount,
+                presetChangesCount: presetChangeCount, messageEditsCount: messageEditCount
+            ))
+        }
+        let attributable = plugins.count == 1 && hookTasks.isEmpty
         for plugin in plugins {
             let err = pluginErrorsByID[plugin.id]
-            let hasEffects = injectionCount > 0 || variableChangeCount > 0 || presetChangeCount > 0 || messageEditCount > 0
+            let hasEffects = attributable && (injectionCount > 0 || variableChangeCount > 0 || presetChangeCount > 0 || messageEditCount > 0)
             let status: StoryPluginExecutionEntry.Status
             let detail: String
             if let err, !err.isEmpty {
@@ -793,13 +813,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 detail = "常驻宿主事件等待超时（4.5s）"
             } else if hasEffects {
                 status = .effective
-                detail = plugin.usesBrowserNetworkHook
-                    ? "常驻 ST-Host 钩子已生效（已挂载虚拟 fetch 代理）"
-                    : "常驻 ST-Host 钩子已生效"
+                detail = "宿主事件已产生改动，网络请求另计。"
             } else if plugin.usesBrowserNetworkHook {
-                status = StoryPluginBridgeSettings.isVirtualFetchBridgeActive() ? .effective : .partialNetworkOnly
+                status = StoryPluginBridgeSettings.isVirtualFetchBridgeActive() ? .noOp : .partialNetworkOnly
                 detail = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
-                    ? "fetch 钩子已在常驻宿主就绪，将于发包时自动接入虚拟网络桥"
+                    ? "脚本声明了网络钩子，实际请求以共享链路回执为准。"
                     : "虚拟网络桥当前已暂停或被绕过"
             } else {
                 status = .noOp
@@ -813,10 +831,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 engine: .wkWebViewHost,
                 status: status,
                 durationMs: durationMs,
-                promptInjectionsCount: injectionCount,
-                variableUpdatesCount: variableChangeCount,
-                presetChangesCount: presetChangeCount,
-                messageEditsCount: messageEditCount,
+                promptInjectionsCount: attributable ? injectionCount : 0,
+                variableUpdatesCount: attributable ? variableChangeCount : 0,
+                presetChangesCount: attributable ? presetChangeCount : 0,
+                messageEditsCount: attributable ? messageEditCount : 0,
                 detailSummary: detail
             ))
         }
@@ -1017,11 +1035,45 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         entry.continuation.resume(throwing: error)
     }
 
+    // Only the shared bridge can attest to the final request. Transient routing IDs stay in memory.
+    private func recordAttempt(_ attempt: NetworkAttempt, failed: Bool) {
+        var stages: [StoryPluginNetworkReceipt.Stage] = [.hookDetected, .enteredBackendBridge]
+        if let comparison = attempt.comparison {
+            stages.append(comparison.bodyChanged ? .bodyModified : .bodyUnchanged)
+        } else {
+            stages.append(.fallbackOrFailed)
+        }
+        if attempt.received { stages.append(.responseReceived) }
+        if failed && attempt.comparison != nil { stages.append(.fallbackOrFailed) }
+        StoryPluginExecutionLogCenter.shared.record(.init(
+            sessionID: sessionID, pluginID: "virtual-fetch-bridge", pluginName: "共享网络链路",
+            phase: .preGeneration, engine: .wkWebViewHost, status: failed ? .failed : .effective,
+            durationMs: Int((ProcessInfo.processInfo.systemUptime - attempt.startedAt) * 1000),
+            networkReceipt: .init(stages: stages, comparison: attempt.comparison, attempt: attempt.index)
+        ))
+    }
+
+    private func finishAttempt(turnReqID: String, reqID: String, failed: Bool) {
+        guard activeVirtualRequestContext?.turnReqID == turnReqID,
+              let attempt = activeVirtualRequestContext?.attempts.removeValue(forKey: reqID) else { return }
+        recordAttempt(attempt, failed: failed || attempt.httpFailure)
+    }
+
     private func finishBackendStreams(turnReqID: String, abort: Bool) {
         guard let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
         activeVirtualRequestContext = nil
         ctx.deadline?.cancel()
         for task in ctx.backendStreamTasks.values { task.cancel() }
+        for attempt in ctx.attempts.values { recordAttempt(attempt, failed: true) }
+        var stages: [StoryPluginNetworkReceipt.Stage] = [.hookDetected]
+        if ctx.attemptCount > 0 { stages.append(.enteredBackendBridge) }
+        stages.append(abort ? .fallbackOrFailed : .responseParsed)
+        StoryPluginExecutionLogCenter.shared.record(.init(
+            sessionID: sessionID, pluginID: "virtual-fetch-bridge", pluginName: "共享网络链路",
+            phase: .preGeneration, engine: .wkWebViewHost, status: abort ? .failed : .effective,
+            durationMs: Int((ProcessInfo.processInfo.systemUptime - ctx.startedAt) * 1000),
+            networkReceipt: .init(stages: stages)
+        ))
         if isPageLoaded && (abort || !ctx.backendStreamTasks.isEmpty) {
             let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
             runScriptIgnoringResult("window.__stAbortAllVirtualFetches && window.__stAbortAllVirtualFetches(\(literal));")
@@ -1426,6 +1478,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                activeVirtualRequestContext?.turnReqID == turnReqID,
                let reqID = dict["reqId"] as? String {
                 activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)?.cancel()
+                finishAttempt(turnReqID: turnReqID, reqID: reqID, failed: true)
             }
 
         case "virtualExternalFetch":
@@ -1475,6 +1528,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             updatedCtx.conflictNotice = notice
         }
         updatedCtx.latestBackendRequestID = reqID
+        updatedCtx.attemptCount += 1
+        updatedCtx.attempts[reqID] = NetworkAttempt(index: updatedCtx.attemptCount, comparison: reconciled.comparison)
         updatedCtx.reconciledBody = reconciled.mergedBody
         updatedCtx.lastUpstreamError = nil
         activeVirtualRequestContext = updatedCtx
@@ -1483,6 +1538,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let approval = ctx.requireDirectApproval
         let dispatchHeaders: @MainActor @Sendable (Int, String) -> Void = { [weak self] status, contentType in
             guard self?.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) == true else { return }
+            self?.activeVirtualRequestContext?.attempts[reqID]?.received = true
+            self?.activeVirtualRequestContext?.attempts[reqID]?.httpFailure = !(200..<300).contains(status)
             self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType)
         }
         let dispatchChunk: @MainActor @Sendable (String) -> Void = { [weak self] b64 in
@@ -1504,10 +1561,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 )
                 guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
                 self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
+                self.finishAttempt(turnReqID: turnReqID, reqID: reqID, failed: false)
                 self.sendJSStreamEnd(reqID: reqID)
             } catch {
                 guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
                 self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
+                self.finishAttempt(turnReqID: turnReqID, reqID: reqID, failed: true)
                 if self.activeVirtualRequestContext?.latestBackendRequestID == reqID {
                     self.activeVirtualRequestContext?.lastUpstreamError = error
                 }
@@ -1634,15 +1693,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let ctx = activeVirtualRequestContext
 
         guard (200..<300).contains(status) else {
-            StoryPluginExecutionLogCenter.shared.record(.init(
-                sessionID: sessionID,
-                pluginID: "virtual-fetch-bridge",
-                pluginName: "虚拟 fetch 代理桥",
-                phase: .preGeneration,
-                engine: .wkWebViewHost,
-                status: .failed,
-                detailSummary: "虚拟 fetch 代理最终返回 HTTP \(status)"
-            ))
             entry.continuation.resume(throwing: StoryModelTransportError.http(status))
             return
         }
@@ -1654,15 +1704,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 contentType: contentType,
                 allowsTools: !(ctx?.disablesNativeToolLoop ?? false) && entry.allowsTools
             )
-            StoryPluginExecutionLogCenter.shared.record(.init(
-                sessionID: sessionID,
-                pluginID: "virtual-fetch-bridge",
-                pluginName: "虚拟 fetch 代理桥",
-                phase: .preGeneration,
-                engine: .wkWebViewHost,
-                status: .effective,
-                detailSummary: ctx?.conflictNotice ?? "已通过插件 window.fetch 链完成发包与流式回包"
-            ))
             entry.continuation.resume(returning: StoryVirtualGenerationResult(
                 text: parsed.text,
                 rawCalls: parsed.toolCalls,
@@ -1688,16 +1729,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
         // Plugin exceptions may contain endpoint details or raw response data.
         let upstreamError = activeVirtualRequestContext?.lastUpstreamError
-        let message = upstreamError.map { StoryAuxiliaryModelFailure.safeMessage(for: $0) } ?? "虚拟 fetch 执行异常"
-        StoryPluginExecutionLogCenter.shared.record(.init(
-            sessionID: sessionID,
-            pluginID: "virtual-fetch-bridge",
-            pluginName: "虚拟 fetch 代理桥",
-            phase: .preGeneration,
-            engine: .wkWebViewHost,
-            status: .failed,
-            detailSummary: message
-        ))
         entry.continuation.resume(throwing: upstreamError ?? StoryModelTransportError.network)
     }
 

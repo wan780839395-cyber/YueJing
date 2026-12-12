@@ -32,11 +32,6 @@ struct StoryConfigGroupCard<Content: View>: View {
                     appearance.surface,
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.65)
-                        .allowsHitTesting(false)
-                }
         }
     }
 }
@@ -48,59 +43,42 @@ struct StoryConfigActionRow: View {
     let title: String
     let subtitle: String
     let badgeText: String
+    @Environment(\.dynamicTypeSize) private var typeSize
     let isHighlighted: Bool
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let large = typeSize.isAccessibilitySize
+        return HStack(alignment: .center, spacing: 12) {
             Image(systemName: icon)
                 .font(.subheadline.weight(.medium))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(appearance.accent)
-                .frame(width: 30, height: 30)
-                .background(
-                    appearance.accentSoft.opacity(appearance.isDarkSurface ? 0.9 : 0.85),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .frame(width: 32, height: 32)
+                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(appearance.foreground)
-                    .lineLimit(1)
+                    .lineLimit(large ? nil : 2)
                 Text(subtitle)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(appearance.secondary)
-                    .lineLimit(2)
+                    .lineLimit(large ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 8)
-
-            if !badgeText.isEmpty {
-                HStack(spacing: 4) {
-                    if isHighlighted {
-                        Circle()
-                            .fill(appearance.accent)
-                            .frame(width: 5, height: 5)
-                            .accessibilityHidden(true)
-                    }
-                    Text(badgeText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
-                        .lineLimit(1)
+                if large && !badgeText.isEmpty {
+                    Text(badgeText).font(.footnote).foregroundStyle(appearance.accent)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    isHighlighted ? appearance.accentSoft : appearance.subtleSurface,
-                    in: Capsule()
-                )
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 4)
+            if !large && !badgeText.isEmpty {
+                Text(badgeText)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
             }
 
             Image(systemName: "chevron.right")
@@ -110,7 +88,7 @@ struct StoryConfigActionRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         .contentShape(Rectangle())
     }
 }
@@ -256,7 +234,7 @@ struct StoryIllustrationSettingsSubpage: View {
     var body: some View {
         let activeStyle = imageStyleStore.selectedPreset
         return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 24) {
                 StoryConfigGroupCard(title: "从文字到画面", appearance: appearance) {
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle(isOn: Binding(
@@ -388,11 +366,23 @@ struct StoryIllustrationSettingsSubpage: View {
 // MARK: - Shared Level-2 Subpage: 阅读表现与排版
 
 @MainActor
+struct StoryHapticSettingsRow: View {
+    let appearance: LibraryAppearance
+    @AppStorage(StoryHaptics.enabledKey) private var enabled = true
+    var body: some View {
+        Toggle("触觉反馈", isOn: $enabled)
+            .font(.callout).tint(appearance.accent).padding(.horizontal, 14).frame(minHeight: 60)
+            .accessibilityIdentifier("story.settings.haptics")
+    }
+}
+
+@MainActor
 struct StoryReadingDisplaySubpage: View {
     let appearance: LibraryAppearance
     var onOpenVisualStyle: (() -> Void)? = nil
     var isImmersiveReading: Bool? = nil
     var onToggleImmersive: (() -> Void)? = nil
+    var themeLabel: String = "调整"
 
     @AppStorage(StoryTurnFoldPolicy.storageKey) private var foldRecentTurns = StoryTurnFoldPolicy.defaultLimit
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
@@ -405,7 +395,10 @@ struct StoryReadingDisplaySubpage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 24) {
+                StoryConfigGroupCard(title: "操作手感", appearance: appearance) {
+                    StoryHapticSettingsRow(appearance: appearance)
+                }
                 if onOpenVisualStyle != nil || (isImmersiveReading != nil && onToggleImmersive != nil) {
                     StoryConfigGroupCard(title: "画面主题与阅读模式", appearance: appearance) {
                         VStack(spacing: 0) {
@@ -416,7 +409,7 @@ struct StoryReadingDisplaySubpage: View {
                                         icon: "wand.and.stars",
                                         title: "排版字体与视觉风格",
                                         subtitle: "字体字号 · 行距段距 · 色板氛围",
-                                        badgeText: "调整",
+                                        badgeText: themeLabel,
                                         isHighlighted: false
                                     )
                                 }
@@ -454,12 +447,8 @@ struct StoryReadingDisplaySubpage: View {
                                     .font(.footnote.weight(.semibold))
                                     .symbolRenderingMode(.hierarchical)
                                     .foregroundStyle(appearance.accent)
-                                    .frame(width: 30, height: 30)
-                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                            .strokeBorder(appearance.accent.opacity(0.18), lineWidth: 0.5)
-                                    }
+                                    .frame(width: 32, height: 32)
+                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("阅读留白与行距")

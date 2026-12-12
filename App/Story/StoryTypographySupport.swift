@@ -118,6 +118,7 @@ final class StoryTypographyObservableStore: ObservableObject {
 struct StoryTypographySettingsSection: View {
     let appearance: LibraryAppearance
     @ObservedObject var store: StoryTypographyObservableStore
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var settings: StoryReadingTypography {
         store.settings
@@ -166,14 +167,13 @@ struct StoryTypographySettingsSection: View {
                 }
             }
 
-            livePreviewCard
-
             fontFamilyPickerBlock
 
             if !store.importedFonts.isEmpty {
                 importedFontsBlock
             }
 
+            livePreviewCard
             slidersBlock
 
             presetHTMLCompatibilityToggle
@@ -360,14 +360,15 @@ struct StoryTypographySettingsSection: View {
         step: Double,
         idPrefix: String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: 6) {
+            layout {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
-                Spacer()
+                if !typeSize.isAccessibilitySize { Spacer() }
                 Text(valueText)
-                    .font(.caption.monospacedDigit())
+                    .font(.subheadline.monospacedDigit())
                     .foregroundStyle(appearance.accent)
             }
             HStack(spacing: 10) {
@@ -379,7 +380,7 @@ struct StoryTypographySettingsSection: View {
                     Image(systemName: "minus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 44)
                         .background(appearance.subtleSurface, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -398,7 +399,7 @@ struct StoryTypographySettingsSection: View {
                     Image(systemName: "plus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 44)
                         .background(appearance.subtleSurface, in: Circle())
                 }
                 .buttonStyle(.plain)
