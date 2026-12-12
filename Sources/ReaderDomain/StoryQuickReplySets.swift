@@ -10,7 +10,7 @@ public struct StoryQuickReplySetConfiguration: Codable, Sendable, Equatable {
     public struct Link: Codable, Sendable, Equatable, Identifiable {
         public let set: String
         public var isVisible: Bool
-        public var id: String { set }
+        public var id: String { self.set }
         public init(_ name: String, visible: Bool = true) {
             self.set = name
             self.isVisible = visible
