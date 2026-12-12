@@ -11,6 +11,7 @@ struct AutoReadControl: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.horizontalSizeClass) private var horizontalSize
+    @State private var choosingPace = false
 
     private enum PaceDisplayStyle {
         case regular, compact, stacked
@@ -84,7 +85,7 @@ struct AutoReadControl: View {
                     expandGap: !session.isRunning
                 ) {
                     playControl(fillsWidth: false)
-                    paceMenu(style: horizontalSize == .compact ? .compact : .regular)
+                    paceButton(style: horizontalSize == .compact ? .compact : .regular)
                 }
             }
         }
@@ -95,7 +96,7 @@ struct AutoReadControl: View {
     private var stackedLayout: some View {
         VStack(alignment: .leading, spacing: 6) {
             playControl(fillsWidth: true)
-            paceMenu(style: .stacked)
+            paceButton(style: .stacked)
         }
     }
 
@@ -133,21 +134,10 @@ struct AutoReadControl: View {
         .accessibilityIdentifier("reader.autoRead.play")
     }
 
-    private func paceMenu(style: PaceDisplayStyle) -> some View {
+    private func paceButton(style: PaceDisplayStyle) -> some View {
         let fillsWidth = style == .stacked
-        return Menu {
-            ForEach(mode == .paged ? AutoReadSession.intervals : AutoReadSession.speeds, id: \.self) { value in
-                Button {
-                    session.choose(value, for: mode)
-                } label: {
-                    let text = mode == .paged ? "每页 \(value) 秒" : speedTitle(value)
-                    if (mode == .paged ? session.seconds : session.speed) == value {
-                        Label(text, systemImage: "checkmark")
-                    } else {
-                        Text(text)
-                    }
-                }
-            }
+        return Button {
+            choosingPace = true
         } label: {
             paceLabelContent(style: style)
                 .padding(.horizontal, 12)
@@ -172,11 +162,19 @@ struct AutoReadControl: View {
                 }
                 .contentShape(RoundedRectangle(cornerRadius: controlCornerRadius, style: .continuous))
         }
+        .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent, cornerRadius: controlCornerRadius))
         .disabled(!controlsEnabled)
-        .opacity(controlsEnabled ? 1 : 0.38)
         .accessibilityLabel(paceCategoryTitle)
         .accessibilityValue(pace)
         .accessibilityIdentifier("reader.autoRead.pace")
+        .confirmationDialog("\(paceCategoryTitle) · 当前\(pace)", isPresented: $choosingPace, titleVisibility: .visible) {
+            ForEach(mode == .paged ? AutoReadSession.intervals : AutoReadSession.speeds, id: \.self) { value in
+                Button(mode == .paged ? "每页 \(value) 秒" : speedTitle(value)) {
+                    session.choose(value, for: mode)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     @ViewBuilder

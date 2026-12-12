@@ -156,7 +156,7 @@ struct ReaderFloatingToolsView: View {
                 chapterPanelContent(context)
                 Divider().padding(.horizontal, 12).accessibilityHidden(true)
             }
-            // Keep the same playback controls and their system menu mounted
+            // Keep the same playback controls and their speed selector mounted
             // while a start or pause changes the surrounding chapter tools.
             ReaderToolsPlaybackSection(
                 autoRead: autoRead,

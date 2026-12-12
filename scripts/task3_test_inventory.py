@@ -55,7 +55,7 @@ FILES = {
     "ProcessingReuseMeasurementTests/ProcessingReuseMeasurementTests.swift": """syntheticImportFirstOpenReopenAndNewServiceColdCache""",
     "YueJingHostTests/ReaderViewportLifecycleTests.swift": """rebuildKeepsDetachedAnchorUntilApplyAndRestoresTheScrolledWindow attachBeforeLateOldDismantlePreservesRestorationAndRejectsOldCallbacks""",
     "YueJingHostTests/ReaderInteractionInterruptionTests.swift": """interruptedDecelerationRecoversOnSameControllerWithoutMovingAnchor interruptionRevokesOldTouchAndAcceptsFreshIntent momentumAtTouchBeginStillStopsBeforeANewIdleTouchCanToggle viewportInterruptionForwardingIsIdempotentAndDetachedControllerIsInert""",
-    "YueJingHostTests/ReaderThemeUpdateTests.swift": """sameThemeUpdatesAreIdempotentAndRealChangesStillApply sameThemeDoesNotPreventANewWindowFromApplying""",
+    "YueJingHostTests/ReaderThemeUpdateTests.swift": """readerEdgeResolvesOffMainThreadInBothContrastModes sameThemeUpdatesAreIdempotentAndRealChangesStillApply sameThemeDoesNotPreventANewWindowFromApplying""",
     "YueJingHostTests/ReaderSceneAuthorityTests.swift": """nativeSceneAuthorityRejectsStaleOwnersAndDuplicatePhaseWrites""",
     "ReaderDomainTests/TXTSpeechCursorTests.swift": """speechWindowsPreserveEveryUnitAndOriginalAnchorAcrossChaptersAndEncodings narrationKeepsDecimalsAndClosingQuotesAndPrefersClauseBoundaries nextNarrationSentenceIsNotCutAtPreviousStorageWindow oversizedGraphemeAndCancellationNeverSkipOrRepeatSpeechScalars""",
     "YueJingHostTests/ReaderSpeechSessionTests.swift": """installedMandarinVoicePrefersQualityWithoutSwitchingDialect builtAppDeclaresAudioBackgroundMode pauseReplaysHeardSentenceAndRejectsOldCompletion backgroundPlaybackAdvancesAndRestoresOnlyWhenVisible speechFollowUsesAudibleStartAndManualReturnNotPrefetch speechFollowCoalescesWhileLockedAndDoesNotReattachOnUnlock lateSourceCannotStartAudioInNewBook""",
@@ -158,10 +158,10 @@ FILES = {
     "YueJingHostTests/StoryRecapTests.swift": """recapSearchesRenderedHistoryBySpeakerAndActWithoutExposingNotes longLateHitStaysInContextAndTargetCannotJumpAcrossBranches""",
 }
 COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 858, "TXTBlockDecoderTests": 6,
-          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 142,
+          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 143,
           "YueJingUITests": 18, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1062  # Declarations. Bool adds one execution, the migration matrix adds seven.
+TOTAL = 1063  # Declarations. Bool adds one execution, the migration matrix adds seven.
 MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
 PARAMETERIZED = {
     "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
@@ -172,7 +172,7 @@ PARAMETERIZED = {
                    "currentRevision", "currentProgress"]},
 }
 EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 866}
-EXECUTION_TOTAL = 1070
+EXECUTION_TOTAL = 1071
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

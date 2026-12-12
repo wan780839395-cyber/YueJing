@@ -8,6 +8,32 @@ import UIKit
 @MainActor
 @Suite(.serialized)
 struct ReaderThemeUpdateTests {
+    @Test func readerEdgeResolvesOffMainThreadInBothContrastModes() async {
+        let themes: [ReaderTheme] = [.paper, .light, .dark]
+        let edges = themes.map { ReaderVisualStyle.edgeUIColor(for: $0) }
+        // The same UIColor objects created for the UI must accept trait
+        // changes on a renderer thread. Resolving on the main actor alone
+        // cannot reproduce the executor trap seen while searching an EPUB.
+        let result = await Task.detached { @Sendable in
+            let normal = UITraitCollection(accessibilityContrast: .normal)
+            let high = UITraitCollection(accessibilityContrast: .high)
+            let standard = edges.map { $0.resolvedColor(with: normal) }
+            let increased = edges.map { $0.resolvedColor(with: high) }
+            return (Thread.isMainThread, standard, increased, edges.map { $0.resolvedColor(with: normal) })
+        }.value
+        let (onMain, standard, increased, restored) = result
+        #expect(!onMain)
+        #expect(standard == restored)
+        #expect(standard == [
+            UIColor(red: 215.0 / 255, green: 208.0 / 255, blue: 193.0 / 255, alpha: 1),
+            UIColor(red: 218.0 / 255, green: 224.0 / 255, blue: 217.0 / 255, alpha: 1),
+            UIColor(red: 58.0 / 255, green: 70.0 / 255, blue: 62.0 / 255, alpha: 1)
+        ])
+        let ink = UIColor(red: 0.20, green: 0.39, blue: 0.31, alpha: 1)
+        let mint = UIColor(red: 0.67, green: 0.80, blue: 0.72, alpha: 1)
+        #expect(increased == [ink, ink, mint])
+    }
+
     @Test func sameThemeUpdatesAreIdempotentAndRealChangesStillApply() async throws {
         try await withWindows { first, _, _ in
             let controller = ReaderViewController()

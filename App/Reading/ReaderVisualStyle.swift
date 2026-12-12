@@ -39,8 +39,14 @@ enum ReaderVisualStyle {
     }
 
     static func edge(for theme: ReaderTheme) -> Color {
+        Color(uiColor: edgeUIColor(for: theme))
+    }
+
+    static func edgeUIColor(for theme: ReaderTheme) -> UIColor {
         let dark = theme == .dark
-        return Color(uiColor: UIColor { traits in
+        // SwiftUI also resolves this provider on its asynchronous render queue.
+        // It must not inherit the main actor of the style factory.
+        return UIColor { @Sendable traits in
             if traits.accessibilityContrast == .high {
                 return dark
                     ? UIColor(red: 0.67, green: 0.80, blue: 0.72, alpha: 1)
@@ -54,7 +60,7 @@ enum ReaderVisualStyle {
             case .dark:
                 return UIColor(red: 58.0 / 255, green: 70.0 / 255, blue: 62.0 / 255, alpha: 1)
             }
-        })
+        }
     }
 
     static func accent(for theme: ReaderTheme) -> Color {
