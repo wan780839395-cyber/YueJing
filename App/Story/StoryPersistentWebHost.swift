@@ -6040,11 +6040,11 @@ extension StoryPersistentWebHost {
             try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
                 guard !Task.isCancelled else { reply.resume(throwing: CancellationError()); return }
                 commandCall = CommandCall(id: id, running: !encoded.isEmpty, reply: reply)
-                webView.callAsyncJavaScript(
+                webView.__callAsyncJavaScript(
                     "return await window.__yjReviewedCommands(command,rawArguments);",
-                    arguments: ["command": encoded, "rawArguments": arguments], in: nil, in: .page
-                ) { [weak self] result in
-                    let payload = (try? result.get()) as? String
+                    arguments: ["command": encoded, "rawArguments": arguments], inFrame: nil, in: .page
+                ) { [weak self] value, error in
+                    let payload = error == nil ? value as? String : nil
                     Task { @MainActor [weak self] in
                         guard let self, let request = self.commandCall, request.id == id else { return }
                         self.commandCall = nil

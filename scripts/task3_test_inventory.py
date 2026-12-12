@@ -161,11 +161,18 @@ COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 858, "TXTBlockDecoderTests": 
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 142,
           "YueJingUITests": 18, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1062  # Declaration identities; the Bool parameter adds one execution (1063).
-PARAMETERIZED = {"epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
-    "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]}}
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 859}
-EXECUTION_TOTAL = 1063
+TOTAL = 1062  # Declarations. Bool adds one execution, the migration matrix adds seven.
+MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
+PARAMETERIZED = {
+    "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
+        "signature": "(symlink:)", "argument": "symlink", "values": ["false", "true"]},
+    MIGRATION_TEST: {
+        "signature": "(_:)", "argument": "failure",
+        "values": ["source", "oldResource", "nodePack", "differentNodes", "progress", "publication",
+                   "currentRevision", "currentProgress"]},
+}
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 866}
+EXECUTION_TOTAL = 1070
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 
@@ -191,10 +198,12 @@ def source_names(path, text):
 
 
 def validate_source(root=ROOT):
-    actual = {}
+    actual, parameterized = {}, []
     for path in sorted((root / "Tests").rglob("*.swift")):
         relative = path.relative_to(root / "Tests").as_posix()
-        names = source_names(relative, path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        names = source_names(relative, text)
+        parameterized.extend(re.findall(r"@Test\([^\n]*\barguments\s*:[^\n]*\)\s+func\s+(\w+)", text))
         if names:
             actual[relative] = names
     expected = {p: n.split() for p, n in FILES.items()}
@@ -210,10 +219,18 @@ def validate_source(root=ROOT):
     if (sum(EXECUTION_COUNTS.values()) != EXECUTION_TOTAL
             or TOTAL + sum(len(spec["values"]) - 1 for spec in PARAMETERIZED.values()) != EXECUTION_TOTAL):
         raise ValueError("Frozen execution count mismatch")
+    if sorted(parameterized) != sorted(PARAMETERIZED):
+        raise ValueError("Parameterized declarations differ from reviewed inventory")
     parameter_source = (root / "Tests/ReaderDomainTests/EPUBLibraryTests.swift").read_text(encoding="utf-8")
     name = next(iter(PARAMETERIZED))
     if not re.search(r"@Test\(arguments: \[false, true\]\)\s+func " + name + r"\(symlink: Bool\)", parameter_source):
         raise ValueError("Reviewed Bool argument matrix changed")
+    migration = (root / "Tests/ReaderDomainTests/EPUBWOFF2ReadyMigrationTests.swift").read_text(encoding="utf-8")
+    values = re.search(r"enum Failure: CaseIterable, Sendable\s*\{\s*case ([\w,\s]+)\}", migration)
+    if (not re.search(r"@Test\(arguments: Failure\.allCases\)\s+func " + MIGRATION_TEST +
+                      r"\(_ failure: Failure\)", migration) or not values or
+            [v.strip() for v in values[1].split(",")] != PARAMETERIZED[MIGRATION_TEST]["values"]):
+        raise ValueError("Reviewed WOFF2 migration argument matrix changed")
     return {"kind": "SOURCE_INVENTORY_NOT_NATIVE", "groups": COUNTS, "selected": TOTAL,
             "execution_groups": EXECUTION_COUNTS, "selected_executions": EXECUTION_TOTAL,
             "parameterized": PARAMETERIZED, "excluded": EXCLUDED,
@@ -240,10 +257,11 @@ def parameter_events(text, expected):
     """Adapt only reviewed signatures in memory; retain every original argument row.
 
     Swift Testing reports a parent finish, not a separate console finish per argument.
-    A passing parent plus exactly both argument starts is necessary; the release gate
-    additionally requires both successful argument leaves in the real xcresult.
+    Each passing parent must enclose its own exact argument matrix. The result
+    gate independently verifies the corresponding leaves in the xcresult.
     """
     adapted, records = text, {}
+    pending = {i: line for i, line in enumerate(text.splitlines(), 1) if "Passing " in line}
     for name, spec in PARAMETERIZED.items():
         if name not in expected:
             continue
@@ -253,22 +271,25 @@ def parameter_events(text, expected):
         if len(starts) != 1 or len(ends) != 1 or not starts[0].start() < ends[0].start() or float(ends[0][1]) > 180:
             raise ValueError("Invalid parameterized parent events")
         rows = []
-        for number, line in enumerate(text.splitlines(), 1):
-            if "Passing " not in line:
-                continue
-            match = re.fullmatch(r"\u200b?(?:◇ )?Passing 1 argument " + spec["argument"] +
-                                 r" → (false|true)(?: \(Bool\))? to " + re.escape(signature) + r"\.?", line)
+        choices = "|".join(re.escape(v) for v in spec["values"])
+        value = (r"\.?(" + choices + r")" if name == MIGRATION_TEST else
+                 r"(" + choices + r")(?: \(Bool\))?")
+        pattern = re.compile(r"\u200b?(?:◇ )?Passing 1 argument " + re.escape(spec["argument"]) +
+                             r" → " + value + " to " + re.escape(signature) + r"\.?")
+        for number, line in list(pending.items()):
+            match = pattern.fullmatch(line)
             if not match:
-                raise ValueError("Unrecognized/foreign argument event")
+                continue
+            del pending[number]
             rows.append(dict(line=number, text=line, value=match[1]))
         start_line = text[:starts[0].start()].count("\n") + 1
         end_line = text[:ends[0].start()].count("\n") + 1
         if sorted(row["value"] for row in rows) != sorted(spec["values"]) or not all(start_line < row["line"] < end_line for row in rows):
-            raise ValueError("Missing/duplicate/out-of-order Bool argument execution")
+            raise ValueError("Missing/duplicate/out-of-order argument execution for " + name)
         records[name] = rows
         adapted = adapted.replace(signature, name + "()")
-    if not records and re.search(r"(?:^|\n)\u200b?(?:◇ )?Passing ", text):
-        raise ValueError("Unexpected parameterized execution")
+    if pending:
+        raise ValueError("Unrecognized/foreign argument event")
     return adapted, records
 
 
@@ -300,7 +321,7 @@ def self_check():
             signature = name + (spec["signature"] if spec else "()")
             row = f"◇ Test {signature} started.\n"
             if spec:
-                row += "".join(f"◇ Passing 1 argument symlink → {value} to {signature}\n" for value in spec["values"])
+                row += "".join(f"◇ Passing 1 argument {spec['argument']} → {value} to {signature}\n" for value in spec["values"])
             lines.append(row + f"✔ Test {signature} passed after 0.1 seconds.")
         tail = f"Test run with {COUNTS[group]} tests passed after 1 seconds.\n** TEST SUCCEEDED **"
         good = "\n".join(lines + [tail])

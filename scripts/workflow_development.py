@@ -213,6 +213,24 @@ def validate_build(receipt, identity, products):
     require(receipt.get('products') == tree_fingerprints(products), 'Build product bytes drift')
 
 
+def app_linkage(products, hashes):
+    """Check the actual host before spending the simulator budget on repeated launches."""
+    import check_webkit_linkage as linkage
+    app = products/'Debug-iphonesimulator/YueJing.app'
+    binary = app/'YueJing'
+    require(binary.is_file(), 'Missing simulator App executable')
+    records = {}
+    for path in (binary, app/'YueJing.debug.dylib'):
+        if path != binary and not path.exists():
+            continue
+        rel = path.relative_to(products).as_posix()
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        require(hashes.get(rel) == digest, 'Simulator App changed during linkage check: '+rel)
+        records[rel] = dict(sha256=digest, **linkage.inspect_macho(data))
+    return records
+
+
 def build_command(scheme, destination, derived, bundle, *, grouped=False):
     command = ['xcodebuild', 'build-for-testing', '-project', 'YueJing.xcodeproj', '-scheme', scheme,
             '-configuration', 'Debug', '-sdk', 'iphonesimulator', '-destination', destination,
@@ -381,6 +399,11 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                     broken.update(failed_targets((build_folder/'native.log').read_text(encoding='utf-8', errors='replace'), scheme))
                 else:
                     build.update(identity=identity, products=tree_fingerprints(derived/'Build/Products'))
+                    if grouped and scheme == 'YueJingUI':
+                        report = app_linkage(derived/'Build/Products', build['products'])
+                        build['simulator_linkage'] = report
+                        require(all(item['passed'] for item in report.values()),
+                                'Cannot start the App: a binary requires the unavailable Swift WebKit overlay')
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 stop_record(build, 'failed', exc)
             write_json(build_folder/'receipt.json', build)
@@ -440,7 +463,8 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                         groups.check_result(spec, counts, json.loads((folder/'xcresult-tests.json').read_bytes()),
                                             json.loads((folder/'xcresult-summary.json').read_bytes()))
                     elif spec['cases'][0] in inventory.PARAMETERIZED:
-                        freeze.parameter_result(json.loads((folder/'xcresult-tests.json').read_text(encoding='utf-8')))
+                        freeze.parameter_result(json.loads((folder/'xcresult-tests.json').read_text(encoding='utf-8')),
+                                                spec['cases'][0])
                     current['executions'] = counts['executions']
                     write_json(folder/'counts.json', counts)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:

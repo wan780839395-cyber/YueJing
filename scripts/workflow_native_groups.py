@@ -125,7 +125,7 @@ def check_result(spec, counts, document, summary):
             name = identifier.split('/')[-1].split('(')[0]
             if name in inventory.PARAMETERIZED:
                 from run_epub_freeze_validation import parameter_result
-                parameter_result(document)
+                parameter_result(document, name)
                 require(len(leaves) == executions(name) and
                         all(leaf.get('nodeType') == 'Arguments' and not leaf.get('children') for leaf in leaves),
                         'Unexpected parameter execution tree')

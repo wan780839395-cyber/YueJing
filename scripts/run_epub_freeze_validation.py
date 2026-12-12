@@ -488,15 +488,18 @@ def parse_log(group, raw, code, timed_out):
     return parse_log_for_spec(group, GROUPS[group], raw, code, timed_out)
 
 
-def parameter_result(document):
-    """Xcode16 test-results/tests: require both real Bool argument leaves, not parent-only green."""
-    name = next(iter(inventory.PARAMETERIZED))
+def parameter_result(document, name=None):
+    """Match each reviewed parameter leaf. An overall passing parent alone is insufficient."""
+    if name is None:
+        name = next(iter(inventory.PARAMETERIZED))
+    spec = inventory.PARAMETERIZED[name]
+    expected = sorted(spec["values"])
+    signature = name + spec["signature"]
     found = []
     parents = []
 
     def visit(node, inside=False):
         require(isinstance(node, dict), "Malformed xcresult test node")
-        signature = name + inventory.PARAMETERIZED[name]["signature"]
         labels = [str(node.get(key, "")) for key in ("nodeIdentifier", "name")]
         matches = any(label == signature or label.endswith("/" + signature) for label in labels)
         if matches and not inside:
@@ -510,22 +513,27 @@ def parameter_result(document):
             argument = str(node.get("name", "")).strip()
             if argument.startswith("(") and argument.endswith(")"):
                 argument = argument[1:-1]
-            value = re.fullmatch(r"(?:symlink:\s*)?(false|true)", argument)
-            require(value is not None and node.get("result") == "Passed", "Missing/failed/skipped parameter result")
-            found.append(value[1])
+            if name == inventory.MIGRATION_TEST:
+                from run_woff2_native import argument_value
+                found.append(argument_value(argument))
+            else:
+                value = re.fullmatch(r"(?:symlink:\s*)?(false|true)", argument)
+                require(value is not None, "Missing/failed/skipped parameter result")
+                found.append(value[1])
         for child in children:
             visit(child, inside)
 
     require(isinstance(document, dict) and isinstance(document.get("testNodes"), list), "Missing xcresult test tree")
     for node in document["testNodes"]:
         visit(node)
-    require(len(parents) == 1 and sorted(found) == ["false", "true"],
-            "Expected one declaration with exactly two successful Bool argument results")
+    require(len(parents) == 1 and sorted(found) == expected,
+            "Expected one declaration with all reviewed arguments for " + name)
     return dict(name=name, passed_arguments=sorted(found))
 
 
 def parameter_evidence(group, folder, bundle, *, export=False, group_specs=GROUPS):
-    if not any(name in inventory.PARAMETERIZED for name in group_specs[group]["cases"]):
+    names = [n for n in group_specs[group]["cases"] if n in inventory.PARAMETERIZED]
+    if not names:
         return None
     path = folder / "xcresult-tests.json"
     if export:
@@ -537,7 +545,10 @@ def parameter_evidence(group, folder, bundle, *, export=False, group_specs=GROUP
     if not export:
         live = xcresult_export(bundle, "tests")
         require(json.loads(live) == json.loads(raw), "xcresult argument export drift")
-    return dict(**parameter_result(json.loads(raw)), raw_sha256=compat.digest_bytes(raw))
+    document = json.loads(raw)
+    rows = [parameter_result(document, name) for name in names]
+    result = rows[0] if len(rows) == 1 else dict(cases=rows)
+    return dict(**result, raw_sha256=compat.digest_bytes(raw))
 
 
 def provenance(group, destination, bundle, scope):
@@ -1038,7 +1049,7 @@ def verify_group_xcresult(spec, bundle, *, exported_folder=None):
         visit(node)
     require(len(matches) == 1 and matches[0].get("result") == "Passed", "xcresult identity/result drift")
     if name in inventory.PARAMETERIZED:
-        parameter_result(tests)
+        parameter_result(tests, name)
     return tests
 
 
@@ -1511,7 +1522,7 @@ def summarize(*, publish=False):
                         parsed["parameter_xcresult"] = None
                         if case in inventory.PARAMETERIZED:
                             raw = (folder / "xcresult-tests.json").read_bytes()
-                            parsed["parameter_xcresult"] = dict(**parameter_result(json.loads(raw)),
+                            parsed["parameter_xcresult"] = dict(**parameter_result(json.loads(raw), case),
                                                                 raw_sha256=compat.digest_bytes(raw))
                         require(counts == parsed, "Summary counts differ from raw events")
                         row.update(status="passed", reason="本轮原始事件与通过回执一致；正式资格另行核验")

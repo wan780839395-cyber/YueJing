@@ -221,7 +221,9 @@ def test_counts(target, expected=None):
         raw = xcresult_export(OUT / (target + '.xcresult'), 'tests')
         with (OUT / (target + '-xcresult-tests.json')).open('xb') as output:
             output.write(raw)
-        parameter_result(json.loads(raw))
+        tests = json.loads(raw)
+        for name in parsed["parameter_events"]:
+            parameter_result(tests, name)
     report(target + "-counts.json", dict(source_commit=os.environ["GITHUB_SHA"],
            run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
            expected=count, inventory_sha256=digest(Path(inventory.__file__)),
@@ -360,7 +362,9 @@ def validate_group_events(target):
         saved = (folder / (target + '-xcresult-tests.json')).read_bytes()
         live = xcresult_export(folder / (target + '.xcresult'), 'tests')
         require(json.loads(saved) == json.loads(live), 'Parameter xcresult export drift')
-        events['parameter_result'] = parameter_result(json.loads(live))
+        tests = json.loads(live)
+        results = [parameter_result(tests, name) for name in arguments]
+        events['parameter_result'] = results[0] if len(results) == 1 else dict(cases=results)
     for case in events['cases']:
         for kind in ('starts', 'finishes', 'skips', 'issues'):
             for row in case[kind]:

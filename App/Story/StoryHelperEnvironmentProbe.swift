@@ -66,8 +66,9 @@ final class StoryHelperEnvironmentProbe: ObservableObject {
         stopping = false
         report = nil
         notice = "正在检查本页环境…"
-        view.callAsyncJavaScript(Self.script, arguments: ["id": id.uuidString], in: nil, in: world) { [weak self] result in
-            let payload = (try? result.get()) as? String
+        // Keep the named content world without importing the Swift WebKit overlay.
+        view.__callAsyncJavaScript(Self.script, arguments: ["id": id.uuidString], inFrame: nil, in: world) { [weak self] value, error in
+            let payload = error == nil ? value as? String : nil
             Task { @MainActor [weak self] in self?.finish(id, payload: payload) }
         }
         // The isolated script has its own clock and cleanup grace period.
@@ -80,9 +81,9 @@ final class StoryHelperEnvironmentProbe: ObservableObject {
     }
 
     private func stopScript(_ id: UUID) {
-        webView?.callAsyncJavaScript(
+        webView?.__callAsyncJavaScript(
             "const test=globalThis.__yjHelperTest; if(test?.id===id)test.stop('cancelled');",
-            arguments: ["id": id.uuidString], in: nil, in: world, completionHandler: { _ in }
+            arguments: ["id": id.uuidString], inFrame: nil, in: world, completionHandler: { _, _ in }
         )
     }
 

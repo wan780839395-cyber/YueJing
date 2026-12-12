@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import check_webkit_linkage as linkage
 import workflow_development as dev
 import workflow_native_groups as groups
 import run_epub_freeze_validation as freeze
@@ -31,10 +32,12 @@ def fixture(spec):
         else:
             lines.append('◇ Test ' + signature + ' started.')
             if name in dev.inventory.PARAMETERIZED:
+                param = dev.inventory.PARAMETERIZED[name]
                 case['children'] = []
-                for value in ('false', 'true'):
-                    lines.append(f'◇ Passing 1 argument symlink → {value} to {signature}.')
-                    case['children'].append(dict(name=value, nodeType='Arguments', result='Passed'))
+                for value in param['values']:
+                    label = '.' + value if name == dev.inventory.MIGRATION_TEST else value
+                    lines.append(f"◇ Passing 1 argument {param['argument']} → {label} to {signature}")
+                    case['children'].append(dict(name=label, nodeType='Arguments', result='Passed'))
             lines.append('✔ Test ' + signature + ' passed after 0.125 seconds.')
     n = len(spec['pairs'])
     if not ui:
@@ -137,16 +140,45 @@ class GroupedChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 groups.check_result(spec, counts, tree, {**summary, **change})
 
-    def test_parameter_leaf_omission_is_not_a_pass(self):
-        spec = next(s for s in SPECS if set(s['cases']).intersection(dev.inventory.PARAMETERIZED))
-        raw, tree, summary = fixture(spec)
-        cases = [c for suite in tree['testNodes'][0]['children'][0]['children'] for c in suite['children']]
-        case = next(c for c in cases if 'children' in c)
-        case['children'].pop()
-        with self.assertRaises(ValueError):
-            groups.check_result(spec, parsed(spec, raw), tree, summary)
+    def test_parameter_omissions_duplicates_and_failed_leaves_are_not_a_pass(self):
+        for name, param in dev.inventory.PARAMETERIZED.items():
+            spec = next(s for s in SPECS if name in s['cases'])
+            raw, tree, summary = fixture(spec)
+            counts = parsed(spec, raw)
+            groups.check_result(spec, counts, tree, summary)
+            self.assertEqual([event['value'] for event in counts['parameter_events'][name]], param['values'])
+            row = next(r for r in raw.splitlines(keepends=True) if b'Passing 1 argument' in r and name.encode() in r)
+            for replacement in (b'', row + row, row.replace(name.encode(), b'foreign')):
+                with self.assertRaises(ValueError):
+                    parsed(spec, raw.replace(row, replacement))
+            suites = tree['testNodes'][0]['children'][0]['children']
+            case = next(c for s in suites for c in s['children'] if c['name'] == groups.signature(name))
+            leaves = case['children']
+            for replacement in (leaves[1:], leaves[1:] + [leaves[-1]],
+                                [dict(leaves[0], result='Failed'), *leaves[1:]]):
+                case['children'] = replacement
+                with self.assertRaises(ValueError):
+                    groups.check_result(spec, counts, tree, summary)
 
-    def exercises(self, corrupt):
+    def test_unavailable_webkit_overlay_rejected_before_launch(self):
+        with TemporaryDirectory() as temp:
+            products = Path(temp)
+            app = products/'Debug-iphonesimulator/YueJing.app'
+            app.mkdir(parents=True)
+            exe, debug = app/'YueJing', app/'YueJing.debug.dylib'
+            exe.write_bytes(linkage.synthetic())
+            for blob in (linkage.synthetic(0xC), linkage.synthetic(symbol=True)):
+                debug.write_bytes(blob)
+                report = dev.app_linkage(products, dev.tree_fingerprints(products))
+                self.assertEqual([r['passed'] for r in report.values()], [True, False])
+            hashes = dev.tree_fingerprints(products)
+            debug.write_bytes(linkage.synthetic())
+            with self.assertRaisesRegex(ValueError, 'changed during linkage'):
+                dev.app_linkage(products, hashes)
+
+    def exercises(self, corrupt, *, failed_build=False, bad_link=False):
+        blocked = failed_build or bad_link
+        scheduled = [s for s in SPECS if not blocked or s['scheme'] != 'YueJingUI']
         builds, tests = [], []
 
         def run(cmd, path, budget, *, cwd):
@@ -157,10 +189,20 @@ class GroupedChecks(unittest.TestCase):
                 product = Path(cmd[cmd.index('-derivedDataPath') + 1])/'Build/Products'
                 product.mkdir(parents=True)
                 (product/'fixture.txt').write_bytes(b'synthetic')
+                if scheme == 'YueJingUI':
+                    if failed_build:
+                        path.write_bytes(b'error: synthetic app compilation failure')
+                        return 65, False
+                    app = product/'Debug-iphonesimulator/YueJing.app'
+                    app.mkdir(parents=True)
+                    (app/'YueJing').write_bytes(linkage.synthetic())
+                    if bad_link:
+                        (app/'YueJing.debug.dylib').write_bytes(linkage.synthetic(0xC))
                 path.write_bytes(b'fixture')
             else:
                 self.assertEqual(cmd[1], 'test-without-building')
-                spec = SPECS[len(tests)]
+                spec = scheduled[len(tests)]
+                self.assertEqual(spec['scheme'], scheme)
                 tests.append(scheme)
                 raw, tree, summary = fixture(spec)
                 if corrupt and len(tests) == 1:
@@ -177,14 +219,22 @@ class GroupedChecks(unittest.TestCase):
             data = dev.execute(PLAN, output, root=Path(temp), runner=run, identity_factory=lambda s: {'scheme': s},
                                exporter=lambda *a, **kw: None)
             self.assertEqual(builds, ['ReaderDomain', 'YueJingUI'])
-            self.assertEqual(len(tests), len(SPECS))
+            self.assertEqual(len(tests), len(scheduled))
+            ui = data['builds'][1]
+            self.assertEqual(ui['status'], 'failed' if blocked else 'passed')
+            self.assertEqual('simulator_linkage' in ui, not failed_build)
+            if bad_link:
+                self.assertIn('overlay', ui['error'])
             self.assertEqual(data['selected_declarations'], len(data['cases']))
             self.assertFalse(data['release_qualified'])
             self.assertEqual(len(workflow_case_layers.replay(output)), data['selected_declarations'])
             for i, case in enumerate(data['cases'], 1):
                 receipt = json.loads((output/f'case-{i:04d}/execution.json').read_bytes())
                 self.assertEqual(case, receipt)
-                if corrupt and case['evidence'] == 'group-01':
+                if blocked and case['target'] != 'ReaderDomainTests':
+                    self.assertEqual(case['status'], 'blocked')
+                    self.assertNotIn('executions', case)
+                elif corrupt and case['evidence'] == 'group-01':
                     self.assertEqual(case['status'], 'unverified')
                     self.assertNotIn('executions', case)
                 else:
@@ -192,8 +242,15 @@ class GroupedChecks(unittest.TestCase):
                     self.assertEqual(case['test_body_seconds'], 0.125)
                     self.assertLess(case['start_line'], case['finish_line'])
                     self.assertTrue((output/case['evidence']/'counts.json').is_file())
-            self.assertEqual(data['status'], 'failed' if corrupt else 'passed')
-            self.assertEqual(data['native_executions'], None if corrupt else data['planned_executions'])
+            failed = corrupt or blocked
+            self.assertEqual(data['status'], 'failed' if failed else 'passed')
+            self.assertEqual(data['native_executions'], None if failed else data['planned_executions'])
+
+    def test_failed_app_build_never_inspects_missing_products(self):
+        self.exercises(False, failed_build=True)
+
+    def test_unlaunchable_app_never_credited_and_independent_domain_still_runs(self):
+        self.exercises(False, bad_link=True)
 
     def test_complete_simulated_schedule(self):
         self.exercises(False)
