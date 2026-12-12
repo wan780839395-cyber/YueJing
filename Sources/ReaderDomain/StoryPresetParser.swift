@@ -622,9 +622,10 @@ enum StoryPresetParser {
         )
         if let squash, squash["enabled"]?.bool == true {
             let separator = squash["enable_squashed_separator"]?.bool == true ? squash["squashed_separator_string"]?.string : nil
-            format.chatSquash = .init(separator: separator ?? squash["separator"]?.string ?? "\n\n",
-                                      prefix: squash["prefix_system"]?.string ?? squash["prefix"]?.string ?? "",
-                                      suffix: squash["suffix_system"]?.string ?? squash["suffix"]?.string ?? "")
+            let divider: String = separator ?? squash["separator"]?.string ?? "\n\n"
+            let leading: String = squash["prefix_system"]?.string ?? squash["prefix"]?.string ?? ""
+            let trailing: String = squash["suffix_system"]?.string ?? squash["suffix"]?.string ?? ""
+            format.chatSquash = StoryPresetChatFormat.Squash(separator: divider, prefix: leading, suffix: trailing)
         }
         format.newGroupChatPrompt = root["new_group_chat_prompt"]?.string
         format.newExampleChatPrompt = root["new_example_chat_prompt"]?.string

@@ -257,7 +257,7 @@ public enum StoryTavernService {
         let request = try makeRequest(grant: grant, method: method, path: path, body: body)
         guard !Task.isCancelled else { throw Failure.cancelled }
         guard await approve(request) else { throw Task.isCancelled ? Failure.cancelled : Failure.denied }
-        @MainActor func isCurrent() -> Bool {
+        let isCurrent: @MainActor @Sendable () -> Bool = {
             !Task.isCancelled && permission() == grant && networkAllowed()
         }
         guard isCurrent() else { throw Failure.revoked }

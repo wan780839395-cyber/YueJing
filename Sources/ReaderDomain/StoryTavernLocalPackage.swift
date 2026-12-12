@@ -185,7 +185,9 @@ private actor PackageReader {
     private var failure: StoryTavernPackageError?
 
     init(url: URL) throws {
-        guard let archive = try? Archive(url: url, accessMode: .read) else { throw StoryTavernPackageError.invalidArchive }
+        let archive: Archive
+        do { archive = try Archive(url: url, accessMode: .read) }
+        catch { throw StoryTavernPackageError.invalidArchive }
         var entries: [String: ZIPFoundation.Entry] = [:]
         for entry in archive {
             try Task.checkCancellation()

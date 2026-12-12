@@ -281,6 +281,14 @@ struct StoryTavernWorldbookAPITests {
         let fresh: Fields = ["uid": 0, "_yjNew": true, "content": "", "key": ["initial"], "position": 0, "depth": 6,
                              "disable": true, "sticky": NSNull(), "cooldown": NSNull(), "delay": NSNull()]
         let empty = Bridge(records: [], sessionID: id, chatBinding: "Book")
+        let legacy = try webKitRoundTrip(["id": 0, "content": "legacy"])
+        let unnumbered = try webKitRoundTrip(["content": "automatic"])
+        let allocated = try empty.changes([legacy, unnumbered], name: "Book")
+        #expect(allocated.rows.first { $0.content == "legacy" }?.triggers?.sourceEntryID == "0")
+        #expect(allocated.rows.first { $0.content == "automatic" }?.triggers?.sourceEntryID == "1")
+        #expect(throws: Bridge.Failure.self) {
+            try empty.changes([["uid": NSNull(), "content": "invalid"]], name: "Book")
+        }
         let created = try empty.changes([webKitRoundTrip(fresh)], name: "Book")
         let row = try #require(created.rows.first)
         #expect(row.sessionID == id.uuidString && UUID(uuidString: row.id) != nil && row.content.isEmpty)

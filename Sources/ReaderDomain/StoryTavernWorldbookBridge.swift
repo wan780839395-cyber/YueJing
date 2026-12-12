@@ -294,7 +294,8 @@ public struct StoryTavernWorldbookBridge: Sendable {
         }
         for payload in entries {
             let rawID = payload["id"] as? String
-            let rawUID = payload["uid"] ?? (payload["id"] as? Int)
+            var rawUID = payload["uid"]
+            if rawUID == nil, let legacyID = payload["id"] as? Int { rawUID = legacyID }
             var uid = (rawUID as? Int) ?? (rawUID as? String).flatMap(Int.init)
             // Older helpers may put the native record ID into uid instead of id.
             if uid == nil, let key = rawID ?? (rawUID as? String) {
