@@ -183,7 +183,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let presetID: String?
     public let messages: [StoryModelMessage]
     public let parameters: [String: String]
-    public let omittedTurns: Int
+    public var omittedTurns: Int { contextReport.omittedSequences.count }
     public let contextReport: StoryContextReport
     public let worldBookEvidence: [StoryWorldBook.MatchEvidence]
     public let worldBookNames: [String]
@@ -856,7 +856,7 @@ enum StoryGenerationBuilder {
                                                              rewinding: tavern.hookWrite?.rewinding ?? tavern.rewindingGlobals)
         return .init(id: tavern.hookWrite?.pendingUser?.id ?? UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: skipReason == nil,
                      illustrationDirectorSkipReason: skipReason, presetName: preset?.summary.name, presetID: preset?.summary.id,
-                     messages: messages, parameters: parameters, omittedTurns: omissions.count,
+                     messages: messages, parameters: parameters,
                      contextReport: report, worldBookEvidence: hits.evidence,
                      worldBookNames: worldBook.entries.map { $0.name ?? "" },
                      worldBookAccess: tavern.worldBookAccess?.projected(for: session),

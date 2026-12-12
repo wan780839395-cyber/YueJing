@@ -6527,7 +6527,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let currentID = parent.sessionID
                 let token = dict["gzipToken"] as? String
                 startOperation { host in
-                    @MainActor func current() -> Bool {
+                    let current: @MainActor @Sendable () -> Bool = {
                         !Task.isCancelled && host.webView === webView && host.parent.sessionID == currentID &&
                         id == selected.id && !selected.disabled && !host.parent.task.disabled &&
                         host.parent.task.id == selected.id && host.parent.task.commands.utf8.elementsEqual(selected.commands.utf8)

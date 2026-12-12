@@ -2363,14 +2363,31 @@ extension LibraryStore {
     /// edits, persona changes or a different reply at the same sequence.
     func storyGenerationHistory(for session: StorySession) throws -> (turns: [StoryTurn], revision: Int) {
         try StoryTurnError.protect {
-            try queue.read { db in
-                guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
-                                                arguments: [session.id.uuidString]) else { throw StoryTurnError.unavailableSession }
-                let stored = try StoryRows.decode(row)
-                guard stored.roleName == session.roleName, session.isSameCast(as: stored),
-                      stored.customOpening == session.customOpening else { throw StoryTurnError.staleCount }
-                return (try StoryTurnRows.list(sessionID: session.id, in: db), row["historyRevision"] as Int)
-            }
+            try queue.read { db in try Self.generationHistory(for: session, in: db) }
+        }
+    }
+
+    private static func generationHistory(for session: StorySession, in db: Database) throws -> (turns: [StoryTurn], revision: Int) {
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                         arguments: [session.id.uuidString]) else { throw StoryTurnError.unavailableSession }
+        let stored = try StoryRows.decode(row)
+        guard stored.roleName == session.roleName, session.isSameCast(as: stored),
+              stored.customOpening == session.customOpening else { throw StoryTurnError.staleCount }
+        return (try StoryTurnRows.list(sessionID: session.id, in: db), row["historyRevision"] as Int)
+    }
+
+    // Pin the browser projection to the very same read as the transcript revision.
+    private func hookSnapshot(for session: StorySession, turns: [StoryTurn], lastID: UUID?, hearingFrom: Int?) throws
+        -> (turns: [StoryTurn], revision: Int, input: StoryTavernHookView) {
+        try queue.read { db in
+            let history = try StoryTurnError.protect { try Self.generationHistory(for: session, in: db) }
+            let total = history.turns.count
+            guard turns.count == total - (lastID == nil ? 0 : 1),
+                  lastID == nil || history.turns.last?.id == lastID,
+                  history.turns.prefix(turns.count).elementsEqual(turns) else { throw StoryTurnError.staleCount }
+            let input = try StoryTavernInputs(session.id, through: turns.count, of: total, in: db)
+                .browserView(for: session, through: turns.count, hearingFrom: hearingFrom, in: db)
+            return (history.turns, history.revision, input)
         }
     }
 
@@ -2382,16 +2399,10 @@ extension LibraryStore {
                                          browserEvents: Bool = true,
                                           pluginContinuation: StoryPluginContinuation? = nil) async throws -> StoryTavernHookWorkspace {
         try Task.checkCancellation()
-        let history = try storyGenerationHistory(for: session)
-        let total = history.turns.count
-        guard turns.count == total - (lastID == nil ? 0 : 1),
-              lastID == nil || history.turns.last?.id == lastID,
-              history.turns.prefix(turns.count).elementsEqual(turns) else { throw StoryTurnError.staleCount }
         let first = session.heardTurns(turns).first(where: \.isHearingProjection)?.sequence
-        let input = try queue.read { db in
-            try StoryTavernInputs(session.id, through: turns.count, of: total, in: db)
-                .browserView(for: session, through: turns.count, hearingFrom: first, in: db)
-        }
+        let history = try hookSnapshot(for: session, turns: turns, lastID: lastID, hearingFrom: first)
+        let total = history.turns.count
+        let input = history.input
         let globals = StoryGlobalVariablesStore.visible(StoryGlobalVariablesStore.load(), sessionID: session.id, rewinding: lastID != nil)
         var work = StoryTavernHookWrite(session: session, requestID: requestID, revision: history.revision,
                                        count: total, cutoff: turns.count, original: input, value: input,

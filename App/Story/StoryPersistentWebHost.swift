@@ -2721,7 +2721,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             let token = dict["gzipToken"] as? String
             let document = pageID
             startPageOperation(nativeRequest: true) { host in
-                @MainActor func mounted() -> Bool {
+                let mounted: @MainActor @Sendable () -> Bool = {
                     !Task.isCancelled && !host.tornDown && host.pageID == document && host.workspace?.isSealed != true
                 }
                 @MainActor func current() -> Bool {
