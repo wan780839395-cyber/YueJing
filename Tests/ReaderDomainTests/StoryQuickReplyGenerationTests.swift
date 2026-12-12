@@ -47,7 +47,8 @@ struct StoryQuickReplyGenerationTests {
         let room = try await scene(f)
         try await book(f, session: room)
         var library = try actions()
-        #expect(!library.contains(where: \.participatesInGeneration))
+        let includesGeneration = library.contains(where: \.participatesInGeneration)
+        #expect(!includesGeneration)
         for index in library.indices { library[index].offersEventPreviews = true }
         var options = StoryTavernConfiguration()
         let frame = try await f.store.storyTavernHookWorkspace(for: room, requestID: UUID(), turns: [], rewindingLast: nil,

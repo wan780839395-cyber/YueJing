@@ -72,7 +72,7 @@ struct StoryTavernPackageReview: View {
                     Text("只在本机解析清单和依赖。安装不会运行新脚本。启用前请核对来源和脚本内容。")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let package, package.manifests.count > 1 {
-                        Picker("选择扩展", selection: Binding(get: { request?.path ?? "" }, set: choose)) {
+                        Picker("选择扩展", selection: Binding(get: { request?.path ?? "" }, set: { path in choose(path) })) {
                             Text("请选择").tag("")
                             ForEach(package.manifests, id: \.self) { path in Text(path).tag(path) }
                         }

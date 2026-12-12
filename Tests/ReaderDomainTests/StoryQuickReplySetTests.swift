@@ -32,7 +32,8 @@ struct StoryQuickReplySetTests {
         let encoded = try JSONEncoder().encode(view)
         let roundTrip = try JSONDecoder().decode([Action].self, from: encoded)
         #expect(roundTrip.allSatisfy { $0.activeSetScopes == nil })
-        #expect(StoryQuickReplyBindings().resolving(original).allSatisfy(\.isActive))
+        let allActive = StoryQuickReplyBindings().resolving(original).allSatisfy(\.isActive)
+        #expect(allActive)
         #expect(StoryQuickReplyBindings(global: .init()).resolving(original).allSatisfy { !$0.isActive })
     }
 

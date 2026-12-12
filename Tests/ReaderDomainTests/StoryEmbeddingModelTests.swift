@@ -30,7 +30,8 @@ struct StoryEmbeddingModelTests {
             defaults.set(true, forKey: StoryEmbeddingModelVault.enabledKey)
             let config = try chat.validated()
             try store.approve(StoryEmbeddingApproval(chat: config, model: "vector", profile: profile))
-            return try #require(store.active(for: config))
+            let granted = try store.active(for: config)
+            return try #require(granted)
         }
     }
     private let target = "https://vector.invalid/a/v1/embeddings"

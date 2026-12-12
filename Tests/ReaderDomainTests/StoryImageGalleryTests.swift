@@ -140,7 +140,8 @@ struct StoryImageGalleryTests {
         #expect(rows.compactMap(\.sourceSequence) == [4, 2, 2, 2, 1])
         let inline = scene(5, narration: "第二章 舟\n灯")
         let versions = rows.filter { $0.scene?.key == inline.key }
-        let latest = try #require(versions.first(where: \.isSelected))
+        let selectedVersion = versions.first(where: \.isSelected)
+        let latest = try #require(selectedVersion)
         let previous = try #require(versions.first(where: { !$0.isSelected }))
         #expect(latest.sourceImageID == v2.id && latest.previousImageID == previous.id)
         #expect(latest.scene?.source?.turnID == original.source?.turnID)

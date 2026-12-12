@@ -55,7 +55,8 @@ struct StoryWorldBookOwnershipTests {
         #expect(all.filter { $0.applies(to: legacy) } == [local, shared])
         let impersonate = StoryWorldBook.ScanContext(session: legacy, generationType: .impersonate)
         let trial = StoryWorldBook(entries: all.map(\.entry)).references(turns: [], action: "", context: impersonate)
-        #expect(trial.evidence.allSatisfy(\.outsideOwner))
+        let allOutsideOwner = trial.evidence.allSatisfy(\.outsideOwner)
+        #expect(allOutsideOwner)
     }
 
     @Test func legacySourceLabelsDoNotBindAndConflictingOwnersFailClosed() throws {

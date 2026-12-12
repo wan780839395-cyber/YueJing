@@ -104,7 +104,7 @@ struct StoryHearingEditor: View {
                 if plan.members.isEmpty {
                     Text("请先在「玩家与群聊角色」中添加角色。")
                 } else if let memberID {
-                    Picker("谁知道这些事", selection: Binding(get: { memberID }, set: selectMember)) {
+                    Picker("谁知道这些事", selection: Binding(get: { memberID }, set: { id in selectMember(id) })) {
                         ForEach(Array(plan.members.enumerated()), id: \.element.id) { index, person in
                             Text("\(index + 1) · \(person.card.promptName)\(person.isPresent ? "" : "（离场）")")
                                 .tag(person.id)
