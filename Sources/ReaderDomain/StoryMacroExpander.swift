@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Only preset/worldbook templates are interpreted. Replacement values (including braces, $ and \) are literal.
@@ -15,11 +16,31 @@ enum StoryMacroExpander {
         var lastSwipeId: Int = 1
         var isMobile: Bool = true
         var messageSeed: Int = 0
+        var pickChatID: UUID?
+        var outlets: [String: String] = [:], characterNames: [String] = []
+        var card: StoryCardFields?
+        var summary = "", generationType = "normal"
+        var maxContext: Int?, maxResponse: Int?
+        var firstIncludedMessageId = 0
+        var expandingTemplates: Set<String> = []
     }
 
-    private static let token = try! NSRegularExpression(
-        pattern: #"(?<!\{)\{\{(//[^}]*|random:[^{}]+|[Dd]ate[Tt]ime[Ff]ormat\s+[^{}]+|[Rr]oll\s+[^{}]+|[A-Za-z_][A-Za-z0-9_]*(?:::[^{}]*|:\d*[dD]\d+(?:[+-]\d+)?)?)\}\}(?!\})"#
-    )
+    private static let parameterized: Set<String> = [
+        "var", "getvar", "getglobalvar", "xbgetvar", "setvar", "setglobalvar", "addvar", "addglobalvar",
+        "incvar", "incglobalvar", "decvar", "decglobalvar", "random", "pick", "calc", "timediff", "outlet",
+        "deletevar", "deleteglobalvar", "hasvar", "hasglobalvar", "roll", "datetimeformat", "charfirstmessage",
+        "newline", "space", "trim", "reverse"
+    ]
+
+    private static let conditionMacros: Set<String> = [
+        "user", "char", "description", "personality", "scenario", "persona", "ismobile", "input", "summary",
+        "group", "groupnotmuted", "notchar", "charifnotgroup", "model", "idle_duration", "idleduration",
+        "mesexamples", "mesexamplesraw", "charversion", "char_version", "original", "lastgenerationtime",
+        "lastswipeid", "lastusermessage", "lastcharmessage", "lastmessage", "lastchatmessage", "lastmessageid",
+        "maxcontext", "maxcontexttokens", "maxresponse", "maxresponsetokens", "maxprompt", "lastgenerationtype",
+        "currentswipeid", "allchatrange", "firstincludedmessageid", "charprompt", "charinstruction",
+        "chardepthprompt", "charcreatornotes", "charfirstmessage", "noop"
+    ]
 
     static func expand(_ template: String, user: String, character: String, variables: [String: String],
                        remainingBytes: inout Int) throws -> String {
@@ -36,32 +57,60 @@ enum StoryMacroExpander {
     }
 
     static func expand(_ template: String, user: String, character: String, variables: inout [String: String], globalVariables: inout [String: String], context: Context = Context(), remainingBytes: inout Int) throws -> String {
-        var current = template
-        for pass in 0..<5 {
-            var passBudget = pass == 0 ? remainingBytes : max(0, StoryBuffer.maxBytes)
-            let beforeBytes = current.utf8.count
-            let (next, changed) = try expandOnce(current, user: user, character: character, variables: &variables, globalVariables: &globalVariables, context: context, remainingBytes: &passBudget)
-            if pass == 0 {
-                remainingBytes = passBudget
-            } else {
-                let delta = next.utf8.count - beforeBytes
-                if delta > 0 {
-                    guard delta <= remainingBytes else { throw StoryGenerationError.budget }
-                    remainingBytes -= delta
-                }
-            }
-            current = next
-            if !changed { break }
-        }
-        return current
+        var locals = variables, globals = globalVariables, available = remainingBytes
+        let result = try render(StoryMacroSyntax.aliasText(template), user: user, character: character, variables: &locals,
+                                globalVariables: &globals, context: context, remainingBytes: &available)
+        variables = locals
+        globalVariables = globals
+        remainingBytes = available
+        return result
     }
 
-    private static func expandOnce(_ template: String, user: String, character: String, variables: inout [String: String], globalVariables: inout [String: String], context: Context, remainingBytes: inout Int) throws -> (String, Bool) {
+    private static func render(_ template: String, user: String, character: String, variables: inout [String: String],
+                               globalVariables: inout [String: String], context: Context, remainingBytes: inout Int,
+                               pickPath: String = "") throws -> String {
+        var parentOffset = 0, argumentIndex = 0
+        var sourceHash: SHA256?
+        func pickIndex(at offset: Int, count: Int) -> Int {
+            if sourceHash == nil {
+                let chat = context.pickChatID?.uuidString ?? String(context.messageSeed)
+                var hash = SHA256()
+                hash.update(data: Data("\(chat)/\(pickPath)/\(template.utf8.count):".utf8))
+                hash.update(data: Data(template.utf8))
+                sourceHash = hash
+            }
+            guard var hash = sourceHash else { return 0 }
+            hash.update(data: Data("/\(offset)".utf8))
+            let value = hash.finalize().prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            return Int(value % UInt64(count))
+        }
+
+        func literal(_ value: String) -> String {
+            guard value.contains("\\") else { return value }
+            return value.replacingOccurrences(of: #"\{"#, with: "{").replacingOccurrences(of: #"\}"#, with: "}")
+        }
+
+        func argument(_ raw: String) throws -> String {
+            argumentIndex += 1
+            guard raw.contains("{{") else { return literal(raw) }
+            var budget = StoryBuffer.maxBytes
+            return try render(raw, user: user, character: character, variables: &variables,
+                              globalVariables: &globalVariables, context: context, remainingBytes: &budget,
+                              pickPath: "\(pickPath)/\(parentOffset).\(argumentIndex)")
+        }
+
+        func referencedTemplate(_ key: String, _ raw: String) throws -> String {
+            guard !context.expandingTemplates.contains(key) else { return "" }
+            guard raw.contains("{{") || raw.contains("<") else { return raw }
+            var nested = context, budget = StoryBuffer.maxBytes
+            nested.expandingTemplates.insert(key)
+            return try render(StoryMacroSyntax.aliasText(raw), user: user, character: character, variables: &variables,
+                              globalVariables: &globalVariables, context: nested, remainingBytes: &budget)
+        }
+
         let source = template as NSString
         var end = 0, result = ""
         var trimNextLeading = false
-        var didReplace = false
-
         func append(_ value: String) throws {
             var chunk = value
             if trimNextLeading {
@@ -93,109 +142,151 @@ enum StoryMacroExpander {
             }
         }
 
-        for match in token.matches(in: template, range: NSRange(location: 0, length: source.length)) {
-            let literalRange = NSRange(location: end, length: match.range.location - end)
-            if literalRange.length > 0 {
-                try append(source.substring(with: literalRange))
-            }
-            let rawToken = source.substring(with: match.range)
-            let body = source.substring(with: match.range(at: 1))
-
-            if body.hasPrefix("//") {
-                // SillyTavern comment macro {{// ...}} expands to empty string.
-                didReplace = true
-                end = NSMaxRange(match.range)
-                continue
-            }
-
-            let loweredBody = body.lowercased()
-            if loweredBody.hasPrefix("random:"), !loweredBody.hasPrefix("random::") {
-                let choices = body.dropFirst(7).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                try append(choices.randomElement() ?? "")
-                didReplace = true
-                end = NSMaxRange(match.range)
-                continue
-            }
-            if loweredBody.hasPrefix("datetimeformat ") {
-                let fmt = String(body.dropFirst("datetimeformat ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                try append(formatDate(context.now, format: fmt.isEmpty ? "yyyy-MM-dd HH:mm" : fmt))
-                didReplace = true
-                end = NSMaxRange(match.range)
-                continue
-            }
-            if loweredBody.hasPrefix("roll ") {
-                let spec = String(loweredBody.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let rolled = try evaluateDice(spec) {
-                    try append(rolled)
-                    didReplace = true
-                } else {
-                    try append(rawToken)
+        let tags = StoryMacroSyntax.tags(in: template)
+        var index = 0
+        while index < tags.count {
+            let tag = tags[index]
+            parentOffset = tag.range.location
+            argumentIndex = 0
+            let preceding = NSRange(location: end, length: tag.range.location - end)
+            if preceding.length > 0 { try append(literal(source.substring(with: preceding))) }
+            let rawToken = source.substring(with: tag.range)
+            end = NSMaxRange(tag.range)
+            index += 1
+            var scope: String?
+            if let close = tag.end {
+                let finish = tags[close].range
+                let length = finish.location - end
+                if length >= 0 {
+                    scope = source.substring(with: NSRange(location: end, length: length))
+                    end = NSMaxRange(finish)
+                    index = close + 1
                 }
-                end = NSMaxRange(match.range)
+            }
+            if tag.head == "//" { continue }
+            if tag.head == "if", let first = tag.arguments.first,
+               let branch = scope ?? (tag.arguments.count == 2 ? tag.arguments[1] : nil) {
+                var condition = first
+                let invert = condition.hasPrefix("!")
+                if invert { condition = String(condition.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if condition.hasPrefix(".") || condition.hasPrefix("$") ||
+                    conditionMacros.contains(condition.lowercased()) {
+                    condition = "{{" + condition + "}}"
+                }
+                let selected = StoryMacroSyntax.selectedBranch(branch, when: StoryMacroSyntax.truth(try argument(condition)) != invert)
+                try append(StoryMacroSyntax.scope(try argument(selected), preserve: tag.preserve))
                 continue
             }
-
-            let parts = body.components(separatedBy: "::")
-            let head = parts[0].lowercased()
-            let global = ["getglobalvar", "setglobalvar", "addglobalvar", "incglobalvar", "decglobalvar"].contains(head)
-            let beforeLen = result.utf8.count
+            if let shorthand = StoryMacroSyntax.Shorthand(tag.body) {
+                let op = shorthand.operation, key = shorthand.key, global = shorthand.global
+                let old = readVar(key, global: global), before = old ?? ""
+                let useExisting = (op.hasPrefix("??") && old != nil) || (op.hasPrefix("||") && StoryMacroSyntax.truth(old))
+                if op.isEmpty || useExisting { try append(before); continue }
+                let rhs = try argument(shorthand.value)
+                switch op {
+                case "=", "??=", "||=":
+                    writeVar(rhs, at: key, global: global)
+                    if op != "=" { try append(rhs) }
+                case "??", "||": try append(rhs)
+                case "==", "!=": try append(String((before == rhs) == (op == "==")))
+                case ">", ">=", "<", "<=":
+                    guard let a = Double(before), let b = Double(rhs) else { try append("false"); continue }
+                    let yes = op == ">" ? a > b : (op == ">=" ? a >= b : (op == "<" ? a < b : a <= b))
+                    try append(String(yes))
+                default:
+                    let increment = op == "++" || op == "--"
+                    let delta = increment ? "1" : rhs
+                    if let a = Double(old ?? "0"), let b = Double(delta) {
+                        let next = a + (op.hasPrefix("-") ? -b : b)
+                        guard next.isFinite else { continue }
+                        let formatted = Int(exactly: next).map(String.init) ?? String(next)
+                        writeVar(formatted, at: key, global: global)
+                        if increment { try append(formatted) }
+                    } else if op == "+=" { writeVar(before + rhs, at: key, global: global) }
+                }
+                continue
+            }
+            let head = tag.head
+            if (!tag.arguments.isEmpty || scope != nil) && !parameterized.contains(head) {
+                // Unsupported syntax may belong to an extension. Never execute nested
+                // argument side effects while returning an opaque tag or scope.
+                if head != "banned" && head != "noop" {
+                    try append(source.substring(with: NSRange(location: tag.range.location, length: end - tag.range.location)))
+                }
+                continue
+            }
+            var parts = [head]
+            for item in tag.arguments { parts.append(try argument(item)) }
+            if let scope { parts.append(try argument(StoryMacroSyntax.scope(scope, preserve: tag.preserve))) }
+            let global = head.hasSuffix("globalvar")
             switch head {
-            case "group": try append(context.group); didReplace = true
-            case "model": try append(context.model); didReplace = true
-            case "input": try append(context.input); didReplace = true
-            case "idle_duration": try append(context.idleDuration); didReplace = true
-            case "charifnotgroup": try append(context.group.isEmpty ? character : ""); didReplace = true
-            case "description": try append(context.description); didReplace = true
-            case "personality": try append(context.personality); didReplace = true
-            case "scenario": try append(context.scenario); didReplace = true
-            case "mesexamples", "mesexamplesraw": try append(context.mesExamples); didReplace = true
-            case "charversion", "char_version": try append(context.charVersion); didReplace = true
-            case "original": try append(context.original); didReplace = true
-            case "banned": try append(""); didReplace = true
-            case "lastgenerationtime": try append(context.lastGenerationTime); didReplace = true
-            case "ismobile": try append(context.isMobile ? "true" : "false"); didReplace = true
-            case "lastswipeid": try append(String(max(1, context.lastSwipeId))); didReplace = true
+            case "group", "groupnotmuted":
+                let members = context.characterNames.isEmpty ? character : context.characterNames.joined(separator: ", ")
+                try append(context.group.isEmpty ? members : context.group)
+            case "notchar":
+                try append(([user] + context.characterNames.filter { $0 != character }).joined(separator: ", "))
+            case "model": try append(context.model)
+            case "input": try append(context.input)
+            case "idle_duration", "idleduration": try append(context.idleDuration)
+            case "charifnotgroup":
+                let solo = context.characterNames.isEmpty ? context.group.isEmpty : context.characterNames.count == 1
+                try append(solo ? character : "")
+            case "description": try append(context.description)
+            case "personality": try append(referencedTemplate("personality", context.personality))
+            case "scenario": try append(referencedTemplate("scenario", context.scenario))
+            case "mesexamples", "mesexamplesraw": try append(context.mesExamples)
+            case "charversion", "char_version": try append(context.card?.characterVersion ?? context.charVersion)
+            case "original": try append(referencedTemplate("original", context.original))
+            case "banned": try append("")
+            case "lastgenerationtime": try append(context.lastGenerationTime)
+            case "ismobile": try append(context.isMobile ? "true" : "false")
+            case "lastswipeid": try append(String(max(1, context.lastSwipeId)))
             case "user" where parts.count == 1:
-                try append(user); didReplace = true
+                try append(user)
             case "char" where parts.count == 1:
-                try append(character); didReplace = true
+                try append(character)
             case "persona" where parts.count == 1:
-                try append(context.persona); didReplace = true
-            case "newline" where parts.count == 1:
-                try append("\n"); didReplace = true
+                try append(context.persona)
+            case "newline", "space":
+                let count = parts.count == 1 ? 1 : Int(parts[1])
+                guard let count, count >= 0, parts.count <= 2 else { try append(rawToken); continue }
+                guard count <= remainingBytes else { throw StoryGenerationError.budget }
+                try append(String(repeating: head == "space" ? " " : "\n", count: count))
             case "trim" where parts.count == 1:
                 trimTrailingWhitespace()
                 trimNextLeading = true
-                didReplace = true
+            case "trim" where scope != nil && parts.count == 2: try append(parts[1])
+            case "reverse" where parts.count == 2: try append(String(parts[1].reversed()))
             case "lastusermessage" where parts.count == 1:
-                try append(context.lastUserMessage); didReplace = true
+                try append(context.lastUserMessage)
             case "lastcharmessage" where parts.count == 1:
-                try append(context.lastCharMessage); didReplace = true
+                try append(context.lastCharMessage)
             case "lastmessage" where parts.count == 1:
-                try append(context.lastMessage); didReplace = true
+                try append(context.lastMessage)
+            case "lastchatmessage" where parts.count == 1:
+                let previous = context.lastCharMessage.isEmpty ? context.lastMessage : context.lastCharMessage
+                try append(previous.trimmingCharacters(in: .whitespacesAndNewlines))
             case "lastmessageid" where parts.count == 1:
-                try append(String(context.lastMessageId)); didReplace = true
+                try append(String(context.lastMessageId))
             case "time" where parts.count == 1:
-                try append(formatDate(context.now, format: "HH:mm")); didReplace = true
+                try append(formatDate(context.now, format: "HH:mm"))
             case "date" where parts.count == 1:
-                try append(formatDate(context.now, format: "yyyy-MM-dd")); didReplace = true
+                try append(formatDate(context.now, format: "yyyy-MM-dd"))
             case "isotime" where parts.count == 1:
-                try append(formatDate(context.now, format: "HH:mm:ss")); didReplace = true
+                try append(formatDate(context.now, format: "HH:mm"))
             case "isodate" where parts.count == 1:
-                try append(formatDate(context.now, format: "yyyy-MM-dd")); didReplace = true
+                try append(formatDate(context.now, format: "yyyy-MM-dd"))
             case "weekday" where parts.count == 1:
-                try append(formatDate(context.now, format: "EEEE")); didReplace = true
+                try append(formatDate(context.now, format: "EEEE"))
             case "var" where parts.count == 2 && !parts[1].isEmpty:
                 if let val = StoryVariablePath.read(parts[1], in: variables) {
                     try append(val)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
             case "getvar", "getglobalvar", "xbgetvar":
                 if parts.count == 2 && !parts[1].isEmpty {
                     try append(readVar(parts[1], global: global) ?? "")
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
@@ -204,7 +295,6 @@ enum StoryMacroExpander {
                     let value = parts.dropFirst(2).joined(separator: "::")
                     let parsed: Any = (try? JSONSerialization.jsonObject(with: Data(value.utf8), options: [])) ?? value
                     writeVar(parsed, at: parts[1], global: global)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
@@ -215,10 +305,10 @@ enum StoryMacroExpander {
                     let value: String
                     if let lhs = Double(current ?? "0"), let rhs = Double(delta), lhs.isFinite, rhs.isFinite {
                         let sum = lhs + rhs
-                        value = (sum.rounded() == sum && abs(sum) < 1e12) ? String(Int(sum)) : String(sum)
+                        guard sum.isFinite else { continue }
+                        value = Int(exactly: sum).map(String.init) ?? String(sum)
                     } else { value = (current ?? "") + delta }
                     writeVar(value, at: parts[1], global: global)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
@@ -227,69 +317,67 @@ enum StoryMacroExpander {
                     let step: Double = head.hasPrefix("inc") ? 1 : -1
                     let current = Double(readVar(parts[1], global: global) ?? "0") ?? 0
                     let next = current + step
-                    let formatted = (next.rounded() == next && abs(next) < 1e12) ? String(Int(next)) : String(next)
+                    guard next.isFinite else { continue }
+                    let formatted = Int(exactly: next).map(String.init) ?? String(next)
                     writeVar(formatted, at: parts[1], global: global)
                     try append(formatted)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
-            case "random":
-                if parts.count >= 2 {
-                    try append(parts.dropFirst().randomElement() ?? "")
-                    didReplace = true
-                } else {
-                    try append(rawToken)
-                }
-            case "pick":
-                if parts.count >= 2 {
-                    let choices = Array(parts.dropFirst())
-                    let idx = abs(context.messageSeed &+ context.lastMessageId &+ choices.count) % choices.count
-                    try append(choices[idx])
-                    didReplace = true
-                } else {
-                    try append(rawToken)
-                }
+            case "random", "pick":
+                let choices = StoryMacroSyntax.choices(Array(parts.dropFirst()))
+                guard !choices.isEmpty else { continue }
+                if head == "random" { try append(choices.randomElement() ?? "") }
+                else { try append(choices[pickIndex(at: tag.range.location, count: choices.count)]) }
             case "calc":
                 if parts.count >= 2, let evaluated = evaluateCalc(parts.dropFirst().joined(separator: "::")) {
                     try append(evaluated)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
             case "timediff":
                 if parts.count >= 3, let diff = evaluateTimeDiff(parts[1], parts[2]) {
                     try append(diff)
-                    didReplace = true
                 } else {
                     try append(rawToken)
                 }
-            case "outlet":
-                try append("")
-                didReplace = true
+            case "outlet" where parts.count == 2:
+                try append(referencedTemplate("outlet:" + parts[1], context.outlets[parts[1]] ?? ""))
+            case "deletevar", "deleteglobalvar":
+                if parts.count == 2 { writeVar(nil, at: parts[1], global: global) }
+            case "hasvar", "hasglobalvar":
+                try append(String(parts.count == 2 && readVar(parts[1], global: global) != nil))
+            case "roll" where parts.count == 2:
+                try append(evaluateDice(parts[1]) ?? rawToken)
+            case "datetimeformat" where parts.count == 2:
+                let fmt = parts[1].replacingOccurrences(of: "YYYY", with: "yyyy").replacingOccurrences(of: "DD", with: "dd")
+                try append(formatDate(context.now, format: fmt))
+            case "maxcontext", "maxcontexttokens": try append(context.maxContext.map(String.init) ?? "")
+            case "maxresponse", "maxresponsetokens": try append(context.maxResponse.map(String.init) ?? "")
+            case "maxprompt": try append(context.maxContext.map { String(max(0, max(0, $0) - max(0, context.maxResponse ?? 0))) } ?? "")
+            case "lastgenerationtype": try append(context.generationType)
+            case "currentswipeid": try append(String(max(1, context.lastSwipeId)))
+            case "allchatrange": try append("0-\(max(0, context.lastMessageId))")
+            case "firstincludedmessageid": try append(String(context.firstIncludedMessageId))
+            case "summary": try append(context.summary)
+            case "charprompt": try append(context.card?.systemPrompt ?? "")
+            case "charinstruction": try append(context.card?.postHistoryInstructions ?? "")
+            case "chardepthprompt": try append(context.card?.depthPrompt?.prompt ?? "")
+            case "charcreatornotes": try append(context.card?.creatorNotes ?? "")
+            case "charfirstmessage":
+                let greetings = [context.card?.firstMessage ?? ""] + (context.card?.alternateGreetings ?? [])
+                let number = parts.count > 1 ? Int(parts[1]) ?? -1 : 0
+                try append(greetings.indices.contains(number) ? greetings[number] : "")
+            case "noop": break
             default:
-                if head.hasPrefix("roll:") {
-                    let spec = String(head.dropFirst(5))
-                    if let rolled = try evaluateDice(spec) {
-                        try append(rolled)
-                        didReplace = true
-                    } else {
-                        throw StoryGenerationError.unsupported
-                    }
-                } else {
-                    // Unknown / future SillyTavern macros remain literal without blocking.
-                    try append(rawToken)
-                }
+                if parts.count == 1, let value = readVar(tag.body, global: false) { try append(value) }
+                else if let close = tag.end {
+                    try append(source.substring(with: NSRange(location: tag.range.location, length: NSMaxRange(tags[close].range) - tag.range.location)))
+                } else { try append(rawToken) }
             }
-            if trimNextLeading && result.utf8.count == beforeLen {
-                didReplace = true
-            }
-            end = NSMaxRange(match.range)
         }
-        if end < source.length {
-            try append(source.substring(from: end))
-        }
-        return (result, didReplace)
+        if end < source.length { try append(literal(source.substring(from: end))) }
+        return result
     }
 
     private static func evaluateDice(_ spec: String) throws -> String? {
@@ -312,7 +400,9 @@ enum StoryMacroExpander {
         guard n >= 0, let m = Int(mStr), m > 0 else { return nil }
         var total = modifier
         if m == 1 {
-            total += n
+            let (sum, overflow) = total.addingReportingOverflow(n)
+            guard !overflow else { throw StoryGenerationError.unsupported }
+            total = sum
         } else {
             for i in 0..<n {
                 if i.isMultiple(of: 1024) { try Task.checkCancellation() }
@@ -367,7 +457,7 @@ enum StoryMacroExpander {
             return val
         }
         guard let d = parseExpr(), idx == chars.count, d.isFinite else { return nil }
-        return (d.rounded() == d && abs(d) < 1e12) ? String(Int(d)) : String(d)
+        return Int(exactly: d).map(String.init) ?? String(d)
     }
 
     private static func evaluateTimeDiff(_ rawA: String, _ rawB: String) -> String? {

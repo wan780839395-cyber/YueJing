@@ -32,6 +32,45 @@ struct StoryCharacterBuildAndDeconstructionTests {
         #expect(refunded.remainingPoints == 5)
         #expect(StoryCharacterBuildLedger.canRemovePickedTrait(flaw, ledger: refunded))
         #expect(StoryCharacterBuildLedger.canAddPickedKeepsake(keepsake, currentPicked: [], currentRolled: [], ledger: refunded))
+
+        func key(_ id: String, _ version: String = "v1") -> StoryCreationDraft.BookKey {
+            .init(LibraryBook(id: id, title: "同名书", encodingRaw: "utf8", versionID: version,
+                              byteCount: 5, utf16Count: 5, addedAt: 1))
+        }
+        var draft = StoryCreationDraft()
+        draft.selectBook(key("a"))
+        draft.world.race = "灵族"
+        draft.world.origin = "山城"
+        draft.world.build.attributes = StoryCharacterDifficulty.hard.defaultAttributes
+        draft.world.build.rolledTraits = [fine]
+        draft.world.build.rolledKeepsakes = [keepsake]
+        draft.world.build.rollTicketsSpent = 6
+        draft.world.build.misfortuneCompensation = 1
+        draft.world.build.realm = .init(id: "a", name: "学徒", cost: 3, summary: "", promptRule: "")
+        draft.world.build.replaceOpening("甲序幕", dossier: "甲小传")
+        let paid = draft.world.build.ledger
+        draft.world.selectDifficulty(.normal)
+        #expect(draft.world.build.ledger == paid && draft.world.build.attributes.totalAllocated == 18)
+        draft.world.selectDifficulty(.unlimited)
+        #expect(draft.world.build.rolledTraits.isEmpty && draft.world.build.dossier == nil)
+        draft.world.build.rolledTraits = [flaw]
+        draft.world.selectDifficulty(.normal)
+        #expect(draft.world.build.ledger == paid && draft.world.build.rolledTraits == [fine])
+        draft.selectBook(key("b"))
+        #expect(draft.world.origin.isEmpty && draft.world.race.isEmpty && draft.world.build.realm == nil)
+        #expect(draft.world.build.rolledKeepsakes.isEmpty && draft.world.build.ledger.rollTicketsSpent == 0)
+        #expect(draft.world.build.opening.isEmpty && draft.world.build.dossier == nil)
+        draft.world.build.replaceOpening("乙手写")
+        draft.selectBook(key("a", "v2"))
+        #expect(draft.world.build.opening.isEmpty)
+        draft.selectBook(key("a"))
+        #expect(draft.world.build.opening == "甲序幕" && draft.world.build.dossier == "甲小传")
+        #expect(draft.world.build.ledger == paid && draft.world.build.rolledKeepsakes == [keepsake])
+        draft.world.build.replaceOpening("本地序幕")
+        #expect(draft.world.build.dossier == nil)
+        draft.selectBook(nil)
+        draft.selectBook(key("b"))
+        #expect(draft.world.build.opening == "乙手写")
     }
 
     @Test func blindBoxRollChargesNonRefundableTicketsAndCapsNegativeFlaws() {
@@ -276,6 +315,22 @@ extension StoryCharacterBuildAndDeconstructionTests {
         let illustrated = try plan.applying(#"[{"anchor":"她举杯","prompt":"Moonlit toast"}]"#)
         #expect(illustrated.text == before + hidden + "<game>" + scene + "\n[img: Moonlit toast]\n" + after + "</game>")
         #expect(try StoryIllustrationDirector.plan("<thinking>未收束 <game>", limit: 1) == nil)
+
+        let longSource = String(repeating: "雾", count: 45_000) + "\n🌙雨停。\n她推开门。"
+        let large = try #require(try StoryIllustrationDirector.plan(longSource, limit: 2))
+        let chinese = String(repeating: "青石路上的月光", count: 900)
+        let response = """
+        [null,{"paragraph":false,"prompt":"错位"},{"anchor":"不存在","prompt":"跳过"},
+        {"anchor":"雨停","prompt":"\(chinese)"},{"paragraph":2,"prompt":"重复"},
+        {"paragraph":3,"prompt":"<bad>"},{"paragraph":3,"prompt":"窗外\\n微光"},{"paragraph":1,"prompt":"多余"}]
+        """
+        let located = try large.applying(response)
+        #expect(located.prompts == [chinese, "窗外 微光"])
+        #expect(located.text.contains("🌙雨停。\n[img: \(chinese)]\n"))
+        #expect(located.text.hasSuffix("她推开门。\n[img: 窗外 微光]\n"))
+        #expect(throws: StoryIllustrationDirector.Failure.self) {
+            try large.applying(#"[{"paragraph":9,"prompt":"无有效锚点"}]"#)
+        }
     }
 }
 
@@ -322,6 +377,7 @@ extension StoryCharacterBuildAndDeconstructionTests {
         preset.scheduledTasks = ["first", "second"].map { name in
             .init(id: name, name: name, commands: "", interval: 1, floorType: "all", triggerTiming: "after_ai", disabled: false, buttonActivated: false, autoEnabled: true, extractRegex: StoryPresetScheduledTask.defaultExtractRegex, scaffold: [.init(role: "system", text: name)])
         }
+        for index in preset.scheduledTasks.indices { preset.scheduledTasks[index].automaticModelCallsAllowed = true }
         _ = try await f.store.saveStoryPreset(preset)
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "R", premise: "")
         let turn = try await f.store.playStoryTurn(sessionID: session.id, expectedCount: 0, action: "Walk")

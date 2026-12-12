@@ -3,7 +3,7 @@ import ReaderDomain
 import SwiftUI
 
 /// Local story launch and resume flow under Explore -> AI Story.
-/// Reuses `LibraryViewModel` book catalog & import pipeline; never invokes remote AI models.
+/// Book selection uses local recommendations unless the player opts into remote analysis.
 @MainActor
 struct StoryLaunchView: View {
     private enum Route: Equatable {
@@ -34,32 +34,25 @@ struct StoryLaunchView: View {
     @State private var hasLoadedSessions = false
     @State private var loadErrorMessage: String?
 
-    @State private var selectedBookID: String?
+    @State private var creation = StoryCreationDraft()
+    @AppStorage("story.autoAnalyzeSelectedBook") private var autoAnalyzeBook = false
+    @State private var adjustedAxes: Set<StoryPersonalityAxis> = []
+    private var selectedBookID: String? { creation.book?.id }
+    @State private var isChoosingBook = false
     @State private var roleKind: StoryRoleKind = .canon
     @State private var roleName: String = ""
     @State private var profileGender: String = ""
     @State private var profileAge: String = ""
-    @State private var profileRace: String = ""
-    @State private var profileOrigin: String = ""
     @State private var profileAppearanceNote: String = ""
     @State private var profileInitialRelationship: String = ""
-    @State private var profileDifficulty: StoryCharacterDifficulty = .normal
-    @State private var profileAttributes: StoryCharacterAttributes = StoryCharacterDifficulty.normal.defaultAttributes
-    @State private var pickedTraits: [StoryCharacterTrait] = []
-    @State private var rolledTraits: [StoryCharacterTrait] = []
-    @State private var pickedKeepsakes: [StoryCharacterKeepsake] = []
-    @State private var rolledKeepsakes: [StoryCharacterKeepsake] = []
-    @State private var rollTicketsSpent: Int = 0
-    @State private var misfortuneCompensation: Int = 0
     @State private var personalityCompass: StoryPersonalityCompass = StoryPersonalityCompass()
     @State private var openingCompanion: StoryOpeningCompanion = StoryOpeningCompanion()
-    @State private var selectedRealm: StoryCharacterRealmOption? = nil
-    @State private var worldDeconstruction: StoryWorldDeconstructionResult? = nil
+    @State private var worldIntel: (result: StoryWorldDeconstructionResult, source: String)?
+    private var worldDeconstruction: StoryWorldDeconstructionResult? { worldIntel?.result }
     @State private var isDeconstructingWorld = false
     @State private var deconstructionError: String? = nil
     @State private var deconstructionTask: Task<Void, Never>? = nil
-    @State private var deconstructedBookID: String? = nil
-    @State private var activeDeconstructionBookID: String? = nil
+    @State private var analysisRequestID: UUID?
     @State private var wizardPage: StorySetupWizardPage = .bookAndIdentity
     @State private var wizardTransitionForward = true
     @State private var isOpeningPreviewExpanded = false
@@ -72,17 +65,17 @@ struct StoryLaunchView: View {
     @State private var isPresentingCardTemplatePicker = false
     @State private var premise: String = ""
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
-    @State private var customOpeningText: String = ""
-    @State private var polishedDossier: String? = nil
+    @AppStorage("story.globalPresetDisabled") private var globalPresetDisabled = false
     @State private var isGeneratingOpening = false
+    @State private var streamingOpening: String?
     @State private var openingGenerationError: String?
     @State private var openingStatusMessage: String?
     @State private var activeOpeningRequestID: UUID?
     @State private var openingTask: Task<Void, Never>?
     @State private var modelConfig: StoryModelConfiguration?
-    @State private var summaryModelName: String?
-    @State private var imageModelName: String?
     @State private var isPresentingConfigCenter = false
+    @State private var isPresentingFreeStory = false
+    @State private var isPresentingChatImport = false
     @State private var isPresentingModelConfig = false
     @State private var isStartingStory = false
     @State private var startErrorMessage: String?
@@ -102,7 +95,6 @@ struct StoryLaunchView: View {
     @State private var hubAtmospherePulse = 0
     @State private var navigationTheme: StoryWorldTheme?
     @State private var latestSequences: [UUID: Int] = [:]
-    @State private var shelfAnchor: UUID?
     @State private var shelfThemes: [UUID: StoryWorldTheme] = [:]
 
     @FocusState private var focusedField: FocusField?
@@ -111,7 +103,7 @@ struct StoryLaunchView: View {
 
     private var selectedBook: LibraryBook? {
         guard let selectedBookID else { return nil }
-        return model.books.first { $0.id == selectedBookID }
+        return model.books.first { $0.id == selectedBookID && StoryCreationDraft.BookKey($0) == creation.book }
     }
 
     private var trimmedRoleName: String {
@@ -147,67 +139,51 @@ struct StoryLaunchView: View {
     }
 
     private var trimmedCustomOpening: String {
-        customOpeningText.trimmingCharacters(in: .whitespacesAndNewlines)
+        creation.world.build.opening.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var currentBuildLedger: StoryCharacterBuildLedger {
-        StoryCharacterBuildLedger.compute(
-            difficulty: profileDifficulty,
-            attributes: profileAttributes,
-            pickedTraits: pickedTraits,
-            rolledTraits: rolledTraits,
-            pickedKeepsakes: pickedKeepsakes,
-            rolledKeepsakes: rolledKeepsakes,
-            rollTicketsSpent: rollTicketsSpent,
-            misfortuneCompensation: misfortuneCompensation,
-            realmSpent: selectedRealm?.cost ?? 0
-        )
-    }
+    private var currentBuildLedger: StoryCharacterBuildLedger { creation.world.build.ledger }
 
     private var composedProfile: StoryCharacterProfile? {
         let profile = StoryCharacterProfile(
             gender: trimmedGender,
             age: trimmedAge,
-            attributes: profileAttributes,
+            attributes: creation.world.build.attributes,
             identity: trimmedIdentity,
             personality: trimmedPersonality,
             background: trimmedBackground,
             entryHook: trimmedEntryHook,
             worldGenre: worldDeconstruction?.worldGenre.rawValue ?? "",
-            race: profileRace.trimmingCharacters(in: .whitespacesAndNewlines),
-            origin: profileOrigin.trimmingCharacters(in: .whitespacesAndNewlines),
+            race: creation.world.race.trimmingCharacters(in: .whitespacesAndNewlines),
+            origin: creation.world.origin.trimmingCharacters(in: .whitespacesAndNewlines),
             appearanceNote: profileAppearanceNote.trimmingCharacters(in: .whitespacesAndNewlines),
             initialRelationship: profileInitialRelationship.trimmingCharacters(in: .whitespacesAndNewlines),
-            difficulty: profileDifficulty,
-            pickedTraits: pickedTraits,
-            rolledTraits: rolledTraits,
-            pickedKeepsakes: pickedKeepsakes,
-            rolledKeepsakes: rolledKeepsakes,
-            rollTicketsSpent: rollTicketsSpent,
-            misfortuneCompensation: misfortuneCompensation,
+            difficulty: creation.world.build.difficulty,
+            pickedTraits: creation.world.build.pickedTraits,
+            rolledTraits: creation.world.build.rolledTraits,
+            pickedKeepsakes: creation.world.build.pickedKeepsakes,
+            rolledKeepsakes: creation.world.build.rolledKeepsakes,
+            rollTicketsSpent: creation.world.build.rollTicketsSpent,
+            misfortuneCompensation: creation.world.build.misfortuneCompensation,
             personalityCompass: personalityCompass,
             companion: openingCompanion.enabled ? openingCompanion : nil,
-            realm: selectedRealm
+            realm: creation.world.build.realm
         )
         return profile
     }
 
     private var composedPremiseSummary: String {
-        var parts: [String] = []
-        if !trimmedGender.isEmpty { parts.append("性别：\(trimmedGender)") }
-        if !trimmedAge.isEmpty { parts.append("年龄：\(trimmedAge)") }
-        if !trimmedIdentity.isEmpty { parts.append("身份：\(trimmedIdentity)") }
-        if !trimmedPersonality.isEmpty { parts.append("性格：\(trimmedPersonality)") }
-        if !trimmedBackground.isEmpty { parts.append("来历：\(trimmedBackground)") }
-        if !trimmedEntryHook.isEmpty { parts.append("入场：\(trimmedEntryHook)") }
-        if !trimmedPremise.isEmpty { parts.append(trimmedPremise) }
-        return parts.joined(separator: "；")
+        composedProfile?.novelPremise(note: trimmedPremise) ?? trimmedPremise
     }
 
-    private var filledProfileFieldCount: Int {
-        [trimmedGender, trimmedAge, trimmedIdentity, trimmedPersonality, trimmedBackground, trimmedEntryHook]
-            .filter { !$0.isEmpty }
-            .count
+    private var enabledPresetID: String? {
+        let trimmed = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return globalPresetDisabled || trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var compassProgress: String {
+        let answered = adjustedAxes.filter { personalityCompass[$0].enabled }.count
+        return "性情罗盘已调整 \(answered)/\(StoryPersonalityAxis.allCases.count) 轴"
     }
 
     private var isRoleInputValid: Bool {
@@ -257,8 +233,11 @@ struct StoryLaunchView: View {
         !isViewActive
             || !isRouteActive
             || isPresentingConfigCenter
+            || isPresentingFreeStory
+            || isPresentingChatImport
             || isPresentingModelConfig
             || isPresentingCardTemplatePicker
+            || isChoosingBook
             || pendingDeleteSession != nil
     }
 
@@ -338,6 +317,15 @@ struct StoryLaunchView: View {
                 removal: .opacity
             ))
         }
+        .sheet(isPresented: $isPresentingFreeStory) {
+            if let service = model.service {
+                StoryTavernLaunchView(service: service, books: model.books) { created in
+                    isPresentingFreeStory = false
+                    receiveNewConversation(created)
+                }
+                .tint(appearance.accent)
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(activeTheaterStyle?.foreground ?? appearance.foreground)
         .tint(activeTheaterStyle?.accent ?? appearance.accent)
@@ -387,13 +375,7 @@ struct StoryLaunchView: View {
                 },
                 onSessionCreated: { created in
                     isPresentingConfigCenter = false
-                    sessions.removeAll { $0.id == created.id }
-                    sessions.insert(created, at: 0)
-                    hasLoadedSessions = true
-                    loadErrorMessage = nil
-                    navigationTheme = StoryWorldTheme.resolve(session: created)
-                    latestSequences[created.id] = 0
-                    route = .session(created)
+                    receiveNewConversation(created)
                 }
             )
         }
@@ -437,7 +419,7 @@ struct StoryLaunchView: View {
             .accessibilityIdentifier("story.delete.cancel")
         } message: { target in
             let forkSuffix = StorySessionTheaterView.forkBadgeLabel(for: target.forkSequence).map { " · \($0)" } ?? ""
-            Text("《\(target.bookTitle)》 · \(Self.roleKindTitle(target.roleKind))「\(target.roleName)」\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合，不会删除书架中的原书或阅读书签。")
+            Text("《\(target.bookTitle)》 · \(conversationSubtitle(target))\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合。书架原书、阅读书签和卡库原件会保留。")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.screen")
@@ -465,8 +447,8 @@ struct StoryLaunchView: View {
             }
         }
         .onChange(of: model.books) { currentBooks in
-            if let selectedBookID, !currentBooks.contains(where: { $0.id == selectedBookID }) {
-                self.selectedBookID = nil
+            if route == .setup, let selectedBookID {
+                selectSetupBook(currentBooks.first { $0.id == selectedBookID })
             }
         }
         .onChange(of: model.lastStoryImport) { event in
@@ -478,45 +460,56 @@ struct StoryLaunchView: View {
         .onChange(of: preselectedBookID) { _ in
             applyPreselectedBookIfNeeded()
         }
-        .onChange(of: selectedBookID) { newBookID in
-            guard route == .setup else { return }
-            guard let newBookID else {
-                deconstructionTask?.cancel()
-                deconstructionTask = nil
-                isDeconstructingWorld = false
-                activeDeconstructionBookID = nil
-                worldDeconstruction = nil
-                deconstructedBookID = nil
-                deconstructionError = nil
-                return
-            }
-            if deconstructedBookID != newBookID {
-                worldDeconstruction = nil
-                deconstructionError = nil
-                selectedRealm = nil
-            }
-            triggerWorldDeconstruction(forceRefresh: false)
+        .onChange(of: autoAnalyzeBook) { _ in
+            guard route == .setup, selectedBook != nil else { return }
+            triggerWorldDeconstruction()
         }
     }
 
     // MARK: - Hub View
 
-    private var hubContent: some View {
-        ScrollViewReader { proxy in
-            shelfScroll
-                .onAppear {
-                    if let shelfAnchor, sessions.contains(where: { $0.id == shelfAnchor }) {
-                        proxy.scrollTo(shelfAnchor, anchor: .center)
-                    }
+    private var hubContent: some View { shelfScroll }
+
+    private func receiveNewConversation(_ session: StorySession) {
+        guard isViewActive, isRouteActive else { return }
+        loadGeneration = UUID()
+        loadTask?.cancel()
+        isLoadingSessions = false
+        sessions.removeAll { $0.id == session.id }
+        sessions.insert(session, at: 0)
+        hasLoadedSessions = true
+        loadErrorMessage = nil
+        openSession(session)
+    }
+
+    private var conversationActions: some View {
+        StoryFittingRow(spacing: 10, stackedSpacing: 10) {
+            StoryLaunchChoice(appearance: appearance, title: "角色卡或空白开局",
+                              detail: "自由对话与群聊", symbol: "person.2") {
+                isPresentingFreeStory = true
+            }
+            .accessibilityIdentifier("story.action.tavern")
+            StoryLaunchChoice(appearance: appearance, title: "导入聊天",
+                              detail: "JSONL 文件", symbol: "square.and.arrow.down") {
+                isPresentingChatImport = true
+            }
+            .accessibilityIdentifier("story.action.importChat")
+        }
+        .disabled(deletingSessionID != nil)
+        .sheet(isPresented: $isPresentingChatImport) {
+            if let service = model.service {
+                StoryChatImportView(service: service) { created in
+                    isPresentingChatImport = false
+                    receiveNewConversation(created)
                 }
+                .tint(appearance.accent)
+            }
         }
     }
 
     private var shelfScroll: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                hubHeader
-
+            VStack(alignment: .leading, spacing: 16) {
                 if model.service == nil {
                     serviceUnavailableCard
                 } else if isLoadingSessions && sessions.isEmpty {
@@ -532,12 +525,22 @@ struct StoryLaunchView: View {
 
                     if sessions.isEmpty && loadErrorMessage == nil {
                         emptySessionsCard
-                    } else if !sessions.isEmpty {
-                        newStoryActionRow
-                        sessionsSection
+                        conversationActions
                     } else {
                         newStoryActionRow
+                        conversationActions
+                        if let latest = sessions.first {
+                            VStack(alignment: .leading, spacing: 10) {
+                                sectionHeader(title: "继续游玩", badge: nil)
+                                sessionItemContainer(latest, isLatest: true).id(latest.id)
+                            }
+                        }
                     }
+                }
+
+                hubStatusRow
+                if model.service != nil && !sessions.isEmpty {
+                    sessionsSection
                 }
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -548,115 +551,36 @@ struct StoryLaunchView: View {
 
     private func refreshHubRoleStatus() {
         modelConfig = try? StoryModelVault.load()
-        summaryModelName = (try? StoryModelVault.loadSummaryConfiguration())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if summaryModelName?.isEmpty == true { summaryModelName = nil }
-        imageModelName = (try? StoryImageModelVault.load())?.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if imageModelName?.isEmpty == true { imageModelName = nil }
     }
 
-    private var hubHeader: some View {
-        let hasPreset = !globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("书境演义")
-                    .font(.caption2.weight(.semibold))
-                    .tracking(1.2)
+    private var hubStatusRow: some View {
+        let hasPreset = enabledPresetID != nil
+        let modelStatus = modelConfig == nil ? "主对话未配置" : "主对话已配置"
+        let presetStatus = hasPreset ? "预设已启用" : globalPresetDisabled ? "预设已关闭" : "默认预设"
+        return Button {
+            isPresentingConfigCenter = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: StorySafeSymbol.resolved("dial.medium", fallback: "slider.horizontal.3"))
                     .foregroundStyle(appearance.accent)
-                Text("从书架开启 AI 故事")
-                    .font(AppVisualStyle.sectionTitleFont)
-                    .foregroundStyle(appearance.foreground)
+                    .accessibilityHidden(true)
+                Text("\(modelStatus) · \(presetStatus)")
+                    .foregroundStyle(appearance.secondary)
+                    .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(appearance.secondary)
+                    .accessibilityHidden(true)
             }
-
-            Button {
-                isPresentingConfigCenter = true
-            } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "dial.medium")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .accessibilityHidden(true)
-                        Text("模型与预设状态")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(appearance.foreground)
-                        Spacer(minLength: 4)
-                        Text("配置中心")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(appearance.accent)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(appearance.accent.opacity(0.75))
-                            .accessibilityHidden(true)
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            hubStatusPill(
-                                title: "主对话",
-                                value: modelConfig?.model ?? "未配置",
-                                isReady: modelConfig != nil
-                            )
-                            hubStatusPill(
-                                title: "摘要",
-                                value: summaryModelName ?? "跟主对话",
-                                isReady: summaryModelName != nil
-                            )
-                            hubStatusPill(
-                                title: "生图",
-                                value: imageModelName ?? "未配置",
-                                isReady: imageModelName != nil
-                            )
-                            hubStatusPill(
-                                title: "预设",
-                                value: hasPreset ? "已启用" : "未启用",
-                                isReady: hasPreset
-                            )
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(appearance.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看模型与预设状态，打开故事配置中心")
+            .font(.footnote.weight(.medium))
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
-    }
-
-    private func hubStatusPill(title: String, value: String, isReady: Bool) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(isReady ? appearance.accent : appearance.secondary.opacity(0.42))
-                .frame(width: 5.5, height: 5.5)
-                .accessibilityHidden(true)
-            Text("\(title)：\(value)")
-                .font(.caption2.weight(isReady ? .semibold : .regular))
-                .foregroundStyle(isReady ? appearance.foreground : appearance.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            (isReady ? appearance.accentSoft.opacity(0.78) : appearance.subtleSurface.opacity(0.7)),
-            in: Capsule()
-        )
-        .overlay {
-            Capsule()
-                .strokeBorder(
-                    isReady ? appearance.accent.opacity(0.28) : appearance.edge.opacity(0.5),
-                    lineWidth: 0.6
-                )
-                .allowsHitTesting(false)
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看模型与预设状态，打开故事配置中心")
+        .accessibilityValue("\(modelStatus)，\(presetStatus)")
     }
 
     private var loadingCard: some View {
@@ -744,7 +668,7 @@ struct StoryLaunchView: View {
         VStack(alignment: .center, spacing: 16) {
             StoryWorldEmptyState(motif: .plain, tint: appearance.accent,
                                  title: "第一卷，等你落笔",
-                                 subtitle: "从书架选择小说，或导入 TXT、EPUB。选定角色，即可在本地开启故事。")
+                                 subtitle: "从小说、角色卡或空白对话开始。也可以导入已有聊天。")
 
             Button {
                 openSetup(preselectedBookID: nil)
@@ -777,41 +701,24 @@ struct StoryLaunchView: View {
     }
 
     private var newStoryActionRow: some View {
-        Button {
+        StoryLaunchChoice(appearance: appearance, title: "从小说新建故事",
+                          detail: "从书架选书，设定主角与开场", symbol: "book", featured: true) {
             openSetup(preselectedBookID: nil)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "plus.circle.fill")
-                    .font(.body.weight(.semibold))
-                    .accessibilityHidden(true)
-                Text("新建故事")
-                    .font(.subheadline.weight(.semibold))
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
         }
-        .buttonStyle(AppControlButtonStyle(
-            foreground: primaryButtonForeground,
-            surface: appearance.accent,
-            cornerRadius: 18
-        ))
         .accessibilityHint("选择小说与角色，开启一段新故事")
         .accessibilityIdentifier("story.action.new")
     }
 
     private var sessionsSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionHeader(title: "已保存的故事", badge: "\(sessions.count)")
-
-            ForEach(Array(sessions.enumerated()), id: \.element.id) { index, item in
-                sessionItemContainer(item, isLatest: index == 0).id(item.id)
+            if sessions.count > 1 {
+                sectionHeader(title: "其他故事", badge: "\(sessions.count - 1)")
+                ForEach(Array(sessions.dropFirst())) { item in
+                    sessionItemContainer(item, isLatest: false).id(item.id)
+                }
             }
 
-            Text("原书从书架删除后，对应的本地故事记录也会一并清除。")
+            Text("删除书架原书会清除绑定该书的故事。未绑定小说的对话不受影响。")
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -870,7 +777,7 @@ struct StoryLaunchView: View {
             .buttonStyle(StoryShelfPressStyle())
             .disabled(deletingSessionID != nil)
             .accessibilityLabel(
-                "继续故事，\(item.bookTitle)，\(Self.roleKindTitle(item.roleKind))，\(item.roleName)"
+                "继续故事，\(item.bookTitle)，\(conversationSubtitle(item))"
                 + (StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence).map { "，\($0)" } ?? "")
             )
             .accessibilityValue(latestSequences[item.id].map { $0 == 0 ? "序幕" : "第 \($0) 幕" } ?? "")
@@ -927,26 +834,33 @@ struct StoryLaunchView: View {
     private func sessionRowCard(_ item: StorySession, style: StoryResolvedStyle, isLatest: Bool, isDeleting: Bool) -> some View {
         let sequence = latestSequences[item.id]
         return HStack(spacing: 16) {
-            ZStack {
-                StoryWorldCornerOrnament(motif: style.worldMotif, tint: style.accent)
+            VStack(spacing: 5) {
                 Text(String(item.roleName.prefix(1)))
-                    .font(.system(.title3, design: .serif).weight(.semibold))
-                    .foregroundStyle(style.accent).padding(.top, 8)
+                    .font(.system(size: 24, weight: .semibold, design: .serif)).lineLimit(1)
+                Image(systemName: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed"))
+                    .font(.system(size: 10, weight: .medium))
             }
-            .frame(width: 44, height: 58)
+            .foregroundStyle(style.accent)
+            .frame(width: 48, height: 66)
+            .background(style.accent.opacity(style.isDark ? 0.09 : 0.055), in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5).strokeBorder(style.accent.opacity(0.38), lineWidth: 0.5).padding(3)
+            }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text(item.bookTitle)
                     .font(.system(isLatest ? .title3 : .headline, design: .serif).weight(.semibold))
                     .foregroundStyle(style.foreground).lineLimit(2)
-                Text("扮演 · \(item.roleName)").font(.subheadline).foregroundStyle(style.secondary)
+                Text(conversationSubtitle(item)).font(.subheadline).foregroundStyle(style.secondary)
                 HStack(spacing: 8) {
-                    if let label = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence) { Text(label) }
-                    if let sequence { Text(sequence == 0 ? "序幕" : "第 \(sequence) 幕") }
+                    let branch = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence)
+                    let act = sequence.map { $0 == 0 ? "序幕" : "第 \($0) 幕" }
+                    Text([branch, act].compactMap { $0 }.joined(separator: " · "))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.caption.monospacedDigit()).foregroundStyle(style.accent)
-                if sequence == 0 {
-                    Text(String(item.opening.prefix(80))).font(.footnote).foregroundStyle(style.secondary).lineLimit(2)
+                if sequence == 0, let text = item.displayOpening ?? (item.opening.isEmpty ? nil : item.opening) {
+                    Text(String(text.prefix(80))).font(.footnote).foregroundStyle(style.secondary).lineLimit(2)
                 }
             }
             Spacer(minLength: 0)
@@ -959,6 +873,14 @@ struct StoryLaunchView: View {
         .opacity(isDeleting ? 0.55 : 1.0)
     }
 
+    private func conversationSubtitle(_ item: StorySession) -> String {
+        guard item.profile?.cast != nil || item.isStandalone else { return "\(Self.roleKindTitle(item.roleKind)) · \(item.roleName)" }
+        if let count = item.profile?.cast?.presentMembers.count, count > 1 {
+            return "\(item.interactionMode.title) · \(item.playerName) 与 \(count) 位角色"
+        }
+        return "\(item.interactionMode.title) · \(item.playerName) 与 \(item.characterName)"
+    }
+
     // MARK: - Setup 4-Page Immersive Wizard
 
     private var wizardPageTransition: AnyTransition {
@@ -966,8 +888,8 @@ struct StoryLaunchView: View {
             return .opacity
         }
         return .asymmetric(
-            insertion: .move(edge: wizardTransitionForward ? .trailing : .leading).combined(with: .opacity),
-            removal: .move(edge: wizardTransitionForward ? .leading : .trailing).combined(with: .opacity)
+            insertion: .offset(x: wizardTransitionForward ? 22 : -22, y: 0).combined(with: .opacity),
+            removal: .offset(x: wizardTransitionForward ? -12 : 12, y: 0).combined(with: .opacity)
         )
     }
 
@@ -1076,6 +998,7 @@ struct StoryLaunchView: View {
             VStack(alignment: .leading, spacing: 18) {
                 StoryPersonalityCompassCard(
                     compass: $personalityCompass,
+                    adjustedAxes: $adjustedAxes,
                     appearance: appearance
                 )
                 StorySetupStageAndGoalCard(
@@ -1092,7 +1015,7 @@ struct StoryLaunchView: View {
                         ProgressView()
                             .controlSize(.mini)
                             .tint(appearance.accent)
-                        Text("摘要模型正在后台深度拆解原著世界观，下一页将自动填入专属种族与出身推荐…")
+                        Text("正在整理世界情报，下一步将显示种族与出身推荐…")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1116,6 +1039,7 @@ struct StoryLaunchView: View {
                 if selectedBook != nil {
                     StoryWorldIntelCard(
                         result: worldDeconstruction,
+                        source: worldIntel?.source,
                         isLoading: isDeconstructingWorld,
                         errorMessage: deconstructionError,
                         appearance: appearance,
@@ -1124,16 +1048,17 @@ struct StoryLaunchView: View {
                 }
                 StorySetupRaceOriginSection(
                     worldDeconstruction: worldDeconstruction,
+                    source: worldIntel?.source,
                     isDeconstructingWorld: isDeconstructingWorld,
-                    profileRace: $profileRace,
-                    profileOrigin: $profileOrigin,
+                    profileRace: $creation.world.race,
+                    profileOrigin: $creation.world.origin,
                     appearance: appearance,
                     primaryButtonForeground: primaryButtonForeground
                 )
                 StorySetupRealmSection(
                     realmOptions: worldDeconstruction?.realmOptions ?? [],
-                    selectedRealm: $selectedRealm,
-                    difficulty: profileDifficulty,
+                    selectedRealm: $creation.world.build.realm,
+                    difficulty: creation.world.build.difficulty,
                     remainingPoints: currentBuildLedger.remainingPoints,
                     appearance: appearance,
                     primaryButtonForeground: primaryButtonForeground
@@ -1161,12 +1086,18 @@ struct StoryLaunchView: View {
     }
 
     private func buildPreview(proxy: ScrollViewProxy) -> some View {
-        let identity = [profileRace, profileOrigin].filter { !$0.isEmpty }.joined(separator: " · ")
+        let identity = [creation.world.race, creation.world.origin].filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 8) {
             Text(trimmedRoleName.isEmpty ? "未命名角色" : trimmedRoleName)
                 .font(.system(.title3, design: .serif).weight(.bold))
+            if let selectedBook {
+                Label("《\(selectedBook.title)》", systemImage: "book.closed")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(appearance.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text(identity.isEmpty ? "尚未填写出身 · 可选" : identity).font(.subheadline)
-            Text("特质 \(pickedTraits.count + rolledTraits.count) · 奇物 \(pickedKeepsakes.count + rolledKeepsakes.count) · \(openingCompanion.enabled ? "结伴出发" : "独自出发")")
+            Text("特质 \(creation.world.build.pickedTraits.count + creation.world.build.rolledTraits.count) · 奇物 \(creation.world.build.pickedKeepsakes.count + creation.world.build.rolledKeepsakes.count) · \(openingCompanion.enabled ? "结伴出发" : "独自出发")")
                 .font(.caption).foregroundStyle(appearance.secondary)
             if selectedBook == nil || trimmedRoleName.isEmpty {
                 Button("补全选书与身份") { navigateWizard(to: .bookAndIdentity) }
@@ -1175,7 +1106,7 @@ struct StoryLaunchView: View {
                     expandedBuildSections.insert(.companion)
                     proxy.scrollTo(StoryBuildSection.companion, anchor: .top)
                 }
-            } else if profileRace.isEmpty || profileOrigin.isEmpty {
+            } else if creation.world.race.isEmpty || creation.world.origin.isEmpty {
                 Button("补充出身（可选）") { navigateWizard(to: .raceAndOrigin) }
             }
             if isDeconstructingWorld {
@@ -1189,16 +1120,16 @@ struct StoryLaunchView: View {
 
     private var buildSections: some View {
         VStack(alignment: .leading, spacing: 12) {
-            StoryBuildDisclosure(section: .attributes, expanded: $expandedBuildSections, summary: profileDifficulty.title) {
+            StoryBuildDisclosure(section: .attributes, expanded: $expandedBuildSections, summary: creation.world.build.difficulty.title) {
                 VStack(alignment: .leading, spacing: 12) {
                     StoryCharacterAttributesAllocatorView(
-                        attributes: $profileAttributes,
+                        attributes: $creation.world.build.attributes,
                         appearance: appearance,
                         compact: true,
                         useExternalBudget: true,
                         budgetRemaining: currentBuildLedger.remainingPoints,
-                        budgetHint: "六维属性（共享 \(profileDifficulty.title) 难度总预算）",
-                        defaultResetAttributes: profileDifficulty.defaultAttributes
+                        budgetHint: "六维属性（共享 \(creation.world.build.difficulty.title) 难度总预算）",
+                        defaultResetAttributes: creation.world.build.difficulty.defaultAttributes
                     )
                 }
                 .padding(14)
@@ -1211,26 +1142,26 @@ struct StoryLaunchView: View {
                 }
             }
             StoryBuildDisclosure(section: .traits, expanded: $expandedBuildSections,
-                                 summary: "已选 \(pickedTraits.count + rolledTraits.count)") {
+                                 summary: "已选 \(creation.world.build.pickedTraits.count + creation.world.build.rolledTraits.count)") {
                 StoryCharacterTraitsBuildPanel(
-                    difficulty: profileDifficulty,
+                    difficulty: creation.world.build.difficulty,
                     ledger: currentBuildLedger,
-                    pickedTraits: $pickedTraits,
-                    rolledTraits: $rolledTraits,
-                    rollTicketsSpent: $rollTicketsSpent,
-                    misfortuneCompensation: $misfortuneCompensation,
+                    pickedTraits: $creation.world.build.pickedTraits,
+                    rolledTraits: $creation.world.build.rolledTraits,
+                    rollTicketsSpent: $creation.world.build.rollTicketsSpent,
+                    misfortuneCompensation: $creation.world.build.misfortuneCompensation,
                     appearance: appearance
                 )
             }
             StoryBuildDisclosure(section: .keepsakes, expanded: $expandedBuildSections,
-                                 summary: "已选 \(pickedKeepsakes.count + rolledKeepsakes.count)") {
+                                 summary: "已选 \(creation.world.build.pickedKeepsakes.count + creation.world.build.rolledKeepsakes.count)") {
                 StoryCharacterKeepsakesBuildPanel(
-                    difficulty: profileDifficulty,
+                    difficulty: creation.world.build.difficulty,
                     ledger: currentBuildLedger,
                     recommendedKeepsakes: worldDeconstruction?.keepsakes ?? [],
-                    pickedKeepsakes: $pickedKeepsakes,
-                    rolledKeepsakes: $rolledKeepsakes,
-                    rollTicketsSpent: $rollTicketsSpent,
+                    pickedKeepsakes: $creation.world.build.pickedKeepsakes,
+                    rolledKeepsakes: $creation.world.build.rolledKeepsakes,
+                    rollTicketsSpent: $creation.world.build.rollTicketsSpent,
                     appearance: appearance
                 )
             }
@@ -1244,7 +1175,7 @@ struct StoryLaunchView: View {
                         .padding(.top, 10)
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "text.book.closed")
+                        Image(systemName: StorySafeSymbol.resolved("text.book.closed", fallback: "book.closed"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(appearance.accent)
                             .accessibilityHidden(true)
@@ -1252,9 +1183,10 @@ struct StoryLaunchView: View {
                             Text("自定义序幕与开篇预览（选填）")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(appearance.foreground)
-                            Text(trimmedCustomOpening.isEmpty ? "不填则进入剧场后自动为你实时编撰专属序幕" : "已填写自定义序幕（\(trimmedCustomOpening.count) 字）")
-                                .font(.caption2)
+                            Text(trimmedCustomOpening.isEmpty ? StoryOpeningPreviewCopy.emptyDraft : "已填写自定义序幕（\(trimmedCustomOpening.count) 字）")
+                                .font(.caption)
                                 .foregroundStyle(appearance.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1278,9 +1210,9 @@ struct StoryLaunchView: View {
     private var bookSelectionSection: some View {
         let titleCounts = Dictionary(grouping: model.books, by: \.title).mapValues(\.count)
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
-                sectionHeader(title: "1. 选择小说", badge: model.books.isEmpty ? nil : "\(model.books.count)")
-                Spacer(minLength: 8)
+            StoryFittingRow(stackedSpacing: 4) {
+                sectionHeader(title: selectedBook == nil ? "选择小说" : "已选小说", badge: nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if !model.books.isEmpty {
                     Button {
                         beginImportBook()
@@ -1302,6 +1234,19 @@ struct StoryLaunchView: View {
                     .accessibilityIdentifier("story.setup.importBook")
                 }
             }
+
+            Toggle(isOn: $autoAnalyzeBook) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("选书后自动联网拆书").font(.subheadline.weight(.medium))
+                    Text(autoAnalyzeBook
+                         ? "无缓存时会向拆书模型发送书名、目录、开篇和设定片段，可能产生费用。"
+                         : "当前使用已有情报或本地推荐，可在第三步手动拆书。开启后会向模型发送书名、目录、开篇和设定片段，可能产生费用。")
+                        .font(.caption).foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(appearance.accent)
+            .accessibilityIdentifier("story.setup.autoAnalyzeBook")
 
             if model.importing {
                 importingProgressCard
@@ -1325,18 +1270,51 @@ struct StoryLaunchView: View {
                 .accessibilityIdentifier("story.setup.importNotice")
             }
 
-            if model.books.isEmpty {
+            if let selectedBook {
+                bookChoiceRow(
+                    selectedBook, selected: true,
+                    showsEditionDetails: (titleCounts[selectedBook.title] ?? 0) > 1
+                )
+            } else if model.books.isEmpty {
                 emptyShelfSetupCard
             } else {
-                VStack(spacing: 10) {
-                    ForEach(model.books) { book in
+                VStack(spacing: 8) {
+                    if model.books.count > 3 {
+                        Text("最近阅读或入架")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(model.books.prefix(3)) { book in
                         bookChoiceRow(
-                            book,
-                            selected: book.id == selectedBookID,
+                            book, selected: false,
                             showsEditionDetails: (titleCounts[book.title] ?? 0) > 1
                         )
                     }
+                    Button {
+                        focusedField = nil
+                        isChoosingBook = true
+                    } label: {
+                        Label("全部小说与搜索（\(model.books.count)）", systemImage: "magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(appearance.accent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStartingStory || isGeneratingOpening || model.importing)
                 }
+            }
+        }
+        .sheet(isPresented: $isChoosingBook) {
+            StoryBookPickerSheet(
+                appearance: appearance,
+                model: model,
+                prompt: "选择故事背景。换书保留角色名，出身、整备和序幕按书暂存。",
+                selectedBookID: selectedBookID
+            ) { book in
+                isChoosingBook = false
+                chooseBook(book)
             }
         }
     }
@@ -1430,64 +1408,39 @@ struct StoryLaunchView: View {
         .accessibilityIdentifier("story.setup.importing")
     }
 
+    private func chooseBook(_ book: LibraryBook) {
+        guard !isStartingStory, !isGeneratingOpening, !model.importing,
+              let current = model.books.first(where: { $0.id == book.id }), current.versionID == book.versionID else { return }
+        focusedField = nil
+        startErrorMessage = nil
+        importStatusBanner = nil
+        if reduceMotion {
+            selectSetupBook(current)
+        } else {
+            withAnimation(ReaderMotion.selectionFeedback) { selectSetupBook(current) }
+        }
+    }
+
     private func bookChoiceRow(_ book: LibraryBook, selected: Bool, showsEditionDetails: Bool) -> some View {
         Button {
-            focusedField = nil
-            startErrorMessage = nil
-            importStatusBanner = nil
-            if reduceMotion {
-                selectedBookID = book.id
+            if selected {
+                focusedField = nil
+                isChoosingBook = true
             } else {
-                withAnimation(ReaderMotion.selectionFeedback) {
-                    selectedBookID = book.id
-                }
+                chooseBook(book)
             }
         } label: {
-            HStack(alignment: .center, spacing: 12) {
-                LibraryBookCoverView(
-                    book: book,
-                    appearance: appearance,
-                    size: CGSize(width: 40, height: 56),
-                    coverLoader: model.coverLoader
+            StoryFittingRow(spacing: 12) {
+                StoryBookChoiceLabel(
+                    book: book, appearance: appearance, coverLoader: model.coverLoader,
+                    showsEditionDetails: showsEditionDetails
                 )
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(book.title)
-                        .font(LibraryAppearance.bookTitleFont)
-                        .foregroundStyle(appearance.foreground)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 6) {
-                        Text(book.format == .epub ? "EPUB" : "TXT")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                book.format == .epub ? appearance.accentSoft : appearance.subtleSurface,
-                                in: Capsule()
-                            )
-                        if let volume = LibraryBookMetrics.volumeLabel(for: book) {
-                            Text(volume)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(appearance.secondary)
-                        }
-                    }
-
-                    if showsEditionDetails {
-                        Text("同名副本 · \(LibraryBookMetrics.editionSummary(for: book))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.sealAccent)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if selected {
+                    Label("换书", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                        .frame(minHeight: 44)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(selected ? appearance.accent : appearance.secondary.opacity(0.45))
-                    .accessibilityHidden(true)
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
@@ -1510,9 +1463,9 @@ struct StoryLaunchView: View {
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(isStartingStory || isGeneratingOpening)
-        .accessibilityLabel("\(book.title)，\(book.format == .epub ? "EPUB" : "TXT")")
+        .disabled(isStartingStory || isGeneratingOpening || model.importing)
         .accessibilityValue(selected ? "已选择" : "未选择")
+        .accessibilityHint(selected ? "换书或搜索全部小说" : "选择这本小说")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("story.setup.book.\(book.id)")
     }
@@ -1520,8 +1473,8 @@ struct StoryLaunchView: View {
     private var roleSetupSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             sectionHeader(
-                title: "2. 角色铸印",
-                badge: filledProfileFieldCount > 0 ? "已答 \(filledProfileFieldCount)/4" : nil
+                title: "角色铸印",
+                badge: adjustedAxes.isEmpty ? nil : compassProgress
             )
 
             VStack(alignment: .leading, spacing: 16) {
@@ -1539,11 +1492,11 @@ struct StoryLaunchView: View {
                         Text(trimmedRoleName.isEmpty ? "等待角色名…" : trimmedRoleName)
                             .font(.system(.headline, design: .serif).weight(.bold))
                             .foregroundStyle(trimmedRoleName.isEmpty ? appearance.secondary : appearance.foreground)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text(selectedBook.map { "即将踏入《\($0.title)》" } ?? "选择一本小说后即可生成星印开局")
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
                 }
@@ -1573,11 +1526,11 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
+                    StoryFittingRow(stackedSpacing: 2) {
                         Text("角色名（必填）")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(appearance.foreground)
-                        Spacer(minLength: 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Button {
                             focusedField = nil
                             savedCardTemplates = (try? StoryCharacterCardStore.load()) ?? []
@@ -1585,18 +1538,21 @@ struct StoryLaunchView: View {
                             isPresentingCardTemplatePicker = true
                         } label: {
                             Label("载入角色卡", systemImage: "rectangle.stack")
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(appearance.accent)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(appearance.accentSoft, in: Capsule())
+                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(isStartingStory || isGeneratingOpening)
                         .accessibilityIdentifier("story.setup.loadCardTemplate")
                     }
 
-                    TextField("", text: $roleName)
+                    TextField("角色名", text: $roleName)
+                    .accessibilityLabel("角色名（必填）")
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(false)
                     .focused($focusedField, equals: .roleName)
@@ -1616,20 +1572,20 @@ struct StoryLaunchView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("开局难度（决定总点数预算）")
+                    Text("开局难度（各难度分别保留整备与序幕）")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
-                    HStack(spacing: 6) {
+                    let columns = dynamicType.isAccessibilitySize ? 1 : (dynamicType > .large ? 2 : 4)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
                         ForEach(StoryCharacterDifficulty.allCases, id: \.rawValue) { diff in
-                            let selected = profileDifficulty == diff
+                            let selected = creation.world.build.difficulty == diff
                             Button {
+                                guard creation.world.build.difficulty != diff else { return }
                                 StoryHaptics.selection()
-                                profileDifficulty = diff
-                                profileAttributes = diff.defaultAttributes
-                                if diff == .unlimited {
-                                    rollTicketsSpent = 0
-                                    misfortuneCompensation = 0
-                                }
+                                cancelActiveOpeningGeneration()
+                                creation.world.selectDifficulty(diff)
+                                openingStatusMessage = nil
+                                openingGenerationError = nil
                             } label: {
                                 VStack(spacing: 2) {
                                     Text(diff.title)
@@ -1638,10 +1594,13 @@ struct StoryLaunchView: View {
                                         .font(.caption2.monospacedDigit())
                                 }
                                 .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(selected ? appearance.accent : appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("story.setup.difficulty.\(diff.rawValue)")
                         }
                     }
@@ -1796,7 +1755,16 @@ struct StoryLaunchView: View {
             canGenerate: canGenerateOpening,
             isGenerating: isGeneratingOpening,
             isStartingStory: isStartingStory,
-            customOpeningText: $customOpeningText,
+            customOpeningText: Binding(
+                get: { streamingOpening ?? creation.world.build.opening },
+                set: { text in
+                    creation.world.build.opening = text
+                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        creation.world.build.dossier = nil
+                        openingStatusMessage = nil
+                    }
+                }
+            ),
             errorMessage: openingGenerationError,
             statusMessage: openingStatusMessage,
             focusedField: $focusedField,
@@ -1809,7 +1777,7 @@ struct StoryLaunchView: View {
                 isPresentingModelConfig = true
             },
             onClearOpening: {
-                customOpeningText = ""
+                creation.world.build.replaceOpening("")
                 openingStatusMessage = nil
                 openingGenerationError = nil
             }
@@ -1944,7 +1912,7 @@ struct StoryLaunchView: View {
         if !trimmedCustomOpening.isEmpty {
             return "将携当前角色档案与序幕开场白在本地创建故事存档，并保留书内真实开篇。"
         }
-        return "将读取书内真实开篇并在本地保存故事存档（此步不联网）；进入剧场后可配置 BYOK 模型并经确认生成新回合。"
+        return "先在本地保存故事。\(StoryOpeningPreviewCopy.emptyDraft)"
     }
 
     // MARK: - Active Session View
@@ -1965,7 +1933,8 @@ struct StoryLaunchView: View {
             },
             onNewStory: { bookID in
                 let matchingBook = model.books.contains { $0.id == bookID } ? bookID : nil
-                openSetup(preselectedBookID: matchingBook)
+                if active.isStandalone { isPresentingFreeStory = true }
+                else { openSetup(preselectedBookID: matchingBook) }
             },
             onRequestDelete: {
                 requestDeleteSession(active)
@@ -1980,6 +1949,7 @@ struct StoryLaunchView: View {
                 }
             }
         )
+        .id(active.id)
     }
 
     // MARK: - Shared Styling Helpers
@@ -2060,33 +2030,20 @@ struct StoryLaunchView: View {
         cancelActiveStart()
         cancelActiveOpeningGeneration()
         modelConfig = try? StoryModelVault.load()
-        selectedBookID = preselectedBookID
+        creation = StoryCreationDraft()
+        expandedBuildSections = [.attributes]
         roleKind = .canon
         roleName = ""
         profileGender = ""
         profileAge = ""
-        profileRace = ""
-        profileOrigin = ""
         profileAppearanceNote = ""
         profileInitialRelationship = ""
-        profileDifficulty = .normal
-        profileAttributes = StoryCharacterDifficulty.normal.defaultAttributes
-        pickedTraits = []
-        rolledTraits = []
-        pickedKeepsakes = []
-        rolledKeepsakes = []
-        rollTicketsSpent = 0
-        misfortuneCompensation = 0
         personalityCompass = StoryPersonalityCompass()
+        adjustedAxes = []
         openingCompanion = StoryOpeningCompanion()
-        selectedRealm = nil
-        worldDeconstruction = nil
+        stopBookAnalysis()
+        worldIntel = nil
         deconstructionError = nil
-        deconstructionTask?.cancel()
-        deconstructionTask = nil
-        isDeconstructingWorld = false
-        deconstructedBookID = nil
-        activeDeconstructionBookID = nil
         wizardPage = .bookAndIdentity
         wizardTransitionForward = true
         isOpeningPreviewExpanded = false
@@ -2095,7 +2052,6 @@ struct StoryLaunchView: View {
         profileBackground = ""
         profileEntryHook = ""
         premise = ""
-        customOpeningText = ""
         openingGenerationError = nil
         openingStatusMessage = nil
         startErrorMessage = nil
@@ -2103,8 +2059,8 @@ struct StoryLaunchView: View {
         pendingImportTicket = nil
         navigationTheme = nil
         route = .setup
-        if selectedBook != nil {
-            triggerWorldDeconstruction(forceRefresh: false)
+        if let preselectedBookID {
+            selectSetupBook(model.books.first { $0.id == preselectedBookID })
         }
     }
 
@@ -2115,7 +2071,7 @@ struct StoryLaunchView: View {
         profileGender = template.gender
         profileAge = template.age
         if let templateAttrs = template.attributes {
-            profileAttributes = templateAttrs
+            creation.world.build.attributes = templateAttrs
         }
         profileIdentity = template.identity
         profilePersonality = template.personality
@@ -2124,41 +2080,55 @@ struct StoryLaunchView: View {
         StoryHaptics.success()
     }
 
+    private func selectSetupBook(_ book: LibraryBook?) {
+        let next = book.map(StoryCreationDraft.BookKey.init)
+        guard next != creation.book else { return }
+        cancelActiveOpeningGeneration()
+        stopBookAnalysis()
+        creation.selectBook(next)
+        worldIntel = nil
+        deconstructionError = nil
+        openingStatusMessage = nil
+        openingGenerationError = nil
+        isOpeningPreviewExpanded = false
+        if book != nil { triggerWorldDeconstruction() }
+    }
+
+    private func stopBookAnalysis() {
+        analysisRequestID = nil
+        deconstructionTask?.cancel()
+        deconstructionTask = nil
+        isDeconstructingWorld = false
+    }
+
     private func triggerWorldDeconstruction(forceRefresh: Bool = false) {
         guard let service = model.service, let book = selectedBook else { return }
         let targetBookID = book.id
-
-        if !forceRefresh {
-            if let cached = StoryWorldDeconstructionCache.load(bookID: targetBookID) {
-                deconstructionTask?.cancel()
-                deconstructionTask = nil
-                isDeconstructingWorld = false
-                activeDeconstructionBookID = nil
-                deconstructionError = nil
-                worldDeconstruction = cached
-                deconstructedBookID = targetBookID
-                return
-            }
-            if isDeconstructingWorld && activeDeconstructionBookID == targetBookID {
-                return
-            }
-        }
-
-        deconstructionTask?.cancel()
-        activeDeconstructionBookID = targetBookID
-        isDeconstructingWorld = true
+        stopBookAnalysis()
         deconstructionError = nil
+        if !forceRefresh, let cached = StoryWorldDeconstructionCache.load(bookID: targetBookID) {
+            worldIntel = (cached, "已有情报")
+            return
+        }
+        let allowRemote = forceRefresh || autoAnalyzeBook
+        let requestID = UUID()
+        analysisRequestID = requestID
+        isDeconstructingWorld = true
         deconstructionTask = Task { @MainActor in
             defer {
-                if activeDeconstructionBookID == targetBookID {
+                if analysisRequestID == requestID {
                     isDeconstructingWorld = false
-                    activeDeconstructionBookID = nil
+                    analysisRequestID = nil
                     deconstructionTask = nil
                 }
             }
             do {
                 let context = try await service.storyWorldDeconstructionContext(for: book)
-                guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                guard !Task.isCancelled, analysisRequestID == requestID else { return }
+                guard allowRemote else {
+                    worldIntel = (StoryWorldDeconstructor.offlineFallback(for: context), "本地推荐")
+                    return
+                }
                 let config = StoryModelVault.resolveFeatureConfiguration(
                     for: .deconstruction,
                     fallback: (try? StoryModelVault.loadSummaryConfiguration()) ?? (try? StoryModelVault.load())
@@ -2172,10 +2142,9 @@ struct StoryLaunchView: View {
                         let result = try await StoryWorldDeconstructor.deconstructForUI(draft)
                         let durationMs = Int((ProcessInfo.processInfo.systemUptime - deconstructStart) * 1000)
                         StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .deconstruction, durationMs: durationMs)
-                        guard !Task.isCancelled, selectedBookID == targetBookID else { return }
+                        guard !Task.isCancelled, analysisRequestID == requestID else { return }
                         StoryWorldDeconstructionCache.save(result, bookID: targetBookID)
-                        worldDeconstruction = result
-                        deconstructedBookID = targetBookID
+                        worldIntel = (result, "模型拆书")
                     } catch is CancellationError {
                         let durationMs = Int((ProcessInfo.processInfo.systemUptime - deconstructStart) * 1000)
                         StoryRequestLogCenter.shared.recordCancelled(sessionID: nil, role: .deconstruction, durationMs: durationMs)
@@ -2186,8 +2155,11 @@ struct StoryLaunchView: View {
                         throw error
                     }
                 } else {
-                    worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
-                    deconstructedBookID = targetBookID
+                    if worldIntel == nil {
+                        worldIntel = (StoryWorldDeconstructor.offlineFallback(for: context), "本地推荐")
+                    }
+                    if forceRefresh { deconstructionError = "尚未配置拆书、摘要或主对话模型。" }
+                    return
                 }
                 if forceRefresh {
                     StoryHaptics.success()
@@ -2195,13 +2167,12 @@ struct StoryLaunchView: View {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, selectedBookID == targetBookID else { return }
-                deconstructionError = "摘要模型拆书失败，已暂用本地基础情报：\(Self.safeStoryErrorMessage(error))"
-                if let context = try? await service.storyWorldDeconstructionContext(for: book),
+                guard !Task.isCancelled, analysisRequestID == requestID else { return }
+                deconstructionError = "整理世界情报失败：\(Self.safeStoryErrorMessage(error))"
+                if worldIntel == nil, let context = try? await service.storyWorldDeconstructionContext(for: book),
                    !Task.isCancelled,
-                   selectedBookID == targetBookID {
-                    worldDeconstruction = StoryWorldDeconstructor.offlineFallback(for: context)
-                    deconstructedBookID = targetBookID
+                   analysisRequestID == requestID {
+                    worldIntel = (StoryWorldDeconstructor.offlineFallback(for: context), "本地推荐")
                 }
             }
         }
@@ -2213,7 +2184,8 @@ struct StoryLaunchView: View {
         cancelActiveStart()
         pendingImportTicket = nil
         hubAtmospherePulse &+= 1
-        shelfAnchor = session.id
+        StorySessionPreferences.markPlayed(session.id)
+        sessions = StorySessionPreferences.resumeFirst(sessions)
         navigationTheme = StoryWorldTheme.resolve(session: session)
         if reduceMotion {
             route = .session(session)
@@ -2239,10 +2211,7 @@ struct StoryLaunchView: View {
         focusedField = nil
         cancelActiveStart()
         cancelActiveOpeningGeneration()
-        deconstructionTask?.cancel()
-        deconstructionTask = nil
-        isDeconstructingWorld = false
-        activeDeconstructionBookID = nil
+        stopBookAnalysis()
         pendingImportTicket = nil
         importStatusBanner = nil
         startErrorMessage = nil
@@ -2270,7 +2239,7 @@ struct StoryLaunchView: View {
               let event, let pending = pendingImportTicket,
               event.id == pending else { return }
         pendingImportTicket = nil
-        selectedBookID = event.book.id
+        selectSetupBook(event.book)
         startErrorMessage = nil
         importStatusBanner = "已自动选中《\(event.book.title)》"
     }
@@ -2326,13 +2295,15 @@ struct StoryLaunchView: View {
             }
         }
         do {
+            let drafts = StorySessionDraftCache.shared.snapshot()
             let loaded = try await service.store.storySessions()
             let sequences = (try? await service.store.storyLatestSequences()) ?? [:]
             let themes = await Self.resolveShelfThemes(loaded)
             guard isRouteActive, isViewActive, !Task.isCancelled, loadGeneration == generation else { return }
+            StorySessionDraftCache.shared.discardDeleted(since: drafts, keeping: Set(loaded.map(\.id)))
             shelfThemes = themes
             latestSequences = sequences
-            sessions = loaded
+            sessions = StorySessionPreferences.resumeFirst(loaded)
             hasLoadedSessions = true
         } catch is CancellationError {
             return
@@ -2349,8 +2320,7 @@ struct StoryLaunchView: View {
         let kind = roleKind
         let summaryPremise = composedPremiseSummary
         let profile = composedProfile
-        let trimmedGlobalPresetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let presetID: String? = trimmedGlobalPresetID.isEmpty ? nil : trimmedGlobalPresetID
+        let presetID = enabledPresetID
         guard !name.isEmpty else {
             openingGenerationError = StoryLaunchError.invalidRole.errorDescription
             return
@@ -2371,6 +2341,7 @@ struct StoryLaunchView: View {
             defer {
                 if activeOpeningRequestID == requestID {
                     isGeneratingOpening = false
+                    streamingOpening = nil
                     activeOpeningRequestID = nil
                     openingTask = nil
                 }
@@ -2398,8 +2369,7 @@ struct StoryLaunchView: View {
                         configuration: config,
                         preset: presetVersion
                     )
-                    customOpeningText = ""
-                    polishedDossier = nil
+                    streamingOpening = ""
                     let lease = StoryActiveRequestLifecycle.shared.begin(reason: "编撰序幕")
                     let openingStart = ProcessInfo.processInfo.systemUptime
                     defer { StoryActiveRequestLifecycle.shared.end(lease) }
@@ -2412,7 +2382,7 @@ struct StoryLaunchView: View {
                                 if cleaned.isEmpty {
                                     openingStatusMessage = "正在为你打磨人物小传与造型细节…"
                                 } else {
-                                    customOpeningText = partial
+                                    streamingOpening = partial
                                     openingStatusMessage = "正在实时编撰专属序幕…"
                                 }
                             }
@@ -2429,8 +2399,7 @@ struct StoryLaunchView: View {
                         throw error
                     }
                     guard isRouteActive, isViewActive, !Task.isCancelled, activeOpeningRequestID == requestID else { return }
-                    customOpeningText = openingResult.opening
-                    polishedDossier = openingResult.polishedDossier
+                    creation.world.build.replaceOpening(openingResult.opening, dossier: openingResult.polishedDossier)
                     openingStatusMessage = openingResult.polishedDossier != nil
                         ? "已完成人物小传润色与专属序幕，可直接微调或进入剧场。"
                         : "已由模型生成专属序幕，可直接微调或进入剧场。"
@@ -2442,7 +2411,7 @@ struct StoryLaunchView: View {
                         premise: summaryPremise,
                         profile: profile
                     )
-                    customOpeningText = composed
+                    creation.world.build.replaceOpening(composed)
                     openingStatusMessage = "已根据原著开篇与角色档案离线合成序幕，可自由微调。"
                     StoryHaptics.selection()
                 }
@@ -2458,6 +2427,8 @@ struct StoryLaunchView: View {
 
     private func cancelActiveOpeningGeneration() {
         activeOpeningRequestID = nil
+        streamingOpening = nil
+        if isGeneratingOpening { openingStatusMessage = nil }
         openingTask?.cancel()
         openingTask = nil
         isGeneratingOpening = false
@@ -2467,20 +2438,16 @@ struct StoryLaunchView: View {
         guard canSubmitStory, startTask == nil, let service = model.service, let book = selectedBook else { return }
         focusedField = nil
         cancelActiveOpeningGeneration()
-        deconstructionTask?.cancel()
-        deconstructionTask = nil
-        isDeconstructingWorld = false
-        activeDeconstructionBookID = nil
+        stopBookAnalysis()
         let name = trimmedRoleName
         let detail = composedPremiseSummary
         var profile = composedProfile
-        if let polishedDossier, !polishedDossier.isEmpty {
+        if let polishedDossier = creation.world.build.dossier, !polishedDossier.isEmpty {
             profile?.polishedDossier = polishedDossier
         }
         let openingOverride: String? = trimmedCustomOpening.isEmpty ? nil : trimmedCustomOpening
         let kind = roleKind
-        let trimmedGlobalPresetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let presetID: String? = trimmedGlobalPresetID.isEmpty ? nil : trimmedGlobalPresetID
+        let presetID = enabledPresetID
         guard !name.isEmpty else {
             startErrorMessage = StoryLaunchError.invalidRole.errorDescription
             return
@@ -2517,6 +2484,7 @@ struct StoryLaunchView: View {
                     profile: created.profile
                 )
                 sessions.removeAll { $0.id == created.id }
+                StorySessionPreferences.markPlayed(created.id)
                 sessions.insert(created, at: 0)
                 hasLoadedSessions = true
                 loadErrorMessage = nil
@@ -2567,6 +2535,8 @@ struct StoryLaunchView: View {
             }
             do {
                 try await store.deleteStorySession(id: target.id)
+                StorySessionDraftCache.shared.forget(target.id)
+                StorySessionPreferences.forget(target.id)
                 StoryCharacterAutoPortraitCoordinator.shared.cancel(sessionID: target.id)
                 guard !Task.isCancelled,
                       activeDeleteRequestID == requestID,
@@ -2630,10 +2600,7 @@ struct StoryLaunchView: View {
         cancelActiveOpeningGeneration()
         cancelActiveStart()
         cancelActiveDelete()
-        deconstructionTask?.cancel()
-        deconstructionTask = nil
-        isDeconstructingWorld = false
-        activeDeconstructionBookID = nil
+        stopBookAnalysis()
         consumedPreselectedBookID = nil
         if clearPendingImport {
             pendingImportTicket = nil
@@ -2668,6 +2635,10 @@ struct StoryLaunchView: View {
 
 // MARK: - Immersive Opening Preview Subview
 
+private enum StoryOpeningPreviewCopy {
+    static let emptyDraft = "序幕留空时，进入剧场后会自动编撰：已配主模型则联网，否则本地合成。可跳过。"
+}
+
 @MainActor
 private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
     let appearance: LibraryAppearance
@@ -2693,12 +2664,8 @@ private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(appearance.accent)
-                    .frame(width: 3, height: 15)
-                    .accessibilityHidden(true)
-                Text("4. 沉浸开场白（可选）")
+            StoryFittingRow {
+                Text("沉浸开场白（可选）")
                     .font(LibraryAppearance.sectionTitleFont)
                     .foregroundStyle(appearance.foreground)
                     .accessibilityAddTraits(.isHeader)
@@ -2714,11 +2681,9 @@ private struct StoryOpeningPreviewCard<FocusValue: Hashable>: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                Text(
-                    hasConfiguredModel
-                        ? "可结合原著开篇与角色提问生成专属序幕，并在下方自由微调；留空则直接使用原著开篇进入剧场。"
-                        : "尚未配置 BYOK 模型：可直接离线合成带角色代入感的序幕，或配置模型后流式生成，也可留空直接开局。"
-                )
+                Text(hasConfiguredModel
+                     ? "可根据原著开篇与角色档案生成序幕，也可以在下方自行编写。"
+                     : "可离线合成序幕，也可以先配置主对话模型再生成。")
                 .font(.footnote)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -49,6 +49,8 @@ class TurnStorage(unittest.TestCase):
         self.db.commit()
         self.before = self.db.execute(SESSIONS).fetchall()
         self.db.executescript(V11)
+        # Run the v11 constraint fixture with the additive v24 message metadata projection.
+        self.db.execute('ALTER TABLE storyTurns ADD COLUMN messageJSON BLOB')
 
     def rows(self, key='s'):
         return self.db.execute(LIST, (key,)).fetchall()
@@ -63,7 +65,7 @@ class TurnStorage(unittest.TestCase):
             n, _ = self.state(key, expected)
             row = (str(uuid4()).upper(), n + 1, action, f'第一段：{action}。\n\n第二段：{consequence}。')
             self.db.execute(INSERT, (row[0], key, *row[1:], consequence))
-        return row
+        return (*row, None)
 
     def test_v10_upgrade_preserves_existing_sessions_and_catalog(self):
         self.assertEqual(len(self.before), 3)

@@ -207,7 +207,6 @@ struct StoryLivingSigilView: View {
     var size: CGFloat = 68
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isBreathing = false
     @State private var reactionAngle: Double = 0
 
     private var accentColor: Color {
@@ -236,6 +235,7 @@ struct StoryLivingSigilView: View {
                     style: StrokeStyle(lineWidth: 0.85, dash: [4, 4])
                 )
                 .frame(width: size * 1.06, height: size * 1.06)
+                .rotationEffect(.degrees(reduceMotion ? 0 : reactionAngle))
 
             StorySoulSigilView(
                 roleKind: roleKind,
@@ -243,7 +243,6 @@ struct StoryLivingSigilView: View {
                 appearance: appearance,
                 size: size
             )
-            .rotationEffect(.degrees(reduceMotion ? 0 : reactionAngle))
         }
         .frame(width: size * 1.24, height: size * 1.24)
         .accessibilityHidden(true)
@@ -253,7 +252,7 @@ struct StoryLivingSigilView: View {
                 reactionAngle += 36
             }
         }
-        .onChange(of: roleName.count) { _ in
+        .onChange(of: roleName) { _ in
             guard !reduceMotion else { return }
             withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
                 reactionAngle += 14
@@ -270,8 +269,21 @@ struct StoryShimmerBorder: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isReaderMounted) private var isReaderMounted
 
+    @State private var swept = false
+
     var body: some View {
         staticStroke
+            .overlay {
+                if !reduceMotion && !isReaderMounted {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .trim(from: swept ? 1 : 0, to: swept ? 1 : 0.11)
+                        .stroke(appearance.accent.opacity(0.75), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                        .onAppear {
+                            guard !swept else { return }
+                            withAnimation(.easeOut(duration: 1.1)) { swept = true }
+                        }
+                }
+            }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }

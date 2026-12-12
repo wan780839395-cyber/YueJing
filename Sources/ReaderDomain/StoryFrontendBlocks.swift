@@ -92,16 +92,57 @@ public enum StoryFrontendBlockParser {
     }
 
     public static func split(_ text: String) -> [StoryProseSegment] {
+        classify(text, literal: false)
+    }
+
+    /// Parse directives only in literal prose. A displayed code example or
+    /// an unclosed HTML element must not supply a state change.
+    public static func literalProse(in text: String) -> [String] {
+        classify(text, literal: true).compactMap { part in
+            if case let .prose(value) = part { return value }
+            return nil
+        }
+    }
+
+    /// Spoken narration and optional embedding services see the same prose.
+    /// Remove panels before examining control tags so that an example inside
+    /// a panel cannot open a control that consumes the following story text.
+    public static func narrativeProse(in raw: String) -> String {
+        let literal = literalProse(in: raw).joined(separator: "\n")
+        let visible = StoryThinkingExtractor.extract(from: StoryMemoryProtocol.visiblePrefix(literal), allowUnclosed: true).prose
+        return visible
+            .replacingOccurrences(
+                of: #"(?is)<(UpdateVariable|JSONPatch|json_patch|script|style|button|select|textarea|form|svg|iframe|canvas|options|choices|small|details|comment|background|summary|pre|code)\b[^>]*>.*?(?:</\1\s*>|\z)"#,
+                with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?is)<!--.*?(?:-->|\z)|\[img:\s*[^\]]*\]|</?[a-z][^>]*>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Keep original UTF-16 offsets when extracting inline directives. This lets
+    /// callers remove a choice without touching a neighboring front-end widget.
+    static func literalRanges(in text: String) -> [NSRange] {
+        var ranges = [NSRange]()
+        _ = classify(text, literal: true) { ranges.append($0) }
+        return ranges
+    }
+
+    private static func classify(_ text: String, literal: Bool,
+                                 record: (NSRange) -> Void = { _ in }) -> [StoryProseSegment] {
         var segments: [StoryProseSegment] = []
         func prose(_ s: String) {
             guard !s.isEmpty else { return }
             if case .prose(let previous)? = segments.last { segments[segments.count-1] = .prose(previous + s) }
             else { segments.append(.prose(s)) }
         }
-        func standalone(_ s: String) {
+        func standalone(_ s: String, offset: Int) {
             let source = s as NSString
             func plain(_ range: NSRange) {
                 let part = source.substring(with: range)
+                if literal {
+                    if range.length > 0 { record(NSRange(location: offset + range.location, length: range.length)) }
+                    prose(part)
+                    return
+                }
                 prose(strayClose.stringByReplacingMatches(in: part, range: NSRange(part.startIndex..., in: part), withTemplate: ""))
             }
             var cursor = 0, search = 0
@@ -119,7 +160,14 @@ public enum StoryFrontendBlockParser {
                     else if !source.substring(with: token.range).hasSuffix("/>") { depth += 1 }
                     if depth == 0 { bodyEnd = token.range.location; end = next }
                 }
-                guard let end else { continue }
+                guard let end else {
+                    if literal {
+                        plain(NSRange(location: cursor, length: open.range.location - cursor))
+                        segments.append(.html(source.substring(from: open.range.location)))
+                        return
+                    }
+                    continue
+                }
                 plain(NSRange(location: cursor, length: open.range.location-cursor))
                 if native {
                     let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
@@ -140,13 +188,13 @@ public enum StoryFrontendBlockParser {
         let source = text as NSString
         var cursor = 0
         for block in opaqueBlocks(in: text) {
-            standalone(source.substring(with: NSRange(location: cursor, length: block.range.location-cursor)))
+            standalone(source.substring(with: NSRange(location: cursor, length: block.range.location-cursor)), offset: cursor)
             let body = source.substring(with: block.body)
-            if block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
+            if literal || block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
             else { prose(source.substring(with: block.range)) }
             cursor = NSMaxRange(block.range)
         }
-        standalone(source.substring(from: cursor))
+        standalone(source.substring(from: cursor), offset: cursor)
         return segments
     }
 }
@@ -209,18 +257,23 @@ public enum StorySTscriptCommand: Equatable, Sendable {
 public enum StorySTscriptCommandParser {
     /// Splits unquoted `|` pipeline segments while respecting single/double quotes and `{{...}}`.
     public static func splitCommands(_ script: String) -> [StorySTscriptCommand] {
+        segments(script).compactMap(parse)
+    }
+
+    public static func segments(_ script: String) -> [String] {
         var segments: [String] = []
         var current = ""
         var quote: Character? = nil
+        var nesting: [Character] = []
         var escaped = false
         for ch in script {
             if escaped {
+                if ch != "|" || quote != nil { current.append("\\") }
                 current.append(ch)
                 escaped = false
                 continue
             }
             if ch == "\\" {
-                current.append(ch)
                 escaped = true
                 continue
             }
@@ -229,12 +282,15 @@ public enum StorySTscriptCommandParser {
                 if ch == q { quote = nil }
                 continue
             }
-            if ch == "\"" || ch == "'" {
+            if ch == "\"" || (ch == "'" && current.last?.isLetter != true) {
                 quote = ch
                 current.append(ch)
                 continue
             }
-            if ch == "|" {
+            if ch == "{" { nesting.append("}") }
+            if ch == "[" { nesting.append("]") }
+            if nesting.last == ch { nesting.removeLast() }
+            if ch == "|" && nesting.isEmpty {
                 let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { segments.append(trimmed) }
                 current = ""
@@ -242,24 +298,68 @@ public enum StorySTscriptCommandParser {
                 current.append(ch)
             }
         }
+        if escaped { current.append("\\") }
         let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty { segments.append(tail) }
-        return segments.compactMap(parse)
+        return segments
     }
 
     public static func parse(_ script: String) -> StorySTscriptCommand? {
+        parseInternal(script, pipe: nil, unquote: false)
+    }
+
+    /// Interpolate data only after splitting the original pipeline. A command
+    /// returned by a script or model is never reinterpreted as another stage.
+    public static func parseSegment(_ script: String, pipe: String?) -> StorySTscriptCommand? {
+        parseInternal(script, pipe: pipe, unquote: true)
+    }
+
+    private static func parseInternal(_ script: String, pipe: String?, unquote: Bool) -> StorySTscriptCommand? {
         let words = script.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-        guard let verb = words.first else { return nil }
+        guard let verb = words.first?.lowercased() else { return nil }
         let args = words.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        switch verb.lowercased() {
-        case "/setinput": return .setInput(args)
-        case "/appendinput": return .appendInput(args)
-        case "/send": return .send(args)
-        case "/echo": return .echo(args)
-        case "/trigger": return .trigger(args)
-        case "/gen": return .gen(args)
-        case "/genraw": return .genRaw(args)
-        case "/flushinject": return .flushInject(args.isEmpty ? nil : args)
+        func value(_ text: String, implicit: Bool = false) -> String {
+            if implicit && text.isEmpty { return pipe ?? "" }
+            var literal = text
+            if unquote, text.count >= 2, let q = text.first, text.last == q {
+                if q == "\"", let decoded = try? JSONDecoder().decode(String.self, from: Data(text.utf8)) {
+                    literal = decoded
+                } else if q == "'" {
+                    literal = String(text.dropFirst().dropLast()).replacingOccurrences(of: "\\'", with: "'")
+                }
+            }
+            guard let pipe else { return literal }
+            return literal.replacingOccurrences(of: "{{pipe}}", with: pipe, options: .caseInsensitive)
+        }
+        func pair(_ input: String, prefix: String = "") -> (String, String)? {
+            let rest = !prefix.isEmpty && input.hasPrefix(prefix) ? input.dropFirst(prefix.count) : input[...]
+            var escaped = false
+            let end: String.Index
+            if let q = rest.first, q == "\"" || q == "'" {
+                guard let closing = rest.indices.dropFirst().first(where: { i in
+                    if escaped { escaped = false; return false }
+                    if rest[i] == "\\" { escaped = true; return false }
+                    return rest[i] == q
+                }) else { return nil }
+                end = rest.index(after: closing)
+            } else {
+                end = rest.firstIndex(where: \.isWhitespace) ?? rest.endIndex
+            }
+            let token = String(rest[..<end])
+            let key = unquote ? value(token) : token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let tail = rest[end...]
+            guard !key.isEmpty, tail.first?.isWhitespace == true || (tail.isEmpty && pipe != nil) else { return nil }
+            return (key, value(tail.trimmingCharacters(in: .whitespacesAndNewlines), implicit: true))
+        }
+        switch verb {
+        case "/setinput", "/input": return .setInput(value(args, implicit: true))
+        case "/appendinput": return .appendInput(value(args, implicit: true))
+        case "/send": return .send(value(args, implicit: true))
+        case "/echo", "/pass", "/return": return .echo(value(args, implicit: true))
+        case "/trigger": return .trigger(value(args))
+        case "/gen": return .gen(value(args, implicit: true))
+        case "/genraw": return .genRaw(value(args, implicit: true))
+        case "/flushinject": return .flushInject(args.isEmpty ? nil : value(args))
         case "/inject":
             var position = "after_prompt"
             var depth = 4
@@ -277,26 +377,22 @@ public enum StorySTscriptCommandParser {
                     bodyParts.append(tok)
                 }
             }
-            let content = bodyParts.joined(separator: " ")
+            let content = value(bodyParts.joined(separator: " "), implicit: true)
             return content.isEmpty ? nil : .inject(id: id, content: content, position: position, depth: depth)
         case "/setlore", "/setworldbook", "/upsertlore":
-            let parts = args.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard parts.count == 2 else { return nil }
-            let title = String(parts[0]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            let content = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (!title.isEmpty && !content.isEmpty) ? .setLorebook(title: title, content: content) : nil
+            guard let (title, content) = pair(args), !content.isEmpty else { return nil }
+            return .setLorebook(title: title, content: content)
         case "/setpreset":
-            let parts = args.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard parts.count == 2 else { return nil }
-            let identifier = String(parts[0]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            let rawFlag = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let (identifier, flag) = pair(args) else { return nil }
+            let rawFlag = flag.lowercased()
+            guard ["true", "1", "on", "yes", "false", "0", "off", "no"].contains(rawFlag) else { return nil }
             let enabled = ["true", "1", "on", "yes"].contains(rawFlag)
-            return identifier.isEmpty ? nil : .setPresetEntryEnabled(identifier: identifier, enabled: enabled)
-        case "/getchatmessages": return .getChatMessages(args.isEmpty ? nil : args)
-        case "/getlorebook", "/getworldbook": return .getLorebook(args.isEmpty ? nil : args)
-        case "/getpreset": return .getPreset(args.isEmpty ? nil : args)
+            return .setPresetEntryEnabled(identifier: identifier, enabled: enabled)
+        case "/getchatmessages": return .getChatMessages(args.isEmpty ? nil : value(args))
+        case "/getlorebook", "/getworldbook": return .getLorebook(args.isEmpty ? nil : value(args))
+        case "/getpreset": return .getPreset(args.isEmpty ? nil : value(args))
         case "/getvar", "/xbgetvar", "/getglobalvar", "/incvar", "/decvar", "/incglobalvar", "/decglobalvar":
-            let key = args.hasPrefix("key=") ? String(args.dropFirst(4)) : args
+            let key = value(args.hasPrefix("key=") ? String(args.dropFirst(4)) : args)
             guard !key.isEmpty else { return nil }
             switch verb.lowercased() {
             case "/getglobalvar": return .getGlobalVariable(key)
@@ -307,22 +403,12 @@ public enum StorySTscriptCommandParser {
             default: return .getVariable(key)
             }
         case "/setvar", "/xbsetvar", "/sendas", "/setglobalvar", "/addvar", "/addglobalvar":
-            let asName = verb.lowercased() == "/sendas"
-            let prefix = asName ? "name=" : "key="
-            let rest = args.hasPrefix(prefix) ? args.dropFirst(prefix.count) : args[...]
-            let key: Substring, tail: Substring
-            if let q = rest.first, q == "\"" || q == "'" {
-                guard let close = rest.dropFirst().firstIndex(of: q) else { return nil }
-                key = rest[rest.index(after: rest.startIndex)..<close]; tail = rest[rest.index(after: close)...]
-            } else {
-                key = rest.prefix { !$0.isWhitespace }; tail = rest.dropFirst(key.count)
-            }
-            guard !key.isEmpty, tail.first?.isWhitespace == true else { return nil }
-            let value = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-            if verb.lowercased() == "/setglobalvar" { return .setGlobalVariable(key: String(key), value: value) }
-            if verb.lowercased() == "/addvar" { return .addVariable(key: String(key), delta: value) }
-            if verb.lowercased() == "/addglobalvar" { return .addGlobalVariable(key: String(key), delta: value) }
-            return asName ? .sendAs(name: String(key), text: value) : .setVariable(key: String(key), value: value)
+            let asName = verb == "/sendas"
+            guard let (key, body) = pair(args, prefix: asName ? "name=" : "key=") else { return nil }
+            if verb == "/setglobalvar" { return .setGlobalVariable(key: key, value: body) }
+            if verb == "/addvar" { return .addVariable(key: key, delta: body) }
+            if verb == "/addglobalvar" { return .addGlobalVariable(key: key, delta: body) }
+            return asName ? .sendAs(name: key, text: body) : .setVariable(key: key, value: body)
         default: return nil
         }
     }

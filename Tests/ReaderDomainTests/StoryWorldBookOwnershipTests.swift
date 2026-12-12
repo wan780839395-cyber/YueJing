@@ -1,0 +1,286 @@
+import Foundation
+import Testing
+@testable import ReaderDomain
+
+struct StoryWorldBookOwnershipTests {
+    private func session(_ cast: StoryCast, id: UUID = UUID()) -> StorySession {
+        StorySession(id: id, bookID: "", versionID: "", bookTitle: "", roleKind: .original,
+                     roleName: "Player", premise: "", opening: "", presetID: nil, createdAt: Date(),
+                     profile: cast.applying(to: .init()))
+    }
+
+    private func record(_ text: String, _ owner: StoryWorldBook.Owner, _ session: StorySession,
+                        id: String = UUID().uuidString) -> StoryWorldBookRecord {
+        var row = StoryWorldBookRecord(id: id, sessionID: owner.isGlobal ? nil : session.id,
+                                       keywords: [text], content: text, constant: true)
+        var triggers = StoryWorldBook.Triggers()
+        triggers.label = text
+        triggers.sourceCard = "Original name"
+        triggers.assignOwner(owner)
+        row.triggers = triggers
+        return row
+    }
+
+    @Test func duplicateNamesUseMemberAndPersonaIDsAndExplicitSourceScopes() throws {
+        var cast = StoryCast(playerName: "Player", characterName: "Same")
+        cast.add(.init(name: "Same"))
+        cast.personas.append(.init(name: "Player"))
+        cast.members[0].card.sourceID = "first"
+        cast.members[1].card.sourceID = "second"
+        let original = session(cast)
+        let member = record("member", .speaker(cast.members[0].id), original)
+        let player = record("player", .persona(cast.personaID), original)
+        let local = record("local", .card("first"), original)
+        let shared = record("shared", .sharedCard("first"), original)
+        let all = [member, player, local, shared]
+        #expect(all.allSatisfy { $0.isIdentityBound && $0.applies(to: original) && $0.entry.applies(to: original) })
+        #expect(all.filter { $0.applies(to: session(cast)) } == [shared])
+        cast.personaID = cast.personas[1].id
+        cast.members[0].card.name = "Renamed"
+        let renamed = session(cast, id: original.id)
+        #expect(all.filter { $0.applies(to: renamed) } == [member, local, shared])
+        cast.speakerID = cast.members[1].id
+        let second = session(cast, id: original.id)
+        #expect(!all.contains { $0.applies(to: second) })
+        cast.members[1].card.sourceID = "first"
+        let clone = session(cast, id: original.id)
+        #expect(all.filter { $0.applies(to: clone) } == [local, shared])
+        cast.removeMember(id: cast.members[0].id)
+        cast.add(.init(name: "Same"))
+        #expect(!member.applies(to: session(cast, id: original.id)))
+        let writingForPlayer = original.selectingSpeaker(for: "", turns: [], generationType: .impersonate)
+        #expect(all.filter { $0.applies(to: writingForPlayer) } == [player])
+        var legacy = original
+        legacy.profile = .init(tavernCard: original.profile?.tavernCard)
+        #expect(all.filter { $0.applies(to: legacy) } == [local, shared])
+        let impersonate = StoryWorldBook.ScanContext(session: legacy, generationType: .impersonate)
+        let trial = StoryWorldBook(entries: all.map(\.entry)).references(turns: [], action: "", context: impersonate)
+        #expect(trial.evidence.allSatisfy(\.outsideOwner))
+    }
+
+    @Test func legacySourceLabelsDoNotBindAndConflictingOwnersFailClosed() throws {
+        let cast = StoryCast(characterName: "Someone else")
+        let current = session(cast)
+        let local = record("legacy", .session, current)
+        let global = record("global", .global, current)
+        let data = try JSONEncoder().encode([local, global])
+        let legacy = String(decoding: data, as: UTF8.self)
+        #expect(!legacy.contains("speakerID") && !legacy.contains("personaID") && !legacy.contains("speakerCardID"))
+        #expect(try JSONDecoder().decode([StoryWorldBookRecord].self, from: data) == [local, global])
+        #expect(!local.isIdentityBound && local.applies(to: current) && !local.applies(to: session(cast)))
+        #expect(!global.isIdentityBound && global.applies(to: session(cast)))
+        var row = record("owned", .speaker(cast.members[0].id), current)
+        let encoded = try JSONEncoder().encode(row)
+        #expect(try JSONDecoder().decode(StoryWorldBookRecord.self, from: encoded) == row)
+        row.triggers?.personaID = cast.personaID
+        #expect(row.worldBookOwner == .invalid && !row.applies(to: current) && !row.entry.applies(to: current))
+        var invalidGlobal = global
+        invalidGlobal.triggers?.speakerID = cast.members[0].id
+        #expect(invalidGlobal.worldBookOwner == .invalid && !invalidGlobal.applies(to: current))
+        let untrusted = Data(#"{"entries":[{"content":"foreign","speakerCardID":"first","extensions":{"speakerID":"foreign"}}]}"#.utf8)
+        let external = try StoryWorldBook.Entry.importSillyTavernJSON(untrusted, sessionID: current.id)
+        #expect(external.map(\.worldBookOwner) == [.session])
+    }
+
+    @Test func excludedRowsCannotClaimBudgetGroupsTimersOutletsOrRecursion() {
+        let cast = StoryCast(characterName: "Active")
+        let current = session(cast)
+        let other = StoryWorldBook.Owner.speaker(UUID())
+        var competing = record("recursive-key", other, current)
+        competing.priority = -1
+        competing.triggers?.scoringGroup = "group"
+        competing.triggers?.sticky = 9
+        competing.triggers?.groupOverride = true
+        var guarded = record("public", other, current)
+        guarded.spoilerGuard = true
+        var deep = record("hidden-depth", other, current)
+        deep.triggers?.injectionDepth = 1
+        var outlet = record("hidden-outlet", other, current)
+        outlet.triggers?.outletName = "test"
+        var active = record("public", .persona(cast.personaID), current)
+        active.triggers?.scoringGroup = "group"
+        active.triggers?.cooldown = 2
+        let chained = StoryWorldBook.Entry("chained", keywords: ["recursive-key"])
+        var book = StoryWorldBook(entries: [competing, guarded, deep, outlet, active].map(\.entry) + [chained])
+        book.lastActivation[competing.id] = 0
+        let hits = book.references(turns: [], action: "test", context: .init(session: current),
+                                   tokenBudget: 1, captureOrigins: true, tokenCost: { _ in 1 })
+        #expect(hits[.beforeHistory]?.map(\.content) == ["public"])
+        #expect(hits.guarded.isEmpty && hits.atDepth.isEmpty && hits.outlets.isEmpty)
+        #expect(hits.newActivations == Set([active.id]))
+        #expect(hits.evidence.prefix(4).allSatisfy { $0.reason == .disabled && $0.outsideOwner && $0.origins.isEmpty })
+        #expect(hits.evidence.last?.reason == .noMatch)
+        #expect(book.references(turns: [], action: "test")[.beforeHistory] == nil)
+    }
+
+    @Test func scopeMoveUsesFreshIDRejectsStaleRowsAndPreservesOrderOnReopen() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(characterName: "Speaker")
+        let current = try await f.service.startStory(book: nil, roleKind: .original, roleName: "Player",
+                                                     premise: "", profile: cast.applying(to: .init()))
+        let other = try await f.service.startStory(book: nil, roleKind: .original, roleName: "Other", premise: "")
+        let global = record("original", .global, current)
+        let neighbor = record("neighbor", .global, current)
+        try await f.service.saveOwnedStoryWorldBookEntry(global, replacing: nil, in: nil)
+        try await f.service.saveOwnedStoryWorldBookEntry(neighbor, replacing: nil, in: nil)
+        let change = record("original", .speaker(cast.members[0].id), current, id: global.id)
+        await #expect(throws: StoryTurnError.self) {
+            try await f.service.saveOwnedStoryWorldBookEntry(change, replacing: global, in: other.id)
+        }
+        let unknown = record("unknown", .persona(UUID()), current)
+        await #expect(throws: StoryTurnError.self) {
+            try await f.service.saveOwnedStoryWorldBookEntry(unknown, replacing: nil, in: current.id)
+        }
+        try await f.service.saveOwnedStoryWorldBookEntry(change, replacing: global, in: current.id)
+        let localRows = try await f.store.storyWorldBookEntries(sessionID: current.id)
+        let local = try #require(localRows.first)
+        #expect(local.id != global.id && localRows.map(\.content) == ["original", "neighbor"])
+        #expect(local.worldBookOwner == change.worldBookOwner && local.triggers?.sourceCard == "Original name")
+        #expect(try await f.store.storyWorldBookEntries(sessionID: other.id) == [neighbor])
+        await #expect(throws: StoryTurnError.self) {
+            try await f.service.saveOwnedStoryWorldBookEntry(global, replacing: global, in: nil)
+        }
+        let rebound = record("changed", .persona(cast.personaID), current, id: local.id)
+        try await f.service.saveOwnedStoryWorldBookEntry(rebound, replacing: local, in: current.id)
+        await #expect(throws: StoryTurnError.self) {
+            try await f.service.saveOwnedStoryWorldBookEntry(local, replacing: local, in: current.id)
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        #expect(try await reopened.applicableStoryWorldBookEntries(sessionID: current.id) == [rebound, neighbor])
+        let broadcast = record("changed", .global, current, id: rebound.id)
+        try await reopened.saveOwnedStoryWorldBookEntry(broadcast, replacing: rebound, in: current.id)
+        let shared = try await reopened.storyWorldBookEntries()
+        #expect(shared.map(\.content) == ["changed", "neighbor"] && shared.first?.id != rebound.id)
+        #expect(try await reopened.storyWorldBookEntries(sessionID: current.id) == shared)
+    }
+
+    @Test func joinImportsOnlyOptedInNewCopiesOnceAndNeverResurrectsDeletes() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let bytes = Data(#"""
+        {"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"Kai","character_book":{"name":"Book",
+        "entries":[{"keys":["token"],"content":"lore","constant":true}]}}}
+        """#.utf8)
+        let card = try StoryTavernCardParser.parse(data: bytes)
+        var cast = StoryCast()
+        cast.add(.init(card: card.fields))
+        let original = try await f.service.startStory(book: nil, roleKind: .original, roleName: "Player",
+                                                      premise: "", profile: cast.applying(to: .init()))
+        let first = try await f.service.applicableStoryWorldBookEntries(sessionID: original.id)
+        #expect(first.map(\.worldBookOwner) == [.speaker(cast.members[0].id)])
+        var roster = StoryCast(session: original)
+        var added = StoryCastMember(card: card.fields)
+        added.importBookOnJoin = true
+        roster.add(added)
+        roster.add(.init(card: card.fields))
+        roster.speakerID = added.id
+        let joined = try await f.service.updateStoryCast(roster, expected: original)
+        #expect(joined.profile?.cast?.members.allSatisfy { !$0.card.hasEmbeddedBook && $0.importBookOnJoin == nil } == true)
+        let both = try await f.store.storyWorldBookEntries(sessionID: original.id)
+        #expect(both.count == 2 && both.allSatisfy { $0.triggers?.sourceCard == "Kai" })
+        let visible = try await f.service.applicableStoryWorldBookEntries(sessionID: original.id)
+        #expect(visible.map(\.worldBookOwner) == [.speaker(added.id)])
+        let fresh = try #require(visible.first)
+        try await f.service.deleteStoryWorldBookEntry(id: fresh.id)
+        _ = try await f.service.updateStoryCast(roster, expected: joined)
+        #expect(try await f.store.storyWorldBookEntries(sessionID: original.id) == first)
+        #expect(try await f.service.applicableStoryWorldBookEntries(sessionID: original.id).isEmpty)
+    }
+
+    @Test func previewSelectedSpeakerMatchesPreparedPluginToolAndPresetInputs() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        var cast = StoryCast(playerName: "Player", characterName: "Kai")
+        cast.add(.init(name: "Lin"))
+        cast.speakerMode = .natural
+        let current = try await f.service.startStory(book: nil, roleKind: .original, roleName: "Player",
+                                                     premise: "", profile: cast.applying(to: .init()))
+        let hidden = record("excluded-fact", .speaker(cast.members[0].id), current)
+        let visible = record("routed-fact", .speaker(cast.members[1].id), current)
+        let player = record("persona-fact", .persona(cast.personaID), current)
+        let all = [hidden, visible, player]
+        for row in all {
+            try await f.service.saveOwnedStoryWorldBookEntry(row, replacing: nil, in: current.id)
+        }
+        let action = "@Lin speak"
+        let projected = current.selectingSpeaker(for: action, turns: [])
+        #expect(projected.speakerID == cast.members[1].id)
+        let preview = try await f.service.previewStoryWorldBook(sessionID: current.id, action: action,
+                                                                generationType: .normal, tokenBudget: nil)
+        #expect(preview.filter(\.outsideOwner).compactMap(\.recordID) == [hidden.id])
+        #expect(preview.filter { $0.reason == .accepted }.compactMap(\.recordID) == [visible.id, player.id])
+        var config = StoryTavernConfiguration()
+        config.illustrationMode = .off
+        let model = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let draft = try await f.service.prepareStoryGeneration(session: projected, expectedCount: 0, action: action,
+                                                                configuration: model, tavern: config)
+        let prompt = draft.messages.map(\.content).joined(separator: "\n")
+        #expect(prompt.contains(visible.content) && prompt.contains(player.content) && !prompt.contains(hidden.content))
+        #expect(draft.worldBookNames == [visible.content, player.content])
+        #expect(draft.pluginAttempt.context.worldBookEntries.map(\.content) == [visible.content, player.content])
+        #expect(Set(draft.initialToolState.originals.keys) == Set([visible.id, player.id]))
+        let task = StoryPresetScheduledTask(id: "task", name: "task", commands: "", interval: 1, floorType: "all",
+                                            triggerTiming: "any_message", disabled: false, buttonActivated: false,
+                                            autoEnabled: false, extractRegex: "",
+                                            scaffold: [.init(role: "system", text: "{$worldInfo}")], includeWorldInfo: true)
+        let messages = StoryPresetTaskRunner.buildMessages(for: task, session: projected, profile: cast.applying(to: .init()),
+                                                           turns: [], worldBookEntries: all, variables: [:])
+        #expect(messages.map(\.content) == [visible.content + "\n" + player.content])
+        let impersonation = try await f.service.previewStoryWorldBook(sessionID: current.id, action: "",
+                                                                      generationType: .impersonate, tokenBudget: nil)
+        #expect(impersonation.filter { $0.reason == .accepted }.compactMap(\.recordID) == [player.id])
+        #expect(try await f.service.applicableStoryWorldBookEntries(sessionID: current.id) == [hidden, player])
+        #expect(try await f.store.storyTurns(sessionID: current.id).isEmpty)
+    }
+
+    @Test func forkCopiesOwnerToChildOnlyAndLaterSwitchCannotChangeParent() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        var cast = StoryCast(playerName: "Player", characterName: "Same")
+        cast.add(.init(name: "Same"))
+        let parent = try await f.service.startStory(book: nil, roleKind: .original, roleName: "Player",
+                                                   premise: "", profile: cast.applying(to: .init()))
+        let local = record("fact", .speaker(cast.members[0].id), parent)
+        try await f.service.saveOwnedStoryWorldBookEntry(local, replacing: nil, in: parent.id)
+        _ = try await f.store.playStoryTurn(sessionID: parent.id, expectedCount: 0, action: "step")
+        let child = try await f.service.forkStory(sessionID: parent.id, after: 1, expectedCount: 1)
+        let copied = try await f.store.storyWorldBookEntries(sessionID: child.id)
+        let only = try #require(copied.first)
+        #expect(copied.count == 1 && only.id != local.id && only.worldBookOwner == local.worldBookOwner)
+        #expect(only.applies(to: child) && !only.applies(to: parent) && !local.applies(to: child))
+        var childCast = StoryCast(session: child)
+        childCast.speakerID = cast.members[1].id
+        _ = try await f.service.updateStoryCast(childCast, expected: child)
+        #expect(try await f.service.applicableStoryWorldBookEntries(sessionID: child.id).isEmpty)
+        #expect(try await f.service.applicableStoryWorldBookEntries(sessionID: parent.id) == [local])
+    }
+
+    @MainActor
+    @Test func rewindAndForkPreserveReassignmentAndKeepTheNewOwnersBodyPrivate() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        var cast = StoryCast(playerName: "访客", characterName: "同名")
+        cast.add(.init(name: "同名"))
+        let parent = try await f.service.startStory(book: nil, roleKind: .original, roleName: "访客",
+                                                   premise: "", profile: cast.applying(to: .init()))
+        let original = record("old", .speaker(cast.members[0].id), parent)
+        try await f.service.saveOwnedStoryWorldBookEntry(original, replacing: nil, in: parent.id)
+        let turn = try await f.store.playStoryTurn(sessionID: parent.id, expectedCount: 0, action: "step")
+        let moved = record("new", .speaker(cast.members[1].id), parent, id: original.id)
+        try await f.service.saveOwnedStoryWorldBookEntry(moved, replacing: original, in: parent.id)
+        let first = try await f.store.storyTavernHookWorkspace(for: parent, requestID: UUID(), turns: [], rewindingLast: turn.id)
+        #expect(first.entries.isEmpty)
+        first.cancel()
+        let other = try #require(parent.selectingGroupMember(cast.members[1].id))
+        let second = try await f.store.storyTavernHookWorkspace(for: other, requestID: UUID(), turns: [], rewindingLast: turn.id)
+        #expect(second.entries.map(\.content) == ["new"])
+        second.cancel()
+        let child = try await f.service.forkStory(sessionID: parent.id, after: 0, expectedCount: 1)
+        let copied = try await f.store.storyWorldBookEntries(sessionID: child.id)
+        #expect(copied.map(\.content) == ["new"])
+        #expect(copied.first?.worldBookOwner == .speaker(cast.members[1].id))
+        let forFirst = try await f.service.applicableStoryWorldBookEntries(sessionID: child.id)
+        #expect(forFirst.isEmpty)
+    }
+}

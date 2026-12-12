@@ -17,8 +17,10 @@ struct StoryDocumentFilePicker: UIViewControllerRepresentable {
         case presetJSON
         case worldBookJSON
         case characterCard
+        case chatJSONL
         case quickRepliesJSON
         case pluginRuleJSON
+        case pluginPackage
         case pluginScript
     }
 

@@ -20,6 +20,19 @@ class Cancelled(Exception):
     """Synthetic exception at the last pre-commit boundary, not a Swift Task."""
 
 
+class MemoryRepairSource(unittest.TestCase):
+    def test_confirmation_reuses_the_selected_configuration(self):
+        source = (DOMAIN / 'StoryMemoryRepair.swift').read_text('utf8')
+        preview, confirmation = source.split('func runConfirmedMemoryRepair(', 1)
+        confirmation, batch = confirmation.split('func batchRepairPendingMemories(', 1)
+        self.assertIn('let configuration: StoryModelConfiguration', preview)
+        self.assertIn('sequence: turn.sequence, configuration: configuration', preview)
+        self.assertIn('completion(draft.configuration, draft.body)', confirmation)
+        self.assertNotIn('endpoint: draft.endpoint', confirmation)
+        self.assertIn('turnID: turn.id, configuration: configuration', batch)
+        self.assertIn('try await repairStoryMemory(draft)', batch)
+
+
 class MemoryStorage(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir=os.environ['PI_SCRATCH_DIR'])
@@ -32,6 +45,8 @@ class MemoryStorage(unittest.TestCase):
             self.db.execute(SESSION, (branch, 'book', 'v', '合成', 'canon', '同名', '', '开篇', 1))
         self.turn('a', 1, '旧模型回合')
         self.db.executescript(V14)
+        # The v24 read query retains message authorship. Keep every historical row as NULL.
+        self.db.execute('ALTER TABLE storyTurns ADD COLUMN messageJSON BLOB')
 
     def open(self):
         self.db = sqlite3.connect(self.path)
@@ -50,7 +65,21 @@ class MemoryStorage(unittest.TestCase):
         return tid
 
     def query(self, name, *args):
+        if name in ('latest', 'gaps'):
+            args = (*args, self.db.execute('SELECT COUNT(*) FROM storyTurns WHERE sessionID=?', (args[-1],)).fetchone()[0])
         return self.db.execute(SQL[name], args).fetchall()
+
+    def test_reroll_ranks_only_the_retained_prefix(self):
+        self.apply('a', self.turn('a', 2, '小满拿着钥匙。'), '小满拿着钥匙。',
+                   [('possession', '钥匙', '小满', '小满拿着钥匙。')])
+        self.apply('a', self.turn('a', 3, '秋霖拿着钥匙。'), '秋霖拿着钥匙。',
+                   [('possession', '钥匙', '秋霖', '秋霖拿着钥匙。')])
+        self.turn('a', 4, '未采用的版本')
+        self.assertEqual(self.db.execute(SQL['latest'], ('a', 2)).fetchall(), [('possession', '钥匙', '小满', 2)])
+        self.assertEqual(self.db.execute(SQL['latest'], ('a', 0)).fetchall(), [])
+        self.assertEqual(self.db.execute(SQL['gaps'], (8192, 'a', 3)).fetchall(), [])
+        self.assertEqual(self.query('latest', 'a'), [('possession', '钥匙', '秋霖', 3)])
+        self.assertEqual(self.query('snapshot', 'a'), [(4, 2)])
 
     def apply(self, branch, tid, narration, facts=(), cancel=False):
         # The transaction and if/throw are the Python harness. All reads/writes are extracted SQL.
@@ -75,7 +104,7 @@ class MemoryStorage(unittest.TestCase):
             self.db.execute(TURN, ('offline', 'a', 2, '行动', '离线', '结果'))
         self.turn('a', 3, '新回合')
         self.reopen()
-        self.assertEqual(self.query('pending', 'a'), [('a3', 3, '行动', '新回合', '合成模型')])
+        self.assertEqual(self.query('pending', 'a'), [('a3', 3, '行动', '新回合', '合成模型', None)])
 
     def test_pending_insert_fault_rolls_back_turn_and_origin(self):
         self.db.execute("CREATE TEMP TRIGGER fault BEFORE INSERT ON storyMemoryJobs BEGIN SELECT RAISE(ABORT,'fault'); END")
@@ -158,7 +187,7 @@ class MemoryStorage(unittest.TestCase):
             self.apply('b', 'b1', '舟收信。', [fact], cancel=True)
         self.reopen()
         self.assertEqual(self.db.execute('SELECT * FROM storyMemoryEvents').fetchall(), [])
-        self.assertEqual(self.query('pending', 'b'), [('b1', 1, '行动', '舟收信。', '合成模型')])
+        self.assertEqual(self.query('pending', 'b'), [('b1', 1, '行动', '舟收信。', '合成模型', None)])
         self.assertEqual(self.query('snapshot', 'b'), [(1, 0)])
         self.apply('b', 'b1', '舟收信。', [fact])
         self.assertEqual(self.query('snapshot', 'b'), [(1, 1)])

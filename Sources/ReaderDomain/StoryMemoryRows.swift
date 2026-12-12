@@ -17,19 +17,19 @@ enum StoryMemoryRows {
     // Done jobs are never reopened. The count is therefore a revision even for empty extractions.
     private static let snapshotSQL = """
         SELECT count(t.id) AS turns, count(CASE WHEN j.state='done' THEN 1 END) AS revision
-        FROM storySessions s JOIN books b ON b.id=s.bookID AND b.versionID=s.versionID
+        FROM storySessions s LEFT JOIN books b ON b.id=s.bookID AND b.versionID=s.versionID
         LEFT JOIN storyTurns t ON t.sessionID=s.id LEFT JOIN storyMemoryJobs j ON j.turnID=t.id
-        WHERE s.id=? GROUP BY s.id
+        WHERE s.id=? AND (s.bookID IS NULL OR b.id IS NOT NULL) GROUP BY s.id
         """
     private static let pendingSQL = """
-        SELECT t.id,t.sequence,t.action,t.narration,o.modelName FROM storyTurns t
+        SELECT t.id,t.sequence,t.action,t.narration,o.modelName,t.messageJSON FROM storyTurns t
         JOIN storyMemoryJobs j ON j.turnID=t.id JOIN storyModelOrigins o ON o.turnID=t.id
         WHERE t.sessionID=? AND j.state='pending' ORDER BY t.sequence
         """
     private static let admissionSQL = """
         SELECT j.state FROM storyMemoryJobs j JOIN storyTurns t ON t.id=j.turnID
-        JOIN storySessions s ON s.id=t.sessionID JOIN books b ON b.id=s.bookID AND b.versionID=s.versionID
-        WHERE s.id=? AND t.id=? AND CAST(t.narration AS BLOB)=?
+        JOIN storySessions s ON s.id=t.sessionID LEFT JOIN books b ON b.id=s.bookID AND b.versionID=s.versionID
+        WHERE s.id=? AND t.id=? AND CAST(t.narration AS BLOB)=? AND (s.bookID IS NULL OR b.id IS NOT NULL)
         """
     private static let eventSQL = """
         INSERT INTO storyMemoryEvents(turnID,kind,subject,value,evidence) VALUES(?,?,?,?,?)
@@ -42,13 +42,13 @@ enum StoryMemoryRows {
             SELECT e.kind,e.subject,e.value,t.sequence,
                 row_number() OVER (PARTITION BY e.kind,e.subject ORDER BY t.sequence DESC) AS n
             FROM storyTurns t JOIN storyMemoryEvents e ON e.turnID=t.id JOIN storyMemoryJobs j ON j.turnID=t.id
-            WHERE t.sessionID=? AND j.state='done'
+            WHERE t.sessionID=? AND j.state='done' AND t.sequence<=?
         ) SELECT kind,subject,value,sequence FROM ranked WHERE n=1 ORDER BY kind,subject
         """
     private static let gapsSQL = """
         SELECT t.sequence, CASE WHEN length(CAST(t.narration AS BLOB)) <= ?
             THEN t.narration END AS original FROM storyTurns t JOIN storyMemoryJobs j ON j.turnID=t.id
-        WHERE t.sessionID=? AND j.state='pending' ORDER BY t.sequence
+        WHERE t.sessionID=? AND j.state='pending' AND t.sequence<=? ORDER BY t.sequence
         """
     private static let historySQL = """
         SELECT t.sequence,e.kind,e.subject,e.evidence FROM storyTurns t JOIN storyMemoryEvents e ON e.turnID=t.id
@@ -75,7 +75,8 @@ enum StoryMemoryRows {
             try Task.checkCancellation()
             guard let id = UUID(uuidString: row["id"]) else { throw StoryTurnError.storage }
             return StoryTurn(id: id, sequence: row["sequence"], action: row["action"],
-                             narration: row["narration"], modelName: row["modelName"])
+                             narration: row["narration"], modelName: row["modelName"],
+                             envelope: try StoryMessageEnvelope.decode(row["messageJSON"]))
         }
     }
 
@@ -106,10 +107,16 @@ enum StoryMemoryRows {
         try Task.checkCancellation() // Throw inside the writer; never report cancellation after commit.
     }
 
-    static func context(_ sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil, in db: Database) throws -> StorySceneMemory {
+    static func context(_ sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil,
+                        through sequence: Int? = nil, revisionOnly: Bool = false, in db: Database) throws -> StorySceneMemory {
         let key = sessionID.uuidString, state = try snapshot(key, in: db)
         if let expectedTurns, state.turns != expectedTurns { throw StoryTurnError.staleCount }
-        let maxStart = max(1, state.turns)
+        if revisionOnly { return StorySceneMemory(entries: [], revision: state.revision) }
+        // Rank the prefix itself. Filtering the winner afterwards would lose its predecessor.
+        // Keep the full revision for the compare-and-swap at confirmation.
+        let cutoff = sequence ?? state.turns
+        guard (0...state.turns).contains(cutoff) else { throw StoryTurnError.staleCount }
+        let maxStart = max(1, cutoff)
         guard (1...maxStart).contains(recentStart) else { throw StoryTurnError.staleCount }
         let sectionBytes = StoryBuffer.maxBytes
         var entries: [StoryBriefEntry] = []; var currentBytes = 0, gapBytes = 0, quoteBytes = 0
@@ -120,7 +127,7 @@ enum StoryMemoryRows {
         // The closed kind is ASCII and cannot contain the separator.
         func slotKey(_ kind: String, _ subject: String) -> Data { Data((kind + "\0" + subject).utf8) }
         var partial: [Data: (seq: Int, fact: StoryMemoryFact)] = [:]
-        let pending = try Row.fetchCursor(db, sql: gapsSQL, arguments: [sectionBytes, key])
+        let pending = try Row.fetchCursor(db, sql: gapsSQL, arguments: [sectionBytes, key, cutoff])
         while let row = try pending.next() {
             try Task.checkCancellation()
             let seq: Int = row["sequence"]
@@ -144,7 +151,7 @@ enum StoryMemoryRows {
             let privateKnowledge = kind == "knowledge"
             entries.append(.init(privateKnowledge ? .characterKnowledge : .branchState, line, privateKnowledge ? "此人和此命题的最近核实记录" : "本分支此状态的最后一次有效变更", sequence: seq, holder: privateKnowledge ? subject.components(separatedBy: "｜").first : nil))
         }
-        let latest = try Row.fetchCursor(db, sql: latestSQL, arguments: [key])
+        let latest = try Row.fetchCursor(db, sql: latestSQL, arguments: [key, cutoff])
         while let row = try latest.next() {
             try Task.checkCancellation()
             let seq: Int = row["sequence"], kind: String = row["kind"], subject: String = row["subject"]
@@ -158,7 +165,7 @@ enum StoryMemoryRows {
             if let p = partial[slot] { try appendCurrent(p.seq, p.fact.kind, p.fact.subject, p.fact.value, evidence: p.fact.evidence) }
         }
         // Clips can exist even when there are zero verified state changes or pending jobs.
-        for ref in try StoryReunionRecall.entries(branch: key, recentStart: recentStart, action: action, in: db) {
+        for ref in try StoryReunionRecall.entries(branch: key, recentStart: recentStart, action: action, through: cutoff, in: db) {
             let size = 1 + ref.text.utf8.count
             if quoteBytes + size <= sectionBytes { entries.append(ref); quoteBytes += size }
         }

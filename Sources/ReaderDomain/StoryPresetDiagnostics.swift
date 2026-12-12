@@ -53,6 +53,7 @@ public enum StoryPresetDiagnostics: Sendable {
         }
         let rules = version.regexRules
         var cleaners: [String] = [], removers: [String] = [], cards: [String] = [], frontend: [String] = [], suspicious: [String] = []
+        var thoughtTemplates: [String] = []
         var usesBridge = entries.contains(where: interactive)
         for rule in rules where rule.enabled {
             let one = StoryRegexPipeline().addingPresetRules([rule])
@@ -61,6 +62,10 @@ public enum StoryPresetDiagnostics: Sendable {
             }
             let display = one.rules.contains { $0.stage == .display } && (rule.placement.isEmpty || rule.placement.contains(2))
             if display {
+                if one.hasDisplayPanelTemplates, rule.pattern.range(of: #"(?i)\b(?:think|thinking|thought_process|think_nya|report_nya)\b"#,
+                                                                    options: .regularExpression) != nil {
+                    thoughtTemplates.append(rule.name)
+                }
                 for tag in [thinking, thinking.replacingOccurrences(of: "thinking", with: "think")] {
                     if !one.displayText(tag).contains("让那封未拆的信留在灯下。") { cleaners.append(rule.name); break }
                 }
@@ -87,9 +92,18 @@ public enum StoryPresetDiagnostics: Sendable {
         }
         item(.innerThought, "内心想法", thought ? .ok : .inactive,
              (thought ? "检测到内心或斜体格式。" : "未发现相关要求。") + "反引号、<thought> 与 <inner> 标记为内心想法；单星号独立显示为斜体。")
-        let cot = mentions(["<thinking>", "<think>", "cot"])
-        item(.thinkingCoT, "思维链", cot || !cleaners.isEmpty ? .ok : .inactive,
-             (cleaners.isEmpty ? "" : "显示规则会清除思维链。") + "阅境在显示正则前先提取思维链，默认折叠隐藏。", cleaners)
+        let cot = mentions(["<thinking>", "<think>", "<think_nya", "<report_nya", "<thought_process>", "cot"])
+        let panelNote: String
+        if thoughtTemplates.isEmpty {
+            panelNote = ""
+        } else if blockRenderEnabled {
+            panelNote = "检测到思考段的网页模板。实际命中时，可在适用楼层展开思考卡，再打开「预设思考面板」。"
+        } else {
+            panelNote = "检测到思考段的网页模板。打开块渲染后，可在适用楼层查看命中的面板。"
+        }
+        let thoughtRules = cleaners + thoughtTemplates.filter { !cleaners.contains($0) }
+        item(.thinkingCoT, "思维链", cot || !thoughtRules.isEmpty ? .ok : .inactive,
+             (cleaners.isEmpty ? "" : "部分显示规则会清除思考。") + "阅境单独保留思考文字，默认折叠。" + panelNote, thoughtRules)
         let conflict = !removers.isEmpty && !cards.isEmpty
         let options = mentions(["<small>", "1️⃣"]) || !removers.isEmpty || !cards.isEmpty
         item(.actionChoices, "行动选项", conflict ? .attention : options ? .ok : .inactive,

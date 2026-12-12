@@ -17,6 +17,9 @@ struct StoryPresetWorkshopView: View {
     let mode: Mode
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage("story.globalPresetDisabled") private var globalPresetDisabled = false
+    @State private var presetSearch = ""
+    @FocusState private var searchingPresets: Bool
     @State private var presets: [StoryPresetSummary] = []
     @State private var isLoading = false
     @State private var loadErrorMessage: String?
@@ -49,8 +52,7 @@ struct StoryPresetWorkshopView: View {
         if case .pick(let selectedID, _) = mode {
             return selectedID
         }
-        let trimmed = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return StoryPresetSelection.active(sessionPresetID: nil, globalID: globalPresetID, disabled: globalPresetDisabled)
     }
 
     private var canImportPreset: Bool {
@@ -67,6 +69,8 @@ struct StoryPresetWorkshopView: View {
                         isLockedBanner: false,
                         service: model.service,
                         pickAction: pickActionFor(version.summary),
+                        isGlobalDefault: !globalPresetDisabled && globalPresetID == version.summary.id,
+                        managingGlobal: isManaging,
                         onBackToList: {
                             withMotion { inspectingVersion = nil }
                         },
@@ -82,8 +86,10 @@ struct StoryPresetWorkshopView: View {
                             importFeedback = nil
                         }
                     )
+                    .yueRevealTransition()
                 } else {
                     presetListContent
+                        .yueRevealTransition()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -175,6 +181,11 @@ struct StoryPresetWorkshopView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 importActionCard
+                Label("导入和编辑会保留当前选择。设为全局后，所有使用全局预设的对话都会按现有权限加载该预设的任务和脚本。",
+                      systemImage: "globe")
+                    .font(.footnote)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if let importFeedback {
                     feedbackBanner(isError: importFeedback.isError, message: importFeedback.message)
@@ -228,7 +239,7 @@ struct StoryPresetWorkshopView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isImporting ? "正在导入并校验…" : "导入预设 JSON")
                         .font(.subheadline.weight(.semibold))
-                    Text("从“文件”选择 ST Chat Completion JSON")
+                    Text("从「文件」选择酒馆聊天补全预设")
                         .font(.caption)
                         .opacity(0.85)
                         .fixedSize(horizontal: false, vertical: true)
@@ -268,7 +279,7 @@ struct StoryPresetWorkshopView: View {
                     Text("不使用预设")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Text("直接开启故事，不绑定叙事预设")
+                    Text("关闭全局预设，下一轮不再使用预设")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -277,14 +288,9 @@ struct StoryPresetWorkshopView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
-            .background(isSkipped ? appearance.accentSoft : appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isSkipped ? appearance.accent : appearance.edge.opacity(0.8), lineWidth: isSkipped ? 1.3 : 0.75)
-                    .allowsHitTesting(false)
-            }
+            .yuePaper(appearance, selected: isSkipped, radius: 16)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(YuePressStyle())
         .accessibilityIdentifier("story.preset.skip")
     }
 
@@ -306,30 +312,48 @@ struct StoryPresetWorkshopView: View {
     }
 
     private var presetListSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let query = presetSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = query.isEmpty ? presets : presets.filter {
+            $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            YueSectionTitle(title: "已导入版本 · \(presets.count)", appearance: appearance)
             HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(appearance.accent)
-                    .frame(width: 3, height: 15)
-                    .accessibilityHidden(true)
-                Text("已导入版本")
-                    .font(LibraryAppearance.sectionTitleFont)
-                    .foregroundStyle(appearance.foreground)
-                    .accessibilityAddTraits(.isHeader)
-                Text("\(presets.count)")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(appearance.accentSoft, in: Capsule())
+                Image(systemName: "magnifyingglass").foregroundStyle(appearance.secondary).accessibilityHidden(true)
+                TextField("搜索名称或版本指纹", text: $presetSearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($searchingPresets)
+                    .accessibilityIdentifier("story.preset.search")
+                if !presetSearch.isEmpty {
+                    Button { presetSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(appearance.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(YuePressStyle())
+                    .accessibilityLabel("清空搜索")
+                    .yueRevealTransition()
+                }
             }
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .yuePaper(appearance, selected: searchingPresets, radius: 14)
+            .yueMotion(value: presetSearch.isEmpty)
 
             if isLoadingDetail {
                 loadingRow(text: "正在读取预设结构详情…")
             }
 
+            if matches.isEmpty {
+                Text("没有匹配的预设，可清空搜索查看全部版本。")
+                    .font(.footnote)
+                    .foregroundStyle(appearance.secondary)
+            }
             LazyVStack(spacing: 12) {
-                ForEach(presets) { summary in
+                ForEach(matches) { summary in
                     presetSummaryRow(summary)
                 }
             }
@@ -341,19 +365,19 @@ struct StoryPresetWorkshopView: View {
         let isSelected = selectedPresetID == summary.id
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
+                YueSeal(systemImage: isSelected ? "checkmark" : "slider.horizontal.3",
+                        appearance: appearance, selected: isSelected)
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(summary.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(appearance.foreground)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
+                    Text(verbatim: summary.name)
+                        .font(.headline)
+                        .foregroundStyle(appearance.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                    StoryFittingRow {
                         presetStatusBadge(canSelect: summary.canSelect)
+                        Text("指纹 \(Self.shortHash(summary.id))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(appearance.secondary)
                     }
-
-                    Text("指纹 \(Self.shortHash(summary.id))")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(appearance.secondary)
                 }
             }
 
@@ -382,23 +406,17 @@ struct StoryPresetWorkshopView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isSelected ? appearance.accentSoft.opacity(0.6) : appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            cardBorder(isSelected ? appearance.accent : appearance.edge.opacity(0.8))
-        }
+        .yuePaper(appearance, selected: isSelected)
         .accessibilityIdentifier("story.preset.row.\(Self.shortHash(summary.id))")
     }
 
     private func toggleGlobalPresetButton(_ summary: StoryPresetSummary, isSelected: Bool) -> some View {
         Button {
-            globalPresetID = isSelected ? "" : summary.id
-            UserDefaults.standard.set(isSelected, forKey: "story.globalPresetDisabled")
-            NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
-            StoryHaptics.selection()
+            setGlobalPreset(isSelected ? nil : summary)
         } label: {
-            Label(isSelected ? "已默认启用" : "设为启用", systemImage: isSelected ? "checkmark.circle.fill" : "circle")
+            Label(isSelected ? "取消全局" : "设为全局", systemImage: isSelected ? "checkmark.circle.fill" : "globe")
                 .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: isSelected ? primaryButtonForeground : appearance.accent,
@@ -422,7 +440,7 @@ struct StoryPresetWorkshopView: View {
         } label: {
             Label("查看结构", systemImage: "list.bullet.rectangle")
                 .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: isPickMode ? appearance.foreground : appearance.accent,
@@ -443,9 +461,9 @@ struct StoryPresetWorkshopView: View {
             onSelect(summary)
             dismiss()
         } label: {
-            Text(summary.canSelect ? (isSelected ? "已选用" : "选用") : "不可选")
+            Text(summary.canSelect ? (isSelected ? "已选用" : "设为全局") : "不可选")
                 .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: summary.canSelect ? primaryButtonForeground : appearance.secondary,
@@ -476,7 +494,7 @@ struct StoryPresetWorkshopView: View {
                         .font(.caption.weight(.semibold))
                 }
             }
-            .frame(minWidth: fullWidth ? nil : 42, maxWidth: fullWidth ? .infinity : nil, minHeight: 38)
+            .frame(minWidth: fullWidth ? nil : 44, maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
         }
         .buttonStyle(AppControlButtonStyle(
             foreground: appearance.sealAccent,
@@ -573,11 +591,25 @@ struct StoryPresetWorkshopView: View {
             .allowsHitTesting(false)
     }
 
+    private var isManaging: Bool {
+        if case .manage = mode { return true }
+        return false
+    }
+
+    private func setGlobalPreset(_ summary: StoryPresetSummary?) {
+        globalPresetID = summary?.id ?? ""
+        globalPresetDisabled = summary == nil
+        NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+        StoryHaptics.selection()
+    }
+
     private func pickActionFor(_ summary: StoryPresetSummary) -> (() -> Void)? {
-        guard case .pick(_, let onSelect) = mode, summary.canSelect else { return nil }
-        return {
-            onSelect(summary)
-            dismiss()
+        guard summary.canSelect else { return nil }
+        switch mode {
+        case .pick(_, let onSelect):
+            return { onSelect(summary); dismiss() }
+        case .manage:
+            return { setGlobalPreset(selectedPresetID == summary.id ? nil : summary) }
         }
     }
 
@@ -675,19 +707,10 @@ struct StoryPresetWorkshopView: View {
                 guard !Task.isCancelled, importRequestID == reqID, isViewActive else { return }
                 presets.removeAll { $0.id == version.summary.id }
                 presets.insert(version.summary, at: 0)
+                presetSearch = ""
                 loadErrorMessage = nil
                 if version.summary.canSelect {
-                    let hadNoGlobalPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if hadNoGlobalPreset {
-                        globalPresetID = version.summary.id
-                        UserDefaults.standard.set(false, forKey: "story.globalPresetDisabled")
-                    }
-                    importFeedback = (
-                        false,
-                        hadNoGlobalPreset
-                            ? "已导入并默认启用「\(version.summary.name)」"
-                            : "已导入「\(version.summary.name)」"
-                    )
+                    importFeedback = (false, "已导入「\(version.summary.name)」，全局选择保持不变。")
                 } else {
                     importFeedback = (true, "已导入「\(version.summary.name)」，检出 \(version.issues.count) 项问题，暂不可选用。")
                 }
@@ -696,6 +719,9 @@ struct StoryPresetWorkshopView: View {
                         true,
                         "「\(version.summary.name)」没有可用的提示词条目。若这是酒馆插件或脚本包（如 JS-Slash-Runner、流式补丁），请改到「酒馆工坊 → 插件与扩展」导入。"
                     )
+                }
+                if let notice = version.logUploadNotice, let feedback = importFeedback {
+                    importFeedback = (feedback.isError, feedback.message + "\n" + notice.explanation)
                 }
                 NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
                 withMotion {
@@ -743,11 +769,6 @@ struct StoryPresetWorkshopView: View {
             presets[existingIndex] = updated.summary
         } else {
             presets.insert(updated.summary, at: 0)
-        }
-        if updated.summary.canSelect,
-           globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            globalPresetID = updated.summary.id
-            UserDefaults.standard.set(false, forKey: "story.globalPresetDisabled")
         }
         NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
     }
@@ -813,6 +834,8 @@ struct StoryPresetDetailView: View {
     let isLockedBanner: Bool
     var service: LibraryService? = nil
     var pickAction: (() -> Void)? = nil
+    var isGlobalDefault = false
+    var managingGlobal = false
     var onBackToList: (() -> Void)? = nil
     var onUpdateVersion: ((StoryPresetVersion) -> Void)? = nil
     var onDeletePreset: (() -> Void)? = nil
@@ -847,6 +870,13 @@ struct StoryPresetDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summaryHeaderCard
+                if let notice = version.logUploadNotice {
+                    Label(notice.explanation, systemImage: "hand.raised.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("story.preset.import.logUpload")
+                }
 
                 if let errorText = saveErrorMessage ?? deleteErrorMessage {
                     saveErrorBanner(message: errorText)
@@ -862,27 +892,27 @@ struct StoryPresetDetailView: View {
                     interactiveBridgeEnabled: xiaoBaiXInteractiveBridgeEnabled
                 )
 
+                StoryPresetDependencyPanel(version: version, service: service, canEdit: canEditEntries,
+                                           appearance: appearance) { saved in
+                    onUpdateVersion?(saved)
+                }
+                .disabled(savingEntryIndex != nil || isDeletingPreset)
+
+                StoryPresetOrderEditor(version: version, service: service, canEdit: canEditEntries, appearance: appearance) { saved in
+                    expandedIndices.removeAll()
+                    onUpdateVersion?(saved)
+                }
+                .disabled(savingEntryIndex != nil || isDeletingPreset)
+
                 entriesTimelineSection
 
                 presetRegexRulesSection
+                if !version.regexRules.isEmpty {
+                    StoryPresetRegexInspector(rules: version.regexRules, appearance: appearance)
+                }
 
                 if !version.parameters.isEmpty || !version.effectiveIgnoredFields.isEmpty {
                     technicalDetailsCard
-                }
-
-                if let pickAction {
-                    Button(action: pickAction) {
-                        Text("选用此预设")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                    }
-                    .buttonStyle(AppControlButtonStyle(
-                        foreground: primaryButtonForeground,
-                        surface: appearance.accent,
-                        cornerRadius: 14
-                    ))
-                    .disabled(isDeletingPreset)
-                    .accessibilityIdentifier("story.preset.detail.pick")
                 }
 
                 if !isLockedBanner, let onDeletePreset {
@@ -911,54 +941,55 @@ struct StoryPresetDetailView: View {
     }
 
     private var summaryHeaderCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(isLockedBanner ? "本局锁定" : (version.summary.canSelect ? "可用" : "含问题"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(version.summary.canSelect ? appearance.accent : appearance.sealAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(version.summary.canSelect ? appearance.accentSoft : appearance.sealSoft, in: Capsule())
-
-                Text("启用 \(enabledEntryCount)/\(version.entries.count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(appearance.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(appearance.subtleSurface, in: Capsule())
-
-                Text("\(version.regexRules.count) 正则")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(version.regexRules.isEmpty ? appearance.secondary : appearance.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(version.regexRules.isEmpty ? appearance.subtleSurface : appearance.accentSoft, in: Capsule())
-                Spacer(minLength: 0)
-            }
-
-            Text(version.summary.name)
-                .font(AppVisualStyle.heroBookTitleFont)
-                .foregroundStyle(appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(appearance.secondary)
-                if canEditEntries {
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary.opacity(0.6))
-                    Text("可启停与编辑条目")
-                        .font(.caption)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                YueSeal(systemImage: isGlobalDefault ? "checkmark" : "slider.horizontal.3",
+                        appearance: appearance, selected: isGlobalDefault, size: 44)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: version.summary.name)
+                        .font(AppVisualStyle.heroBookTitleFont)
+                        .foregroundStyle(appearance.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
+                        .font(.caption.monospaced())
                         .foregroundStyle(appearance.secondary)
+                    Text(isLockedBanner ? "本局锁定" : !version.summary.canSelect ? "需先解决导入问题" :
+                         isGlobalDefault ? "当前全局预设" : "可选用")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(version.summary.canSelect ? appearance.accent : appearance.sealAccent)
                 }
+            }
+            StoryWorkshopMetrics(appearance: appearance, items: [
+                .init("已启用提示词", "\(enabledEntryCount)/\(version.entries.count)"),
+                .init("正则", "\(version.regexRules.count)"),
+                .init("任务", "\(version.scheduledTasks.count)")
+            ])
+            if let pickAction {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("全局选择影响所有使用全局预设的对话，任务和脚本会按现有权限加载。请先核对来源。")
+                        .font(.footnote)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: pickAction) {
+                        Label(managingGlobal && isGlobalDefault ? "取消全局预设" : "设为全局预设", systemImage: "globe")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: managingGlobal && isGlobalDefault ? appearance.accent : primaryButtonForeground,
+                        surface: managingGlobal && isGlobalDefault ? appearance.accentSoft : appearance.accent,
+                        cornerRadius: 14
+                    ))
+                    .disabled(isDeletingPreset || savingEntryIndex != nil)
+                    .accessibilityIdentifier("story.preset.detail.pick")
+                }
+                .yueRevealTransition()
             }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.8)) }
+        .yuePaper(appearance, selected: isGlobalDefault)
     }
 
     private func saveErrorBanner(message: String) -> some View {
@@ -1052,8 +1083,8 @@ struct StoryPresetDetailView: View {
                     .overlay { cardBorder(appearance.edge.opacity(0.7)) }
             } else {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(version.regexRules.enumerated()), id: \.offset) { _, rule in
-                        presetRegexRuleRow(rule)
+                    ForEach(version.regexRules.indices, id: \.self) { index in
+                        presetRegexRuleRow(version.regexRules[index])
                     }
                 }
             }
@@ -1114,22 +1145,8 @@ struct StoryPresetDetailView: View {
 
     private var entriesTimelineSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(appearance.accent)
-                    .frame(width: 3, height: 15)
-                    .accessibilityHidden(true)
-                Text("按序提示词轨道")
-                    .font(LibraryAppearance.sectionTitleFont)
-                    .foregroundStyle(appearance.foreground)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                if canEditEntries {
-                    Text("点击条目编辑")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                }
-            }
+            YueSectionTitle(title: "按序提示词", detail: canEditEntries ? "点按条目编辑，用右侧开关调整启用状态。" : nil,
+                            appearance: appearance)
 
             if version.entries.isEmpty {
                 Text("此预设不包含条目。")
@@ -1140,8 +1157,8 @@ struct StoryPresetDetailView: View {
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
                 LazyVStack(spacing: 10) {
-                    ForEach(Array(version.entries.enumerated()), id: \.offset) { index, entry in
-                        entryRow(index: index, entry: entry)
+                    ForEach(version.entries.indices, id: \.self) { index in
+                        entryRow(index: index, entry: version.entries[index])
                     }
                 }
             }
@@ -1190,6 +1207,7 @@ struct StoryPresetDetailView: View {
 
     private func entryRow(index: Int, entry: StoryPresetEntry) -> some View {
         let isExpanded = expandedIndices.contains(index)
+        let canExpand = !entry.content.dropFirst(90).isEmpty || entry.content.contains(where: \.isNewline)
         let title = displayTitle(for: entry)
         let roleStyle = roleCapsuleStyle(for: entry)
         let injectionStyle = injectionCapsuleStyle(for: entry)
@@ -1204,7 +1222,7 @@ struct StoryPresetDetailView: View {
                     } label: {
                         entryTitleHeader(index: index, title: title)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YuePressStyle())
                     .disabled(savingEntryIndex != nil)
                 } else {
                     entryTitleHeader(index: index, title: title)
@@ -1261,21 +1279,21 @@ struct StoryPresetDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
                 .disabled(savingEntryIndex != nil)
                 .accessibilityIdentifier("story.preset.entry.edit.\(index)")
 
-                if entry.content.count > 90 {
+                if canExpand {
                     Button {
                         toggleExpand(index)
                     } label: {
-                        Text(isExpanded ? "收起内容" : "展开完整内容")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.secondary)
-                            .padding(.vertical, 2)
+                        Label(isExpanded ? "收起内容" : "展开完整内容", systemImage: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YuePressStyle())
                 }
             } else {
                 entryMetaRow(
@@ -1301,7 +1319,7 @@ struct StoryPresetDetailView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             entryBodyPreview(entry: entry, isExpanded: isExpanded, editablePlaceholder: false)
-                            if entry.content.count > 90 {
+                            if canExpand {
                                 Text(isExpanded ? "收起内容" : "展开完整内容")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(appearance.accent)
@@ -1310,7 +1328,7 @@ struct StoryPresetDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YuePressStyle())
                 }
             }
         }
@@ -1464,23 +1482,8 @@ struct StoryPresetDetailView: View {
         let original = version.entries[index]
         guard !original.isHistory, original.enabled != enabled else { return }
 
-        let updatedEntry = StoryPresetEntry(
-            identifier: original.identifier,
-            name: original.name,
-            role: original.role,
-            enabled: enabled,
-            content: original.content,
-            isHistory: original.isHistory,
-            injectionPosition: original.injectionPosition,
-            injectionDepth: original.injectionDepth,
-            injectionOrder: original.injectionOrder,
-            injectionTriggers: original.injectionTriggers,
-            menuGroup: original.menuGroup,
-            menuLabel: original.menuLabel,
-            isRadioMenu: original.isRadioMenu
-        )
         var updatedVersion = version
-        updatedVersion.entries[index] = updatedEntry
+        updatedVersion.entries[index].enabled = enabled
         // CatGodML radio groups are mutually exclusive: turning one on turns the others in that group off.
         if enabled, original.isRadioMenu,
            let group = original.menuGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1489,21 +1492,7 @@ struct StoryPresetDetailView: View {
                 let sibling = updatedVersion.entries[other]
                 guard sibling.enabled, sibling.isRadioMenu, !sibling.isHistory,
                       sibling.menuGroup?.trimmingCharacters(in: .whitespacesAndNewlines) == group else { continue }
-                updatedVersion.entries[other] = StoryPresetEntry(
-                    identifier: sibling.identifier,
-                    name: sibling.name,
-                    role: sibling.role,
-                    enabled: false,
-                    content: sibling.content,
-                    isHistory: sibling.isHistory,
-                    injectionPosition: sibling.injectionPosition,
-                    injectionDepth: sibling.injectionDepth,
-                    injectionOrder: sibling.injectionOrder,
-                    injectionTriggers: sibling.injectionTriggers,
-                    menuGroup: sibling.menuGroup,
-                    menuLabel: sibling.menuLabel,
-                    isRadioMenu: sibling.isRadioMenu
-                )
+                updatedVersion.entries[other].enabled = false
             }
         }
 
@@ -1521,7 +1510,7 @@ struct StoryPresetDetailView: View {
                 }
             }
             do {
-                let saved = try await service.updateStoryPresetVersion(updatedVersion)
+                let saved = try await service.editStoryPreset(updatedVersion, replacing: version)
                 guard !Task.isCancelled, toggleGeneration == generation else { return }
                 onUpdateVersion?(saved)
                 StoryHaptics.selection()
@@ -1539,7 +1528,7 @@ struct StoryPresetDetailView: View {
         guard version.entries.indices.contains(index) else { return }
         var updatedVersion = version
         updatedVersion.entries[index] = updatedEntry
-        let saved = try await service.updateStoryPresetVersion(updatedVersion)
+        let saved = try await service.editStoryPreset(updatedVersion, replacing: version)
         saveErrorMessage = nil
         onUpdateVersion?(saved)
         StoryHaptics.success()
@@ -1640,6 +1629,9 @@ struct StoryPresetEntryEditorSheet: View {
     @State private var role: String
     @State private var injectionPosition: Int
     @State private var injectionDepth: Int
+    @State private var injectionOrder: Int
+    @State private var injectionTriggers: String
+    @State private var forbidOverrides: Bool
     @State private var enabled: Bool
     @State private var content: String
     @State private var isSaving = false
@@ -1664,6 +1656,9 @@ struct StoryPresetEntryEditorSheet: View {
         _role = State(initialValue: normalizedRole)
         _injectionPosition = State(initialValue: entry.injectionPosition == 1 ? 1 : 0)
         _injectionDepth = State(initialValue: max(0, entry.injectionDepth))
+        _injectionOrder = State(initialValue: entry.injectionOrder)
+        _injectionTriggers = State(initialValue: entry.injectionTriggers.joined(separator: ", "))
+        _forbidOverrides = State(initialValue: entry.forbidOverrides)
         _enabled = State(initialValue: entry.enabled)
         _content = State(initialValue: entry.content)
     }
@@ -1874,21 +1869,20 @@ struct StoryPresetEntryEditorSheet: View {
                     .frame(height: 0.5)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Stepper(value: $injectionDepth, in: 0...999) {
-                        HStack(spacing: 8) {
-                            Text("注入深度")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(appearance.foreground)
-                            Text("深度 \(injectionDepth)")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(appearance.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(appearance.accentSoft, in: Capsule())
-                        }
+                    LabeledContent("注入深度") {
+                        TextField("0", value: $injectionDepth, format: .number)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numberPad)
                     }
                     .disabled(isSaving)
                     .accessibilityIdentifier("story.preset.entryEditor.depth")
+                    LabeledContent("同深度顺序") {
+                        TextField("100", value: $injectionOrder, format: .number)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numbersAndPunctuation)
+                    }
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("story.preset.entryEditor.order")
 
                     Text("插入在最近对话倒数第 \(injectionDepth) 条消息之前（0 表示最末尾）。")
                         .font(.caption2)
@@ -1899,6 +1893,16 @@ struct StoryPresetEntryEditorSheet: View {
                 Text("按提示词轨道排列顺序注入。")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
+            }
+            TextField("生成类型，留空适用全部", text: $injectionTriggers, axis: .vertical)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
+            Text("可用 normal、continue、regenerate、swipe、impersonate、quiet，用逗号分隔。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+            if ["main", "jailbreak"].contains(entry.identifier) {
+                Toggle("禁止角色卡覆盖此提示词", isOn: $forbidOverrides)
             }
         }
         .padding(14)
@@ -1992,11 +1996,14 @@ struct StoryPresetEntryEditorSheet: View {
             isHistory: entry.isHistory,
             injectionPosition: injectionPosition,
             injectionDepth: max(0, injectionDepth),
-            injectionOrder: entry.injectionOrder,
-            injectionTriggers: entry.injectionTriggers,
+            injectionOrder: injectionOrder,
+            isBuiltinSlot: entry.isBuiltinSlot && entry.content == content,
+            injectionTriggers: injectionTriggers.split(whereSeparator: { $0 == "," || $0 == "，" })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
             menuGroup: entry.menuGroup,
             menuLabel: entry.menuLabel,
-            isRadioMenu: entry.isRadioMenu
+            isRadioMenu: entry.isRadioMenu,
+            forbidOverrides: forbidOverrides
         )
         isSaving = true
         errorMessage = nil
@@ -2029,6 +2036,16 @@ private struct StoryPresetDiagnosticsCard: View {
     let blockRenderEnabled: Bool
     let interactiveBridgeEnabled: Bool
 
+    /// Only these parts enter the diagnostic. Expanding a row or changing
+    /// preview modes must not recompile every expression in the preset.
+    private struct Input: Equatable, Sendable {
+        let entries: [StoryPresetEntry]
+        let rules: [StoryRegexRule]
+        let render: Bool
+        let interactive: Bool
+    }
+    @State private var analyzed: (input: Input, report: StoryPresetCompatibilityReport)?
+
     private enum SamplePreviewMode: String {
         case rendered
         case raw
@@ -2050,11 +2067,33 @@ private struct StoryPresetDiagnosticsCard: View {
     }
 
     var body: some View {
-        let report = StoryPresetDiagnostics.diagnose(
-            version,
-            blockRenderEnabled: blockRenderEnabled,
-            interactiveBridgeEnabled: interactiveBridgeEnabled
-        )
+        let input = Input(entries: version.entries, rules: version.regexRules,
+                          render: blockRenderEnabled, interactive: interactiveBridgeEnabled)
+        Group {
+            if let analyzed, analyzed.input == input {
+                diagnostics(analyzed.report)
+            } else {
+                ProgressView("正在检查提示词与正则…")
+                    .font(.subheadline)
+                    .tint(appearance.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .yuePaper(appearance)
+            }
+        }
+        .task(id: input) {
+            guard analyzed?.input != input, !Task.isCancelled else { return }
+            let report = await Self.analyze(version, input: input)
+            guard !Task.isCancelled else { return }
+            analyzed = (input, report)
+        }
+    }
+
+    private nonisolated static func analyze(_ version: StoryPresetVersion, input: Input) async -> StoryPresetCompatibilityReport {
+        StoryPresetDiagnostics.diagnose(version, blockRenderEnabled: input.render, interactiveBridgeEnabled: input.interactive)
+    }
+
+    private func diagnostics(_ report: StoryPresetCompatibilityReport) -> some View {
         let attentionCount = report.items.filter { $0.severity == .attention }.count
         let okCount = report.items.filter { $0.severity == .ok }.count
 
@@ -2085,7 +2124,7 @@ private struct StoryPresetDiagnosticsCard: View {
 
                     Spacer(minLength: 4)
 
-                    Text(attentionCount > 0 ? "\(attentionCount) 项需注意" : "\(okCount)/\(report.items.count) 项兼容")
+                    Text(attentionCount > 0 ? "\(attentionCount) 项需注意" : "样本识别 \(okCount)/\(report.items.count)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(attentionCount > 0 ? appearance.sealAccent : okColor)
                         .padding(.horizontal, 8)
@@ -2099,7 +2138,7 @@ private struct StoryPresetDiagnosticsCard: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YuePressStyle())
             .accessibilityIdentifier("story.preset.diagnostics.toggle")
 
             if isExpanded {
@@ -2115,6 +2154,7 @@ private struct StoryPresetDiagnosticsCard: View {
                     .accessibilityHidden(true)
 
                 samplePreviewSection(report.samplePreview)
+                    .yueRevealTransition()
             }
         }
         .padding(16)
@@ -2232,7 +2272,7 @@ private struct StoryPresetDiagnosticsCard: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YuePressStyle())
             .accessibilityIdentifier("story.preset.diagnostics.preview.toggle")
 
             if isSamplePreviewExpanded {

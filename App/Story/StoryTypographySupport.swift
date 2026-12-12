@@ -112,13 +112,35 @@ final class StoryTypographyObservableStore: ObservableObject {
     }
 }
 
+/// Prefer the natural row width; let the same labels and actions wrap on separate lines when needed.
+@MainActor
+struct StoryFittingRow<Content: View>: View {
+    let spacing: CGFloat
+    let stackedSpacing: CGFloat
+    private let content: Content
+
+    init(spacing: CGFloat = 8, stackedSpacing: CGFloat = 6, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.stackedSpacing = stackedSpacing
+        self.content = content()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: spacing) { content }
+            VStack(alignment: .leading, spacing: stackedSpacing) { content }
+        }
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 // MARK: - Story Typography Customization Section (Reusable in Visual Style Sheet & Settings)
 
 @MainActor
 struct StoryTypographySettingsSection: View {
     let appearance: LibraryAppearance
     @ObservedObject var store: StoryTypographyObservableStore
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var settings: StoryReadingTypography {
         store.settings
@@ -145,24 +167,25 @@ struct StoryTypographySettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                HStack(spacing: 6) {
-                    Image(systemName: "textformat.size")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityHidden(true)
+            StoryFittingRow(stackedSpacing: 4) {
+                HStack(spacing: 10) {
+                    sectionIcon("textformat.size", fallback: "textformat")
                     Text("正文排版与字体")
                         .font(LibraryAppearance.sectionTitleFont)
                         .accessibilityAddTraits(.isHeader)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if !settings.isDefault {
-                    Button("还原默认") {
+                    Button {
                         StoryHaptics.selection()
                         store.reset()
+                    } label: {
+                        Text("还原默认")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
                     .accessibilityIdentifier("story.typography.reset")
                 }
             }
@@ -360,13 +383,12 @@ struct StoryTypographySettingsSection: View {
         step: Double,
         idPrefix: String
     ) -> some View {
-        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout())
-        return VStack(alignment: .leading, spacing: 6) {
-            layout {
+        VStack(alignment: .leading, spacing: 6) {
+            StoryFittingRow(stackedSpacing: 4) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
-                if !typeSize.isAccessibilitySize { Spacer() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(valueText)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(appearance.accent)
@@ -380,15 +402,20 @@ struct StoryTypographySettingsSection: View {
                     Image(systemName: "minus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 32, height: 32)
                         .background(appearance.subtleSurface, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(value.wrappedValue <= range.lowerBound)
+                .accessibilityLabel("减小\(title)")
                 .accessibilityIdentifier("\(idPrefix).dec")
 
                 Slider(value: value, in: range, step: step)
                     .tint(appearance.accent)
+                    .accessibilityLabel(title)
+                    .accessibilityValue(valueText)
                     .accessibilityIdentifier("\(idPrefix).slider")
 
                 Button {
@@ -399,23 +426,31 @@ struct StoryTypographySettingsSection: View {
                     Image(systemName: "plus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 32, height: 32)
                         .background(appearance.subtleSurface, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(value.wrappedValue >= range.upperBound)
+                .accessibilityLabel("增大\(title)")
                 .accessibilityIdentifier("\(idPrefix).inc")
             }
         }
     }
 
+    private func sectionIcon(_ symbol: String, fallback: String) -> some View {
+        Image(systemName: StorySafeSymbol.resolved(symbol, fallback: fallback))
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+            .frame(width: 32, height: 32)
+            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .accessibilityHidden(true)
+    }
+
     private var presetHTMLCompatibilityToggle: some View {
         HStack(spacing: 12) {
-            Image(systemName: "rectangle.3.group")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(appearance.accent)
-                .frame(width: 24)
-                .accessibilityHidden(true)
+            sectionIcon("rectangle.3.group", fallback: "rectangle")
             Toggle(isOn: Binding(
                 get: { settings.followPresetHTMLFont },
                 set: { next in store.update { $0.followPresetHTMLFont = next } }

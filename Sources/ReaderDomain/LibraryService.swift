@@ -16,20 +16,50 @@ public actor LibraryService {
         try await store.deleteStoryPreset(id: id)
     }
 
+    public func inspectStoryChat(at url: URL) throws -> StoryChatImport {
+        guard url.isFileURL else { throw StoryChatFileError.unreadable }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { throw StoryChatFileError.unreadable }
+        return try StoryChatJSONL.inspect(data)
+    }
+
+    public func writeStoryMessage(_ text: String, kind: StoryMessageKind, session: StorySession,
+                                  after expected: StoryTurn?) async throws -> StoryTurn {
+        guard activeStoryGenerations.insert(session.id).inserted else { throw StoryGenerationError.busy }
+        defer { activeStoryGenerations.remove(session.id) }
+        return try await store.writeStoryMessage(text, kind: kind, session: session, after: expected)
+    }
+
     public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) async throws -> StoryTurn {
-        try await store.editStoryTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration, expected: expected)
+        let saved = try await store.editStoryTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration, expected: expected)
+        storyPluginHost.invalidateAnalyses(sessionID: sessionID)
+        return saved
+    }
+
+    public func selectStoryReply(_ ordinal: Int, sessionID: UUID, expected: StoryTurn) async throws -> StoryTurn {
+        try Task.checkCancellation()
+        guard activeStoryGenerations.insert(sessionID).inserted else { throw StoryGenerationError.busy }
+        defer { activeStoryGenerations.remove(sessionID) }
+        let selected = try await store.selectStoryReply(ordinal, sessionID: sessionID, expected: expected)
+        storyPluginHost.invalidateAnalyses(sessionID: sessionID)
+        return selected
     }
 
     public func popLastStoryTurn(sessionID: UUID, expectedCount: Int) async throws -> StoryTurn {
-        try await store.popLastStoryTurn(sessionID: sessionID, expectedCount: expectedCount)
+        let removed = try await store.popLastStoryTurn(sessionID: sessionID, expectedCount: expectedCount)
+        storyPluginHost.invalidateAnalyses(sessionID: sessionID)
+        return removed
     }
 
     public func updateStoryTurnNarration(sessionID: UUID, turnID: UUID, narration: String) async throws {
         try await store.updateStoryTurnNarration(sessionID: sessionID, turnID: turnID, narration: narration)
+        storyPluginHost.invalidateAnalyses(sessionID: sessionID)
     }
 
     public func deleteLatestStoryTurn(sessionID: UUID, turnID: UUID, expectedCount: Int) async throws {
         try await store.deleteLatestStoryTurn(sessionID: sessionID, turnID: turnID, expectedCount: expectedCount)
+        storyPluginHost.invalidateAnalyses(sessionID: sessionID)
     }
 
     private let processor = TXTProcessor()
@@ -64,12 +94,14 @@ public actor LibraryService {
     }
 
     /// Recall only from the action and scene prose, not unchosen suggestions or tips.
-    func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?) async throws -> [StoryBookSnippet] {
+    func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?,
+                                  settings: StoryReferenceSettings = .init()) async throws -> [StoryBookSnippet] {
+        guard !session.isStandalone, !session.isPureTavern else { return [] }
         let scene = latestTurn?.narration ?? session.customOpening ?? ""
         let prose = StoryActionSuggestions.extractSmallBlock(from: scene).prose
         let keywords = StoryBookFactExtractor.extractKeywords(from: [action, prose], roleName: session.roleName)
         // A missing local source must not block a saved branch, but cancellation must still propagate.
-        let snippets = (try? await storyBookSnippets(for: session, keywords: keywords)) ?? []
+        let snippets = (try? await storyBookSnippets(for: session, keywords: keywords, settings: settings)) ?? []
         try Task.checkCancellation()
         return snippets
     }
@@ -80,7 +112,8 @@ public actor LibraryService {
         // Model analyses appear both in the task results and in storage. Include them once,
         // in story order, also on the first request after a relaunch.
         let grouped = Dictionary(grouping: saved + live, by: \.turnID)
-        return turns.flatMap { turn -> [String] in
+        return turns.prefix { !$0.isHearingProjection }.flatMap { turn -> [String] in
+            if turn.isSystem { return [] }
             var seen = Set<String>()
             return (grouped[turn.id] ?? []).map(\.text).filter { seen.insert($0).inserted }
         }.joined(separator: "\n")
@@ -151,10 +184,12 @@ public actor LibraryService {
 
     public func importStoryVariables(_ snapshot: StoryVariableSnapshot) async throws {
         try await store.importStoryVariables(snapshot)
+        NotificationCenter.default.post(name: StoryVariableSnapshot.didReplaceNotification, object: snapshot.sessionID)
     }
 
     public func deleteStoryVariables(sessionID: UUID) async throws {
         try await store.deleteStoryVariables(sessionID: sessionID)
+        NotificationCenter.default.post(name: StoryVariableSnapshot.didReplaceNotification, object: sessionID)
     }
 
     /// Drops the service's reference and invalidates in-flight publishers. Active readers may retain theirs.

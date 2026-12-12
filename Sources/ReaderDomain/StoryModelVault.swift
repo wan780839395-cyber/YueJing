@@ -3,6 +3,7 @@ import Foundation
 import Security
 
 public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
+    public var protocolSettings = StoryModelProtocolSettings()
     public var streamEnabled = true
     public var firstTokenTimeoutSeconds: Double = 120 {
         didSet { firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds) }
@@ -11,6 +12,8 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
         didSet { totalTimeoutSeconds = max(10, totalTimeoutSeconds) }
     }
     public var contextTurnLimit: Int?
+    /// Model-specific context budget in tokens. Nil inherits the preset if supplied.
+    public var contextWindow: Int?
     public var defaultTemperature: Double?
     public var defaultTopP: Double?
     public var defaultMaxTokens: Int?
@@ -19,13 +22,17 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     public var mergeAdjacentSystemMessages = false
 
     public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 120, totalTimeoutSeconds: Double = 300,
-                contextTurnLimit: Int? = nil, defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
+                contextTurnLimit: Int? = nil, contextWindow: Int? = nil,
+                defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
                 defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil,
-                mergeAdjacentSystemMessages: Bool = false) {
+                mergeAdjacentSystemMessages: Bool = false,
+                protocolSettings: StoryModelProtocolSettings = .init()) {
+        self.protocolSettings = protocolSettings
         self.streamEnabled = streamEnabled
         self.firstTokenTimeoutSeconds = max(5, firstTokenTimeoutSeconds)
         self.totalTimeoutSeconds = max(10, totalTimeoutSeconds)
         self.contextTurnLimit = contextTurnLimit
+        self.contextWindow = contextWindow
         self.defaultTemperature = defaultTemperature; self.defaultTopP = defaultTopP
         self.defaultMaxTokens = defaultMaxTokens; self.defaultFrequencyPenalty = defaultFrequencyPenalty
         self.defaultPresencePenalty = defaultPresencePenalty
@@ -34,17 +41,24 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let window = try c.decodeIfPresent(Int.self, forKey: .contextWindow)
+        if let window, window <= 0 {
+            throw DecodingError.dataCorruptedError(forKey: .contextWindow, in: c,
+                                                    debugDescription: "Context window must be positive.")
+        }
         self.init(
             streamEnabled: try c.decodeIfPresent(Bool.self, forKey: .streamEnabled) ?? true,
             firstTokenTimeoutSeconds: try c.decodeIfPresent(Double.self, forKey: .firstTokenTimeoutSeconds) ?? 120,
             totalTimeoutSeconds: try c.decodeIfPresent(Double.self, forKey: .totalTimeoutSeconds) ?? 300,
             contextTurnLimit: try c.decodeIfPresent(Int.self, forKey: .contextTurnLimit),
+            contextWindow: window,
             defaultTemperature: try c.decodeIfPresent(Double.self, forKey: .defaultTemperature),
             defaultTopP: try c.decodeIfPresent(Double.self, forKey: .defaultTopP),
             defaultMaxTokens: try c.decodeIfPresent(Int.self, forKey: .defaultMaxTokens),
             defaultFrequencyPenalty: try c.decodeIfPresent(Double.self, forKey: .defaultFrequencyPenalty),
             defaultPresencePenalty: try c.decodeIfPresent(Double.self, forKey: .defaultPresencePenalty),
-            mergeAdjacentSystemMessages: try c.decodeIfPresent(Bool.self, forKey: .mergeAdjacentSystemMessages) ?? false
+            mergeAdjacentSystemMessages: try c.decodeIfPresent(Bool.self, forKey: .mergeAdjacentSystemMessages) ?? false,
+            protocolSettings: try c.decodeIfPresent(StoryModelProtocolSettings.self, forKey: .protocolSettings) ?? .init()
         )
     }
 
@@ -53,6 +67,18 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     func recentCount(_ count: Int) -> Int {
         guard let contextTurnLimit, contextTurnLimit > 0 else { return count }
         return min(contextTurnLimit, count)
+    }
+
+    /// The SQL memory boundary uses stored sequence numbers. Invisible lines
+    /// have real sequence numbers but never consume a seat in the prompt.
+    func recentStart(in turns: [StoryTurn]) -> Int {
+        guard let limit = contextTurnLimit, limit > 0 else { return 1 }
+        var remaining = limit
+        for turn in turns.reversed() where !turn.isSystem {
+            remaining -= 1
+            if remaining == 0 { return turn.sequence }
+        }
+        return 1
     }
 }
 
@@ -68,6 +94,7 @@ public struct StoryModelProfile: Codable, Equatable, Sendable, Identifiable {
     public let endpoint: String
     public let model: String
     public let size: String?
+    public internal(set) var protocolKind: StoryModelProtocol? = nil
 }
 
 public struct StoryModelConfiguration: Equatable, Sendable {
@@ -79,6 +106,9 @@ public struct StoryModelConfiguration: Equatable, Sendable {
     internal enum CredentialScope: Sendable { case chat, summary, onboarding, directorSummary, directorChat }
     internal var credentialScope: CredentialScope = .chat
     internal var assignedProfileID: UUID?
+    internal var assignedProfileRevision: UUID?
+    // Separate consent for sending historical snippets never follows a replaced chat credential.
+    internal var embeddingBindingID: UUID?
     internal var featureBinding: (slot: StoryFeatureModelSlot, id: UUID)?
 
     public init(
@@ -98,17 +128,20 @@ public struct StoryModelConfiguration: Equatable, Sendable {
             && lhs.model.utf8.elementsEqual(rhs.model.utf8)
             && lhs.directStorySend == rhs.directStorySend
             && lhs.runtime == rhs.runtime
+            && lhs.assignedProfileID == rhs.assignedProfileID
+            && lhs.assignedProfileRevision == rhs.assignedProfileRevision
             && lhs.featureBinding?.id == rhs.featureBinding?.id && lhs.featureBinding?.slot == rhs.featureBinding?.slot
     }
 }
 
 enum StoryModelVaultError: LocalizedError {
-    case invalidEndpoint, invalidModel, invalidKey, unavailable, configurationChanged
+    case invalidEndpoint, invalidModel, invalidKey, invalidContextWindow, unavailable, configurationChanged
     case directSendNotApproved
     var errorDescription: String? {
         switch self {
-        case .invalidEndpoint: return "地址无效，或尚未明确批准这个完整的 HTTP 聊天地址。"
+        case .invalidEndpoint: return "地址与所选协议不匹配，或尚未批准完整的 HTTP 地址。Gemini 原生需使用 HTTPS。"
         case .invalidModel: return "请输入服务商提供的有效模型标识。"
+        case .invalidContextWindow: return "上下文窗口需填正整数，或留空沿用预设。"
         case .invalidKey: return "密钥格式无效，请重新输入。"
         case .unavailable: return "设备钥匙串不可用，请解锁设备后再试。"
         case .directSendNotApproved: return "直接发送已关闭。请预览本幕，或在模型设置中重新开启。"
@@ -139,16 +172,19 @@ public enum StoryModelVault {
         // Optional for backwards decoding: absence of consent is never consent.
         var directStorySend: Bool? = nil
         var runtime: StoryModelRuntimeSettings? = nil
+        var embeddingBindingID: UUID? = nil
 
         func validated(scope: StoryModelConfiguration.CredentialScope = .chat) throws -> StoryModelConfiguration {
             // Older HTTPS records bound the key to a literal POST path, even /v1.
             // Validate it, but never reinterpret a saved destination as shorthand.
-            let url = try StoryModelVault.checkedURL(endpoint, approval: approvedLANEndpoint, stored: true)
+            let url = try StoryModelVault.checkedURL(endpoint, approval: approvedLANEndpoint, stored: true,
+                                                      model: model, runtime: runtime ?? .default)
             if !apiKey.isEmpty { try StoryModelVault.validateKey(apiKey) }
             var config = try StoryModelVault.configuration(url: url, model: model)
             config.directStorySend = directStorySend == true
             config.runtime = runtime ?? .default
             config.credentialScope = scope
+            config.embeddingBindingID = embeddingBindingID
             return config
         }
     }
@@ -158,13 +194,55 @@ public enum StoryModelVault {
         parsedEndpoint(input, stored: false)
     }
 
+    public static func usesLegacyLiteralEndpoint(_ saved: StoryModelConfiguration) -> Bool {
+        guard saved.runtime.protocolSettings.kind == .chat, saved.endpoint.scheme?.lowercased() == "https",
+              let expanded = normalizedEndpoint(saved.endpoint.absoluteString) else { return false }
+        return expanded != saved.endpoint.absoluteString
+    }
+
+    public static func normalizedEndpoint(_ input: String, kind: StoryModelProtocol, model: String,
+                                          streamEnabled: Bool) -> String? {
+        parsedEndpoint(input, stored: false, kind: kind, model: model, streamEnabled: streamEnabled)
+    }
+
+    /// For an explicit protocol change in an unsaved form only. Do not reinterpret stored addresses.
+    public static func baseForSwitch(_ input: String, from kind: StoryModelProtocol) -> String {
+        let value = input.hasSuffix("/") ? String(input.dropLast()) : input
+        switch kind {
+        case .chat:
+            if value.hasSuffix("/v1/chat/completions") { return String(value.dropLast("/chat/completions".count)) }
+        case .text:
+            if value.hasSuffix("/v1/completions") { return String(value.dropLast("/completions".count)) }
+            if value.hasSuffix("/completions"), !value.hasSuffix("/chat/completions") {
+                return String(value.dropLast("/completions".count)) + "/chat/completions"
+            }
+        case .gemini:
+            if let range = value.range(of: "/models/", options: .backwards) {
+                let base = String(value[..<range.lowerBound])
+                if base.hasSuffix("/v1beta") { return String(base.dropLast("/v1beta".count)) + "/v1" }
+                return base
+            }
+        }
+        return input
+    }
+
     /// Compatibility name for the existing per-URL HTTP confirmation sheet (not a subnet test).
     public static func lanEndpointCandidate(_ input: String) -> String? {
         guard let value = normalizedEndpoint(input), value.hasPrefix("http://") else { return nil }
         return value
     }
 
-    private static func parsedEndpoint(_ input: String, stored: Bool) -> String? {
+    static func validGeminiModel(_ model: String) -> Bool {
+        (1...256).contains(model.utf8.count) && model != "." && model != ".."
+            && model.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0)
+                || (97...122).contains($0) || [45, 46, 95].contains($0) }
+    }
+
+    private static func parsedEndpoint(_ rawInput: String, stored: Bool, kind: StoryModelProtocol = .chat,
+                                       model: String = "", streamEnabled: Bool = true) -> String? {
+        // Gemini's SSE selector is the only permitted query. Never accept a caller-supplied key.
+        let input = kind == .gemini && rawInput.hasSuffix(":streamGenerateContent?alt=sse")
+            ? String(rawInput.dropLast("?alt=sse".count)) : rawInput
         guard (1...4096).contains(input.utf8.count), input.utf8.allSatisfy({ (33...126).contains($0) }),
               !input.contains("\\"), !input.contains("?"), !input.contains("#") else { return nil }
         var rest = input[...]
@@ -180,7 +258,19 @@ public enum StoryModelVault {
         let path = String(rest.dropFirst(authority.count))
         guard validPath(path, https: scheme == "https") else { return nil }
         let candidate: String
-        if stored && explicit == "https" {
+        if kind == .gemini {
+            guard scheme == "https", validGeminiModel(model) else { return nil }
+            var base = path.hasSuffix("/") ? String(path.dropLast()) : path
+            if base.hasSuffix(":generateContent") || base.hasSuffix(":streamGenerateContent") {
+                guard let range = base.range(of: "/models/", options: .backwards),
+                      !base[range.upperBound...].contains("/") else { return nil }
+                base = String(base[..<range.lowerBound])
+            } else if base.hasSuffix("/models") { base.removeLast("/models".count) }
+            if base.isEmpty { base = "/v1beta" }
+            guard ["/v1beta", "/v1", "/v1alpha"].contains(where: { base.hasSuffix($0) }) else { return nil }
+            let method = streamEnabled ? ":streamGenerateContent?alt=sse" : ":generateContent"
+            candidate = "https://" + String(authority) + base + "/models/" + model + method
+        } else if stored && explicit == "https" && kind == .chat {
             guard path.count > 1 else { return nil }
             candidate = input
         } else {
@@ -189,13 +279,17 @@ public enum StoryModelVault {
             let schemeText = explicit == "https" ? String(input.prefix(5)) : scheme
             let prefix = schemeText + "://" + String(authority)
             let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
-            if bare.isEmpty { candidate = prefix + "/v1/chat/completions" }
-            else if bare.hasSuffix("/v1") { candidate = prefix + bare + "/chat/completions" }
-            else if bare.hasSuffix("/models") { candidate = prefix + String(bare.dropLast("/models".count)) + "/chat/completions" }
-            else if scheme == "http" && bare.hasSuffix("/chat/completions") { candidate = prefix + bare }
+            let method = kind == .text ? "/completions" : "/chat/completions"
+            if bare.isEmpty { candidate = prefix + "/v1" + method }
+            else if bare.hasSuffix("/v1") { candidate = prefix + bare + method }
+            else if bare.hasSuffix("/models") { candidate = prefix + String(bare.dropLast("/models".count)) + method }
+            else if kind == .text && bare.hasSuffix("/chat/completions") {
+                candidate = prefix + String(bare.dropLast("/chat/completions".count)) + method
+            }
+            else if scheme == "http" && bare.hasSuffix(method) { candidate = prefix + bare }
             else { candidate = prefix + path }
         }
-        guard candidate.utf8.count <= 4096, !stored || candidate == input,
+        guard candidate.utf8.count <= 4096, !stored || candidate == rawInput,
               let url = URL(string: candidate), url.absoluteString == candidate else { return nil }
         return candidate
     }
@@ -250,15 +344,23 @@ public enum StoryModelVault {
         }
     }
 
-    private static func checkedURL(_ endpoint: String, approval: String?, stored: Bool = false) throws -> URL {
-        guard let value = parsedEndpoint(endpoint, stored: stored), let url = URL(string: value),
+    private static func checkedURL(_ endpoint: String, approval: String?, stored: Bool = false,
+                                   model: String = "", runtime: StoryModelRuntimeSettings = .default) throws -> URL {
+        if let window = runtime.contextWindow, window <= 0 { throw StoryModelVaultError.invalidContextWindow }
+        guard runtime.protocolSettings.issue == nil else { throw StoryModelWireError.format }
+        guard let value = parsedEndpoint(endpoint, stored: stored, kind: runtime.protocolSettings.kind,
+                                         model: model, streamEnabled: runtime.streamEnabled), let url = URL(string: value),
               url.scheme?.lowercased() == "https" || approval?.utf8.elementsEqual(value.utf8) == true
         else { throw StoryModelVaultError.invalidEndpoint }
         return url
     }
 
-    static func configuration(endpoint: String, model: String, approvedLANEndpoint: String? = nil) throws -> StoryModelConfiguration {
-        try configuration(url: checkedURL(endpoint, approval: approvedLANEndpoint), model: model)
+    static func configuration(endpoint: String, model: String, approvedLANEndpoint: String? = nil,
+                              runtime: StoryModelRuntimeSettings = .default) throws -> StoryModelConfiguration {
+        let target = try checkedURL(endpoint, approval: approvedLANEndpoint, model: model, runtime: runtime)
+        var result = try configuration(url: target, model: model)
+        result.runtime = runtime
+        return result
     }
 
     private static func configuration(url: URL, model: String) throws -> StoryModelConfiguration {
@@ -275,7 +377,7 @@ public enum StoryModelVault {
 
     static func read() throws -> Record? {
         guard let data = try readData(identity) else { return nil }
-        guard data.count <= 64 * 1024, let record = try? JSONDecoder().decode(Record.self, from: data)
+        guard let record = try? JSONDecoder().decode(Record.self, from: data)
         else { throw StoryModelVaultError.unavailable }
         return record
     }
@@ -334,6 +436,7 @@ public enum StoryModelVault {
         let actual = try record.validated()
         guard expected.endpoint.baseURL == nil,
               expected.endpoint.absoluteString.utf8.elementsEqual(actual.endpoint.absoluteString.utf8),
+              expected.runtime.protocolSettings == actual.runtime.protocolSettings,
               expected.model.utf8.elementsEqual(actual.model.utf8) else { throw StoryModelVaultError.configurationChanged }
         if requireDirectApproval && !actual.directStorySend { throw StoryModelVaultError.directSendNotApproved }
         return record.apiKey
@@ -366,9 +469,13 @@ public enum StoryModelVault {
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil,
                                       directStorySend: Bool = false, runtime: StoryModelRuntimeSettings?) throws {
-        let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint)
         let record = try read()
-        guard let key = try existingKey(endpoint: config.endpoint.absoluteString, record: record) else { throw StoryModelVaultError.configurationChanged }
+        let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint,
+                                       runtime: runtime ?? record?.runtime ?? .default)
+        guard config.runtime.protocolSettings.kind == (record?.runtime ?? .default).protocolSettings.kind,
+              let key = try existingKey(endpoint: config.endpoint.absoluteString, record: record) else {
+            throw StoryModelVaultError.configurationChanged
+        }
         try save(endpoint: endpoint, model: model, apiKey: key, approvedLANEndpoint: approvedLANEndpoint,
                  directStorySend: directStorySend, runtime: runtime ?? record?.runtime ?? .default)
     }
@@ -402,7 +509,7 @@ public enum StoryModelVault {
 
     private static func validatedRecord(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
                                         directStorySend: Bool, runtime: StoryModelRuntimeSettings) throws -> Record {
-        let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint)
+        let config = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint, runtime: runtime)
         let record = Record(endpoint: config.endpoint.absoluteString, model: model, apiKey: apiKey,
                             approvedLANEndpoint: config.endpoint.scheme == "http" ? approvedLANEndpoint : nil, directStorySend: directStorySend, runtime: runtime)
         _ = try record.validated()
@@ -413,13 +520,18 @@ public enum StoryModelVault {
     public static func updateRuntime(_ runtime: StoryModelRuntimeSettings, directStorySend: Bool,
                                      expected: StoryModelConfiguration) throws -> StoryModelConfiguration {
         let updated = try cacheLock.withLock {
-            guard var record = try read(), try record.validated() == expected else { throw StoryModelVaultError.configurationChanged }
+            guard var record = try read(), try record.validated() == expected,
+                  runtime.protocolSettings.kind == expected.runtime.protocolSettings.kind else {
+                throw StoryModelVaultError.configurationChanged
+            }
             record.runtime = runtime; record.directStorySend = directStorySend
+            if expected.directStorySend != directStorySend { record.embeddingBindingID = UUID() }
             let metadata = try Metadata(record, scope: .chat)
             try writeData(JSONEncoder().encode(record), identity: identity)
             configCache.chat = metadata
             var result = expected
             result.runtime = runtime; result.directStorySend = directStorySend
+            result.embeddingBindingID = record.embeddingBindingID
             return result
         }
         notifyConfigurationChange()
@@ -427,7 +539,9 @@ public enum StoryModelVault {
     }
 
     private static func write(_ record: Record) throws {
-        guard let data = try? JSONEncoder().encode(record) else { throw StoryModelVaultError.unavailable }
+        var replacement = record
+        replacement.embeddingBindingID = UUID()
+        guard let data = try? JSONEncoder().encode(replacement) else { throw StoryModelVaultError.unavailable }
         try cacheLock.withLock {
             try writeData(data, identity: identity)
             configCache.chat = nil
@@ -465,6 +579,7 @@ extension StoryModelVault {
         let approvedLANEndpoint: String?
         var directStorySend: Bool? = nil
         var runtime: StoryModelRuntimeSettings? = nil
+        var revision: UUID? = nil
 
         var textRecord: Record {
             Record(endpoint: metadata.endpoint, model: metadata.model, apiKey: apiKey,
@@ -497,6 +612,16 @@ extension StoryModelVault {
         ProfileStorage(read: { try readData(profilesIdentity) }, write: { try writeData($0, identity: profilesIdentity) }, isDefault: true)
     }
 
+    private static var embeddingIdentity: [String: Any] {
+        var query = identity
+        query[kSecAttrService as String] = "YueJing.ReaderDomain.StoryEmbeddings.v1"
+        return query
+    }
+
+    static var embeddingStorage: ProfileStorage {
+        ProfileStorage(read: { try readData(embeddingIdentity) }, write: { try writeData($0, identity: embeddingIdentity) })
+    }
+
     private static func readProfiles(_ storage: ProfileStorage = keychainProfiles) throws -> Profiles {
         guard let data = try storage.read() else { return Profiles() }
         guard let profiles = try? JSONDecoder().decode(Profiles.self, from: data) else { throw StoryModelVaultError.unavailable }
@@ -521,14 +646,30 @@ extension StoryModelVault {
     @discardableResult
     public static func saveProfile(id: UUID = UUID(), name: String, role: StoryModelProfileRole, endpoint: String,
                                    model: String, apiKey: String, approvedLANEndpoint: String? = nil, size: String? = nil,
-                                   preserveSavedKeyIfEmpty: Bool = false, runtime: StoryModelRuntimeSettings? = nil, directStorySend: Bool = false) throws -> StoryModelProfile {
+                                   preserveSavedKeyIfEmpty: Bool = false, runtime: StoryModelRuntimeSettings? = nil, directStorySend: Bool = false,
+                                   copyCurrentChatKey: Bool = false) throws -> StoryModelProfile {
+        try saveProfile(id: id, name: name, role: role, endpoint: endpoint, model: model, apiKey: apiKey,
+                        approvedLANEndpoint: approvedLANEndpoint, size: size, preserveSavedKeyIfEmpty: preserveSavedKeyIfEmpty,
+                        runtime: runtime, directStorySend: directStorySend, copyCurrentChatKey: copyCurrentChatKey,
+                        storage: keychainProfiles, readChat: read)
+    }
+
+    @discardableResult
+    static func saveProfile(id: UUID = UUID(), name: String, role: StoryModelProfileRole, endpoint: String,
+                            model: String, apiKey: String, approvedLANEndpoint: String? = nil, size: String? = nil,
+                            preserveSavedKeyIfEmpty: Bool = false, runtime: StoryModelRuntimeSettings? = nil,
+                            directStorySend: Bool = false, copyCurrentChatKey: Bool = false,
+                            storage: ProfileStorage, readChat: () throws -> Record?) throws -> StoryModelProfile {
         profilesLock.lock(); defer { profilesLock.unlock() }
-        var profiles = try readProfiles()
+        var profiles = try readProfiles(storage)
+        let previous = profiles.entries.first { $0.metadata.id == id }
+        if let previous, previous.metadata.role != role { throw StoryModelVaultError.configurationChanged }
+        let settings = runtime ?? previous?.runtime ?? .default
         var key = apiKey
         let url: URL
         switch role {
         case .chat, .summary:
-            url = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint).endpoint
+            url = try configuration(endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint, runtime: settings).endpoint
         case .image:
             guard let value = StoryImageModelVault.normalizedEndpoint(endpoint), let normalized = URL(string: value) else {
                 throw StoryModelVaultError.invalidEndpoint
@@ -536,13 +677,20 @@ extension StoryModelVault {
             let image = StoryImageModelConfiguration(endpoint: normalized, model: model, size: size ?? "1024x1024")
             url = try StoryImageModelVault.Record(configuration: image, apiKey: "", approvedLANEndpoint: approvedLANEndpoint).validated().endpoint
         }
-        if key.isEmpty && preserveSavedKeyIfEmpty {
+        if key.isEmpty && (preserveSavedKeyIfEmpty || copyCurrentChatKey) {
             switch role {
             case .chat, .summary:
-                let summary = role == .summary ? profiles.activeSummary?.textRecord : nil
-                if let saved = summary ?? (try? read()), StoryImageModelVault.sameOrigin(saved.endpoint, url.absoluteString) {
-                    key = saved.apiKey
+                // Editing an actor's profile never picks up a different role's active key.
+                let source: Record?
+                if copyCurrentChatKey { source = try readChat() }
+                else if let previous { source = previous.textRecord }
+                else if role == .summary { source = profiles.activeSummary?.textRecord }
+                else { source = try readChat() }
+                guard let source, source.endpoint.utf8.elementsEqual(url.absoluteString.utf8),
+                      try source.validated().runtime.protocolSettings.kind == settings.protocolSettings.kind else {
+                    throw StoryModelVaultError.configurationChanged
                 }
+                key = source.apiKey
             case .image:
                 if let saved = try? StoryImageModelVault.read(), StoryImageModelVault.sameOrigin(saved.configuration.endpoint.absoluteString, url.absoluteString) {
                     key = saved.apiKey
@@ -550,15 +698,16 @@ extension StoryModelVault {
             }
         }
         if !key.isEmpty { try validateKey(key) }
-        let metadata = StoryModelProfile(id: id, name: name, role: role, endpoint: url.absoluteString, model: model, size: size)
+        var metadata = StoryModelProfile(id: id, name: name, role: role, endpoint: url.absoluteString, model: model, size: size)
+        if role != .image { metadata.protocolKind = settings.protocolSettings.kind }
         let entry = SavedProfile(metadata: metadata, apiKey: key, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil,
-                                 directStorySend: role != .image && directStorySend, runtime: runtime)
+                                 directStorySend: role != .image && directStorySend, runtime: role == .image ? nil : settings, revision: UUID())
         if let index = profiles.entries.firstIndex(where: { $0.metadata.id == id }) {
             profiles.entries[index] = entry
         } else {
             profiles.entries.append(entry)
         }
-        try writeProfiles(profiles)
+        try writeProfiles(profiles, to: storage)
         return metadata
     }
 
@@ -569,8 +718,11 @@ extension StoryModelVault {
         let p = saved.metadata
         switch p.role {
         case .chat:
-            try save(endpoint: p.endpoint, model: p.model, apiKey: saved.apiKey, approvedLANEndpoint: saved.approvedLANEndpoint,
-                     runtime: saved.runtime ?? (try? read())?.runtime ?? .default)
+            // A legacy HTTPS record can have a literal /v1 POST path. Never normalize it again.
+            var active = saved.textRecord
+            _ = try active.validated()
+            active.directStorySend = false
+            try write(active)
         case .image:
             try StoryImageModelVault.save(endpoint: p.endpoint, model: p.model, apiKey: saved.apiKey,
                                          approvedLANEndpoint: saved.approvedLANEndpoint, size: p.size ?? "1024x1024")
@@ -603,12 +755,17 @@ extension StoryModelVault {
     }
 
     public static func loadConfiguration(forProfileID id: UUID) throws -> StoryModelConfiguration? {
-        let saved = try readProfiles().entries.first {
+        try loadConfiguration(forProfileID: id, storage: keychainProfiles)
+    }
+
+    static func loadConfiguration(forProfileID id: UUID, storage: ProfileStorage) throws -> StoryModelConfiguration? {
+        let saved = try readProfiles(storage).entries.first {
             $0.metadata.id == id && ($0.metadata.role == .chat || $0.metadata.role == .summary)
         }
         guard let saved else { return nil }
         var config = try saved.textRecord.validated(scope: saved.metadata.role == .summary ? .summary : .chat)
         config.assignedProfileID = id
+        config.assignedProfileRevision = saved.revision
         return config
     }
 
@@ -641,9 +798,11 @@ extension StoryModelVault {
     }
 
     static func onboardingKey(sameOriginAs endpoint: String, reuseSummaryKey: Bool = false, reuseChatKey: Bool = false,
+                              exactKind: StoryModelProtocol? = nil,
                               storage: ProfileStorage = keychainProfiles, readChat: () throws -> Record? = read) throws -> String? {
         let profiles = try readProfiles(storage)
-        if let own = profiles.activeOnboarding?.textRecord, !own.apiKey.isEmpty,
+        if !reuseSummaryKey && !reuseChatKey, let own = profiles.activeOnboarding?.textRecord, !own.apiKey.isEmpty,
+           exactKind == nil || (own.endpoint == endpoint && (own.runtime ?? .default).protocolSettings.kind == exactKind),
            StoryImageModelVault.sameOrigin(own.endpoint, endpoint) {
             _ = try own.validated()
             return own.apiKey
@@ -658,8 +817,10 @@ extension StoryModelVault {
     }
 
     static func summaryKey(sameOriginAs endpoint: String, reuseChatKey: Bool = false,
+                           exactKind: StoryModelProtocol? = nil,
                            storage: ProfileStorage = keychainProfiles, readChat: () throws -> Record? = read) throws -> String? {
-        if let summary = try readProfiles(storage).activeSummary?.textRecord, !summary.apiKey.isEmpty,
+        if !reuseChatKey, let summary = try readProfiles(storage).activeSummary?.textRecord, !summary.apiKey.isEmpty,
+           exactKind == nil || (summary.endpoint == endpoint && (summary.runtime ?? .default).protocolSettings.kind == exactKind),
            StoryImageModelVault.sameOrigin(summary.endpoint, endpoint) {
             _ = try summary.validated()
             return summary.apiKey
@@ -714,7 +875,7 @@ extension StoryModelVault {
         profilesLock.lock(); defer { profilesLock.unlock() }
         var profiles = try readProfiles(storage)
         let previous = profiles[keyPath: slot]
-        let url = try checkedURL(endpoint, approval: approvedLANEndpoint)
+        let url = try checkedURL(endpoint, approval: approvedLANEndpoint, model: model, runtime: runtime)
         let key: String
         if !apiKey.isEmpty { key = apiKey }
         else if keepExistingKey, let existing = previous?.apiKey, !existing.isEmpty { key = existing }
@@ -723,8 +884,9 @@ extension StoryModelVault {
         else if keepExistingKey || reuseSummaryKey || reuseChatKey { throw StoryModelVaultError.invalidKey }
         else { key = "" }
 
-        let metadata = StoryModelProfile(id: previous?.metadata.id ?? UUID(), name: name ?? previous?.metadata.name ?? model,
+        var metadata = StoryModelProfile(id: previous?.metadata.id ?? UUID(), name: name ?? previous?.metadata.name ?? model,
                                          role: .summary, endpoint: url.absoluteString, model: model, size: nil)
+        metadata.protocolKind = runtime.protocolSettings.kind
         let saved = SavedProfile(metadata: metadata, apiKey: key, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil,
                                  directStorySend: directStorySend, runtime: runtime)
         let configuration = try saved.textRecord.validated(scope: slot == \Profiles.activeOnboarding ? .onboarding : .summary)
@@ -733,12 +895,21 @@ extension StoryModelVault {
         return configuration
     }
 
-    public static func updateSummaryDirectSend(_ enabled: Bool) throws {
+    public static func updateSummaryDirectSend(_ enabled: Bool, expected: StoryModelConfiguration? = nil) throws {
+        try updateSummaryDirectSend(enabled, expected: expected, storage: keychainProfiles)
+    }
+
+    static func updateSummaryDirectSend(_ enabled: Bool, expected: StoryModelConfiguration?, storage: ProfileStorage) throws {
         profilesLock.lock(); defer { profilesLock.unlock() }
-        var profiles = try readProfiles()
-        guard profiles.activeSummary != nil else { throw StoryModelVaultError.configurationChanged }
+        var profiles = try readProfiles(storage)
+        guard let summary = profiles.activeSummary else { throw StoryModelVaultError.configurationChanged }
+        if let expected {
+            guard expected.credentialScope == .summary, try summary.textRecord.validated(scope: .summary) == expected else {
+                throw StoryModelVaultError.configurationChanged
+            }
+        }
         profiles.activeSummary?.directStorySend = enabled
-        try writeProfiles(profiles)
+        try writeProfiles(profiles, to: storage)
     }
 
     public static func updateProfileDirectSend(_ enabled: Bool, profileID: UUID) throws {
@@ -772,7 +943,7 @@ extension StoryModelVault {
         try writeProfiles(profiles, to: storage)
     }
 
-    /// Prefer active credentials before searching other saved text profiles for the same endpoint and model.
+    /// Never let a switched or deleted primary model silently borrow a matching actor's credential.
     static func readRecord(matching expected: StoryModelConfiguration) throws -> Record? {
         try readRecord(matching: expected, storage: keychainProfiles, readChat: read)
     }
@@ -782,15 +953,16 @@ extension StoryModelVault {
         func matches(_ record: Record) -> Bool {
             guard let validated = try? record.validated() else { return false }
             return expected.endpoint.absoluteString.utf8.elementsEqual(validated.endpoint.absoluteString.utf8)
+                && expected.runtime.protocolSettings == validated.runtime.protocolSettings
                 && expected.model.utf8.elementsEqual(validated.model.utf8)
         }
         if let binding = expected.featureBinding, StoryFeatureModelRouting.profileID(for: binding.slot, defaults: defaults) != binding.id { return nil }
         if let id = expected.featureBinding?.id ?? expected.assignedProfileID {
             guard let saved = try readProfiles(storage).entries.first(where: { $0.metadata.id == id && $0.metadata.role != .image }),
+                  expected.assignedProfileID == nil || (expected.assignedProfileID == id && expected.assignedProfileRevision == saved.revision),
                   matches(saved.textRecord) else { return nil }
             return saved.textRecord
         }
-        let profiles: Profiles
         switch expected.credentialScope {
         case .directorChat:
             guard UserDefaults.standard.bool(forKey: StoryInlineImageGuidance.directorFollowChatKey),
@@ -800,19 +972,16 @@ extension StoryModelVault {
             guard let record = try readProfiles(storage).activeSummary?.textRecord, matches(record) else { return nil }
             return record
         case .chat:
-            if let primary = try readChat(), matches(primary) { return primary }
-            profiles = try readProfiles(storage)
+            guard let primary = try readChat(), matches(primary) else { return nil }
+            return primary
         case .summary, .onboarding:
-            profiles = try readProfiles(storage)
+            let profiles = try readProfiles(storage)
             let preferred = expected.credentialScope == .summary ? profiles.activeSummary : profiles.activeOnboarding
-            if let record = preferred?.textRecord, matches(record) { return record }
-            if let primary = try readChat(), matches(primary) { return primary }
+            if let record = preferred?.textRecord { return matches(record) ? record : nil }
+            // Older, cleared onboarding configurations can still follow the selected chat model.
+            guard expected.credentialScope == .onboarding, expected.runtime.protocolSettings.kind == .chat,
+                  let primary = try readChat(), matches(primary) else { return nil }
+            return primary
         }
-        if let summary = profiles.activeSummary?.textRecord, matches(summary) { return summary }
-        if let onboarding = profiles.activeOnboarding?.textRecord, matches(onboarding) { return onboarding }
-        for saved in profiles.entries where saved.metadata.role == .chat || saved.metadata.role == .summary {
-            if matches(saved.textRecord) { return saved.textRecord }
-        }
-        return nil
     }
 }

@@ -170,6 +170,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     public var favorabilityTier: StoryFavorabilityTier
     public var favorabilityImpression: String, favorabilityReason: String
     public var favorabilityUpdatedAtTurn: Int, effectiveTurnIndex: Int
+    var automaticTurn: Int?
 
     public init(
         id: UUID = UUID(),
@@ -229,6 +230,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         favorabilityReason = try c.decodeIfPresent(String.self, forKey: .favorabilityReason) ?? ""
         favorabilityUpdatedAtTurn = try c.decodeIfPresent(Int.self, forKey: .favorabilityUpdatedAtTurn) ?? 0
         effectiveTurnIndex = try c.decodeIfPresent(Int.self, forKey: .effectiveTurnIndex) ?? 0
+        automaticTurn = try c.decodeIfPresent(Int.self, forKey: .automaticTurn)
     }
 
     public func hasPortraitBasics(profile: StoryCharacterProfile? = nil) -> Bool {
@@ -385,6 +387,7 @@ public enum StoryCharacterVisualStore {
             guard reservations.active[.init(session: sessionID, character: sheet.id)] == fingerprint,
                   latest.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) == fingerprint, latest.referenceImagePath == sheet.referenceImagePath else { throw CancellationError() }
             latest.referenceImagePath = path; latest.lastPortraitFingerprint = fingerprint
+            latest.automaticTurn = nil
             latest.effectiveTurnIndex = max(latest.effectiveTurnIndex, turn)
             if let index { list[index] = latest } else { list.append(latest) }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
@@ -426,6 +429,21 @@ public enum StoryCharacterVisualStore {
         }
     }
 
+    static func restoreAfterStoryEdit(_ sheets: [StoryCharacterVisualSheet], sessionID: UUID, defaults: UserDefaults = .standard) {
+        lock.withLock {
+            let key = storageKey(for: sessionID)
+            StoryTurnHistory.save(sheets, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
+            defaults.removeObject(forKey: key + ".shifts")
+        }
+    }
+
+    static func snapshot(sessionID: UUID, through cutoff: Int, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
+        lock.withLock {
+            StoryTurnHistory.values(key: storageKey(for: sessionID), through: cutoff,
+                                    turn: \StoryCharacterVisualSheet.effectiveTurnIndex, defaults: defaults)
+        }
+    }
+
     @discardableResult
     public static func upsert(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
         lock.withLock {
@@ -433,6 +451,7 @@ public enum StoryCharacterVisualStore {
             let name = sheet.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return list }
             var clean = sheet
+            clean.automaticTurn = nil
             clean.name = name
             clean.aliases = sheet.aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             if let index = list.firstIndex(where: { $0.id == clean.id }) {
@@ -467,58 +486,85 @@ public enum StoryCharacterVisualStore {
         mergeDetailed(sessionID: sessionID, updates: updates, effectiveTurnIndex: effectiveTurnIndex, defaults: defaults).sheets
     }
 
+    /// One stage analysis can also update historical frames. Reuse the same ID for
+    /// each new character in every frame and in the eventual live publication.
+    struct PreparedUpdate: Sendable {
+        let value: StoryCharacterVisualUpdate
+        let insertionID = UUID()
+        var requiredID: UUID?
+        init(_ value: StoryCharacterVisualUpdate) { self.value = value }
+    }
+
     public static func mergeDetailed(sessionID: UUID, updates: [StoryCharacterVisualUpdate], effectiveTurnIndex: Int? = nil, defaults: UserDefaults = .standard) -> (sheets: [StoryCharacterVisualSheet], shifts: [StoryFavorabilityShiftSignal]) {
-        return lock.withLock {
+        mergePrepared(sessionID: sessionID, updates: updates.map(PreparedUpdate.init),
+                      effectiveTurnIndex: effectiveTurnIndex, defaults: defaults)
+    }
+
+    @discardableResult
+    static func mergePrepared(sessionID: UUID, updates: [PreparedUpdate], effectiveTurnIndex: Int?, defaults: UserDefaults)
+        -> (sheets: [StoryCharacterVisualSheet], shifts: [StoryFavorabilityShiftSignal]) {
+        lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
             var shifts: [StoryFavorabilityShiftSignal] = []
             for update in updates {
-                let name = update.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { continue }
-                let cleanAppearance = update.appearance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let cleanOutfit = update.outfit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let cleanWeapon = update.weapon?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let visualChange = !cleanAppearance.isEmpty || !cleanOutfit.isEmpty || !cleanWeapon.isEmpty
-                guard visualChange || update.roleTag != nil || update.notes != nil || update.favorabilityTier != nil || update.favorabilityImpression != nil else { continue }
-                let turnSequence = effectiveTurnIndex ?? update.effectiveTurnIndex
-                let reason = update.changeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let formattedNote: String = {
-                    if reason.isEmpty { return turnSequence.map { "第\($0)幕自动同步" } ?? "" }
-                    return turnSequence.map { "第\($0)幕：\(reason)" } ?? reason
-                }()
-
-                let index = list.firstIndex { existing in existing.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
-                var current = index.map { list[$0] } ?? StoryCharacterVisualSheet(name: name, isProtagonist: update.isProtagonist ?? false)
-                let turn = turnSequence ?? current.effectiveTurnIndex
-                guard turn >= current.effectiveTurnIndex else { continue }
-                if !cleanAppearance.isEmpty {
-                    if current.appearanceTokens.isEmpty {
-                        current.appearanceTokens = cleanAppearance
-                    } else if current.appearanceTokens.range(of: cleanAppearance, options: .caseInsensitive) == nil {
-                        current.appearanceTokens += ", " + cleanAppearance
-                    }
+                if apply(update, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) != nil {
+                    StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
                 }
-                if !cleanOutfit.isEmpty { current.outfitTokens = cleanOutfit }
-                if !cleanWeapon.isEmpty { current.weaponAndPropsTokens = cleanWeapon }
-                for alias in update.aliases {
-                    let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !a.isEmpty && !current.matchTerms.contains(where: { $0.caseInsensitiveCompare(a) == .orderedSame }) {
-                        current.aliases.append(a)
-                    }
-                }
-                if visualChange && !formattedNote.isEmpty { current.lastChangeNote = formattedNote }
-                if let role = update.roleTag { current.roleTag = role }
-                if let notes = update.notes { current.notes = notes }
-                if let signal = applyFavorabilityUpdate(to: &current, proposedTier: update.favorabilityTier, impression: update.favorabilityImpression, reason: update.favorabilityReason, turnIndex: turn) { shifts.append(signal) }
-                if let index, current == list[index] { continue }
-                current.effectiveTurnIndex = turn
-                if let index { list[index] = current }
-                else if current.isProtagonist { list.insert(current, at: 0) }
-                else { list.append(current) }
-                StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
             }
             StoryTurnHistory.write(shifts, storageKey(for: sessionID) + ".shifts", defaults)
             return (list, shifts)
         }
+    }
+
+    @discardableResult
+    static func apply(_ change: PreparedUpdate, to list: inout [StoryCharacterVisualSheet],
+                      shifts: inout [StoryFavorabilityShiftSignal], effectiveTurnIndex: Int?) -> UUID? {
+        let update = change.value
+        let name = update.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let cleanAppearance = update.appearance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanOutfit = update.outfit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanWeapon = update.weapon?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let visualChange = !cleanAppearance.isEmpty || !cleanOutfit.isEmpty || !cleanWeapon.isEmpty
+        guard visualChange || update.roleTag != nil || update.notes != nil || update.favorabilityTier != nil || update.favorabilityImpression != nil else { return nil }
+        let turnSequence = effectiveTurnIndex ?? update.effectiveTurnIndex
+        let reason = update.changeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let formattedNote: String = {
+            if reason.isEmpty { return turnSequence.map { "第\($0)幕自动同步" } ?? "" }
+            return turnSequence.map { "第\($0)幕：\(reason)" } ?? reason
+        }()
+
+        let index = list.firstIndex { existing in existing.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        var current = index.map { list[$0] } ?? StoryCharacterVisualSheet(id: change.insertionID, name: name, isProtagonist: update.isProtagonist ?? false)
+        if let required = change.requiredID, current.id != required { return nil }
+        let turn = turnSequence ?? current.effectiveTurnIndex
+        guard turn >= current.effectiveTurnIndex else { return nil }
+        if !cleanAppearance.isEmpty {
+            if current.appearanceTokens.isEmpty {
+                current.appearanceTokens = cleanAppearance
+            } else if current.appearanceTokens.range(of: cleanAppearance, options: .caseInsensitive) == nil {
+                current.appearanceTokens += ", " + cleanAppearance
+            }
+        }
+        if !cleanOutfit.isEmpty { current.outfitTokens = cleanOutfit }
+        if !cleanWeapon.isEmpty { current.weaponAndPropsTokens = cleanWeapon }
+        for alias in update.aliases {
+            let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !a.isEmpty && !current.matchTerms.contains(where: { $0.caseInsensitiveCompare(a) == .orderedSame }) {
+                current.aliases.append(a)
+            }
+        }
+        if visualChange && !formattedNote.isEmpty { current.lastChangeNote = formattedNote }
+        if let role = update.roleTag { current.roleTag = role }
+        if let notes = update.notes { current.notes = notes }
+        if let signal = applyFavorabilityUpdate(to: &current, proposedTier: update.favorabilityTier, impression: update.favorabilityImpression, reason: update.favorabilityReason, turnIndex: turn) { shifts.append(signal) }
+        if let index, current == list[index] { return nil }
+        current.effectiveTurnIndex = turn
+        current.automaticTurn = turn
+        if let index { list[index] = current }
+        else if current.isProtagonist { list.insert(current, at: 0) }
+        else { list.append(current) }
+        return current.id
     }
 
     public static func delete(id: UUID, sessionID: UUID, defaults: UserDefaults = .standard) {

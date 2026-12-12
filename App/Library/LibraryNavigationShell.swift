@@ -4,10 +4,8 @@ import SwiftUI
 @MainActor
 struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View {
     @Binding var section: LibrarySection
-    @Binding var drawerPresented: Bool
     let canNavigate: Bool
     let appearance: LibraryAppearance
-    @AccessibilityFocusState.Binding var focusedControl: String?
     let shelf: Shelf
     let explore: Explore
     let settings: Settings
@@ -24,6 +22,12 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            navigationContent(proxy)
+        }
+    }
+
+    private func navigationContent(_ proxy: ScrollViewProxy) -> some View {
         ZStack {
             appearance.page.ignoresSafeArea()
 
@@ -38,7 +42,7 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            floatingTabDock
+            floatingTabDock(proxy)
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 10)
                 .padding(.bottom, 10)
@@ -55,51 +59,35 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                     .ignoresSafeArea(.container, edges: .bottom)
                     .allowsHitTesting(false)
                 }
-                .allowsHitTesting(!drawerPresented && canNavigate)
-                .accessibilityHidden(drawerPresented)
+                .allowsHitTesting(canNavigate)
         }
-        .allowsHitTesting(!drawerPresented)
-        .accessibilityHidden(drawerPresented)
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
     }
 
     @ViewBuilder private var rootContent: some View {
-        Group {
-            switch section {
-            case .shelf:
-                shelf
-                    .transition(reduceMotion ? .opacity : .asymmetric(
-                        insertion: .opacity.combined(with: .offset(y: 6)),
-                        removal: .opacity
-                    ))
-            case .explore:
-                explore
-                    .transition(reduceMotion ? .opacity : .asymmetric(
-                        insertion: .opacity.combined(with: .offset(y: 6)),
-                        removal: .opacity
-                    ))
-            case .settings:
-                settings
-                    .transition(reduceMotion ? .opacity : .asymmetric(
-                        insertion: .opacity.combined(with: .offset(y: 6)),
-                        removal: .opacity
-                    ))
-            }
+        switch section {
+        case .shelf: shelf.yueRevealTransition()
+        case .explore: explore.yueRevealTransition()
+        case .settings: settings.yueRevealTransition()
         }
     }
 
-    private var floatingTabDock: some View {
+    private func floatingTabDock(_ proxy: ScrollViewProxy) -> some View {
         let topSheen = Color.white.opacity(appearance.isDarkSurface ? 0.18 : 0.85)
         return HStack(spacing: 4) {
             ForEach(LibrarySection.allCases, id: \.self) { item in
                 let selected = section == item
                 let iconName = selected ? item.selectedSymbol : item.symbol
                 Button {
-                    guard canNavigate, !drawerPresented else { return }
-                    if section != item {
-                        StoryHaptics.selection()
+                    guard canNavigate else { return }
+                    if section == item {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.26)) {
+                            proxy.scrollTo(item.topAnchor, anchor: .top)
+                        }
+                        return
                     }
+                    StoryHaptics.selection()
                     if reduceMotion {
                         section = item
                     } else {
@@ -149,8 +137,9 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                     }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .disabled(!canNavigate || drawerPresented)
+                .buttonStyle(YuePressStyle())
+                .disabled(!canNavigate)
+                .accessibilityHint(selected ? "再点一次回到顶部" : "")
                 .accessibilityLabel(item.title)
                 .accessibilityValue(selected ? "当前" : "未选中")
                 .accessibilityAddTraits(selected ? .isSelected : [])

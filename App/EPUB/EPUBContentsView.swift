@@ -76,6 +76,7 @@ struct EPUBContentsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tabMark
     @State private var activeTab: ContentsTab = .directory
     @State private var bookmarksBusy = false
     @State private var query = ""
@@ -192,7 +193,7 @@ struct EPUBContentsView: View {
                             .accessibilityIdentifier("reader.chapter.\(index)")
                             .accessibilityValue(isCurrent ? "当前章节" : "")
                             .accessibilityHint("阅读本章")
-                            .buttonStyle(.plain)
+                            .buttonStyle(ReaderPressedCardStyle(tint: appearance.accent, radius: 12))
                             .disabled(!active)
                             .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
                             .listRowBackground(appearance.surface)
@@ -295,6 +296,7 @@ struct EPUBContentsView: View {
         .padding(.horizontal, ReaderVisualStyle.panelHorizontalInset)
         .padding(.top, 10)
         .background(appearance.surface)
+        .animation(reduceMotion ? nil : ReaderMotion.selectionFeedback, value: activeTab)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(tabSelectorLabel)
     }
@@ -366,13 +368,7 @@ struct EPUBContentsView: View {
                 searchFocused = false
                 laidOut = false
             }
-            if reduceMotion {
-                activeTab = tab
-            } else {
-                withAnimation(ReaderMotion.selectionFeedback) {
-                    activeTab = tab
-                }
-            }
+            activeTab = tab
         } label: {
             Label(title, systemImage: symbol)
                 .font(.subheadline.weight(selected ? .semibold : .medium))
@@ -383,12 +379,7 @@ struct EPUBContentsView: View {
         }
         .buttonStyle(ReaderCompactButtonStyle(tint: selected ? selectedTint : appearance.secondary, cornerRadius: 12))
         .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? appearance.elevatedSurface : .clear)
-                .shadow(color: selected ? appearance.subtleShadow : .clear, radius: 4, x: 0, y: 1)
-                .opacity(disabled ? 0.4 : 1)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            ReaderPanelSelection(selected: selected, appearance: appearance, tint: selectedTint, namespace: tabMark)
         }
         .disabled(disabled)
         .accessibilityValue(selected ? "已选择" : "未选择")

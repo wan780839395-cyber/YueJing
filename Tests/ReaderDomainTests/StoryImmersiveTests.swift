@@ -185,7 +185,9 @@ struct StoryImmersiveTests {
         #expect(hit.messages.count == miss.messages.count + 1)
         #expect(hit.messages.contains { $0.role == "system" && $0.content.hasPrefix("【防穿帮保密红线") && $0.content.contains("Second chapter") })
         let reader = try await f.service.openEPUB(id: book.id)
-        let position = EPUBReadingPosition(bookID: book.id, versionID: book.versionID, path: "OPS/two.xhtml", node: 0, utf16Offset: 0)
+        // The asserted title has been read. Merely landing at offset 0 must not disclose it.
+        let position = EPUBReadingPosition(bookID: book.id, versionID: book.versionID, path: "OPS/two.xhtml",
+                                           node: 0, utf16Offset: "Second chapter".utf16.count)
         let token = try await reader.beginNavigation(path: position.path)
         #expect(try await reader.markReady(token))
         try await reader.close(position: position, sequence: 1, token: token, preferences: reader.preferences)
@@ -241,7 +243,9 @@ struct StoryImmersiveTests {
         }
         try await verify(read: [first], secret: [current, future])
         let reading = try await f.store.beginReading(bookID: book.id, versionID: book.versionID)
-        let anchor = ReadingAnchor(bookID: book.id, versionID: book.versionID, rawByteOffset: 3 + prefix.utf8.count)
+        // Place the cursor after the fact asserted below, including the BOM and both CRLF bytes.
+        let anchor = ReadingAnchor(bookID: book.id, versionID: book.versionID,
+                                   rawByteOffset: 3 + (prefix + "第二章 钟楼\r\n" + current).utf8.count)
         try await f.store.finishReading(session: reading.session, anchor: anchor, sequence: 1)
         try await verify(read: [first, current], secret: [future])
         #expect(try await f.store.storyReadingAnchor(for: book) == anchor)
@@ -320,6 +324,26 @@ struct StoryImmersiveTests {
         typealias G = StoryImmersiveOpeningGenerator
         let tagged = "<character_dossier>一位风尘仆仆的信使。</character_dossier><opening_prose>敲门。</opening_prose>"
         let parts = G.openingParts(tagged, final: true)
+        let biography = String(repeating: "穿过长街与薄雾。", count: 80) + "约好明日再见。"
+        let longResult = G.openingParts("<character_dossier>\(biography)</character_dossier><opening_prose>赴约。</opening_prose>", final: true)
+        #expect(longResult.polishedDossier == biography && longResult.opening == "赴约。")
+
+        let suite = "StorySessionPreferences-\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let newer = StorySession(id: UUID(), bookID: s.bookID, versionID: s.versionID, bookTitle: s.bookTitle,
+                                 roleKind: .original, roleName: "乙", premise: "", opening: s.opening,
+                                 presetID: nil, createdAt: s.createdAt.addingTimeInterval(1))
+        StorySessionPreferences.markPlayed(s.id, defaults: preferences)
+        StorySessionPreferences.skipOpening(s.id, defaults: preferences)
+        let reopenedPreferences = try #require(UserDefaults(suiteName: suite))
+        #expect(StorySessionPreferences.didSkipOpening(s.id, defaults: reopenedPreferences))
+        #expect(!StorySessionPreferences.didSkipOpening(newer.id, defaults: reopenedPreferences))
+        #expect(StorySessionPreferences.resumeFirst([newer, s], defaults: reopenedPreferences) == [s, newer])
+        #expect(StorySessionPreferences.resumeFirst([newer], defaults: reopenedPreferences) == [newer])
+        StorySessionPreferences.forget(s.id, defaults: reopenedPreferences)
+        #expect(!StorySessionPreferences.didSkipOpening(s.id, defaults: reopenedPreferences))
+        #expect(StorySessionPreferences.resumeFirst([newer, s], defaults: reopenedPreferences) == [newer, s])
         #expect(parts.opening == "敲门。" && parts.polishedDossier == "一位风尘仆仆的信使。")
         for chunk in ["<character_d", "<character_dossier>私有草稿", "<character_dossier>小传</character_dossier><opening_p"] {
             #expect(G.openingParts(chunk, final: false).opening.isEmpty)

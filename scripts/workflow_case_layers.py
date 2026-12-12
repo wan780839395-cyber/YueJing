@@ -59,6 +59,16 @@ def case_layers(folder, row):
 def replay(directory):
     directory = Path(directory)
     receipt = json.loads((directory/'development-summary.json').read_bytes())
+    if 'invocations' in receipt:
+        # Raw evidence belongs to the invocation. Never assign a neighbouring
+        # failing assertion, invocation duration or total to an individual test.
+        groups = {f'group-{i:02d}': case_layers(directory/f'group-{i:02d}', row)
+                  for i, row in enumerate(receipt['invocations'], 1)}
+        return [dict(groups[row['evidence']], name=row['name'], native_status=row['status'],
+                     evidence=row['evidence'],
+                     business=dict(outcome='observed_passed' if row['status'] == 'passed' else 'unknown',
+                                   first_assertion=None, body_seconds=row.get('test_body_seconds')))
+                for row in receipt['cases']]
     return [dict(name=row['name'], **case_layers(directory/f'case-{i:02d}', row))
             for i, row in enumerate(receipt['cases'], 1)]
 

@@ -66,10 +66,7 @@ public actor LibraryStore {
                 var preset = try StoryPresetRows.read(presetID, in: db)
                 guard let index = preset.entries.firstIndex(where: { $0.identifier.utf8.elementsEqual(identifier.utf8) })
                 else { throw StoryPresetStorageError.unavailable }
-                let entry = preset.entries[index]
-                preset.entries[index] = .init(identifier: entry.identifier, name: entry.name, role: entry.role,
-                    enabled: enabled, content: entry.content, isHistory: entry.isHistory, injectionPosition: entry.injectionPosition,
-                    injectionDepth: entry.injectionDepth, injectionOrder: entry.injectionOrder, isBuiltinSlot: entry.isBuiltinSlot, injectionTriggers: entry.injectionTriggers)
+                preset.entries[index].enabled = enabled
                 return try StoryPresetRows.update(preset, in: db)
             }
         }
@@ -112,6 +109,157 @@ public actor LibraryStore {
         try queue.read { db in try StoryRows.list(in: db) }
     }
 
+    public func storyCardConnections(for cardID: String) throws -> [StoryCharacterCardConnection] {
+        try queue.read { try StoryRows.cardConnections(for: cardID, in: $0) }
+    }
+
+    public func storyBranchComparison(sessionID: UUID) throws -> StoryBranchComparison {
+        try StoryTurnError.protect {
+            try queue.read { db in try StoryBranchComparison.read(sessionID: sessionID, in: db) }
+        }
+    }
+
+    public func importStoryChat(_ source: StoryChatImport, title: String, cast: StoryCast? = nil,
+                                restoreHearing: Bool = false) throws -> StorySession {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                try StoryChatRows.create(source, title: title, cast: cast, restoreHearing: restoreHearing, in: db)
+            }
+        }
+    }
+
+    public func storyTavernMetadata(sessionID: UUID) throws -> StoryTavernChatMetadata {
+        try StoryTurnError.protect {
+            try queue.read { db in try StoryTavernChatMetadata.fetch(sessionID, in: db) }
+        }
+    }
+
+    @discardableResult
+    public func saveStoryTavernMetadata(_ json: Data, replacing expected: StoryTavernChatMetadata) throws -> StoryTavernChatMetadata {
+        try StoryTurnError.protect {
+            let next = try expected.replacing(with: json)
+            return try queue.write { db in
+                try Task.checkCancellation()
+                guard try StoryTavernChatMetadata.fetch(expected.sessionID, in: db) == expected else {
+                    throw StoryTurnError.staleCount
+                }
+                if next != expected {
+                    try StoryTavernChatMetadata.store(next.json, sessionID: next.sessionID, in: db)
+                }
+                try Task.checkCancellation()
+                return next
+            }
+        }
+    }
+
+    public func exportStoryChat(sessionID: UUID, mode: StoryChatExportMode = .complete,
+                                display: StoryRegexPipeline = .init()) throws -> Data {
+        try StoryTurnError.protect {
+            try queue.read { db in try StoryChatRows.export(sessionID, mode: mode, display: display, in: db) }
+        }
+    }
+
+    func pluginTranscriptSnapshot(_ session: StorySession) throws -> StoryPluginTranscriptSnapshot {
+        try StoryTurnError.protect { try queue.read { db in
+            try StoryPluginTranscriptSnapshot(session: session, in: db)
+        } }
+    }
+
+    func commitPluginTranscript(_ review: StoryPluginTranscriptReview) throws -> StoryPluginTranscriptReceipt {
+        let (receipt, correction) = try StoryTurnError.protect {
+            try queue.write { db in try review.apply(in: db) }
+        }
+        correction?.publishCorrection(to: review.snapshot.speaker.id)
+        return receipt
+    }
+
+    func writeStoryMessage(_ text: String, kind: StoryMessageKind, session: StorySession,
+                           after expected: StoryTurn?) throws -> StoryTurn {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                try Self.checkLocalStory(session, after: expected, in: db)
+                return try Self.appendLocalMessage(text, kind: kind, speaker: nil, session: session,
+                                                   after: expected, in: db)
+            }
+        }
+    }
+
+    private static func checkLocalStory(_ session: StorySession, after expected: StoryTurn?, in db: Database) throws {
+        try Task.checkCancellation()
+        let id = session.id
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?", arguments: [id.uuidString]),
+              try StoryRows.decode(row) == session else { throw StoryTurnError.staleCount }
+        let last = try String.fetchOne(db, sql: "SELECT id FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC LIMIT 1",
+                                       arguments: [id.uuidString])
+        guard last == expected?.id.uuidString else { throw StoryTurnError.staleCount }
+        if let expected, try savedTurn(sessionID: id, turnID: expected.id, in: db) != expected {
+            throw StoryTurnError.staleCount
+        }
+    }
+
+    private static func appendLocalMessage(_ text: String, kind: StoryMessageKind, speaker: String?,
+                                            session: StorySession, after expected: StoryTurn?, in db: Database) throws -> StoryTurn {
+        try Task.checkCancellation()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, kind != .pair else {
+            throw StoryTurnError.invalidAction
+        }
+        let id = session.id
+        let sequence = (expected?.sequence ?? 0) + 1
+        let state = try StoryTimelineState.capture(id, in: db)
+        try state.saveFrame(sequence, sessionID: id, in: db)
+        let user = kind == .user || kind == .ooc
+        let actor = kind == .narrator ? "旁白" : kind == .system ? "系统" : (speaker ?? session.characterName)
+        let matches = session.profile?.cast?.members.filter {
+            $0.card.name == actor || $0.card.promptName == actor
+        } ?? []
+        let speakerID = speaker == nil ? session.speakerID : (matches.count == 1 ? matches.first?.id : nil)
+        let info = StoryMessageEnvelope(kind: kind, player: user ? session.playerName : nil,
+                                         speaker: user ? nil : actor,
+                                         speakerID: kind == .assistant ? speakerID : nil, timestamp: Date())
+        let turn = StoryTurn(id: UUID(), sequence: sequence, action: user ? text : "",
+                             narration: user ? "" : text, envelope: info)
+        let archive = StoryReplyArchive(turn: turn, consequence: String(text.suffix(80)))
+        let saved = try archive.insert(sessionID: id, turnID: turn.id, in: db)
+        try Task.checkCancellation()
+        return saved
+    }
+
+    func applyQuickReply(_ review: StoryQuickReplyReview) throws -> [StoryTurn] {
+        guard review.plan.unsupported == nil else { throw StoryGenerationError.unsupported }
+        let session = review.session
+        let plan = review.plan
+        let result = try StoryTurnError.protect {
+            try queue.write { db -> [StoryTurn] in
+                guard try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                       arguments: [session.id.uuidString]) == review.revision else {
+                    throw StoryTurnError.staleCount
+                }
+                try Self.checkLocalStory(session, after: review.lastTurn, in: db)
+                let current = try Self.variables(session.id, in: db)
+                guard current.values == review.local, StoryGlobalVariablesStore.load() == review.global else {
+                    throw StoryTurnError.staleCount
+                }
+                var added: [StoryTurn] = []
+                for message in plan.messages {
+                    let turn = try Self.appendLocalMessage(message.text, kind: message.kind, speaker: message.name,
+                                                           session: review.perspective, after: added.last ?? review.lastTurn, in: db)
+                    added.append(turn)
+                }
+                if !plan.updates.isEmpty {
+                    let merged = current.values.merging(plan.updates) { _, new in new }
+                    try Self.saveVariables(.init(sessionID: session.id, values: merged), in: db)
+                }
+                try Task.checkCancellation()
+                return added
+            }
+        }
+        if !plan.globals.isEmpty {
+            let old = review.global.filter { plan.globals[$0.key] != nil }
+            StoryGlobalVariablesStore.mergeIfUnchanged(plan.globals, original: old)
+        }
+        return result
+    }
+
     /// One metadata-only read for the story shelf, including sessions without any turns.
     public func storyLatestSequences() throws -> [UUID: Int] {
         try queue.read { db in
@@ -137,22 +285,63 @@ public actor LibraryStore {
             try db.execute(sql: "DELETE FROM storySessions WHERE id = ?", arguments: [id.uuidString])
         }
         StoryHostPromptInjectionStore.save([], sessionID: id)
+        StoryTavernScriptState.restore(nil, sessionID: id)
+        StoryDivergenceStore.clear(sessionID: id)
+        StoryQuickReplySetStore.clear(sessionID: id)
+        StoryCardExtensionAccess.clear(sessionID: id)
+        StoryContinuityLedgerStore.clear(sessionID: id)
+        StoryCustomScheduledTaskStore.save([], scope: .character(id))
+        try? StoryImageGalleryArchive.clear(sessionID: id)
+        StoryWorldVisualStore.clear(sessionID: id)
+        StoryCharacterVisualStore.clear(sessionID: id)
     }
 
-    func forkStory(sessionID: UUID, after sequence: Int, expectedCount: Int) throws -> StorySession {
-        let fork = try StoryTurnError.protect {
-            try queue.write { db in
-                try StoryForkRows.fork(sessionID: sessionID, after: sequence, expectedCount: expectedCount, in: db)
+    func forkStory(sessionID: UUID, after sequence: Int, expectedCount: Int, transcript: StoryTranscriptPlan? = nil,
+                   connection: StoryBookConnection? = nil) throws -> StorySession {
+        try Task.checkCancellation()
+        guard sequence >= 0, sequence <= expectedCount else { throw StoryTurnError.staleCount }
+        let child = UUID()
+        let fork: StorySession
+        let projection: StorySceneProjection
+        // Staging owns its own rollback. Never remove an existing directory on a failed reservation.
+        let slots = try transcript?.suffix() ?? []
+        var remapped: [Int: Int] = [:]
+        for (index, slot) in slots.enumerated() where slot.reply { remapped[slot.turn.sequence] = sequence + index + 1 }
+        try StoryImageGalleryArchive.fork(from: sessionID, to: child, through: sequence, remapped: remapped)
+        do {
+            (fork, projection) = try StoryTurnError.protect {
+                try queue.write { db in
+                    if let transcript {
+                        guard transcript.session.id == sessionID, transcript.prefix == sequence,
+                              try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                               arguments: [sessionID.uuidString]) == transcript.revision
+                        else { throw StoryTurnError.staleCount }
+                    }
+                    return try StoryForkRows.fork(sessionID: sessionID, after: sequence, expectedCount: expectedCount,
+                                                  childID: child, transcript: transcript, slots: slots, connection: connection, in: db)
+                }
             }
+        } catch {
+            try? StoryImageGalleryArchive.clear(sessionID: child)
+            throw error
         }
         StoryContinuityLedgerStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
-        StoryHostPromptInjectionStore.clone(from: sessionID, to: fork.id)
         StoryCustomScheduledTaskStore.cloneCharacterTasks(from: sessionID, to: fork.id)
+        StoryQuickReplySetStore.clone(from: sessionID, to: fork.id)
         StoryCharacterVisualStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
+        projection.publish(to: fork.id)
         return fork
     }
 
-    func commitStory(_ session: StorySession, for book: LibraryBook, initialEntries: [StoryWorldBookEntry] = []) throws {
+    func storyCastSnapshot(_ sessionID: UUID) throws -> StorySession {
+        try queue.read { db in try StoryWorldBookOwnership.session(sessionID, in: db) }
+    }
+
+    func updateStoryCast(_ cast: StoryCast, expected: StorySession) throws -> StorySession {
+        try queue.write { db in try StoryRows.updateCast(cast, expected: expected, in: db) }
+    }
+
+    func commitStory(_ session: StorySession, for book: LibraryBook?, initialEntries: [StoryWorldBookEntry] = []) throws {
         try queue.write { db in
             try StoryRows.insert(session, for: book, in: db)
             for entry in initialEntries {
@@ -827,11 +1016,10 @@ extension LibraryStore {
         return position
     }
 
-    func storyReadingSpineIndex(in package: EPUBPackage) throws -> Int {
+    func storyReadingEPUBPosition(in package: EPUBPackage) throws -> EPUBReadingPosition? {
         try queue.read { db in
-            guard let row = try Self.epubProgressRow(db, bookID: package.sourceSHA256),
-                  let position = try Self.checkedEPUBProgress(row, in: package) else { return 0 }
-            return package.spine.firstIndex(of: position.path) ?? 0
+            guard let row = try Self.epubProgressRow(db, bookID: package.sourceSHA256) else { return nil }
+            return try Self.checkedEPUBProgress(row, in: package)
         }
     }
 
@@ -1188,6 +1376,10 @@ extension LibraryStore {
 
 extension LibraryStore {
     /// Returns the persisted branch in play order; never regenerates its narration.
+    func saveStoryHearing(_ plan: StoryHearingPlan) throws -> [StoryTurn] {
+        try StoryTurnError.protect { try queue.write { db in try plan.save(in: db) } }
+    }
+
     public func storyTurns(sessionID: UUID) throws -> [StoryTurn] {
         try StoryTurnError.protect {
             try queue.read { db in try StoryTurnRows.list(sessionID: sessionID, in: db) }
@@ -1197,43 +1389,97 @@ extension LibraryStore {
     func canIllustrate(sessionID: UUID, expected: StoryTurn) throws -> Bool {
         try StoryTurnError.protect { try queue.read { db in
             guard try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db) == expected else { throw StoryTurnError.staleCount }
+            guard expected.canContinueReply else { return false }
             return try Int.fetchOne(db, sql: "SELECT 1 FROM storyRecallClips WHERE turnID=? LIMIT 1", arguments: [expected.id.uuidString]) == nil
         } }
     }
 
-    private static func savedTurn(sessionID: UUID, turnID: UUID, in db: Database) throws -> StoryTurn {
+    /// A director annotation keeps the plot, branch frames, later analyses
+    /// and manually verified facts. Never split a verbatim evidence span.
+    func attachStoryIllustration(_ result: StoryIllustrationDirector.Result, sessionID: UUID,
+                                 expected: StoryTurn) throws -> StoryTurn {
+        guard expected.canContinueReply, result.belongs(to: expected.narration) else { throw StoryTurnError.staleCount }
+        let updated: StoryTurn? = try StoryTurnError.protect {
+            try queue.write { db -> StoryTurn? in
+                try Task.checkCancellation()
+                let turn = try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db)
+                guard turn == expected, result.belongs(to: turn.narration) else { throw StoryTurnError.staleCount }
+                try db.execute(sql: """
+                    UPDATE storyTurns SET narration=? WHERE sessionID=? AND id=?
+                        AND NOT EXISTS (SELECT 1 FROM storyRecallClips WHERE turnID=storyTurns.id)
+                        AND NOT EXISTS (SELECT 1 FROM storyMemoryEvents WHERE turnID=storyTurns.id
+                            AND instr(CAST(? AS BLOB),CAST(evidence AS BLOB))=0)
+                    """, arguments: [result.text, sessionID.uuidString, turn.id.uuidString, result.text])
+                guard db.changesCount == 1 else { return nil }
+                try Task.checkCancellation()
+                return try Self.savedTurn(sessionID: sessionID, turnID: turn.id, in: db)
+            }
+        }
+        guard let updated else { throw StoryIllustrationDirector.Failure.locked }
+        return updated
+    }
+
+    static func savedTurn(sessionID: UUID, turnID: UUID, in db: Database) throws -> StoryTurn {
         guard let row = try Row.fetchOne(db, sql: """
-            SELECT t.sequence, t.action, t.narration, o.modelName FROM storyTurns t
+            SELECT t.sequence, t.action, t.narration, t.messageJSON, o.modelName FROM storyTurns t
             LEFT JOIN storyModelOrigins o ON o.turnID=t.id WHERE t.sessionID=? AND t.id=?
             """, arguments: [sessionID.uuidString, turnID.uuidString]) else { throw StoryTurnError.staleCount }
         return StoryTurn(id: turnID, sequence: row["sequence"], action: row["action"],
-                         narration: row["narration"], modelName: row["modelName"])
+                         narration: row["narration"], modelName: row["modelName"],
+                         envelope: try StoryMessageEnvelope.decode(row["messageJSON"]))
     }
 
     public func editStoryTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) async throws -> StoryTurn {
         try editTurn(sessionID: sessionID, turnID: turnID, action: action, narration: narration, expected: expected)
     }
 
+    func replaceStoryMessageVariables(sessionID: UUID, expected: StoryTurn, isUser: Bool, variablesJSON: Data,
+                                      expectedRevision: Int? = nil) throws -> StoryTurn {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                if let expectedRevision,
+                   try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                    arguments: [sessionID.uuidString]) != expectedRevision { throw StoryTurnError.staleCount }
+                return try StoryMessageVariableRows.replace(sessionID: sessionID, expected: expected, isUser: isUser,
+                                                     bytes: variablesJSON, in: db)
+            }
+        }
+    }
+
     public func updateStoryTurnNarration(sessionID: UUID, turnID: UUID, narration: String) throws {
         _ = try editTurn(sessionID: sessionID, turnID: turnID, action: nil, narration: narration)
+    }
+
+    public func storyReplyCandidates(sessionID: UUID, expected: StoryTurn) throws -> [StoryReplyCandidate] {
+        try StoryTurnError.protect {
+            try queue.read { db in try StoryReplyRows.candidates(for: expected, sessionID: sessionID, in: db) }
+        }
+    }
+
+    func selectStoryReply(_ ordinal: Int, sessionID: UUID, expected: StoryTurn) throws -> StoryTurn {
+        let (turn, projection) = try StoryTurnError.protect {
+            try queue.write { db in try StoryReplyRows.select(ordinal, sessionID: sessionID, expected: expected, in: db) }
+        }
+        projection?.publish(to: sessionID)
+        return turn
     }
 
     private func editTurn(sessionID: UUID, turnID: UUID, action: String?, narration: String?, expected: StoryTurn? = nil) throws -> StoryTurn {
         for case let text? in [action, narration] where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw StoryTurnError.invalidAction
         }
-        return try StoryTurnError.protect {
+        let (updated, projection) = try StoryTurnError.protect {
             try queue.write { db in
-                if let expected, try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db) != expected { throw StoryTurnError.staleCount }
-                try db.execute(sql: """
-                    UPDATE storyTurns SET action=COALESCE(?,action), narration=COALESCE(?,narration)
-                    WHERE sessionID=? AND id=?
-                    """, arguments: [action, narration, sessionID.uuidString, turnID.uuidString])
                 let turn = try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db)
-                try Task.checkCancellation()
-                return turn
+                if let expected, turn != expected { throw StoryTurnError.staleCount }
+                if (action != nil && turn.userText == nil) || (narration != nil && turn.assistantText == nil) {
+                    throw StoryTurnError.invalidAction
+                }
+                return try StoryReplyRows.revise(turn, sessionID: sessionID, action: action, narration: narration, in: db)
             }
         }
+        projection?.publishCorrection(to: sessionID)
+        return updated
     }
 
     public func popLastStoryTurn(sessionID: UUID, expectedCount: Int) async throws -> StoryTurn {
@@ -1245,7 +1491,7 @@ extension LibraryStore {
     }
 
     private func popTurn(sessionID: UUID, expectedCount: Int, expectedID: UUID?) throws -> StoryTurn {
-        try StoryTurnError.protect {
+        let (removed, projection) = try StoryTurnError.protect {
             try queue.write { db in
                 let key = sessionID.uuidString
                 guard let id = try String.fetchOne(db, sql: """
@@ -1255,13 +1501,16 @@ extension LibraryStore {
                 guard let turnID = UUID(uuidString: id) else { throw StoryTurnError.storage }
                 if let expectedID, expectedID != turnID { throw StoryTurnError.staleCount }
                 let turn = try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db)
-                // Deleting the owner cascades through storyModelOrigins to storyMemoryJobs.
-                try db.execute(sql: "DELETE FROM storyTurns WHERE sessionID=? AND id=?", arguments: [key, id])
-                guard db.changesCount == 1 else { throw StoryTurnError.staleCount }
+                let state = try StoryTimelineState.prefix(turn.sequence - 1, of: turn.sequence, sessionID: sessionID, localRewind: true, in: db)
+                try db.execute(sql: "DELETE FROM storyTurnFrames WHERE sessionID=? AND sequence=?", arguments: [key, turn.sequence])
+                try StoryReplyRows.retire(turn, sessionID: sessionID, in: db)
+                try state.restore(sessionID: sessionID, in: db)
                 try Task.checkCancellation()
-                return turn
+                return (turn, state.projection)
             }
         }
+        projection.publish(to: sessionID)
+        return removed
     }
 
     public func storyMemoryPending(sessionID: UUID) throws -> [StoryTurn] {
@@ -1276,12 +1525,30 @@ extension LibraryStore {
         } catch is DatabaseError { throw StoryTurnError.storage }
     }
 
-    func storyMemoryContext(sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil) throws -> StorySceneMemory {
+    func storyMemoryContext(sessionID: UUID, action: String, recentStart: Int, expectedTurns: Int? = nil,
+                            through sequence: Int? = nil, revisionOnly: Bool = false) throws -> StorySceneMemory {
         do {
             return try queue.read { db in
-                try StoryMemoryRows.context(sessionID, action: action, recentStart: recentStart, expectedTurns: expectedTurns, in: db)
+                try StoryMemoryRows.context(sessionID, action: action, recentStart: recentStart,
+                                            expectedTurns: expectedTurns, through: sequence, revisionOnly: revisionOnly, in: db)
             }
         } catch is DatabaseError { throw StoryTurnError.storage }
+    }
+
+    /// World-info listeners can observe the content before a draft exists.
+    /// Recheck its owner and the exact prefix after retrieval suspended.
+    func checkStoryWorldInfoDelivery(_ write: StoryTavernHookWrite, access: StoryWorldBookAccess?) throws {
+        try Task.checkCancellation()
+        try StoryTurnError.protect {
+            try queue.read { db in
+                guard try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                       arguments: [write.session.id.uuidString]) == write.revision else {
+                    throw StoryTurnError.staleCount
+                }
+                try access?.projected(for: write.session).validate(for: write.session, in: db)
+                try write.validateProjection(in: db)
+            }
+        }
     }
 
     func checkGenerationDraft(_ draft: StoryGenerationDraft) throws {
@@ -1291,11 +1558,15 @@ extension LibraryStore {
     func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String, variableUpdates: [String: String],
                                toolState: StoryBranchToolState, removedVariables: Set<String> = [],
                                worldBookActivations: Set<String> = []) throws -> StoryTurn {
-        try StoryTurnError.protect {
+        let (saved, projection) = try StoryTurnError.protect {
             try queue.write { db in
-                let turn = try StoryGenerationRows.commit(draft, text: text, in: db)
-                for entryID in worldBookActivations {
-                    // A row deleted since preview no longer has a timer. Never activate another branch's row.
+                let (turn, projection, previousHits) = try StoryGenerationRows.commit(draft, text: text, in: db)
+                try draft.hookWrite?.apply(in: db)
+                if let values = draft.pluginValues {
+                    try StoryTimelineState.writePluginValues(values, sessionID: draft.session.id, in: db)
+                }
+                for entryID in worldBookActivations.union(previousHits) {
+                    guard try StoryWorldBookAccess.canActivate(entryID, for: draft.session, in: db) else { continue }
                     try db.execute(sql: """
                         INSERT INTO storyWorldBookActivations(turnID, entryID)
                         SELECT ?, id FROM storyWorldBookEntries WHERE id=? AND (sessionID IS NULL OR sessionID=?)
@@ -1312,22 +1583,28 @@ extension LibraryStore {
                     guard row.sessionID == draft.session.id.uuidString else { throw StoryTurnError.staleCount }
                     if let original = toolState.originals[row.id] {
                         guard try StoryWorldBookRecord.fetchOne(db, key: row.id) == original else { throw StoryTurnError.staleCount }
-                        try row.update(db)
+                        var changed = row
+                        changed.analysisHistory = nil
+                        try changed.update(db)
                     } else {
                         try row.insert(db)
                     }
                 }
                 try Task.checkCancellation()
-                return turn
+                return (turn, projection)
             }
         }
+        if let hooks = draft.hookWrite { hooks.publish(restoring: projection) }
+        else { projection?.publish(to: draft.session.id) }
+        return saved
     }
 
     /// Appends only if this live branch still has the caller's expected number of turns.
     public func playStoryTurn(sessionID: UUID, expectedCount: Int, action: String) async throws -> StoryTurn {
         let turn = try appendOfflineTurn(sessionID: sessionID, expectedCount: expectedCount, action: action)
         if let session = try? taskSession(sessionID) {
-            await runDuePresetTasks(session: session, presetID: session.presetID, turn: turn)
+            let active = StoryPresetSelection.active(sessionPresetID: session.presetID)
+            await runDuePresetTasks(session: session, presetID: active, turn: turn)
         }
         return turn
     }
@@ -1335,7 +1612,11 @@ extension LibraryStore {
     private func appendOfflineTurn(sessionID: UUID, expectedCount: Int, action: String) throws -> StoryTurn {
         try StoryTurnError.protect {
             try queue.write { db in
-                try StoryTurnRows.play(sessionID: sessionID, expectedCount: expectedCount, action: action, in: db)
+                let turn = try StoryTurnRows.play(sessionID: sessionID, expectedCount: expectedCount, action: action, in: db)
+                let state = try StoryTimelineState.capture(sessionID, in: db)
+                try state.saveFrame(turn.sequence, sessionID: sessionID, in: db)
+                try Task.checkCancellation()
+                return turn
             }
         }
     }
@@ -1350,6 +1631,7 @@ public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, 
     public var groupName: String?
     public var spoilerGuard: Bool
     public var triggers: StoryWorldBook.Triggers?
+    var analysisHistory: [StoryWorldBookChange]?
 
     public init(id: String = UUID().uuidString, sessionID: UUID? = nil, keywords: [String] = [], content: String,
                 constant: Bool = false, priority: Int = 0, scanDepth: Int = 4,
@@ -1374,6 +1656,7 @@ public struct StoryWorldBookRecord: Codable, Identifiable, Equatable, Sendable, 
         value.scanDepth = scanDepth
         value.sessionID = sessionID.flatMap(UUID.init(uuidString:)); value.recordID = id
         if let triggers { value.triggers = triggers }
+        value.name = triggers?.label
         return value
     }
 }
@@ -1392,27 +1675,167 @@ public struct StoryRegexRecord: Codable, Identifiable, Equatable, Sendable, Fetc
     }
 
     func rule() throws -> StoryRegexPipeline.Rule {
-        try .init(stage, pattern: pattern, replacement: replacement, order: priority, enabled: enabled)
+        try .init(stage, pattern: pattern, replacement: replacement, order: priority, enabled: enabled, name: name)
     }
 }
 
 extension LibraryStore {
     // nil lists global rows only; a session lists both global and local rows. Preserve insertion order on ties.
-    private static func applicable<R: FetchableRecord & TableRecord>(_ type: R.Type, to sessionID: UUID?, in db: Database) throws -> [R] {
-        try R.fetchAll(db, sql: "SELECT * FROM \(R.databaseTableName) WHERE sessionID IS NULL OR sessionID = ? ORDER BY priority, rowid",
+    static func applicable<R: FetchableRecord & TableRecord>(_ type: R.Type, to sessionID: UUID?, in db: Database) throws -> [R] {
+        try R.fetchAll(db, sql: "SELECT * FROM \(R.databaseTableName) WHERE sessionID IS NULL OR sessionID = ? ORDER BY priority, tavernOrder, rowid",
                        arguments: [sessionID?.uuidString])
+    }
+
+    public func storyDataBank(for session: StorySession) throws -> StoryDataBankSnapshot {
+        try queue.read { try StoryDataBankRows.snapshot(for: session, in: $0) }
+    }
+
+    public func setStoryDocumentCount(_ count: Int?, for session: StorySession) throws {
+        try queue.write { db in try StoryDataBankRows.setCount(count, for: session, in: db) }
+    }
+
+    @discardableResult
+    public func saveStoryDocument(_ text: String, title: String, mode: StoryDataBankMode,
+                                  scope: StoryDataBankScope, blockSize: Int = 512,
+                                  replacing expected: StoryDataBankItem? = nil,
+                                  for session: StorySession) throws -> StoryDataBankItem {
+        try queue.write { db in
+            try StoryDataBankRows.save(text, title: title, mode: mode, scope: scope, blockSize: blockSize,
+                                       expected: expected, for: session, in: db)
+        }
+    }
+
+    public func storyDocumentText(_ item: StoryDataBankItem, for session: StorySession) throws -> String {
+        try queue.read { db in
+            guard try StoryDataBankRows.snapshot(for: session, in: db).items.contains(item) else {
+                throw StoryDataBankError.changed
+            }
+            return try StoryDataBankRows.read(item, in: db)
+        }
+    }
+
+    public func removeStoryDocument(_ item: StoryDataBankItem, for session: StorySession) throws {
+        try queue.write { db in try StoryDataBankRows.remove(item, for: session, in: db) }
+    }
+
+    public func storyDocumentMatches(for session: StorySession, query: String) throws
+        -> (snapshot: StoryDataBankSnapshot, excerpts: [StoryDataBankExcerpt]) {
+        try queue.read { db in
+            let snapshot = try StoryDataBankRows.snapshot(for: session, in: db)
+            return (snapshot, try StoryDataBankRows.select(snapshot, query: query, in: db))
+        }
+    }
+
+    func worldBookExportSource(sessionID: UUID?, groups: [String: String]) throws -> StoryWorldBookExportSource {
+        try queue.read { db in try StoryWorldBookExportSource.read(sessionID: sessionID, groups: groups, in: db) }
     }
 
     public func storyWorldBookEntries(sessionID: UUID? = nil) throws -> [StoryWorldBookRecord] {
         try queue.read { try Self.applicable(StoryWorldBookRecord.self, to: sessionID, in: $0) }
     }
 
+    /// Read the roster, entries and hearing rules in the same SQLite snapshot.
+    /// A routed group speaker can differ from the manual one stored in this chat.
+    public func applicableStoryWorldBookEntries(sessionID: UUID, for speaker: StorySession? = nil) throws -> [StoryWorldBookRecord] {
+        try queue.read { db in
+            let stored = try StoryWorldBookOwnership.session(sessionID, in: db)
+            let session = speaker ?? stored
+            guard session.isSameCast(as: stored) else { throw StoryTurnError.staleCount }
+            let rows = try Self.applicable(StoryWorldBookRecord.self, to: sessionID, in: db).filter { $0.applies(to: session) }
+            guard session.speakerID != nil, rows.contains(where: { $0.analysisHistory != nil }) else { return rows }
+            let first = try session.firstRestrictedSequence(in: db)
+            return rows.excludingAnalysis(from: first)
+        }
+    }
+
+    public func saveOwnedStoryWorldBookEntry(_ row: StoryWorldBookRecord, replacing original: StoryWorldBookRecord?,
+                                            in sessionID: UUID?) throws {
+        try queue.write { db in try StoryWorldBookOwnership.save(row, replacing: original, in: sessionID, db: db) }
+    }
+
+    func commitPluginWorldbookBinding(_ review: StoryPluginWorldbookBinding) throws {
+        try StoryTurnError.protect {
+            try queue.write { db in
+                let rows = try Self.applicable(StoryWorldBookRecord.self, to: review.session.id, in: db)
+                try review.apply(rows: rows, in: db)
+            }
+        }
+    }
+
     public func saveStoryWorldBookEntry(_ entry: StoryWorldBookRecord) throws {
         try queue.write { db in
             var row = entry
+            row.analysisHistory = nil
             // Older editors reconstruct basic fields. An absent payload is not a request to clear it.
-            if row.triggers == nil { row.triggers = try StoryWorldBookRecord.fetchOne(db, key: row.id)?.triggers }
+            if let saved = try StoryWorldBookRecord.fetchOne(db, key: row.id) {
+                guard saved.sessionID == row.sessionID else { throw StoryTurnError.staleCount }
+                if row.triggers == nil { row.triggers = saved.triggers }
+                guard saved.worldBookOwner == row.worldBookOwner else { throw StoryTurnError.staleCount }
+            }
             try row.save(db)
+        }
+    }
+
+    /// Script-facing edits are a patch to one branch. An omitted row is not a deletion.
+    /// The complete read set must still match, including group, flags and timer options.
+    public func saveTavernWorldBookChanges(_ changes: [StoryWorldBookRecord],
+                                           originals: [StoryWorldBookRecord], sessionID: UUID, for speaker: StorySession? = nil,
+                                           deleting: [StoryTavernWorldbookBridge.Deletion] = []) throws {
+        let key = sessionID.uuidString
+        try StoryTurnError.protect {
+            try queue.write { db in
+                try Task.checkCancellation()
+                let stored = try StoryWorldBookOwnership.session(sessionID, in: db)
+                let current = speaker ?? stored
+                guard current.isSameCast(as: stored),
+                      Set(changes.map(\.id)).count == changes.count,
+                      Set(originals.map(\.id)).count == originals.count else { throw StoryTurnError.staleCount }
+                let before = Dictionary(uniqueKeysWithValues: originals.map { ($0.id, $0) })
+                for row in originals {
+                    guard row.sessionID == key, row.applies(to: current),
+                          try StoryWorldBookRecord.fetchOne(db, key: row.id) == row else { throw StoryTurnError.staleCount }
+                }
+                if let name = deleting.first?.name {
+                    let ids = Set(deleting.map { $0.original.id })
+                    guard current.speakerID == stored.speakerID, ids.count == deleting.count,
+                          ids.isDisjoint(with: changes.map(\.id)), Set(deleting.map(\.name)).count == 1 else {
+                        throw StoryTurnError.staleCount
+                    }
+                    // A new row could reuse a reviewed UID, or turn the group
+                    // into an ambiguous cross-owner name after the bridge read.
+                    let live = try Self.applicable(StoryWorldBookRecord.self, to: sessionID, in: db)
+                    for row in live where before[row.id] == nil && row.applies(to: current) {
+                        let raw = row.groupName ?? row.triggers?.sourceBook ?? ""
+                        let group = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard (group.isEmpty ? "default" : group) != name else { throw StoryTurnError.staleCount }
+                    }
+                    // Only a separately reviewed branch-local row may be
+                    // removed. Never derive a delete set from missing JS rows.
+                    for target in deleting {
+                        try Task.checkCancellation()
+                        let row = target.original
+                        guard row.sessionID == key, row.worldBookOwner == .session, row.triggers?.sourceCard == nil,
+                              before[row.id] == row, try StoryWorldBookRecord.deleteOne(db, key: row.id) else {
+                            throw StoryTurnError.staleCount
+                        }
+                    }
+                }
+                for row in changes {
+                    try Task.checkCancellation()
+                    guard row.sessionID == key, row.applies(to: current) else { throw StoryTurnError.staleCount }
+                    if let initial = before[row.id] {
+                        guard initial.worldBookOwner == row.worldBookOwner else { throw StoryTurnError.staleCount }
+                        var changed = row
+                        changed.analysisHistory = nil
+                        try changed.update(db)
+                    } else {
+                        guard UUID(uuidString: row.id) != nil,
+                              try StoryWorldBookRecord.fetchOne(db, key: row.id) == nil else { throw StoryTurnError.staleCount }
+                        try row.insert(db)
+                    }
+                }
+                try Task.checkCancellation()
+            }
         }
     }
 
@@ -1422,22 +1845,59 @@ extension LibraryStore {
         }
     }
 
+    func storyAnalysisHistory(sessionID: UUID) throws -> (turns: [StoryTurn], revision: Int) {
+        try StoryTurnError.protect {
+            try queue.read { db in
+                guard let revision = try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                                       arguments: [sessionID.uuidString]) else { throw StoryTurnError.unavailableSession }
+                return (try StoryTurnRows.list(sessionID: sessionID, in: db), revision)
+            }
+        }
+    }
+
     func applyStoryAnalysis(_ entries: [StoryBranchAnalysis.Entry], originals: [StoryWorldBookRecord],
-                            sessionID: UUID, summary: StorySummaryDraft?) throws {
+                            sessionID: UUID, summary: StorySummaryDraft?, expectedTurn: StoryTurn,
+                            revision: Int, publication: StoryAnalysisPublication) throws {
         try queue.write { db in
+            try Task.checkCancellation()
+            guard try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                   arguments: [sessionID.uuidString]) == revision,
+                  try Self.savedTurn(sessionID: sessionID, turnID: expectedTurn.id, in: db) == expectedTurn,
+                  summary.map({ $0.turnID == expectedTurn.id && $0.sessionID == sessionID }) ?? true
+            else { throw StoryTurnError.staleCount }
+            // Analysis selected the last visible turn. The revision check keeps
+            // the following hidden rows identical to the ones skipped there.
+            let hasHiddenSuffix = try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM storyTurns WHERE sessionID=? AND sequence>?)",
+                                                     arguments: [sessionID.uuidString, expectedTurn.sequence]) == true
+            var writes: [StoryAnalysisPublication.LoreWrite] = []
             for update in entries {
+                try Task.checkCancellation()
                 let text = update.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { throw StoryGenerationError.incomplete }
                 if let id = update.id {
                     guard var row = originals.first(where: { $0.id == id && $0.sessionID == sessionID.uuidString }),
                           try StoryWorldBookRecord.fetchOne(db, key: id) == row else { throw StoryTurnError.staleCount }
+                    let original = row
+                    row.rememberAnalysis(at: expectedTurn.sequence, inserted: false)
                     row.content = text
                     if let keywords = update.keywords { row.keywords = keywords }
                     try row.update(db)
+                    if hasHiddenSuffix { writes.append(.replace(original: original, saved: row)) }
                 } else {
                     let keywords = update.keywords ?? []
-                    try StoryWorldBookRecord(sessionID: sessionID, keywords: keywords, content: text, constant: keywords.isEmpty).insert(db)
+                    var created = StoryWorldBookRecord(sessionID: sessionID, keywords: keywords, content: text, constant: keywords.isEmpty)
+                    created.rememberAnalysis(at: expectedTurn.sequence, inserted: true)
+                    try created.insert(db)
+                    if hasHiddenSuffix {
+                        let order = try Int64.fetchOne(db, sql: "SELECT tavernOrder FROM storyWorldBookEntries WHERE id=?",
+                                                       arguments: [created.id])
+                        writes.append(.insert(created, order: order))
+                    }
                 }
+            }
+            if hasHiddenSuffix {
+                try StoryAnalysisInvalidation.updateHiddenSuffix(after: expectedTurn.sequence, sessionID: sessionID,
+                                                                 publication: publication, writes: writes, in: db)
             }
             if let summary {
                 try db.execute(sql: "INSERT INTO storyAnalysisSummaries(turnID, text) VALUES (?, ?)",
@@ -1445,6 +1905,8 @@ extension LibraryStore {
             }
             try Task.checkCancellation()
         }
+        // No suspension, cancellation gap or projection on a rolled-back transaction.
+        publication.publish(sessionID: sessionID, sequence: expectedTurn.sequence)
     }
 
     func storyVectorRows(sessionID: UUID, space: String) throws -> [Int: StoryVectorRow] {
@@ -1464,9 +1926,23 @@ extension LibraryStore {
         }
     }
 
-    func saveStoryVectors(_ rows: [StoryVectorRow], sessionID: UUID, space: String) throws {
+    func checkStoryVectorSource(sessionID: UUID, revision: Int) throws {
+        try StoryTurnError.protect {
+            try queue.read { db in
+                try Self.validateStoryVectorSource(sessionID, revision: revision, in: db)
+            }
+        }
+    }
+
+    private static func validateStoryVectorSource(_ sessionID: UUID, revision: Int, in db: Database) throws {
+        guard try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                               arguments: [sessionID.uuidString]) == revision else { throw StoryTurnError.staleCount }
+    }
+
+    func saveStoryVectors(_ rows: [StoryVectorRow], sessionID: UUID, space: String, revision: Int? = nil) throws {
         try StoryTurnError.protect {
             try queue.write { db in
+                if let revision { try Self.validateStoryVectorSource(sessionID, revision: revision, in: db) }
                 for row in rows {
                     try Task.checkCancellation()
                     let json = String(decoding: try JSONEncoder().encode(row.vector), as: UTF8.self)
@@ -1503,14 +1979,57 @@ extension LibraryStore {
 
     public func saveStoryRegexRule(_ rule: StoryRegexRecord) throws {
         _ = try rule.rule() // Reject invalid expressions before publishing an unusable configuration.
-        try queue.write { try rule.save($0) }
+        try queue.write { db in
+            if let saved = try StoryRegexRecord.fetchOne(db, key: rule.id), saved.sessionID != rule.sessionID {
+                throw StoryTurnError.staleCount
+            }
+            try rule.save(db)
+        }
+    }
+
+    /// Replace just the reviewed branch rules. Never let a concurrent UI edit
+    /// disappear, or change a global rule as a side effect of a local replacement.
+    public func replaceTavernRegexes(_ changes: [StoryRegexRecord], originals: [StoryRegexRecord], sessionID: UUID) throws {
+        let key = sessionID.uuidString
+        guard Set(changes.map(\.id)).count == changes.count else { throw StoryTurnError.staleCount }
+        for row in changes {
+            try Task.checkCancellation()
+            guard row.sessionID == key else { throw StoryTurnError.staleCount }
+            _ = try row.rule()
+        }
+        try StoryTurnError.protect {
+            try queue.write { db in
+                let current = try Self.applicable(StoryRegexRecord.self, to: sessionID, in: db).filter { $0.sessionID == key }
+                guard current == originals,
+                      try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM storySessions WHERE id=?)",
+                                        arguments: [key]) == true else { throw StoryTurnError.staleCount }
+                let previous = Set(current.map(\.id))
+                for rule in changes where !previous.contains(rule.id) {
+                    guard UUID(uuidString: rule.id) != nil, try StoryRegexRecord.fetchOne(db, key: rule.id) == nil else {
+                        throw StoryTurnError.staleCount
+                    }
+                }
+                // Keep the slots among same-priority global rules while reordering local rules.
+                let order = try StoryTimelineState.order(StoryRegexRecord.self, sessionID: sessionID, in: db)
+                let slots = order.values.sorted()
+                try db.execute(sql: "DELETE FROM storyRegexRules WHERE sessionID=?", arguments: [key])
+                for (position, rule) in changes.enumerated() {
+                    try Task.checkCancellation()
+                    try rule.insert(db)
+                    if slots.indices.contains(position) {
+                        try db.execute(sql: "UPDATE storyRegexRules SET tavernOrder=? WHERE id=?", arguments: [slots[position], rule.id])
+                    }
+                }
+                try Task.checkCancellation()
+            }
+        }
     }
 
     public func deleteStoryRegexRule(id: String) throws {
         try queue.write { _ = try StoryRegexRecord.deleteOne($0, key: id) }
     }
 
-    private static func variables(_ id: UUID, in db: Database) throws -> StoryVariableSnapshot {
+    static func variables(_ id: UUID, in db: Database) throws -> StoryVariableSnapshot {
         guard let data = try Data.fetchOne(db, sql: "SELECT snapshot FROM storyVariableSnapshots WHERE sessionID = ?", arguments: [id.uuidString])
         else { return .init(sessionID: id, values: [:]) }
         let snapshot = try JSONDecoder().decode(StoryVariableSnapshot.self, from: data)
@@ -1518,7 +2037,7 @@ extension LibraryStore {
         return snapshot
     }
 
-    private static func saveVariables(_ snapshot: StoryVariableSnapshot, in db: Database) throws {
+    static func saveVariables(_ snapshot: StoryVariableSnapshot, in db: Database) throws {
         let data = try JSONEncoder().encode(snapshot)
         try db.execute(sql: """
             INSERT INTO storyVariableSnapshots(sessionID, snapshot) VALUES(?, ?)
@@ -1542,7 +2061,9 @@ extension LibraryStore {
     }
 
     private static func resolveTaskConfiguration(for task: StoryPresetScheduledTask?, fallback: StoryModelConfiguration? = nil) -> StoryModelConfiguration? {
-        auxiliaryConfiguration(profileID: task?.assignedProfileID) ?? fallback
+        if let profileID = task?.assignedProfileID { return try? StoryModelVault.loadConfiguration(forProfileID: profileID) }
+        if task?.requiresModelBinding == true { return nil }
+        return auxiliaryConfiguration(profileID: nil) ?? fallback
     }
 
     public static func resolvedTaskConfiguration(for task: StoryPresetScheduledTask?, fallback: StoryModelConfiguration) -> StoryModelConfiguration {
@@ -1590,7 +2111,9 @@ extension LibraryStore {
     public func runStoryPresetScheduledTask(sessionID: UUID, taskID: String, fallbackPresetID: String?,
                                             transport: StoryModelTransport? = nil) async throws -> [String: String] {
         let session = try taskSession(sessionID)
-        guard let id = session.presetID ?? fallbackPresetID else { throw StoryPresetStorageError.unavailable }
+        guard let id = StoryPresetSelection.manual(panelID: fallbackPresetID, sessionPresetID: session.presetID) else {
+            throw StoryPresetStorageError.unavailable
+        }
         let preset = try storyPreset(id: id)
         guard let task = preset.scheduledTasks.first(where: { $0.id == taskID }) ?? preset.scheduledTasks.first(where: { $0.name == taskID })
         else { throw StoryPresetStorageError.unavailable }
@@ -1656,11 +2179,20 @@ extension LibraryStore {
                            transportForTask: (@Sendable (StoryPresetScheduledTask) -> StoryModelTransport)? = nil) async {
         guard Self.areScheduledTasksEnabled(defaultsSuiteName: defaultsSuiteName) else { return }
         func run(_ tasks: [StoryPresetScheduledTask], source: TaskSource) async {
-            for task in tasks where !task.disabled && task.autoEnabled && !task.buttonActivated && !task.scaffold.isEmpty
-                    && task.interval > 0 && turn.sequence.isMultiple(of: task.interval) {
-                // A browser-only helper is not a scheduled native model task.
-                if task.commands.contains("<<taskjs>>"), StoryTavernPluginMapper.isBrowserOnly(task.commands) { continue }
-                guard !Task.isCancelled else { return }
+            guard !tasks.isEmpty, !turn.isSystem, let all = try? storyTurns(sessionID: session.id),
+                  all.last == turn else { return }
+            let history = all.filter { !$0.isSystem }
+            for task in tasks where !task.scaffold.isEmpty && !task.usesBrowserHost && task.isDue(after: history) {
+                guard !Task.isCancelled, Self.areScheduledTasksEnabled(defaultsSuiteName: defaultsSuiteName) else { return }
+                guard task.permitsScheduledModelCall else { continue }
+                // An earlier task may have suspended while the user changed or
+                // revoked this one. Check the saved source before fetching a transport.
+                switch source {
+                case .preset(let preset):
+                    guard (try? storyPreset(id: preset.summary.id)) == preset else { return }
+                case .custom(let scope):
+                    guard Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) else { continue }
+                }
                 // A follow-up failure cannot undo a committed turn or prevent another independent task.
                 let transport = transportForTask?(task)
                 do {
@@ -1700,12 +2232,24 @@ extension LibraryStore {
     private func execute(_ task: StoryPresetScheduledTask, source: TaskSource, session: StorySession,
                          expectedTurn: UUID?, transport: StoryModelTransport?, defaultsSuiteName: String? = nil) async throws -> [String: String] {
         try Task.checkCancellation()
-        guard !task.scaffold.isEmpty else { throw StoryGenerationError.unsupported }
+        guard !task.disabled, !task.scaffold.isEmpty, expectedTurn == nil || task.permitsScheduledModelCall else {
+            throw StoryGenerationError.unsupported
+        }
+        if task.requiresModelBinding || task.assignedProfileID != nil {
+            guard let profile = task.assignedProfileID,
+                  let target = try StoryModelVault.loadConfiguration(forProfileID: profile),
+                  transport == nil || transport?.configuration == target else { throw StoryModelVaultError.configurationChanged }
+        }
         if case .preset(let preset) = source, !preset.summary.canSelect { throw StoryGenerationError.unsupported }
-        let turns = try storyTurns(sessionID: session.id)
+        let history = try storyAnalysisHistory(sessionID: session.id)
+        guard session.isSameCast(as: try taskSession(session.id)) else { throw StoryTurnError.staleCount }
+        let turns = session.heardTurns(history.turns)
+        let first = turns.first(where: \.isHearingProjection)?.sequence
         if let expectedTurn, turns.last?.id != expectedTurn { throw StoryTurnError.staleCount }
-        let messages = StoryPresetTaskRunner.buildMessages(for: task, session: session, profile: session.profile ?? .init(), turns: turns,
-            worldBookEntries: try storyWorldBookEntries(sessionID: session.id), variables: try exportStoryVariables(sessionID: session.id).values)
+        let messages = StoryPresetTaskRunner.buildMessages(for: task, session: session, profile: session.profile ?? .init(),
+            turns: turns.filter { !$0.isSystem },
+            worldBookEntries: try storyWorldBookEntries(sessionID: session.id).excludingAnalysis(from: first).filter { $0.applies(to: session) },
+            variables: try exportStoryVariables(sessionID: session.id).values)
         guard !messages.isEmpty else { throw StoryGenerationError.budget }
         let transport = try transport ?? Self.auxiliaryModelTransport(configuration: Self.resolveTaskConfiguration(for: task))
         let config = transport.configuration
@@ -1723,19 +2267,27 @@ extension LibraryStore {
             let reply = try await transport.fetch(config, body)
             guard reply.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
             let updates = StoryPresetTaskRunner.extractTaggedVariables(from: reply, task: task)
+            if expectedTurn != nil, !Self.areScheduledTasksEnabled(defaultsSuiteName: defaultsSuiteName) {
+                throw CancellationError()
+            }
             if expectedTurn != nil, case .custom(let scope) = source,
                !Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) {
                 throw StoryTurnError.staleCount
             }
-            try self.publishTaskUpdates(updates, task: task, sessionID: session.id, source: source, latest: turns.last?.id)
+            try self.publishTaskUpdates(updates, task: task, session: session, source: source,
+                                        latest: turns.last?.id, revision: history.revision)
             return updates
         }
     }
 
-    private func publishTaskUpdates(_ updates: [String: String], task: StoryPresetScheduledTask, sessionID: UUID,
-                                    source: TaskSource, latest: UUID?) throws {
+    private func publishTaskUpdates(_ updates: [String: String], task: StoryPresetScheduledTask, session: StorySession,
+                                    source: TaskSource, latest: UUID?, revision: Int) throws {
+        let sessionID = session.id
         try queue.write { db in
             try Task.checkCancellation()
+            guard session.isSameCast(as: try StoryWorldBookOwnership.session(sessionID, in: db)) else {
+                throw StoryTurnError.staleCount
+            }
             // The transport suspended: don't publish stale history or overwrite a changed task configuration.
             let newest = try String.fetchOne(db, sql: "SELECT id FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC LIMIT 1",
                                              arguments: [sessionID.uuidString])
@@ -1743,7 +2295,7 @@ extension LibraryStore {
                 throw StoryTurnError.staleCount
             }
             guard newest == latest?.uuidString,
-                  try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM storySessions WHERE id=?)", arguments: [sessionID.uuidString]) == true
+                  try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?", arguments: [sessionID.uuidString]) == revision
             else { throw StoryTurnError.staleCount }
             guard !updates.isEmpty else { return }
             let current = try Self.variables(sessionID, in: db).values
@@ -1761,10 +2313,19 @@ extension LibraryStore {
                 }
                 var row = StoryWorldBookRecord(id: id, sessionID: sessionID, keywords: [tag], content: text, constant: true,
                                                priority: rule.order, position: position, groupName: task.name)
-                var triggers = StoryWorldBook.Triggers()
+                let old = try StoryWorldBookRecord.fetchOne(db, key: id)
+                if let old {
+                    guard old.sessionID == sessionID.uuidString, old.applies(to: session) else { continue }
+                    row.enabled = old.enabled
+                    row.spoilerGuard = old.spoilerGuard
+                }
+                var triggers = old?.triggers ?? StoryWorldBook.Triggers()
                 triggers.probability = min(100, max(0, rule.probability))
                 if ["at_depth", "atDepth", "4"].contains(rule.position) {
                     triggers.injectionDepth = max(0, rule.depth); triggers.injectionRole = rule.role
+                } else {
+                    triggers.injectionDepth = nil
+                    triggers.injectionRole = nil
                 }
                 row.triggers = triggers
                 try row.save(db)
@@ -1781,31 +2342,119 @@ extension LibraryStore {
         try queue.write { try Self.saveVariables(snapshot, in: $0) }
     }
 
+    /// A host command and a Quick Reply can arrive together. Merge on the database queue so
+    /// that changing one key never replaces a different key saved between two actor hops.
+    public func updateStoryVariables(sessionID: UUID, mutate: @Sendable (inout [String: String]) -> Void) throws -> [String: String] {
+        try queue.write { db in
+            try Task.checkCancellation()
+            var values = try Self.variables(sessionID, in: db).values
+            mutate(&values)
+            try Self.saveVariables(.init(sessionID: sessionID, values: values), in: db)
+            try Task.checkCancellation()
+            return values
+        }
+    }
+
     public func deleteStoryVariables(sessionID: UUID) throws {
         try queue.write { try $0.execute(sql: "DELETE FROM storyVariableSnapshots WHERE sessionID = ?", arguments: [sessionID.uuidString]) }
     }
 
-    func storyTavernConfiguration(for id: UUID, request: StoryTavernConfiguration) throws -> StoryTavernConfiguration {
+    /// Freeze revision and transcript in the same read. A count alone cannot detect
+    /// edits, persona changes or a different reply at the same sequence.
+    func storyGenerationHistory(for session: StorySession) throws -> (turns: [StoryTurn], revision: Int) {
+        try StoryTurnError.protect {
+            try queue.read { db in
+                guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                                arguments: [session.id.uuidString]) else { throw StoryTurnError.unavailableSession }
+                let stored = try StoryRows.decode(row)
+                guard stored.roleName == session.roleName, session.isSameCast(as: stored),
+                      stored.customOpening == session.customOpening else { throw StoryTurnError.staleCount }
+                return (try StoryTurnRows.list(sessionID: session.id, in: db), row["historyRevision"] as Int)
+            }
+        }
+    }
+
+    public func storyTavernHookWorkspace(for session: StorySession, requestID: UUID,
+                                         turns: [StoryTurn], rewindingLast lastID: UUID?, action: String? = nil,
+                                         preset: StoryPresetVersion? = nil,
+                                         runtime: StoryModelRuntimeSettings? = nil,
+                                         quickReplies: [StoryQuickAction] = [],
+                                         browserEvents: Bool = true,
+                                          pluginContinuation: StoryPluginContinuation? = nil) async throws -> StoryTavernHookWorkspace {
+        try Task.checkCancellation()
+        let history = try storyGenerationHistory(for: session)
+        let total = history.turns.count
+        guard turns.count == total - (lastID == nil ? 0 : 1),
+              lastID == nil || history.turns.last?.id == lastID,
+              history.turns.prefix(turns.count).elementsEqual(turns) else { throw StoryTurnError.staleCount }
+        let first = session.heardTurns(turns).first(where: \.isHearingProjection)?.sequence
+        let input = try queue.read { db in
+            try StoryTavernInputs(session.id, through: turns.count, of: total, in: db)
+                .browserView(for: session, through: turns.count, hearingFrom: first, in: db)
+        }
+        let globals = StoryGlobalVariablesStore.visible(StoryGlobalVariablesStore.load(), sessionID: session.id, rewinding: lastID != nil)
+        var work = StoryTavernHookWrite(session: session, requestID: requestID, revision: history.revision,
+                                       count: total, cutoff: turns.count, original: input, value: input,
+                                       originalGlobals: globals, globals: globals, pendingUser: nil, sourceAction: action,
+                                       hearingFrom: first, quickReplies: quickReplies, browserEvents: browserEvents)
+        if let action {
+            let preceding = lastID == nil ? nil : history.turns.last
+            let replays = preceding?.userText?.utf8.elementsEqual(action.utf8) == true
+            let presented = replays ? preceding.flatMap { session.heardTurn($0).userText } ?? "" : action
+            let visible = try pluginContinuation?.projecting(turns, in: session) ?? turns
+            let staged = try work.runQuickReplies(activations: nil, turns: visible, input: presented,
+                                                  canReplaceInput: !replays && !action.isEmpty)
+            work.pendingUser = try StoryPendingPlayer.make(action: replays ? action : staged, previous: preceding,
+                requestID: requestID, sequence: turns.count + 1, session: session, view: work.value,
+                globals: work.globals, preset: preset)
+        }
+        let limits = try runtime.map { try StoryTavernTokenLimits(runtime: $0, preset: preset) }
+        return await StoryTavernHookWorkspace(work, tokenLimits: limits)
+    }
+
+    func storyTavernConfiguration(for id: UUID, request: StoryTavernConfiguration,
+                                  through cutoff: Int? = nil, expectedCount: Int? = nil) throws -> StoryTavernConfiguration {
         try queue.read { db in
             var config = request
-            let entries = try Self.applicable(StoryWorldBookRecord.self, to: id, in: db)
-            let rules = try Self.applicable(StoryRegexRecord.self, to: id, in: db)
+            let input = try StoryTavernInputs(id, through: cutoff, of: expectedCount, in: db)
+            let entries = input.entries.excludingAnalysis(from: request.hearingFrom), rules = input.rules, local = input.variables
+            let savedActivations = input.prefix?.activations ?? [:]
+            if let hooks = request.hookWrite {
+                guard hooks.session.id == id, hooks.hearingFrom == request.hearingFrom,
+                      try input.browserView(for: hooks.session, through: cutoff, hearingFrom: request.hearingFrom, in: db) == hooks.original else {
+                    throw StoryTurnError.staleCount
+                }
+            }
+            config.captureGlobals(for: id, rewinding: input.prefix != nil)
+            config.storedPluginValues = input.pluginValues
+            config.projectedScene = input.prefix?.projection
+            if let first = request.hearingFrom {
+                var scene = input.prefix?.projection ?? StorySceneProjection.current(id)
+                let baseline = try StoryTimelineState.before(first, sessionID: id, in: db)?.projection
+                    ?? StorySceneProjection.current(id, through: first - 1)
+                scene.invalidateAnalysis(from: first, baseline: baseline)
+                config.projectedScene = scene
+            }
             config.storedWorldBookEntries = entries
+            config.worldBookAccess = try StoryWorldBookAccess(entries: entries, sessionID: id,
+                rewinding: cutoff != nil && (cutoff ?? 0) < (expectedCount ?? 0), in: db)
             config.worldBook.entries.removeAll { $0.sessionID != nil && $0.sessionID != id }
             config.worldBook.lastActivation.removeAll()
             if entries.contains(where: { ($0.triggers?.sticky ?? 0) > 0 || ($0.triggers?.cooldown ?? 0) > 0 }) {
                 let activations = try Row.fetchAll(db, sql: """
                     SELECT a.entryID, MAX(t.sequence) AS started FROM storyTurns t
-                    JOIN storyWorldBookActivations a ON a.turnID=t.id WHERE t.sessionID=? GROUP BY a.entryID
-                    """, arguments: [id.uuidString])
+                    JOIN storyWorldBookActivations a ON a.turnID=t.id
+                    WHERE t.sessionID=? AND t.sequence<=COALESCE(?,t.sequence) GROUP BY a.entryID
+                    """, arguments: [id.uuidString, cutoff])
                 for row in activations {
                     let entryID: String = row["entryID"], sequence: Int = row["started"]
                     config.worldBook.lastActivation[entryID] = sequence
                 }
             }
+            config.worldBook.lastActivation.merge(savedActivations) { _, saved in saved }
+            config.worldBook.lastActivation = config.worldBook.lastActivation.filter { !request.maskedActivations.contains($0.value) }
             config.regex = try request.regex.addingNativeRules(rules.map { try $0.rule() })
-            let stored = try Self.variables(id, in: db)
-            config.branchVariables[id, default: [:]].merge(stored.values) { _, committed in committed }
+            config.branchVariables[id, default: [:]].merge(local) { _, committed in committed }
             return config
         }
     }

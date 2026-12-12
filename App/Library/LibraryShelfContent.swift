@@ -22,6 +22,7 @@ struct LibraryShelfContent: View {
     let canManageBooks: Bool
     let onDeleteBook: (LibraryBook) -> Void
     let onOpenBook: (LibraryBook) -> Void
+    let onStartStory: (LibraryBook) -> Void
     let onDismissNotice: () -> Void
     let onCancelImport: () -> Void
     let onRetry: () -> Void
@@ -38,20 +39,20 @@ struct LibraryShelfContent: View {
         return ShelfLayoutMode(rawValue: layoutRawValue) ?? .gallery
     }
 
-    private var txtCount: Int { books.filter { $0.format == .txt }.count }
-    private var epubCount: Int { books.filter { $0.format == .epub }.count }
-
     var body: some View {
         let visibleBooks = query.results(in: books)
-        let titleCounts = Dictionary(grouping: books, by: \.title).mapValues(\.count)
+        let txtCount = books.lazy.filter { $0.format == .txt }.count
+        let titleCounts = books.reduce(into: [String: Int]()) { counts, book in
+            counts[book.title, default: 0] += 1
+        }
+        let showsLead = !query.isFiltering && query.order == .library
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 LibraryHeaderView(
                     bookCount: books.count,
                     appearance: appearance,
-                    showsShelfTitle: true,
                     txtCount: txtCount,
-                    epubCount: epubCount,
+                    epubCount: books.count - txtCount,
                     selectedFilter: query.format,
                     onSelectFilter: { chosen in
                         if reduceMotion {
@@ -65,6 +66,7 @@ struct LibraryShelfContent: View {
                     canImport: canImport,
                     onImport: onImport
                 )
+                .id(LibrarySection.shelf.topAnchor)
 
                 if let notice {
                     LibraryNoticeBanner(notice: notice, appearance: appearance, dismiss: onDismissNotice)
@@ -76,19 +78,26 @@ struct LibraryShelfContent: View {
                 }
 
                 if !serviceUnavailable && (!books.isEmpty || query.isFiltering) {
-                    titleSearch
+                    HStack(spacing: 8) {
+                        titleSearch
+                        if books.count > 1 { orderMenu }
+                    }
 
-                    if !query.isFiltering, let leadBook = visibleBooks.first {
-                        bookButton(leadBook) {
-                            LibraryHeroBookCard(
-                                book: leadBook,
-                                appearance: appearance,
-                                coverLoader: coverLoader,
-                                showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
-                                heroFraction: heroShelfFraction?(leadBook)
-                            )
+                    if showsLead, let leadBook = visibleBooks.first {
+                        VStack(alignment: .leading, spacing: 6) {
+                            bookButton(leadBook) {
+                                LibraryHeroBookCard(
+                                    book: leadBook,
+                                    appearance: appearance,
+                                    coverLoader: coverLoader,
+                                    showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
+                                    heroFraction: heroShelfFraction?(leadBook)
+                                )
+                            }
+                            startStoryButton(leadBook)
                         }
                         .id(leadBook.id + ":" + leadBook.versionID)
+                        .yueRevealTransition()
                     }
                 }
 
@@ -102,7 +111,7 @@ struct LibraryShelfContent: View {
                     searchResultsHeader(count: visibleBooks.count)
                     shelfCollection(visibleBooks, titleCounts: titleCounts)
                 } else {
-                    let restBooks = Array(visibleBooks.dropFirst())
+                    let restBooks = showsLead ? Array(visibleBooks.dropFirst()) : visibleBooks
                     if !restBooks.isEmpty {
                         collectionHeader(count: restBooks.count)
                         shelfCollection(restBooks, titleCounts: titleCounts)
@@ -163,6 +172,70 @@ struct LibraryShelfContent: View {
         }
     }
 
+    private var orderMenu: some View {
+        let active = query.order != .library
+        return Menu {
+            Picker("书架排序", selection: $query.order) {
+                ForEach(LibraryShelfQuery.Order.allCases, id: \.self) { order in
+                    Text(order.title).tag(order)
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(active ? appearance.accent : appearance.secondary)
+                .frame(width: 46, height: 46)
+                .yuePaper(appearance, selected: active, radius: 14)
+                .contentShape(Rectangle())
+        }
+        .onChange(of: query.order) { _ in
+            searching = false
+            StoryHaptics.selection()
+        }
+        .accessibilityLabel("书架排序")
+        .accessibilityValue(query.order.title)
+        .accessibilityIdentifier("library.shelf.order")
+    }
+
+    private func startStoryButton(_ book: LibraryBook) -> some View {
+        Button {
+            startStory(from: book)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                Text("从这本书开局")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 0)
+                if !dynamicType.isAccessibilitySize {
+                    Text("故事剧场").font(.footnote).foregroundStyle(appearance.secondary)
+                }
+                Image(systemName: "arrow.up.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+            }
+            .padding(.horizontal, 15)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
+            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(YuePressStyle())
+        .disabled(!canManageBooks)
+        .accessibilityLabel("从这本书开局")
+        .accessibilityHint("用《\(book.title)》打开故事设置，保留阅读进度")
+        .accessibilityIdentifier("library.shelf.startStory")
+    }
+
+    private func startStory(from book: LibraryBook) {
+        guard canManageBooks, pendingDeletion == nil else { return }
+        searching = false
+        StoryHaptics.selection()
+        onStartStory(book)
+    }
+
     private var titleSearch: some View {
         let active = searching || !query.title.isEmpty
         return HStack(spacing: 10) {
@@ -170,7 +243,7 @@ struct LibraryShelfContent: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(active ? appearance.accent : appearance.secondary)
                 .accessibilityHidden(true)
-            TextField("搜索藏书书名…", text: $query.title)
+            TextField("搜索书名", text: $query.title)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($searching)
@@ -229,7 +302,7 @@ struct LibraryShelfContent: View {
             }
 
             Button {
-                query = LibraryShelfQuery()
+                query.clearFilters()
                 searching = false
             } label: {
                 Label("查看全部藏书", systemImage: "arrow.counterclockwise")
@@ -300,7 +373,7 @@ struct LibraryShelfContent: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Button {
-                    query = LibraryShelfQuery()
+                    query.clearFilters()
                     searching = false
                 } label: {
                     Text("清除筛选")
@@ -353,14 +426,18 @@ struct LibraryShelfContent: View {
         } label: {
             label()
         }
-        .buttonStyle(ShelfCardButtonStyle())
+        .buttonStyle(YuePressStyle())
         .accessibilityElement(children: .combine)
         .accessibilityHint("打开正文，恢复已保存的阅读位置")
         .contextMenu {
+            Button { startStory(from: book) } label: {
+                SwiftUI.Label("从这本书开局", systemImage: "sparkles")
+            }
             Button(role: .destructive) { requestDeletion(book) } label: {
                 SwiftUI.Label("删除书籍", systemImage: "trash")
             }
         }
+        .accessibilityAction(named: Text("从这本书开局")) { startStory(from: book) }
         .accessibilityAction(named: Text("删除书籍")) { requestDeletion(book) }
         .disabled(!canManageBooks)
     }
@@ -378,7 +455,7 @@ struct LibraryShelfContent: View {
                     .fill(appearance.accent)
                     .frame(width: 3.5, height: 16)
                     .accessibilityHidden(true)
-                Text("藏书万卷")
+                Text(query.order == .library ? "其余藏书" : query.order.title)
                     .font(LibraryAppearance.sectionTitleFont)
                     .foregroundStyle(appearance.foreground)
                     .accessibilityAddTraits(.isHeader)
@@ -642,18 +719,6 @@ struct LibraryShelfContent: View {
         .overlay {
             YueJingSpecularCardBorder(cornerRadius: LibraryAppearance.cardCornerRadius, appearance: appearance)
         }
-    }
-}
-
-/// Tactile 3D folio press response for shelf cards; respects Reduce Motion.
-@MainActor
-private struct ShelfCardButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        return configuration.label
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 

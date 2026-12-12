@@ -46,6 +46,7 @@ class ForkStorage(unittest.TestCase):
         self.db.execute("UPDATE storyMemoryJobs SET state='done' WHERE turnID=?", (self.done,))
         self.pending = self.turn(self.root, 4, '钟楼开门了。')
         self.db.executescript('BEGIN;\n' + V15 + RECALL + '\nCOMMIT;')
+        self.db.execute('ALTER TABLE storyTurns ADD COLUMN messageJSON BLOB')
         self.future = self.turn(self.root, 5, '次日阿青离开。')
         for tid, quote, offset in [(self.done, '阿青拿着地图。', 0), (self.future, '阿青离开。', 6)]:
             self.db.execute('INSERT INTO storyRecallClips(turnID,entity,quote,byteStart) VALUES(?,?,?,?)',
@@ -220,6 +221,9 @@ class ForkStorage(unittest.TestCase):
         # Mirror GRDB's .deferred migration: FK OFF outside BEGIN, check before COMMIT.
         self.db.execute('PRAGMA foreign_keys=OFF')
         self.db.executescript('BEGIN;\n' + migration(19))
+        # v19 rebuilds this table. Restore the same all-NULL metadata projection used by
+        # today's fork INSERT on the input side; populated v24 metadata is covered separately.
+        self.db.execute('ALTER TABLE storyTurns ADD COLUMN messageJSON BLOB')
         self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
         self.db.commit()
         self.db.close()

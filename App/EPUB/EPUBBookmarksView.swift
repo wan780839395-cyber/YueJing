@@ -247,7 +247,7 @@ struct EPUBBookmarksView: View {
             }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReaderPressedCardStyle(tint: appearance.sealAccent))
         .disabled(!canInteract || isRunning)
         .opacity((!canInteract || isRunning) ? 0.5 : 1)
         .accessibilityHint("将当前阅读位置保存为书签")
@@ -316,14 +316,14 @@ struct EPUBBookmarksView: View {
 
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.secondary.opacity(0.65))
+                        .foregroundStyle(appearance.secondary)
                         .padding(.top, 4)
                         .accessibilityHidden(true)
                 }
                 .frame(maxWidth: .infinity, minHeight: ReaderVisualStyle.minimumControlHeight, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ReaderPressedCardStyle(tint: appearance.sealAccent, radius: 12))
             .disabled(!canInteract || isRunning)
             .opacity((!canInteract || isRunning) ? 0.5 : 1)
             .accessibilityLabel("\(title)，书签 \(ordinal)")

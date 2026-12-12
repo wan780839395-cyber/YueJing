@@ -51,6 +51,11 @@ public struct StoryPresetScheduledTask: Codable, Equatable, Sendable, Identifiab
     public var cleanAnchors: [String], cleanBlockTags: [String], cleanStripComments: Bool
     public var archiveCallEnabled: Bool, archiveAutoSync: Bool, archiveEntries: [String: StoryPresetTaskArchiveRule]
     public var assignedProfileID: UUID? = nil
+    public var helperScriptJSON: String?
+    public var taskExtensionJSON: String?
+    public var presetStart = false
+    public var requiresModelBinding = false
+    public var automaticModelCallsAllowed = false
 
     public init(
         id: String, name: String, commands: String, interval: Int, floorType: String, triggerTiming: String,
@@ -109,6 +114,11 @@ extension StoryPresetScheduledTask {
         archiveAutoSync = try fields.decode(Bool.self, forKey: .archiveAutoSync)
         archiveEntries = try fields.decode([String: StoryPresetTaskArchiveRule].self, forKey: .archiveEntries)
         assignedProfileID = try fields.decodeIfPresent(UUID.self, forKey: .assignedProfileID)
+        helperScriptJSON = try fields.decodeIfPresent(String.self, forKey: .helperScriptJSON)
+        taskExtensionJSON = try fields.decodeIfPresent(String.self, forKey: .taskExtensionJSON)
+        presetStart = try fields.decodeIfPresent(Bool.self, forKey: .presetStart) ?? false
+        requiresModelBinding = try fields.decodeIfPresent(Bool.self, forKey: .requiresModelBinding) ?? false
+        automaticModelCallsAllowed = try fields.decodeIfPresent(Bool.self, forKey: .automaticModelCallsAllowed) ?? false
     }
 }
 
@@ -198,10 +208,19 @@ public enum StoryCustomScheduledTaskStore {
         let box: [String: Any] = ["tpl": tpl, "userPref": pref, "autoEnabled": task.autoEnabled, "extractRegex": task.extractRegex,
                                   "clean": ["anchors": task.cleanAnchors, "blockTags": task.cleanBlockTags, "stripComments": task.cleanStripComments] as [String: Any],
                                   "archiveCall": ["enabled": task.archiveCallEnabled, "autoSync": task.archiveAutoSync, "entries": entries] as [String: Any]]
+        var ext = task.taskExtensionJSON.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
+        var merged = (ext["LittleWhiteBox"] as? [String: Any] ?? [:]).merging(box) { _, new in new }
+        if task.requiresModelBinding { merged["api"] = [String: Any]() }
+        ext["LittleWhiteBox"] = merged
+        if task.presetStart || ext["presetStart"] != nil { ext["presetStart"] = task.presetStart }
         var row: [String: Any] = ["id": task.id, "name": task.name, "commands": task.commands, "interval": task.interval,
                                   "floorType": task.floorType, "triggerTiming": task.triggerTiming, "disabled": task.disabled,
-                                  "buttonActivated": task.buttonActivated, "x": ["LittleWhiteBox": box]]
-        row["assignedProfileID"] = task.assignedProfileID?.uuidString
+                                  "buttonActivated": task.buttonActivated, "x": ext]
+        if !task.requiresModelBinding { row["assignedProfileID"] = task.assignedProfileID?.uuidString }
+        if let helper = task.helperScriptJSON, var reader = try? StoryPresetJSONReader(Data(helper.utf8)),
+           let original = try? reader.read().withoutConnectionSettings(forHost: true).encodedData() {
+            row["tavern_helper"] = try JSONSerialization.jsonObject(with: original) as? [String: Any]
+        }
         return try JSONSerialization.data(withJSONObject: row, options: [.prettyPrinted, .sortedKeys])
     }
 }
@@ -209,6 +228,10 @@ public enum StoryCustomScheduledTaskStore {
 public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
     public var assistantPrefill: String?, continueNudge: String?, squashSystem: Bool?
     public var newChatPrompt: String?, namesBehavior: Int?, reasoningEffort: String?
+    public var newGroupChatPrompt: String?, newExampleChatPrompt: String?, groupNudgePrompt: String?
+    public var impersonationPrompt: String?, assistantImpersonation: String?
+    public var scenarioFormat: String?, personalityFormat: String?, wiFormat: String?
+    public var continuePrefill: Bool?, continuePostfix: String?
     public var maxContext: Int?
     public var customIncludeBodyJSON: String?, customExcludeBodyKeys: [String]?
     public struct Squash: Codable, Equatable, Sendable {
@@ -241,15 +264,49 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
     }
 }
 
+/// The complete LogUpload object is discarded. Only these two observations can
+/// survive into the local inspector, never into a host, request or ST export.
+public struct StoryPresetLogUploadNotice: Codable, Equatable, Sendable {
+    public let enabled: Bool?
+    public let hasAddress: Bool
+
+    init(_ declaration: StoryPresetJSON) {
+        let values = declaration.object
+        enabled = values?["enabled"]?.bool
+        guard let text = values?["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.contains(where: \.isWhitespace),
+              let address = URLComponents(string: text),
+              let scheme = address.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              address.host?.isEmpty == false else {
+            hasAddress = false
+            return
+        }
+        hasAddress = true
+    }
+}
+
 public struct StoryPresetVersion: Codable, Equatable, Sendable {
-    public let summary: StoryPresetSummary
+    public internal(set) var summary: StoryPresetSummary
     public var entries: [StoryPresetEntry]
-    public let issues: [String]
+    public internal(set) var issues: [String]
     public let parameters: [String: String]
     public let ignoredFields: [String]
-    public let regexRules: [StoryRegexRule]
+    public internal(set) var regexRules: [StoryRegexRule]
+    public internal(set) var regexConflictCount = 0
+    public internal(set) var prefersBoundRegex = false
     public var scheduledTasks: [StoryPresetScheduledTask] = []
     public var chatFormat: StoryPresetChatFormat?
+    /// Only the scrubbed extension subtrees are exposed to the plugin bridge.
+    public var helperVariablesJSON: String?
+    public var toolBindingsJSON: String?
+    public var spresetJSON: String?
+    public internal(set) var logUploadNotice: StoryPresetLogUploadNotice?
+    /// Never included in the model payload or a JavaScript snapshot.
+    var sourceDocument: Data?
+    public internal(set) var removedConnectionSettings = false
+    public internal(set) var orderGroups: [StoryPresetOrderGroup] = []
+    public internal(set) var selectedOrderIndex: Int?
+    public internal(set) var unassignedEntries: [StoryPresetEntry] = []
     // Existing snapshots include settings ignored by the old importer. Only hide a name if
     // this snapshot also carries its typed value; old, not-yet-reimported presets still report it.
     public var effectiveIgnoredFields: [String] {
@@ -263,7 +320,7 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
         }
     }
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
-    var snapshotRevision = 4
+    var snapshotRevision = 5
 
     public init(
         summary: StoryPresetSummary, entries: [StoryPresetEntry], issues: [String],
@@ -286,7 +343,18 @@ extension StoryPresetVersion {
                   ignoredFields: try fields.decode([String].self, forKey: .ignoredFields),
                   regexRules: try fields.decodeIfPresent([StoryRegexRule].self, forKey: .regexRules) ?? [])
         scheduledTasks = try fields.decodeIfPresent([StoryPresetScheduledTask].self, forKey: .scheduledTasks) ?? []
+        regexConflictCount = try fields.decodeIfPresent(Int.self, forKey: .regexConflictCount) ?? 0
+        prefersBoundRegex = try fields.decodeIfPresent(Bool.self, forKey: .prefersBoundRegex) ?? false
         chatFormat = try fields.decodeIfPresent(StoryPresetChatFormat.self, forKey: .chatFormat)
+        helperVariablesJSON = try fields.decodeIfPresent(String.self, forKey: .helperVariablesJSON)
+        toolBindingsJSON = try fields.decodeIfPresent(String.self, forKey: .toolBindingsJSON)
+        spresetJSON = try fields.decodeIfPresent(String.self, forKey: .spresetJSON)
+        logUploadNotice = try fields.decodeIfPresent(StoryPresetLogUploadNotice.self, forKey: .logUploadNotice)
+        sourceDocument = try fields.decodeIfPresent(Data.self, forKey: .sourceDocument)
+        removedConnectionSettings = try fields.decodeIfPresent(Bool.self, forKey: .removedConnectionSettings) ?? false
+        orderGroups = try fields.decodeIfPresent([StoryPresetOrderGroup].self, forKey: .orderGroups) ?? []
+        selectedOrderIndex = try fields.decodeIfPresent(Int.self, forKey: .selectedOrderIndex)
+        unassignedEntries = try fields.decodeIfPresent([StoryPresetEntry].self, forKey: .unassignedEntries) ?? []
         snapshotRevision = try fields.decodeIfPresent(Int.self, forKey: .snapshotRevision) ?? 0
     }
 }
@@ -304,6 +372,15 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
     public let placement: [Int]
     public let minDepth: Int?
     public let maxDepth: Int?
+    /// Absent on older partial imports. Never rewrite user edits without an explicit opt-in.
+    public let runOnEdit: Bool?
+    public let scriptID: String?
+
+    /// Older card snapshots can contain inspection-only fragments with no script
+    /// identity. A real edit flag (including false) also identifies an ST script.
+    var isScript: Bool {
+        runOnEdit != nil || scriptID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
 
     public init(
         name: String,
@@ -314,7 +391,9 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         stages: [Stage],
         placement: [Int],
         minDepth: Int? = nil,
-        maxDepth: Int? = nil
+        maxDepth: Int? = nil,
+        runOnEdit: Bool? = nil,
+        scriptID: String? = nil
     ) {
         self.name = name
         self.pattern = pattern
@@ -326,6 +405,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         self.placement = placement
         self.minDepth = minDepth
         self.maxDepth = maxDepth
+        self.runOnEdit = runOnEdit
+        self.scriptID = scriptID
     }
 
     public init(from decoder: Decoder) throws {
@@ -340,7 +421,9 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
             stages: try c.decode([Stage].self, forKey: .stages),
             placement: try c.decode([Int].self, forKey: .placement),
             minDepth: try c.decodeIfPresent(Int.self, forKey: .minDepth),
-            maxDepth: try c.decodeIfPresent(Int.self, forKey: .maxDepth)
+            maxDepth: try c.decodeIfPresent(Int.self, forKey: .maxDepth),
+            runOnEdit: try c.decodeIfPresent(Bool.self, forKey: .runOnEdit),
+            scriptID: try c.decodeIfPresent(String.self, forKey: .scriptID)
         )
     }
 }
@@ -353,7 +436,7 @@ enum StoryPresetSlot: String, Sendable {
 }
 
 enum StoryCatGodMarkup {
-    private static let token = try! NSRegularExpression(pattern: #"(?is)<<<\|catgodml\|(.*?)>>>"#)
+    static let token = try! NSRegularExpression(pattern: #"(?is)<<<\|catgodml\|(.*?)>>>"#)
     static func menu(_ text: String) -> (String, String, Bool)? {
         guard text.contains("<<<") else { return nil }
         let source = text as NSString
@@ -383,12 +466,14 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let injectionOrder: Int
     public let menuGroup: String?, menuLabel: String?, isRadioMenu: Bool
     public var injectionTriggers: [String] = []
-    let isBuiltinSlot: Bool
+    public let isBuiltinSlot: Bool
+    public var forbidOverrides: Bool
     var slot: StoryPresetSlot? { isBuiltinSlot ? StoryPresetSlot(rawValue: identifier) : nil }
 
     public init(identifier: String, name: String = "", role: String, enabled: Bool, content: String,
                 isHistory: Bool, injectionPosition: Int = 0, injectionDepth: Int = 4, injectionOrder: Int = 100,
-                isBuiltinSlot: Bool? = nil, injectionTriggers: [String] = [], menuGroup: String? = nil, menuLabel: String? = nil, isRadioMenu: Bool = false) {
+                isBuiltinSlot: Bool? = nil, injectionTriggers: [String] = [], menuGroup: String? = nil, menuLabel: String? = nil, isRadioMenu: Bool = false, forbidOverrides: Bool = false) {
+        self.forbidOverrides = forbidOverrides
         let menu = StoryCatGodMarkup.menu(name) ?? StoryCatGodMarkup.menu(content)
         self.menuGroup = menuGroup ?? menu?.0; self.menuLabel = menuLabel ?? menu?.1
         self.isRadioMenu = isRadioMenu || menu?.2 == true
@@ -420,14 +505,14 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
                   isBuiltinSlot: try fields.decodeIfPresent(Bool.self, forKey: .isBuiltinSlot) ?? false,
                   injectionTriggers: try fields.decodeIfPresent([String].self, forKey: .injectionTriggers) ?? [],
                   menuGroup: try fields.decodeIfPresent(String.self, forKey: .menuGroup), menuLabel: try fields.decodeIfPresent(String.self, forKey: .menuLabel),
-                  isRadioMenu: try fields.decodeIfPresent(Bool.self, forKey: .isRadioMenu) ?? false)
+                  isRadioMenu: try fields.decodeIfPresent(Bool.self, forKey: .isRadioMenu) ?? false,
+                  forbidOverrides: try fields.decodeIfPresent(Bool.self, forKey: .forbidOverrides) ?? false)
     }
 }
 
-/// Offline ST 1.12.12 Chat Completion subset. Entries are inspection data, not a
-/// partially usable request. Only `canSelect` permits later use of the active rows.
+/// Only the selected group participates in generation. Plugin discovery spans all groups.
 enum StoryPresetParser {
-    private typealias Object = [String: StoryPresetJSON]
+    typealias Object = [String: StoryPresetJSON]
     private static let builtins: Set<String> = [
         "main", "nsfw", "jailbreak", "enhanceDefinitions", "dialogueExamples", "worldInfoBefore",
         "worldInfoAfter", "charDescription", "charPersonality", "personaDescription", "scenario"
@@ -439,7 +524,7 @@ enum StoryPresetParser {
         "names_behavior", "n", "bias_preset_selected", "chat_completion_source"
     ]
 
-    static func parse(_ data: Data, fallbackName: String) throws -> StoryPresetVersion {
+    static func parse(_ data: Data, fallbackName: String, selectedOrderIndex: Int? = nil) throws -> StoryPresetVersion {
         var reader = try StoryPresetJSONReader(data)
         guard let root = try reader.read().object,
               root["spec"]?.string?.hasPrefix("chara_card") != true,
@@ -447,7 +532,6 @@ enum StoryPresetParser {
               let prompts = root["prompts"]?.array, let groups = root["prompt_order"]?.array else {
             throw StoryPresetParseError.format
         }
-        guard prompts.count <= 16_384, groups.count <= 4096 else { throw StoryPresetParseError.limit }
         // ST identifier lookup is exact; Swift String equality folds canonically equivalent spellings.
         var definitions = [Data: Object]()
         for prompt in prompts {
@@ -456,7 +540,10 @@ enum StoryPresetParser {
                 throw StoryPresetParseError.definition
             }
         }
-        let rows = try globalOrder(groups)
+        let selected = try selectedOrderIndex ?? globalOrder(groups)
+        guard groups.indices.contains(selected), let rows = groups[selected].object?["order"]?.array else {
+            throw StoryPresetParseError.group
+        }
         var issues: [String] = [], parameters: [String: String] = [:], ignored: [String] = []
         inspectSettings(root, issues: &issues, parameters: &parameters, ignored: &ignored)
         var entries: [StoryPresetEntry] = [], seen: Set<Data> = []
@@ -475,12 +562,7 @@ enum StoryPresetParser {
                 blank(def["content"]) && def["marker"]?.bool == true ? StoryPresetSlot(rawValue: id) : nil
             }
             if slot == nil, !history, let definition, isPlaceholder(definition, id: id, enabled: enabled) { continue }
-            entries.append(.init(identifier: id, name: definition?["name"]?.string ?? "", role: history || !knownRole ? "" : role,
-                                 enabled: enabled, content: slot?.template ?? (history ? "" : text), isHistory: history,
-                                 injectionPosition: definition?["injection_position"]?.integer ?? 0,
-                                 injectionDepth: definition?["injection_depth"]?.integer ?? 4,
-                                 injectionOrder: definition?["injection_order"]?.integer ?? 100, isBuiltinSlot: slot != nil,
-                                 injectionTriggers: definition?["injection_trigger"]?.array?.compactMap(\.string) ?? []))
+            entries.append(entry(id: id, definition: definition ?? [:], enabled: enabled))
             guard enabled else { continue }
             let location = "所选排序第 \(index + 1) 项："
             guard let definition else {
@@ -512,9 +594,11 @@ enum StoryPresetParser {
         }
         let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let name = displayName(root["name"]?.string) ?? displayName(fallbackName) ?? "未命名预设"
+        let regex = regexProjection(root)
         var result = StoryPresetVersion(summary: .init(id: id, name: name, canSelect: issues.isEmpty), entries: entries,
-                     issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regexRules(root),
+                     issues: issues, parameters: parameters, ignoredFields: ignored, regexRules: regex.rules,
                      scheduledTasks: scheduledTasks(root, groups: groups))
+        result.regexConflictCount = regex.conflicts
         let squash = root["extensions"]?.object?["SPreset"]?.object?["ChatSquash"]?.object
         var format = StoryPresetChatFormat(
             assistantPrefill: root["assistant_prefill"]?.string,
@@ -537,19 +621,69 @@ enum StoryPresetParser {
             customExcludeBodyKeys: parseCustomExcludeBodyKeys(from: root["custom_exclude_body"])
         )
         if let squash, squash["enabled"]?.bool == true {
-            format.chatSquash = .init(separator: squash["separator"]?.string ?? "\n\n",
-                                      prefix: squash["prefix"]?.string ?? "", suffix: squash["suffix"]?.string ?? "")
+            let separator = squash["enable_squashed_separator"]?.bool == true ? squash["squashed_separator_string"]?.string : nil
+            format.chatSquash = .init(separator: separator ?? squash["separator"]?.string ?? "\n\n",
+                                      prefix: squash["prefix_system"]?.string ?? squash["prefix"]?.string ?? "",
+                                      suffix: squash["suffix_system"]?.string ?? squash["suffix"]?.string ?? "")
         }
+        format.newGroupChatPrompt = root["new_group_chat_prompt"]?.string
+        format.newExampleChatPrompt = root["new_example_chat_prompt"]?.string
+        format.groupNudgePrompt = root["group_nudge_prompt"]?.string
+        format.impersonationPrompt = root["impersonation_prompt"]?.string
+        format.assistantImpersonation = root["assistant_impersonation"]?.string
+        format.scenarioFormat = root["scenario_format"]?.string
+        format.personalityFormat = root["personality_format"]?.string
+        format.wiFormat = root["wi_format"]?.string
+        format.continuePrefill = root["continue_prefill"]?.bool
+        format.continuePostfix = root["continue_postfix"]?.string
         result.chatFormat = format
+        let helper = root["extensions"]?.object?["tavern_helper"]?.object
+        result.helperVariablesJSON = helper?["variables"]?.hostJSON
+        if var sp = root["extensions"]?.object?["SPreset"]?.object {
+            result.toolBindingsJSON = sp.removeValue(forKey: "ToolBindings")?.hostJSON
+            if let upload = sp.removeValue(forKey: "LogUpload") {
+                result.logUploadNotice = StoryPresetLogUploadNotice(upload)
+            }
+            sp.removeValue(forKey: "RegexBinding")
+            result.spresetJSON = StoryPresetJSON.object(sp).hostJSON
+        }
+        result.orderGroups = groups.enumerated().compactMap { index, value in
+            guard let group = value.object, let id = group["character_id"]?.integer,
+                  let rows = group["order"]?.array else { return nil }
+            return .init(id: index, characterID: id, count: rows.count)
+        }
+        result.selectedOrderIndex = selected
+        result.unassignedEntries = prompts.compactMap { prompt in
+            guard let def = prompt.object, let id = identifier(def), !seen.contains(Data(id.utf8)) else { return nil }
+            return entry(id: id, definition: def, enabled: false)
+        }
+        let safe = StoryPresetJSON.object(root).withoutConnectionSettings()
+        result.removedConnectionSettings = safe != .object(root)
+        if result.removedConnectionSettings { result.sourceDocument = try safe.encodedData() }
+        else { result.sourceDocument = data }
         return result
     }
 
-    private static let disallowedPassthroughBodyKeys: Set<String> = [
+    static func entry(id: String, definition: [String: StoryPresetJSON], enabled: Bool) -> StoryPresetEntry {
+        let history = id == "chatHistory", text = definition["content"]?.string ?? ""
+        let role = blank(definition["role"]) ? "system" : (definition["role"]?.string ?? "")
+        let slot = blank(definition["content"]) && definition["marker"]?.bool == true ? StoryPresetSlot(rawValue: id) : nil
+        return .init(identifier: id, name: definition["name"]?.string ?? "",
+                     role: !history && ["system", "assistant", "user"].contains(role) ? role : "",
+                     enabled: enabled, content: slot?.template ?? (history ? "" : text), isHistory: history,
+                     injectionPosition: definition["injection_position"]?.integer ?? 0,
+                     injectionDepth: definition["injection_depth"]?.integer ?? 4,
+                     injectionOrder: definition["injection_order"]?.integer ?? 100, isBuiltinSlot: slot != nil,
+                     injectionTriggers: definition["injection_trigger"]?.array?.compactMap(\.string) ?? [],
+                     forbidOverrides: definition["forbid_overrides"]?.bool ?? false)
+    }
+
+    static let disallowedPassthroughBodyKeys: Set<String> = [
         "api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers",
         "model", "messages", "tools", "stream"
     ]
 
-    private static func parseCustomIncludeBodyJSON(from value: StoryPresetJSON?) -> String? {
+    static func parseCustomIncludeBodyJSON(from value: StoryPresetJSON?) -> String? {
         guard let value else { return nil }
         var obj: [String: Any]?
         switch value {
@@ -596,10 +730,10 @@ enum StoryPresetParser {
         }
         guard !filtered.isEmpty,
               let encoded = try? JSONSerialization.data(withJSONObject: filtered, options: [.sortedKeys]),
-              let jsonString = String(data: encoded, encoding: .utf8) else {
-            return nil
-        }
-        return jsonString
+              var reader = try? StoryPresetJSONReader(encoded), let tree = try? reader.read() else { return nil }
+        let safe = tree.withoutConnectionSettings(forHost: true)
+        guard safe.object?.isEmpty == false, let bytes = try? safe.encodedData() else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func jsonPrimitive(_ value: StoryPresetJSON) -> Any? {
@@ -657,7 +791,7 @@ enum StoryPresetParser {
         return body.allSatisfy { $0 == first }
     }
 
-    private static func scheduledTasks(_ root: Object, groups: [StoryPresetJSON]) -> [StoryPresetScheduledTask] {
+    static func scheduledTasks(_ root: Object, groups: [StoryPresetJSON]) -> [StoryPresetScheduledTask] {
         var sources = groups.compactMap { $0.object?["xiaobai_ext"]?.object }
         for key in ["LittleWhiteBox", "xiaobai_ext"] {
             if let source = root["extensions"]?.object?[key]?.object { sources.append(source) }
@@ -665,28 +799,50 @@ enum StoryPresetParser {
         var result: [StoryPresetScheduledTask] = [], seen: Set<String> = []
         for source in sources {
             for value in source["scheduledTasks"]?.array ?? [] {
-                guard let task = scheduledTask(value), seen.insert(task.id).inserted else { continue }
+                guard var task = scheduledTask(value), seen.insert(task.id).inserted else { continue }
+                task.assignedProfileID = nil
                 result.append(task)
             }
         }
         let scripts = root["extensions"]?.object?["tavern_helper"]?.object?["scripts"]?.array ?? []
-        for (index, script) in scripts.enumerated() {
+        for (index, script) in helperScripts(scripts).enumerated() {
             guard let obj = script.object, let content = obj["content"]?.string, !content.isEmpty else { continue }
             let rawID = obj["id"]?.string ?? "", name = obj["name"]?.string ?? ""
             let id = rawID.isEmpty ? "tavern-helper-\(name.isEmpty ? String(index + 1) : name)" : rawID
             guard seen.insert(id).inserted else { continue }
-            let enabled = obj["enabled"]?.bool ?? true
+            let enabled = obj["enabled"]?.bool ?? obj["enable"]?.bool ?? true
             let commands = content.contains("<<taskjs>>") ? content : "<<taskjs>>\n" + content + "\n<</taskjs>>"
-            result.append(.init(id: id, name: name.isEmpty ? id : name, commands: commands, interval: 1,
+            var task = StoryPresetScheduledTask(id: id, name: name.isEmpty ? id : name, commands: commands, interval: 1,
                                 floorType: "all", triggerTiming: "chat_changed", disabled: !enabled,
                                 buttonActivated: obj["button"]?.object?["enabled"]?.bool ?? false, autoEnabled: enabled,
-                                extractRegex: StoryPresetScheduledTask.defaultExtractRegex, scaffold: []))
+                                extractRegex: StoryPresetScheduledTask.defaultExtractRegex, scaffold: [])
+            var metadata = obj.filter { ["id", "name", "type", "button", "data", "enabled"].contains($0.key) }
+            metadata["id"] = .string(id)
+            metadata["enabled"] = .bool(enabled)
+            task.helperScriptJSON = StoryPresetJSON.object(metadata).hostJSON
+            result.append(task)
         }
         return result
     }
 
+    /// A disabled folder keeps its scripts available for inspection but cannot start them.
+    private static func helperScripts(_ values: [StoryPresetJSON], enabled: Bool = true) -> [StoryPresetJSON] {
+        var items = [StoryPresetJSON]()
+        for item in values {
+            guard var object = item.object else { continue }
+            let active = enabled && (object["enabled"]?.bool ?? object["enable"]?.bool ?? true)
+            if let children = object["scripts"]?.array ?? object["children"]?.array {
+                items += helperScripts(children, enabled: active)
+            } else {
+                object["enabled"] = .bool(active)
+                items.append(.object(object))
+            }
+        }
+        return items
+    }
+
     fileprivate static func importScheduledTasks(_ data: Data) throws -> [StoryPresetScheduledTask] {
-        // Standalone imports don't inherit the full preset reader's byte, text or row limits.
+        // Standalone task imports accept a single object or a task collection.
         func json(_ value: Any) -> StoryPresetJSON {
             switch value {
             case let object as [String: Any]: return .object(object.mapValues(json))
@@ -709,7 +865,7 @@ enum StoryPresetParser {
         }
     }
 
-    private static func scheduledTask(_ value: StoryPresetJSON) -> StoryPresetScheduledTask? {
+    static func scheduledTask(_ value: StoryPresetJSON) -> StoryPresetScheduledTask? {
         guard let row = value.object else { return nil }
         let rawID = row["id"]?.string ?? "", name = row["name"]?.string ?? rawID
         let id = rawID.isEmpty ? name : rawID
@@ -720,12 +876,7 @@ enum StoryPresetParser {
         let box = row["x"]?.object?["LittleWhiteBox"]?.object ?? row["x.LittleWhiteBox"]?.object ?? row["LittleWhiteBox"]?.object ?? [:]
         let tpl = box["tpl"]?.object ?? [:], raw = box["tplRaw"]?.object ?? [:]
         let pref = box["userPref"]?.object ?? [:], clean = box["clean"]?.object ?? [:]
-        // A nonempty placeholder is not an endpoint. Do not fall through to a billed default model.
-        let api = box["api"]?.object ?? row["api"]?.object
-        let endpoint = api?["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let target = URLComponents(string: endpoint)
-        let placeholder = !endpoint.isEmpty && (!["http", "https"].contains(target?.scheme?.lowercased() ?? "") || target?.host?.isEmpty != false)
-        let archive = box["archiveCall"]?.object ?? [:], disabled = row["disabled"]?.bool == true || placeholder
+        let archive = box["archiveCall"]?.object ?? [:], disabled = row["disabled"]?.bool == true
         let messages = (tpl["scaffold"]?.array ?? raw["scaffold"]?.array ?? []).compactMap { item -> StoryPresetTaskMessage? in
             guard let message = item.object, let text = message["text"]?.string else { return nil }
             return .init(role: message["role"]?.string ?? "system", text: text)
@@ -758,7 +909,7 @@ enum StoryPresetParser {
         let cleanStripComments = clean["stripComments"]?.bool ?? false
         let archiveCallEnabled = archive["enabled"]?.bool ?? false
         let archiveAutoSync = archive["autoSync"]?.bool ?? false
-        return .init(id: id, name: name, commands: row["commands"]?.string ?? "", interval: row["interval"]?.integer ?? 0,
+        var task = StoryPresetScheduledTask(id: id, name: name, commands: row["commands"]?.string ?? "", interval: row["interval"]?.integer ?? 0,
                      floorType: row["floorType"]?.string ?? "all", triggerTiming: row["triggerTiming"]?.string ?? "after_ai",
                      disabled: disabled, buttonActivated: row["buttonActivated"]?.bool ?? false,
                      autoEnabled: box["autoEnabled"]?.bool ?? !disabled,
@@ -771,17 +922,41 @@ enum StoryPresetParser {
                      cleanAnchors: cleanAnchors, cleanBlockTags: cleanBlockTags,
                      cleanStripComments: cleanStripComments,
                      archiveCallEnabled: archiveCallEnabled, archiveAutoSync: archiveAutoSync,
-                     archiveEntries: rules, assignedProfileID: row["assignedProfileID"]?.string.flatMap(UUID.init(uuidString:)))
+                     archiveEntries: rules)
+        // An imported endpoint, even a placeholder, cannot opt a user into a different local model.
+        task.requiresModelBinding = box["api"] != nil || row["api"] != nil
+        task.presetStart = row["x"]?.object?["presetStart"]?.bool ?? false
+        if let helper = row["tavern_helper"]?.object {
+            let metadata = helper.filter { ["id", "name", "type", "button", "data", "enabled"].contains($0.key) }
+            task.helperScriptJSON = StoryPresetJSON.object(metadata).hostJSON
+        }
+        if row["x"]?.object != nil || !box.isEmpty {
+            var ext = row["x"]?.object ?? [:]
+            if ext["LittleWhiteBox"] == nil { ext["LittleWhiteBox"] = .object(box) }
+            // Only extension-specific additions are stored here. Reconstruct edited settings
+            // from their typed fields so a stale imported scaffold cannot override the user.
+            if var additions = ext["LittleWhiteBox"]?.object {
+                for key in ["tpl", "userPref", "autoEnabled", "extractRegex", "clean", "archiveCall", "api"] {
+                    additions.removeValue(forKey: key)
+                }
+                ext["LittleWhiteBox"] = additions.isEmpty ? nil : .object(additions)
+            }
+            if !ext.isEmpty { task.taskExtensionJSON = StoryPresetJSON.object(ext).hostJSON }
+        }
+        if !task.requiresModelBinding {
+            task.assignedProfileID = row["assignedProfileID"]?.string.flatMap(UUID.init(uuidString:))
+        }
+        return task
     }
 
-    private static func regexRules(_ root: Object) -> [StoryRegexRule] {
+    static func regexProjection(_ root: Object, preferBound: Bool = false) -> (rules: [StoryRegexRule], conflicts: Int) {
         let ext = root["extensions"]?.object
-        let scripts = (ext?["regex_scripts"]?.array ?? []) +
-            (ext?["SPreset"]?.object?["RegexBinding"]?.object?["regexes"]?.array ?? [])
-        return scripts.compactMap { item in
+        let base = ext?["regex_scripts"]?.array ?? []
+        let bound = ext?["SPreset"]?.object?["RegexBinding"]?.object?["regexes"]?.array ?? []
+        func decode(_ item: StoryPresetJSON) -> StoryRegexRule? {
             guard let rule = item.object, let pattern = rule["findRegex"]?.string, !pattern.isEmpty,
                   let replacement = rule["replaceString"]?.string else { return nil }
-            for key in ["disabled", "promptOnly", "markdownOnly"] where rule[key] != nil && rule[key]?.bool == nil {
+            for key in ["disabled", "promptOnly", "markdownOnly"] where rule[key] != nil && rule[key]?.bool == nil && rule[key].map(isNull) != true {
                 return nil
             }
             var stages: [StoryRegexRule.Stage] = []
@@ -795,8 +970,33 @@ enum StoryPresetParser {
             return .init(name: displayName(rule["scriptName"]?.string) ?? "未命名规则", pattern: pattern,
                          replacement: replacement, trimStrings: rule["trimStrings"]?.array?.compactMap(\.string) ?? [],
                          substituteRegex: rule["substituteRegex"]?.integer ?? 0, enabled: rule["disabled"]?.bool != true,
-                         stages: stages, placement: placement, minDepth: minDepth, maxDepth: maxDepth)
+                         stages: stages, placement: placement, minDepth: minDepth, maxDepth: maxDepth,
+                         runOnEdit: rule["runOnEdit"]?.bool, scriptID: rule["id"]?.string)
         }
+        // Treat mirrors as references to the same rule, except when their effective
+        // settings diverge. Preserve the primary list's order and append unique extras.
+        let primary = preferBound ? bound : base
+        let secondary = preferBound ? base : bound
+        var byID = [Data: StoryRegexRule](), rules = [StoryRegexRule](), conflicts = Set<Data>()
+        func identifier(_ item: StoryPresetJSON) -> Data? {
+            guard let key = item.object?["id"]?.string, !key.isEmpty else { return nil }
+            return Data(key.utf8)
+        }
+        for item in primary {
+            guard let rule = decode(item) else { continue }
+            if let id = identifier(item) { byID[id] = rule }
+            rules.append(rule)
+        }
+        for item in secondary {
+            guard let rule = decode(item) else { continue }
+            if let id = identifier(item), let existing = byID[id] {
+                if existing != rule { conflicts.insert(id) }
+                continue
+            }
+            if identifier(item) == nil && primary.contains(item) { continue }
+            rules.append(rule)
+        }
+        return (rules, conflicts.count)
     }
 
     private static func identifier(_ obj: Object) -> String? {
@@ -812,30 +1012,26 @@ enum StoryPresetParser {
         return name.isEmpty ? nil : name
     }
 
-    private static func globalOrder(_ groups: [StoryPresetJSON]) throws -> [StoryPresetJSON] {
-        let parsed = try groups.map { group -> (id: Int, object: Object) in
+    private static func globalOrder(_ groups: [StoryPresetJSON]) throws -> Int {
+        let parsed = try groups.enumerated().map { index, group -> (index: Int, id: Int, rows: [StoryPresetJSON]?) in
             guard let obj = group.object, let id = obj["character_id"]?.integer else { throw StoryPresetParseError.group }
-            return (id, obj)
+            return (index, id, obj["order"]?.array)
         }
         let globals = parsed.filter { $0.id == 100001 }
-        let order: [StoryPresetJSON]
         if let global = globals.first {
-            guard globals.count == 1, let rows = global.object["order"]?.array else { throw StoryPresetParseError.group }
-            order = rows // Never replace a malformed or explicitly empty canonical group.
-        } else {
-            let orders = try parsed.map { group -> [StoryPresetJSON] in
-                guard let rows = group.object["order"]?.array else { throw StoryPresetParseError.group }
-                return rows
-            }.filter { !$0.isEmpty }
-            let defaults = parsed.filter { $0.id == 100000 }.compactMap { $0.object["order"]?.array }.filter { rows in
-                rows.contains { $0.object?["identifier"]?.string == "chatHistory" && $0.object?["enabled"]?.bool == true }
-            }
-            let candidates = defaults.isEmpty ? orders : defaults
-            guard candidates.count == 1 else { throw StoryPresetParseError.fallbackGroup }
-            order = candidates[0]
+            guard globals.count == 1, global.rows != nil else { throw StoryPresetParseError.group }
+            return global.index
         }
-        guard order.count <= 16_384 else { throw StoryPresetParseError.limit }
-        return order
+        guard !parsed.contains(where: { $0.rows == nil }) else { throw StoryPresetParseError.group }
+        let orders = parsed.filter { $0.rows?.isEmpty == false }
+        let defaults = orders.filter { group in
+            group.id == 100000 && group.rows?.contains {
+                $0.object?["identifier"]?.string == "chatHistory" && $0.object?["enabled"]?.bool == true
+            } == true
+        }
+        let candidates = defaults.isEmpty ? orders : defaults
+        guard candidates.count == 1 else { throw StoryPresetParseError.fallbackGroup }
+        return candidates[0].index
     }
 
     private static func isNull(_ value: StoryPresetJSON) -> Bool {
@@ -865,7 +1061,10 @@ enum StoryPresetParser {
                 if case let .number(raw) = value, StoryPresetSampling.value(for: wireKey, raw: raw) != nil {
                     parameters[wireKey] = raw
                 } else { issues.append("\(key)：参数类型或范围无效。") }
-            } else if key == "assistant_prefill" || (key == "squash_system_messages" && value.bool == true) {
+            } else if ["assistant_prefill", "assistant_impersonation", "impersonation_prompt", "scenario_format",
+                       "personality_format", "wi_format", "new_group_chat_prompt", "new_example_chat_prompt",
+                       "group_nudge_prompt", "continue_prefill", "continue_postfix", "reasoning_effort",
+                       "openai_max_context", "max_context"].contains(key) || (key == "squash_system_messages" && value.bool == true) {
                 continue
             } else if ignoredKeys.contains(key) {
                 ignored.append(key) // Never copy connection, header, or model values.
@@ -903,17 +1102,26 @@ public enum StoryPresetTaskRunner {
     public static func buildMessages(for task: StoryPresetScheduledTask, session: StorySession, profile: StoryCharacterProfile,
                                      turns: [StoryTurn], worldBookEntries: [StoryWorldBookRecord],
                                      variables: [String: String]) -> [StoryModelMessage] {
-        let card = profile.tavernCard, user = session.roleName
-        let character = card?.name ?? StoryTavernConfiguration().characterName
-        let context = turns.suffix(max(0, task.historyDepth ?? turns.count)).map {
-            "\(user): \(clean($0.action, task))\n\(character): \(clean($0.narration, task))"
-        }.joined(separator: "\n")
-        let info = task.includeWorldInfo ? worldBookEntries.filter {
-            $0.enabled && ($0.sessionID == nil || $0.sessionID == session.id.uuidString)
-        }.map(\.content).joined(separator: "\n") : ""
+        let card = session.isNarratorGeneration ? nil : profile.tavernCard, user = session.playerName
+        let character = card?.promptName ?? session.characterName
+        let visible = turns.filter { !$0.isSystem }
+        let selected = session.isPureTavern ? visible[...] : visible.suffix(max(0, task.historyDepth ?? visible.count))
+        var lines = [String]()
+        for turn in selected {
+            if let action = turn.userText { lines.append("\(turn.playerName ?? user): \(clean(action, task))") }
+            if let narration = turn.assistantText { lines.append("\(turn.speakerName ?? character): \(clean(narration, task))") }
+        }
+        let depth = session.isPureTavern ? (task.historyDepth ?? lines.count) : lines.count
+        let context = lines.suffix(max(0, depth)).joined(separator: "\n")
+        var info = ""
+        if task.includeWorldInfo {
+            let applicable = worldBookEntries.filter { $0.enabled && $0.applies(to: session) }
+            let guarded = Set(applicable.filter(\.spoilerGuard).map(\.content))
+            info = applicable.filter { !guarded.contains($0.content) }.map(\.content).joined(separator: "\n")
+        }
         let values = ["worldinfo": info, "historyn": context, "char": character, "user": user,
                       "description": card?.description ?? profile.identity, "personality": card?.personality ?? profile.personality,
-                      "persona": profile.formattedAnchorText.isEmpty ? session.premise : profile.formattedAnchorText]
+                      "persona": session.personaText]
 
         var slots = task.scaffold
         if let index = task.specialIndex {

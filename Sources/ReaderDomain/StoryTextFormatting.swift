@@ -169,14 +169,23 @@ public enum StoryTurnSummaryRecap {
     public struct Entry: Identifiable, Equatable, Sendable { public let id: UUID, sequence: Int, text: String }
     public static func entries(from turns: [StoryTurn]) -> [Entry] {
         turns.compactMap { turn in
-            let prose = StoryThinkingExtractor.extract(from: turn.narration).prose
-            let parts = StoryFrontendBlockParser.split(prose).compactMap { segment -> String? in
-                guard case let .details(summary, body) = segment,
-                      ["剧情小总结", "剧情总结", "本幕总结"].contains(summary.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
-                let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
-                return text.isEmpty ? nil : text
-            }
-            return parts.isEmpty ? nil : .init(id: turn.id, sequence: turn.sequence, text: parts.joined(separator: "\n\n"))
+            guard !turn.isSystem, let narration = turn.assistantText,
+                  let text = summary(in: narration) else { return nil }
+            return .init(id: turn.id, sequence: turn.sequence, text: text)
         }
+    }
+
+    /// The visible text may already contain per-speaker display replacements.
+    /// Never follow a details tag into a model note, web page or memory record.
+    public static func summary(in narration: String) -> String? {
+        let visible = StoryMemoryProtocol.visiblePrefix(narration)
+        let prose = StoryThinkingExtractor.extract(from: visible, allowUnclosed: true).prose
+        let parts = StoryFrontendBlockParser.split(prose).compactMap { segment -> String? in
+            guard case let .details(summary, body) = segment,
+                  ["剧情小总结", "剧情总结", "本幕总结"].contains(summary.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+            let text = StoryFrontendBlockParser.narrativeProse(in: body)
+            return text.isEmpty ? nil : text
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 }

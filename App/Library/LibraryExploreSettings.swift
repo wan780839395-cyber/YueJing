@@ -21,17 +21,18 @@ struct LibraryExploreContent: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(appearance.accent.opacity(0.84))
                         }
-                        Text("步入万象故事")
+                        Text("你想从哪里开始？")
                             .font(.system(.title2, design: .serif).weight(.bold))
                             .foregroundStyle(appearance.foreground)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
-                        Text("把书架上的任意小说化为可推演、可分支的故事剧场；漫画聚合仍为预留入口。")
+                        Text("从书架走进一段情节，或带着角色卡，开始一个全新的故事。")
                             .font(.footnote)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 4)
+                    .id(LibrarySection.explore.topAnchor)
 
                     LibraryPlannedEntriesView(
                         appearance: appearance,
@@ -68,12 +69,13 @@ struct LibrarySettingsContent<Options: View>: View {
                         .font(.system(.title2, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .accessibilityAddTraits(.isHeader)
-                    Text("切换三境外观光影，查阅本机信息。")
+                    Text("选择书架和剧场的外观，查看本机信息。")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 4)
+                .id(LibrarySection.settings.topAnchor)
 
                 options
             }

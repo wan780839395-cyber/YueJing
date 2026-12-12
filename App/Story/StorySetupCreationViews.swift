@@ -26,25 +26,25 @@ struct StoryBuildLedgerPillBar: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(goldAccent)
                     .accessibilityHidden(true)
-                Text(ledger.difficulty.title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(appearance.foreground)
-                Text("·")
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                if let rem = ledger.remainingPoints {
-                    Text("剩余 \(rem) 点")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(rem < 0 ? appearance.sealAccent : goldAccent)
-                } else {
-                    Text("∞ 无限")
+                StoryFittingRow(stackedSpacing: 2) {
+                    Text(ledger.difficulty.title)
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(goldAccent)
+                        .foregroundStyle(appearance.foreground)
+                    if let rem = ledger.remainingPoints {
+                        Text("剩余 \(rem) 点")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(rem < 0 ? appearance.sealAccent : goldAccent)
+                    } else {
+                        Text("∞ 无限")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(goldAccent)
+                    }
                 }
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text("明细")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(appearance.secondary)
+                    .fixedSize()
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(appearance.secondary.opacity(0.65))
@@ -52,10 +52,10 @@ struct StoryBuildLedgerPillBar: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(appearance.surface, in: Capsule())
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 18))
             .overlay {
-                Capsule()
+                RoundedRectangle(cornerRadius: 18)
                     .strokeBorder(goldAccent.opacity(0.55), lineWidth: 0.9)
                     .allowsHitTesting(false)
             }
@@ -108,11 +108,11 @@ struct StoryBuildLedgerPillBar: View {
     }
 
     private func receiptRow(_ title: String, _ value: String, highlighted: Bool = false) -> some View {
-        HStack {
+        StoryFittingRow(stackedSpacing: 2) {
             Text(title)
                 .font(highlighted ? .subheadline.weight(.semibold) : .caption)
                 .foregroundStyle(highlighted ? appearance.foreground : appearance.secondary)
-            Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text(value)
                 .font(highlighted ? .subheadline.weight(.bold).monospacedDigit() : .caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(highlighted ? goldAccent : appearance.foreground)
@@ -125,6 +125,7 @@ struct StoryBuildLedgerPillBar: View {
 @MainActor
 struct StoryWorldIntelCard: View {
     let result: StoryWorldDeconstructionResult?
+    let source: String?
     let isLoading: Bool
     let errorMessage: String?
     let appearance: LibraryAppearance
@@ -132,15 +133,11 @@ struct StoryWorldIntelCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "globe.asia.australia")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("三层立体拆书 · 世界情报卡")
+            StoryFittingRow {
+                Label(source.map { $0 + " · 世界情报卡" } ?? "世界情报卡", systemImage: StorySafeSymbol.resolved("globe.asia.australia", fallback: "globe"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button(action: onDeconstruct) {
                     HStack(spacing: 4) {
                         if isLoading {
@@ -150,25 +147,30 @@ struct StoryWorldIntelCard: View {
                                 .font(.caption2.weight(.semibold))
                                 .accessibilityHidden(true)
                         }
-                        Text(isLoading ? "拆书中…" : (result == nil ? "开始拆书" : "重新拆书"))
+                        Text(isLoading ? "拆书中…" : "用模型拆书")
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(appearance.accentSoft, in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isLoading)
                 .accessibilityIdentifier("story.setup.deconstructBook")
             }
 
+            Text("手动拆书会将书名、目录、开篇和设定片段发送给配置的模型，可能产生费用。未配置模型时只使用本地推荐。")
+                .font(.caption).foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if isLoading {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(appearance.accent)
-                    Text("摘要模型正在后台深度拆解原著世界观…")
+                    Text("正在整理本书的世界情报…")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(appearance.accent)
                         .fixedSize(horizontal: false, vertical: true)
@@ -224,7 +226,7 @@ struct StoryWorldIntelCard: View {
                     }
                 }
             } else if !isLoading {
-                Text("选书后将自动优先由摘要模型后台拆解前 28 章目录与设定碎片，生成适配本书的种族、出身、年龄、原著角色与奇物推荐；也可手动点击「重新拆书」。")
+                Text("在第一步开启自动联网拆书，或在这里手动获取本书的角色与世界推荐。")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -381,28 +383,34 @@ struct StoryCharacterTraitsBuildPanel: View {
             }
 
             // Single-roll blind box bar
-            HStack(spacing: 8) {
+            StoryFittingRow(stackedSpacing: 4) {
                 Button {
                     performSingleTraitRoll()
                 } label: {
                     Text(difficulty == .unlimited ? "🎲 单抽盲盒（免费）" : "🎲 单抽盲盒（-\(rollCharge)点·不退券）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(canRoll ? goldAccent : appearance.secondary.opacity(0.4), in: Capsule())
+                        .frame(minHeight: 44)
+                        .background(canRoll ? goldAccent : appearance.secondary.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canRoll)
                 .accessibilityIdentifier("story.setup.rollTraits")
 
                 if activeOffer != nil {
-                    Button("放弃") {
+                    Button {
                         StoryHaptics.selection()
                         activeOffer = nil
+                    } label: {
+                        Text("放弃")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(appearance.secondary)
                 }
             }
 
@@ -691,28 +699,34 @@ struct StoryCharacterKeepsakesBuildPanel: View {
                     .foregroundStyle(appearance.sealAccent)
             }
 
-            HStack(spacing: 8) {
+            StoryFittingRow(stackedSpacing: 4) {
                 Button {
                     performSingleKeepsakeRoll()
                 } label: {
                     Text(difficulty == .unlimited ? "🎲 单抽盲盒（免费）" : "🎲 单抽盲盒（-\(charge)点·不退券）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(canRoll ? appearance.accent : appearance.secondary.opacity(0.4), in: Capsule())
+                        .frame(minHeight: 44)
+                        .background(canRoll ? appearance.accent : appearance.secondary.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canRoll)
                 .accessibilityIdentifier("story.setup.rollKeepsakes")
 
                 if activeOffer != nil {
-                    Button("放弃") {
+                    Button {
                         StoryHaptics.selection()
                         activeOffer = nil
+                    } label: {
+                        Text("放弃")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
                 }
             }
 
@@ -911,6 +925,7 @@ struct StoryOpeningCompanionCard: View {
 @MainActor
 struct StoryPersonalityCompassCard: View {
     @Binding var compass: StoryPersonalityCompass
+    @Binding var adjustedAxes: Set<StoryPersonalityAxis>
     let appearance: LibraryAppearance
 
     private let biasQuickTags = [
@@ -923,7 +938,8 @@ struct StoryPersonalityCompassCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("双极性情罗盘（6 轴可勾选）")
+                let count = adjustedAxes.filter { compass[$0].enabled }.count
+                Text("双极性情罗盘 · 已调整 \(count)/\(StoryPersonalityAxis.allCases.count) 轴")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                 Text("勾住想突出的维度并拨动 5 档圆点，塑造立体有反差的戏感人设")
@@ -940,6 +956,7 @@ struct StoryPersonalityCompassCard: View {
                             var next = setting
                             next.enabled.toggle()
                             compass[axis] = next
+                            if next.enabled { adjustedAxes.insert(axis) }
                         } label: {
                             Image(systemName: setting.enabled ? "checkmark.circle.fill" : "circle")
                                 .font(.subheadline)
@@ -960,6 +977,7 @@ struct StoryPersonalityCompassCard: View {
                                 Button {
                                     StoryHaptics.selection()
                                     compass[axis] = StoryPersonalityCompass.AxisSetting(enabled: true, value: step)
+                                    adjustedAxes.insert(axis)
                                 } label: {
                                     Circle()
                                         .fill(isSelected ? appearance.accent : appearance.subtleSurface)
@@ -1067,11 +1085,15 @@ struct StoryBuildDisclosure<Content: View>: View {
         )) {
             content().padding(.top, 6)
         } label: {
-            HStack {
-                Text(section.rawValue).font(.headline)
-                Spacer()
-                Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            StoryFittingRow(stackedSpacing: 2) {
+                Text(section.rawValue)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                }
             }
+            .multilineTextAlignment(.leading)
             .frame(minHeight: 44)
         }
         .id(section)
@@ -1107,7 +1129,7 @@ enum StorySetupWizardPage: Int, CaseIterable, Equatable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .bookAndIdentity: return "选定原著与主角轮廓，后台同步拆解世界观"
+        case .bookAndIdentity: return "选好原著与主角身份，按需开启联网拆书"
         case .personality: return "微调六轴性情罗盘与可选初见关系"
         case .raceAndOrigin: return "参考原著情报定下种族血脉与开局出身"
         case .buildAndLaunch: return "分配六维属性、特质奇物与开局搭子"
@@ -1133,110 +1155,123 @@ struct StorySetupWizardTopBar: View {
     let appearance: LibraryAppearance
     let onClose: () -> Void
     let onSelectPage: (StorySetupWizardPage) -> Void
+    @Namespace private var selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var backButton: some View {
+        Button(action: onClose) {
+            Label("故事列表", systemImage: "chevron.left")
+                .font(AppVisualStyle.actionFont)
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .background(appearance.subtleSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(YuePressStyle())
+        .disabled(isBusy)
+        .accessibilityLabel("返回故事列表")
+        .accessibilityIdentifier("story.nav.back")
+    }
+
+    private var stepHeading: some View {
+        VStack(spacing: 2) {
+            Text(currentPage.title)
+                .font(LibraryAppearance.bookTitleFont)
+                .foregroundStyle(appearance.foreground)
+                .accessibilityAddTraits(.isHeader)
+            Text("第 \(currentPage.stepNumber) / \(StorySetupWizardPage.allCases.count) 步")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(appearance.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var deconstructionStatus: some View {
+        if isDeconstructingWorld || hasWorldDeconstruction {
+            HStack(spacing: 4) {
+                if isDeconstructingWorld {
+                    ProgressView().controlSize(.mini).tint(appearance.accent)
+                } else {
+                    Image(systemName: "checkmark.seal.fill").accessibilityHidden(true)
+                }
+                Text(isDeconstructingWorld ? "整理中" : "情报就绪")
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(appearance.accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Button(action: onClose) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text("故事列表")
-                            .font(AppVisualStyle.actionFont)
-                    }
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 36)
-                    .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    backButton
+                    stepHeading
+                    deconstructionStatus
                 }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-                .accessibilityLabel("返回故事列表")
-                .accessibilityIdentifier("story.nav.back")
-
-                Spacer(minLength: 4)
-
-                VStack(spacing: 1) {
-                    Text(currentPage.title)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(appearance.foreground)
-                        .lineLimit(1)
-                    Text("第 \(currentPage.stepNumber) / \(StorySetupWizardPage.allCases.count) 步")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(appearance.secondary)
-                }
-
-                Spacer(minLength: 4)
-
-                if isDeconstructingWorld {
-                    HStack(spacing: 4) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(appearance.accent)
-                        Text("拆书中")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
+                VStack(spacing: 4) {
+                    StoryFittingRow(stackedSpacing: 3) {
+                        backButton.frame(maxWidth: .infinity, alignment: .leading)
+                        deconstructionStatus
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(appearance.accentSoft, in: Capsule())
-                } else if hasWorldDeconstruction {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.accent)
-                            .accessibilityHidden(true)
-                        Text("已拆书")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(appearance.accentSoft.opacity(0.8), in: Capsule())
-                } else {
-                    Color.clear
-                        .frame(width: 64, height: 26)
+                    stepHeading
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 6) {
                 ForEach(StorySetupWizardPage.allCases) { page in
-                    let isReached = page.rawValue <= currentPage.rawValue
                     let isCurrent = page == currentPage
                     let isUnlocked = page == .bookAndIdentity || canAdvanceFromPage1
                     Button {
                         guard isUnlocked, !isBusy, page != currentPage else { return }
-                        StoryHaptics.selection()
                         onSelectPage(page)
                     } label: {
-                        VStack(spacing: 4) {
-                            Capsule()
-                                .fill(
-                                    isCurrent
-                                        ? appearance.accent
-                                        : (isReached ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.45))
-                                )
-                                .frame(height: isCurrent ? 5 : 4)
-                            Text(page.shortTitle)
-                                .font(.caption.weight(isCurrent ? .bold : .medium))
-                                .foregroundStyle(isCurrent ? appearance.accent : appearance.secondary)
-                                .lineLimit(1)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 5) {
+                                Text("\(page.stepNumber)").monospacedDigit()
+                                Text(page.shortTitle)
+                            }
+                            .fixedSize()
+                            Text(page.shortTitle).fixedSize()
+                            Text("\(page.stepNumber)").monospacedDigit()
                         }
-                        .frame(maxWidth: .infinity)
+                        .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                        .foregroundStyle(isCurrent ? appearance.page : appearance.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background {
+                            if isCurrent {
+                                let mark = RoundedRectangle(cornerRadius: 13, style: .continuous).fill(appearance.accent)
+                                if reduceMotion { mark } else { mark.matchedGeometryEffect(id: "step", in: selection) }
+                            }
+                        }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YuePressStyle())
+                    .accessibilityLabel("第 \(page.stepNumber) 步，\(page.title)")
+                    .accessibilityAddTraits(isCurrent ? .isSelected : [])
                     .disabled(!isUnlocked || isBusy)
-                    .opacity(isUnlocked ? 1 : 0.55)
                 }
             }
+            .padding(3)
+            .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .accessibilityIdentifier("story.setup.stepProgress")
 
-            Text(currentPage.subtitle)
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            ZStack(alignment: .leading) {
+                Text(currentPage.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .yueRevealTransition()
+                    .id(currentPage)
+            }
         }
         .padding(.horizontal, LibraryAppearance.horizontalInset)
         .padding(.top, 10)
@@ -1274,7 +1309,7 @@ struct StorySetupWizardBottomBar: View {
                     .padding(.horizontal, 2)
             }
 
-            HStack(spacing: 10) {
+            StoryFittingRow(spacing: 10, stackedSpacing: 8) {
                 if currentPage != .bookAndIdentity {
                     Button(action: onPrevious) {
                         HStack(spacing: 4) {
@@ -1303,11 +1338,14 @@ struct StorySetupWizardBottomBar: View {
                         HStack(spacing: 6) {
                             Text("下一步：\(nextPage.title)")
                                 .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
                             Image(systemName: "arrow.right")
                                 .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, minHeight: 48)
                     }
                     .buttonStyle(AppControlButtonStyle(
@@ -1334,6 +1372,8 @@ struct StorySetupWizardBottomBar: View {
                                     .font(.subheadline.weight(.semibold))
                             }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, minHeight: 48)
                     }
                     .buttonStyle(AppControlButtonStyle(
@@ -1371,7 +1411,7 @@ struct StorySetupInitialRelationshipCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "person.2.wave.2")
+                Image(systemName: StorySafeSymbol.resolved("person.2.wave.2", fallback: "person.2"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.sealAccent)
                     .accessibilityHidden(true)
@@ -1425,6 +1465,7 @@ struct StorySetupInitialRelationshipCard: View {
 @MainActor
 struct StorySetupRaceOriginSection: View {
     let worldDeconstruction: StoryWorldDeconstructionResult?
+    let source: String?
     let isDeconstructingWorld: Bool
     @Binding var profileRace: String
     @Binding var profileOrigin: String
@@ -1457,12 +1498,12 @@ struct StorySetupRaceOriginSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                StoryFittingRow(spacing: 6, stackedSpacing: 3) {
                     Text("种族 / 血脉（选填）")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Spacer(minLength: 4)
-                    Text(usesDeconstructedChips ? "原著拆书推荐" : (isDeconstructingWorld ? "本地预置 · 拆书完成后自动刷新" : "通用预置"))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(usesDeconstructedChips ? (source ?? "世界推荐") : (isDeconstructingWorld ? "本地预置 · 拆书完成后自动刷新" : "通用预置"))
                         .font(.caption2)
                         .foregroundStyle(usesDeconstructedChips ? appearance.accent : appearance.secondary)
                 }
@@ -1501,12 +1542,12 @@ struct StorySetupRaceOriginSection: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                StoryFittingRow(spacing: 6, stackedSpacing: 3) {
                     Text("开局出身 / 职业（选填）")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
-                    Spacer(minLength: 4)
-                    Text(usesDeconstructedChips ? "原著拆书推荐" : "通用预置")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(usesDeconstructedChips ? (source ?? "世界推荐") : "通用预置")
                         .font(.caption2)
                         .foregroundStyle(usesDeconstructedChips ? appearance.accent : appearance.secondary)
                 }
@@ -1571,7 +1612,7 @@ struct StorySetupStageAndGoalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "signpost.right.and.left")
+                Image(systemName: StorySafeSymbol.resolved("signpost.right.and.left", fallback: "map"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.accent)
                     .accessibilityHidden(true)

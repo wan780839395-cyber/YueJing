@@ -184,7 +184,7 @@ public enum StoryFateDiceJudge {
             let body = try JSONSerialization.data(withJSONObject: ["model": config.model, "stream": false, "messages": [["role":"system","content":instruction], ["role":"user","content":input]]])
             let deadline = max(15.0, min(60.0, config.runtime.totalTimeoutSeconds))
             let raw = try await StoryModelSessionPolicy.withDeadline(seconds: deadline) { try await StoryModelTransport.complete(configuration: config, body: body) { _ in } }
-            guard !Task.isCancelled, StoryFateDiceSettings.isEnabled(), raw.utf8.count <= 4096 else { return nil }
+            guard !Task.isCancelled, StoryFateDiceSettings.isEnabled() else { return nil }
             let decision = try decision(from: raw)
             guard decision.needsCheck, let attribute = decision.attribute, let power = decision.relativePower else { return nil }
             let mode = StoryFateDiceSettings.mode()

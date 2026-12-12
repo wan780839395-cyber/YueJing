@@ -29,6 +29,31 @@ public struct StoryWorldBook: Sendable {
         public var caseSensitive: Bool?, matchWholeWords: Bool?, recursive: Bool?
         public var delayUntilRecursion: Bool?, excludeRecursion: Bool?, useProbability: Bool?
         public var groupWeight: Int?, groupOverride: Bool?
+        // nil retains the turn-based, native contract used by existing hand-written entries.
+        public var messageDepth: Bool?, includeNames: Bool?, useGroupScoring: Bool?
+        public var recursionLevel: Int?, ignoreBudget: Bool?, bookTokenBudget: Int?
+        public var outletName: String?, generationTypes: [String]?
+        public var automationID: String?
+        public var filterNames: [String]?, filterTags: [String]?, excludeFilter: Bool?
+        public var matchPersona: Bool?, matchDescription: Bool?, matchPersonality: Bool?
+        public var matchScenario: Bool?, matchNote: Bool?, matchCreatorNotes: Bool?
+        public var label: String?
+        /// Immutable import provenance is separate from the user-editable grouping.
+        public var sourceCard: String?, sourceBook: String?, sourceEntryID: String?
+        /// Local ownership is independent of import labels and ST's name/tag filters.
+        /// Missing all three preserves the original global or branch-wide scope.
+        public var speakerID: UUID?, personaID: UUID?, speakerCardID: String?
+        /// Transport-only metadata. An imported marker never grants access to a local identity.
+        public var wasIdentityBound: Bool?
+        var originalPlacement: Int?
+        var authorFields: Data?
+        // Preserve editor values which are inactive in the native scan. A
+        // later switch to at-depth placement can reactivate depth and role.
+        var hostDepth: Int?, hostRole: Int?, hostNullTimers: [String]?, hostAddMemo: Bool?
+        /// Branch-local preference among a speaker's already scoped books.
+        /// Never taken from an import or written to a portable character card.
+        var hostPrimaryBook: Bool?
+        public init() {}
     }
 
     public struct Entry: Sendable {
@@ -56,6 +81,9 @@ public struct StoryWorldBook: Sendable {
         public var scanDepth: Int? = nil // nil inherits the request-local book default
         /// Source book name, retained when entries from multiple books share one pool.
         public var groupName: String?
+        /// Importers normally fall back to a filename for unnamed books. A portable
+        /// selection may deliberately include ungrouped rows alongside named groups.
+        public internal(set) var hasPortableGroup = false
         public var probability: Int {
             get { triggers.probability } set { triggers.probability = min(100, max(0, newValue)) }
         }
@@ -76,53 +104,6 @@ public struct StoryWorldBook: Sendable {
             self.probability = probability; self.preventRecursion = preventRecursion
         }
 
-        private func keywordMatches(_ keyword: String, in text: String) -> Bool {
-            let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-            // SillyTavern regex keyword syntax: /pattern/flags
-            if trimmed.first == "/", let lastSlash = trimmed.lastIndex(of: "/"), lastSlash != trimmed.startIndex {
-                let flags = trimmed[trimmed.index(after: lastSlash)...]
-                if flags.allSatisfy({ "gimsuvdy".contains($0) }) {
-                    var options: NSRegularExpression.Options = []
-                    if flags.contains("i") { options.insert(.caseInsensitive) }
-                    if flags.contains("s") { options.insert(.dotMatchesLineSeparators) }
-                    if flags.contains("m") { options.insert(.anchorsMatchLines) }
-                    let body = String(trimmed[trimmed.index(after: trimmed.startIndex)..<lastSlash])
-                    if let regex = try? NSRegularExpression(pattern: body, options: options) {
-                        return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-                    }
-                }
-            }
-            var options: String.CompareOptions = triggers.caseSensitive == true ? [] : [.caseInsensitive]
-            if triggers.matchWholeWords == true {
-                options.insert(.regularExpression)
-                let literal = NSRegularExpression.escapedPattern(for: trimmed)
-                return text.range(of: #"(?<!\w)"# + literal + #"(?!\w)"#, options: options) != nil
-            }
-            return text.range(of: trimmed, options: options) != nil
-        }
-
-        /// Count matching keys, not occurrences. Negative selective predicates gate activation
-        /// but do not give an entry extra points for matching an excluded key.
-        fileprivate func score(_ text: String) -> Int? {
-            let hitsPattern = { pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
-            let primary: Int
-            if triggers.effectiveScoringGroups.isEmpty {
-                primary = keywords.contains { self.keywordMatches($0, in: text) } || hitsPattern() ? 1 : 0
-            } else {
-                primary = keywords.lazy.filter { self.keywordMatches($0, in: text) }.count + (hitsPattern() ? 1 : 0)
-            }
-            guard primary > 0 else { return nil }
-            let keys = secondaryKeywords.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            guard selective, !keys.isEmpty else { return primary }
-            let hits = keys.filter { self.keywordMatches($0, in: text) }.count
-            switch selectiveLogic {
-            case 1: return hits < keys.count ? primary : nil
-            case 2: return hits == 0 ? primary : nil
-            case 3: return hits == keys.count ? primary + hits : nil
-            default: return hits > 0 ? primary + hits : nil
-            }
-        }
     }
 
     public var entries: [Entry]
@@ -140,114 +121,17 @@ public struct StoryWorldBook: Sendable {
     func isEnabled(_ entry: Entry) -> Bool {
         entry.enabled && !(entry.groupName.map { disabledGroups.contains($0) } ?? false)
     }
-    struct References {
+    struct References: Sendable {
+        var activationOrder: [Int] = []
         var ordinary: [Position: [StoryModelMessage]] = [:]
         var atDepth: [(depth: Int, order: Int, message: StoryModelMessage)] = []
         var guarded: [String] = []
         var newActivations: Set<String> = []
+        var outlets: [String: String] = [:]
+        var evidence: [MatchEvidence] = []
         subscript(position: Position) -> [StoryModelMessage]? { ordinary[position] }
     }
 
-    /// The action/history pass has first claim on the shared budget. Only accepted bodies seed the
-    /// next pass. Each matching entry rolls at most once; emitted messages retain priority order.
-    func references(turns: [StoryTurn], action: String,
-                    rollPercent: () -> Int = { Int.random(in: 0..<100) }) -> References {
-        let ordered = entries.indices.filter { isEnabled(entries[$0]) && !entries[$0].content.isEmpty }
-            .sorted { entries[$0].order < entries[$1].order }
-        var remaining = max(0, characterBudget)
-        var attempted = Set<Int>(), accepted = Set<Int>()
-        var claimedGroups = Set<String>(), result = References()
-        var previous: [String] = []
-        for round in 0..<6 {
-            var next: [String] = []
-            var candidates: [(index: Int, sticky: Bool, overrideGroup: Bool, score: Int, weight: Int)] = []
-            var winners: [String: (index: Int, sticky: Bool, overrideGroup: Bool, score: Int, weight: Int)] = [:]
-            for index in ordered where !attempted.contains(index) {
-                let entry = entries[index], trigger = entry.triggers
-                guard entry.content.count <= remaining, turns.count >= trigger.delay else { continue }
-                if trigger.effectiveScoringGroups.contains(where: { claimedGroups.contains($0) }) { continue }
-                if round == 0, trigger.delayUntilRecursion == true { continue }
-                var sticky = false
-                if let id = entry.recordID, let start = lastActivation[id], turns.count >= start {
-                    // Distances are measured in completed branch turns. A sticky of N covers
-                    // N subsequent requests, then cooldown suppresses the following M requests.
-                    let elapsed = turns.count - start, span = max(0, trigger.sticky)
-                    sticky = elapsed < span
-                    if !sticky, elapsed - span < trigger.cooldown { continue }
-                }
-                let score: Int
-                if round == 0 {
-                    if (sticky || entry.constant) && trigger.effectiveScoringGroups.isEmpty { score = 0 }
-                    else {
-                        let recent = turns.suffix(max(0, entry.scanDepth ?? scanDepth))
-                        let combined = ([action] + recent.flatMap { [$0.action, $0.narration] }).joined(separator: "\n")
-                        if let hits = entry.score(combined) { score = hits }
-                        else if sticky || entry.constant { score = 0 } else { continue }
-                    }
-                } else {
-                    guard trigger.recursive != false, !entry.preventRecursion else { continue }
-                    let scores = previous.lazy.compactMap(entry.score)
-                    if let hits = (trigger.effectiveScoringGroups.isEmpty ? scores.first : scores.max()) {
-                        score = hits
-                    } else if entry.constant && trigger.delayUntilRecursion == true {
-                        score = 0
-                    } else { continue }
-                }
-                let candidate = (
-                    index: index,
-                    sticky: sticky,
-                    overrideGroup: trigger.groupOverride == true,
-                    score: score,
-                    weight: trigger.groupWeight ?? 100
-                )
-                candidates.append(candidate)
-                for group in trigger.effectiveScoringGroups {
-                    if let best = winners[group] {
-                        if best.sticky != sticky {
-                            if best.sticky { continue }
-                        } else if best.overrideGroup != candidate.overrideGroup {
-                            if best.overrideGroup { continue }
-                        } else if best.score != score {
-                            if best.score > score { continue }
-                        } else if best.weight >= candidate.weight {
-                            continue
-                        }
-                    }
-                    winners[group] = candidate
-                }
-            }
-            for (index, sticky, _, _, _) in candidates {
-                let entry = entries[index], size = entry.content.count
-                if !entry.triggers.effectiveScoringGroups.isEmpty {
-                    guard entry.triggers.effectiveScoringGroups.allSatisfy({ winners[$0]?.index == index }) else { continue }
-                }
-                guard size <= remaining else { continue }
-                attempted.insert(index)
-                let rollEnabled = entry.triggers.useProbability != false
-                guard sticky || !rollEnabled || (entry.probability > 0 && (entry.probability == 100 || rollPercent() < entry.probability)) else { continue }
-                for group in entry.triggers.effectiveScoringGroups { claimedGroups.insert(group) }
-                if !sticky, let id = entry.recordID, entry.triggers.sticky > 0 || entry.triggers.cooldown > 0 {
-                    result.newActivations.insert(id)
-                }
-                accepted.insert(index)
-                remaining -= size
-                if entry.triggers.recursive != false && entry.triggers.excludeRecursion != true {
-                    next.append(entry.content)
-                }
-            }
-            if next.isEmpty || remaining == 0 { break }
-            previous = next
-        }
-        for index in ordered where accepted.contains(index) {
-            let entry = entries[index]
-            if entry.spoilerGuard { result.guarded.append(entry.content) }
-            else if let depth = entry.triggers.injectionDepth {
-                let message = StoryModelMessage(role: entry.triggers.injectionRole ?? "system", content: entry.content)
-                result.atDepth.append((depth, entry.order, message))
-            } else { result.ordinary[entry.position, default: []].append(.init(role: "system", content: entry.content)) }
-        }
-        return result
-    }
 }
 
 public typealias StoryWorldBookEntry = StoryWorldBook.Entry
@@ -280,52 +164,121 @@ public extension StoryWorldBookEntry {
             rows = array
         } else if let dictionary = book?["entries"] as? [String: [String: Any]] {
             // JSON objects have no declaration order. Use a stable tie-break for equal priorities.
-            rows = dictionary.sorted { $0.key < $1.key }.map(\.value)
+            let indexed = dictionary.values.allSatisfy { $0["displayIndex"] is Int }
+            rows = dictionary.sorted {
+                if indexed, let a = $0.value["displayIndex"] as? Int, let b = $1.value["displayIndex"] as? Int, a != b { return a < b }
+                return $0.key < $1.key
+            }.map { pair in
+                var row = pair.value
+                if row["uid"] == nil && row["id"] == nil { row["uid"] = pair.key }
+                return row
+            }
         } else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Expected World Info entries as an object or array of entries."))
         }
 
-        return rows.compactMap { row in
+        return rows.compactMap { row -> StoryWorldBookEntry? in
             guard let content = row["content"] as? String,
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let keys = row["key"] as? [String] ?? row["keys"] as? [String] ?? []
             let secondary = row["keysecondary"] as? [String] ?? row["secondary_keys"] as? [String] ?? []
             let ext = row["extensions"] as? [String: Any]
+            let local = ext?[StoryWorldBookJSON.extensionKey] as? [String: Any]
+            func value(_ camel: String, _ snake: String) -> Any? {
+                for field in [row[camel], row[snake], ext?[camel], ext?[snake]] {
+                    if let field, !(field is NSNull) { return field }
+                }
+                return nil
+            }
             let base = token(row["position"]), extended = token(ext?["position"])
             // A character_book can have a generic card position alongside the precise ST one.
             let placement = (base == nil || base == "before_char" || base == "after_char") ? extended ?? base : base
             let atDepth = placement == "4" || placement == "at_depth"
             let position = mapSillyTavernPosition(placement)
             let selective = row["selective"] as? Bool ?? !secondary.isEmpty
-            let selectiveLogic = row["selectiveLogic"] as? Int ?? ext?["selective_logic"] as? Int ?? ext?["selectiveLogic"] as? Int ?? 0
+            let selectiveLogic = value("selectiveLogic", "selective_logic") as? Int ?? 0
             var entry = Self(content, enabled: row["disable"] as? Bool != true && row["enabled"] as? Bool != false,
                              constant: row["constant"] as? Bool ?? false, keywords: keys,
                              position: position,
                              order: row["order"] as? Int ?? row["insertion_order"] as? Int ?? 0, groupName: group,
                              probability: row["probability"] as? Int ?? ext?["probability"] as? Int ?? 100,
-                             preventRecursion: row["preventRecursion"] as? Bool ?? ext?["prevent_recursion"] as? Bool ?? false,
+                             preventRecursion: value("preventRecursion", "prevent_recursion") as? Bool ?? false,
                              secondaryKeywords: secondary, selective: selective, selectiveLogic: selectiveLogic)
-            entry.triggers.caseSensitive = row["caseSensitive"] as? Bool ?? row["case_sensitive"] as? Bool ?? ext?["case_sensitive"] as? Bool ?? book?["case_sensitive"] as? Bool
-            entry.triggers.matchWholeWords = row["matchWholeWords"] as? Bool ?? row["match_whole_words"] as? Bool ?? ext?["match_whole_words"] as? Bool ?? book?["match_whole_words"] as? Bool
-            entry.triggers.recursive = row["recursive"] as? Bool ?? book?["recursive_scanning"] as? Bool ?? book?["recursive"] as? Bool
-            entry.triggers.delayUntilRecursion = row["delayUntilRecursion"] as? Bool ?? row["delay_until_recursion"] as? Bool ?? ext?["delay_until_recursion"] as? Bool
-            entry.triggers.excludeRecursion = row["excludeRecursion"] as? Bool ?? row["exclude_recursion"] as? Bool ?? ext?["exclude_recursion"] as? Bool
-            entry.triggers.useProbability = row["useProbability"] as? Bool ?? row["use_probability"] as? Bool ?? ext?["use_probability"] as? Bool
-            entry.triggers.groupWeight = row["groupWeight"] as? Int ?? row["group_weight"] as? Int ?? ext?["group_weight"] as? Int
-            entry.triggers.groupOverride = row["groupOverride"] as? Bool ?? row["group_override"] as? Bool ?? ext?["group_override"] as? Bool
-            entry.triggers.sticky = max(0, row["sticky"] as? Int ?? ext?["sticky"] as? Int ?? 0)
-            entry.triggers.cooldown = max(0, row["cooldown"] as? Int ?? ext?["cooldown"] as? Int ?? 0)
-            entry.triggers.delay = max(0, row["delay"] as? Int ?? ext?["delay"] as? Int ?? 0)
-            if row["useGroupScoring"] as? Bool ?? ext?["use_group_scoring"] as? Bool ?? false,
-               let rawGroup = (row["group"] as? String ?? ext?["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            var triggers = entry.triggers
+            triggers.caseSensitive = value("caseSensitive", "case_sensitive") as? Bool ?? book?["case_sensitive"] as? Bool
+            triggers.matchWholeWords = value("matchWholeWords", "match_whole_words") as? Bool ?? book?["match_whole_words"] as? Bool
+            triggers.recursive = value("recursive", "recursive_scanning") as? Bool ?? book?["recursive_scanning"] as? Bool ?? book?["recursive"] as? Bool
+            triggers.delayUntilRecursion = value("delayUntilRecursion", "delay_until_recursion") as? Bool
+            triggers.excludeRecursion = value("excludeRecursion", "exclude_recursion") as? Bool
+            triggers.useProbability = value("useProbability", "use_probability") as? Bool
+            triggers.groupWeight = value("groupWeight", "group_weight") as? Int
+            triggers.groupOverride = value("groupOverride", "group_override") as? Bool
+            if let id = value("automationId", "automation_id") as? String, !id.isEmpty {
+                triggers.automationID = id
+            }
+            triggers.sticky = max(0, value("sticky", "sticky") as? Int ?? 0)
+            triggers.cooldown = max(0, value("cooldown", "cooldown") as? Int ?? 0)
+            triggers.delay = max(0, value("delay", "delay") as? Int ?? 0)
+            triggers.messageDepth = local?["scanByTurn"] as? Bool != true
+            triggers.includeNames = value("includeNames", "include_names") as? Bool ?? book?["include_names"] as? Bool
+            triggers.useGroupScoring = value("useGroupScoring", "use_group_scoring") as? Bool ?? false
+            triggers.ignoreBudget = value("ignoreBudget", "ignore_budget") as? Bool
+            triggers.bookTokenBudget = local?["tokenBudget"] as? Int ?? book?["token_budget"] as? Int ?? book?["tokenBudget"] as? Int
+            triggers.generationTypes = value("triggers", "generation_types") as? [String]
+            triggers.label = row["comment"] as? String ?? row["name"] as? String
+            triggers.sourceBook = book?["name"] as? String ?? groupName
+            let sourceID = row["uid"] ?? row["id"]
+            triggers.sourceEntryID = sourceID as? String ?? (sourceID as? Int).map(String.init)
+            if placement == "5" || placement == "em_top" { triggers.originalPlacement = 5 }
+            if placement == "6" || placement == "em_bottom" { triggers.originalPlacement = 6 }
+            if local?["privateOrigin"] as? Bool == true { triggers.wasIdentityBound = true }
+            triggers.authorFields = StoryWorldBookJSON.authorFields(in: row)
+            entry.spoilerGuard = local?["spoilerGuard"] as? Bool == true
+            if groupName == nil, let origin = local?["group"] as? String {
+                entry.hasPortableGroup = true
+                entry.groupName = origin.isEmpty ? nil : origin
+            }
+            if atDepth || placement == "7" || placement == "outlet",
+               let fallback = local?["relativePosition"] as? String, let position = StoryWorldBook.Position(rawValue: fallback) {
+                entry.position = position
+            }
+            // The native engine uses turn-based recursion flags in the opposite
+            // direction. The external fields always have Tavern's meaning.
+            if triggers.messageDepth == false {
+                let stop = triggers.preventRecursion
+                triggers.preventRecursion = triggers.excludeRecursion == true
+                triggers.excludeRecursion = stop
+            }
+            if root?["entries"] == nil, embedded != nil {
+                triggers.sourceCard = cardData?["name"] as? String ?? root?["name"] as? String
+            }
+            let characterFilter = value("characterFilter", "character_filter") as? [String: Any]
+            triggers.filterNames = characterFilter?["names"] as? [String]
+            triggers.filterTags = characterFilter?["tags"] as? [String]
+            triggers.excludeFilter = characterFilter?["isExclude"] as? Bool ?? characterFilter?["is_exclude"] as? Bool
+            triggers.matchPersona = value("matchPersonaDescription", "match_persona_description") as? Bool
+            triggers.matchDescription = value("matchCharacterDescription", "match_character_description") as? Bool
+            triggers.matchPersonality = value("matchCharacterPersonality", "match_character_personality") as? Bool
+            triggers.matchScenario = value("matchScenario", "match_scenario") as? Bool
+            triggers.matchNote = value("matchCharacterDepthPrompt", "match_character_depth_prompt") as? Bool
+            triggers.matchCreatorNotes = value("matchCreatorNotes", "match_creator_notes") as? Bool
+            if let level = value("delayUntilRecursion", "delay_until_recursion") as? Int, level > 0 {
+                triggers.recursionLevel = level
+                triggers.delayUntilRecursion = true
+            }
+            if placement == "7" || placement == "outlet" {
+                triggers.outletName = value("outletName", "outlet_name") as? String ?? ""
+            }
+            entry.triggers = triggers
+            if let rawGroup = (row["group"] as? String ?? ext?["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawGroup.isEmpty {
                 let groups = rawGroup.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 entry.triggers.scoringGroup = groups.first
                 entry.triggers.scoringGroups = groups.isEmpty ? nil : groups
             }
             entry.sessionID = sessionID
-            entry.name = row["comment"] as? String ?? row["name"] as? String
-            entry.scanDepth = row["scanDepth"] as? Int ?? row["scan_depth"] as? Int ?? ext?["scan_depth"] as? Int ?? book?["scan_depth"] as? Int
+            entry.name = entry.triggers.label
+            entry.scanDepth = value("scanDepth", "scan_depth") as? Int ?? book?["scan_depth"] as? Int
             if atDepth {
                 entry.triggers.injectionDepth = max(0, row["depth"] as? Int ?? ext?["depth"] as? Int ?? 4)
                 switch token(row["role"] ?? ext?["role"]) {
@@ -333,7 +286,7 @@ public extension StoryWorldBookEntry {
                 case "2", "assistant": entry.triggers.injectionRole = "assistant"
                 default: entry.triggers.injectionRole = "system"
                 }
-            } else if entry.scanDepth == nil {
+            } else if entry.scanDepth == nil && placement == nil {
                 // Legacy books used bare depth as scan depth; never use it for both purposes.
                 entry.scanDepth = row["depth"] as? Int
             }

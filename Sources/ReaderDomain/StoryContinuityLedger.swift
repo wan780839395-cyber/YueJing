@@ -1,10 +1,41 @@
+import CryptoKit
 import Foundation
+
+extension StorySession {
+    /// A host which runs card code is specific to the granted scripts, persona
+    /// and actor. Persist the content digest, never an extra copy of the scripts.
+    public var cardPromptScope: String? {
+        guard !isPlayerImpersonation, !isNarratorGeneration, let card = speakerCard else { return nil }
+        let scripts = card.enabledHelperScripts
+        guard !scripts.isEmpty else { return nil }
+        let identity = [speakerID?.uuidString ?? "legacy", profile?.cast?.personaID.uuidString ?? "",
+                        card.sourceID ?? ""]
+        let values = identity + scripts.flatMap { [$0.id, $0.content, $0.helperScriptJSON ?? ""] }
+        var digest = SHA256()
+        for value in values {
+            digest.update(data: Data("\(value.utf8.count):".utf8))
+            digest.update(data: Data(value.utf8))
+        }
+        return Data(digest.finalize()).base64EncodedString()
+    }
+}
 
 public struct StoryHostPromptInjection: Identifiable, Codable, Equatable, Sendable {
     public let id: String, role: String, content: String, position: String
     public let depth: Int, order: Int
+    public let scope: String?
+    // Read only by the page edit guard. Legacy injections have no stamp.
+    // This ownership metadata must never dirty an otherwise unchanged turn.
+    var hostWriteRevision: UUID?
 
-    public init(id: String, role: String = "system", content: String, position: String = "before_prompt", depth: Int = 0, order: Int = 0) {
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.role == rhs.role && lhs.content == rhs.content && lhs.position == rhs.position &&
+            lhs.depth == rhs.depth && lhs.order == rhs.order && lhs.scope == rhs.scope
+    }
+
+    public init(id: String, role: String = "system", content: String, position: String = "before_prompt",
+                depth: Int = 0, order: Int = 0, scope: String? = nil) {
+        self.scope = scope
         self.id = id; self.role = role; self.content = content; self.position = position
         self.depth = depth; self.order = order
     }
@@ -40,17 +71,30 @@ public enum StoryHostPromptInjectionStore {
         apply(items, removing: [], sessionID: sessionID, defaults: defaults)
     }
 
-    public static func remove(ids: [String], sessionID: UUID, defaults: UserDefaults = .standard) {
-        apply([], removing: Set(ids), sessionID: sessionID, defaults: defaults)
+    public static func clear(sessionID: UUID, scope: String? = nil, defaults: UserDefaults = .standard) {
+        lock.withLock { write(read(sessionID, defaults).filter { $0.scope != scope }, sessionID, defaults) }
+    }
+
+    public static func remove(ids: [String], sessionID: UUID, scope: String? = nil, defaults: UserDefaults = .standard) {
+        apply([], removing: Set(ids), sessionID: sessionID, scope: scope, defaults: defaults)
+    }
+
+    /// A local binding shadows, but never destroys, a same-named shared prompt.
+    static func visible(_ items: [StoryHostPromptInjection], for session: StorySession) -> [StoryHostPromptInjection] {
+        guard items.contains(where: { $0.scope != nil }) else { return items }
+        guard let scope = session.cardPromptScope else { return items.filter { $0.scope == nil } }
+        let shadows = Set(items.filter { $0.scope == scope }.map(\.id))
+        return items.filter { $0.scope == scope || ($0.scope == nil && !shadows.contains($0.id)) }
     }
 
     // Publish a successful script's changes together, preserving unaffected IDs from other runs.
-    static func apply(_ updates: [StoryHostPromptInjection], removing ids: Set<String>, sessionID: UUID, defaults: UserDefaults = .standard) {
+    static func apply(_ updates: [StoryHostPromptInjection], removing ids: Set<String>, sessionID: UUID,
+                      scope: String? = nil, defaults: UserDefaults = .standard) {
         guard !updates.isEmpty || !ids.isEmpty else { return }
         lock.withLock {
-            var rows = read(sessionID, defaults).filter { !ids.contains($0.id) }
+            var rows = read(sessionID, defaults).filter { $0.scope != scope || !ids.contains($0.id) }
             for item in updates {
-                if let index = rows.firstIndex(where: { $0.id == item.id }) { rows[index] = item }
+                if let index = rows.firstIndex(where: { $0.id == item.id && $0.scope == item.scope }) { rows[index] = item }
                 else { rows.append(item) }
             }
             write(rows, sessionID, defaults)
@@ -59,6 +103,23 @@ public enum StoryHostPromptInjectionStore {
 
     public static func clone(from source: UUID, to destination: UUID, defaults: UserDefaults = .standard) {
         lock.withLock { write(read(source, defaults), destination, defaults) }
+    }
+
+    static func replacePrompt(id: String, scope: String?, sessionID: UUID, expected: StoryHostPromptInjection?,
+                              with replacement: StoryHostPromptInjection?, defaults: UserDefaults) -> Bool {
+        lock.withLock {
+            var rows = read(sessionID, defaults)
+            let index = rows.firstIndex { $0.id == id && $0.scope == scope }
+            let current = index.map { rows[$0] }
+            guard current == expected, current?.hostWriteRevision == expected?.hostWriteRevision else { return false }
+            guard current != replacement else { return true }
+            if let replacement {
+                guard replacement.id == id, replacement.scope == scope else { return false }
+                if let index { rows[index] = replacement } else { rows.append(replacement) }
+            } else if let index { rows.remove(at: index) }
+            write(rows, sessionID, defaults)
+            return true
+        }
     }
 }
 
@@ -99,6 +160,7 @@ public struct StoryContinuityFact: Identifiable, Codable, Equatable, Sendable {
     public var detail: String
     public var turnSequence: Int?
     public var locked: Bool
+    var automaticTurn: Int?
     public var updatedAt: Date
     public var effectiveTurnIndex: Int
 
@@ -127,6 +189,7 @@ public struct StoryContinuityFact: Identifiable, Codable, Equatable, Sendable {
                       subject: c.decode(String.self, forKey: .subject), detail: c.decode(String.self, forKey: .detail),
                       turnSequence: c.decodeIfPresent(Int.self, forKey: .turnSequence), locked: c.decode(Bool.self, forKey: .locked),
                       updatedAt: c.decode(Date.self, forKey: .updatedAt), effectiveTurnIndex: c.decodeIfPresent(Int.self, forKey: .effectiveTurnIndex) ?? 0)
+        automaticTurn = try c.decodeIfPresent(Int.self, forKey: .automaticTurn)
     }
 }
 
@@ -235,6 +298,15 @@ enum StoryTurnHistory {
         write(prefix.filter { $0[keyPath: turn] < (selectedTurns[$0.id] ?? Int.min) }, to + ".history", defaults)
         write(selected, to, defaults)
     }
+
+    static func values<T: Identifiable & Codable>(key: String, through cutoff: Int,
+                                                   turn: KeyPath<T, Int>, defaults: UserDefaults) -> [T] {
+        let current: [T] = read(key, defaults)
+        let history: [T] = read(key + ".history", defaults)
+        let prior = Dictionary(history.filter { $0[keyPath: turn] <= cutoff }.map { ($0.id, $0) },
+                               uniquingKeysWith: { $0[keyPath: turn] > $1[keyPath: turn] ? $0 : $1 })
+        return current.compactMap { $0[keyPath: turn] <= cutoff ? $0 : prior[$0.id] }
+    }
 }
 
 public enum StoryContinuityLedgerStore {
@@ -267,6 +339,7 @@ public enum StoryContinuityLedgerStore {
             let detail = fact.detail.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !subject.isEmpty, !detail.isEmpty else { return list }
             var clean = fact
+            clean.automaticTurn = nil
             clean.subject = subject
             clean.detail = detail
             if let index = list.firstIndex(where: { $0.id == clean.id }) {
@@ -338,34 +411,46 @@ extension StoryContinuityLedgerStore {
 
     public static func mergeDetailed(sessionID: UUID, delta: StoryContinuityLedgerDelta, effectiveTurnIndex: Int? = nil, defaults: UserDefaults = .standard) -> StoryContinuityMergeReport {
         lock.withLock {
-            let turn = effectiveTurnIndex ?? delta.effectiveTurnIndex
             let key = storageKey(for: sessionID)
-            var facts = load(sessionID: sessionID, defaults: defaults)
-            var conflicts: [StoryContinuityContradiction] = []
-            for var candidate in delta.facts {
-                candidate.subject = candidate.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-                candidate.detail = candidate.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !candidate.subject.isEmpty, !candidate.detail.isEmpty else { continue }
-                candidate.effectiveTurnIndex = effectiveTurnIndex ?? (delta.effectiveTurnIndex == 0 ? candidate.effectiveTurnIndex : turn)
-                let matches = facts.indices.filter { facts[$0].kind == candidate.kind && facts[$0].subject.caseInsensitiveCompare(candidate.subject) == .orderedSame }
-                guard !matches.contains(where: { facts[$0].detail.caseInsensitiveCompare(candidate.detail) == .orderedSame }) else { continue }
-                if let i = matches.first(where: { protectedFact(facts[$0]) }) {
-                    conflicts.append(.init(subject: candidate.subject, kind: candidate.kind, existingFact: facts[i], rejectedCandidate: candidate,
-                                           turnIndex: candidate.effectiveTurnIndex, reason: "与已锁定或不可逆的事实不符"))
-                } else if let i = matches.first {
-                    guard candidate.effectiveTurnIndex >= facts[i].effectiveTurnIndex else { continue }
-                    facts[i].detail = candidate.detail
-                    facts[i].turnSequence = candidate.turnSequence ?? facts[i].turnSequence
-                    facts[i].effectiveTurnIndex = candidate.effectiveTurnIndex
-                    facts[i].updatedAt = candidate.updatedAt
-                    facts[i].locked = candidate.locked
-                } else { facts.append(candidate) }
-            }
-            if !delta.facts.isEmpty { StoryTurnHistory.save(facts, key: key, turn: \.effectiveTurnIndex, defaults: defaults) }
-            StoryTurnHistory.write(conflicts, key + ".contradictions", defaults)
-            let (anchor, signal) = updateAnchor(delta, turn: turn, manual: false, sessionID: sessionID, defaults: defaults)
-            return .init(facts: facts, contradictions: conflicts, stateAnchor: anchor, transitionSignal: signal)
+            let anchor = loadStateAnchor(sessionID: sessionID, defaults: defaults)
+            let result = applying(delta, to: load(sessionID: sessionID, defaults: defaults), anchor: anchor,
+                                  effectiveTurnIndex: effectiveTurnIndex)
+            if !delta.facts.isEmpty { StoryTurnHistory.save(result.facts, key: key, turn: \.effectiveTurnIndex, defaults: defaults) }
+            StoryTurnHistory.write(result.contradictions, key + ".contradictions", defaults)
+            if result.stateAnchor != anchor { record(result.stateAnchor, sessionID: sessionID, defaults: defaults) }
+            return result
         }
+    }
+
+    /// Apply the same rules to a saved scene without publishing it to the live branch.
+    static func applying(_ delta: StoryContinuityLedgerDelta, to existing: [StoryContinuityFact],
+                         anchor: StoryStateAnchor, effectiveTurnIndex: Int?) -> StoryContinuityMergeReport {
+        let turn = effectiveTurnIndex ?? delta.effectiveTurnIndex
+        var facts = existing
+        var conflicts: [StoryContinuityContradiction] = []
+        for var candidate in delta.facts {
+            candidate.subject = candidate.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidate.detail = candidate.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.subject.isEmpty, !candidate.detail.isEmpty else { continue }
+            candidate.effectiveTurnIndex = effectiveTurnIndex ?? (delta.effectiveTurnIndex == 0 ? candidate.effectiveTurnIndex : turn)
+            candidate.automaticTurn = candidate.effectiveTurnIndex
+            let matches = facts.indices.filter { facts[$0].kind == candidate.kind && facts[$0].subject.caseInsensitiveCompare(candidate.subject) == .orderedSame }
+            guard !matches.contains(where: { facts[$0].detail.caseInsensitiveCompare(candidate.detail) == .orderedSame }) else { continue }
+            if let i = matches.first(where: { protectedFact(facts[$0]) }) {
+                conflicts.append(.init(subject: candidate.subject, kind: candidate.kind, existingFact: facts[i], rejectedCandidate: candidate,
+                                       turnIndex: candidate.effectiveTurnIndex, reason: "与已锁定或不可逆的事实不符"))
+            } else if let i = matches.first {
+                guard candidate.effectiveTurnIndex >= facts[i].effectiveTurnIndex else { continue }
+                facts[i].detail = candidate.detail
+                facts[i].turnSequence = candidate.turnSequence ?? facts[i].turnSequence
+                facts[i].effectiveTurnIndex = candidate.effectiveTurnIndex
+                facts[i].updatedAt = candidate.updatedAt
+                facts[i].locked = candidate.locked
+                facts[i].automaticTurn = candidate.automaticTurn
+            } else { facts.append(candidate) }
+        }
+        let (next, signal) = updatedAnchor(anchor, delta: delta, turn: turn, manual: false)
+        return .init(facts: facts, contradictions: conflicts, stateAnchor: next, transitionSignal: signal)
     }
 
     private static func protectedFact(_ fact: StoryContinuityFact) -> Bool {
@@ -375,6 +460,28 @@ extension StoryContinuityLedgerStore {
     public static func loadStateAnchor(sessionID: UUID, defaults: UserDefaults = .standard) -> StoryStateAnchor {
         let history: [StoryStateAnchor] = StoryTurnHistory.read(storageKey(for: sessionID) + ".anchors", defaults)
         return history.last ?? StoryStateAnchor()
+    }
+
+    static func snapshot(sessionID: UUID, through cutoff: Int, defaults: UserDefaults = .standard)
+        -> ([StoryContinuityFact], StoryStateAnchor) {
+        lock.withLock {
+            let key = storageKey(for: sessionID)
+            let history: [StoryStateAnchor] = StoryTurnHistory.read(key + ".anchors", defaults)
+            let facts = StoryTurnHistory.values(key: key, through: cutoff, turn: \StoryContinuityFact.effectiveTurnIndex, defaults: defaults)
+            return (facts, history.last(where: { $0.effectiveTurnIndex <= cutoff }) ?? .init())
+        }
+    }
+
+    static func restore(_ facts: [StoryContinuityFact], anchor: StoryStateAnchor,
+                        sessionID: UUID, defaults: UserDefaults = .standard) {
+        lock.withLock {
+            let key = storageKey(for: sessionID)
+            StoryTurnHistory.save(facts, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
+            let history: [StoryStateAnchor] = StoryTurnHistory.read(key + ".anchors", defaults)
+            let earlier = history.filter { $0.effectiveTurnIndex < anchor.effectiveTurnIndex }
+            StoryTurnHistory.write(earlier + [anchor], key + ".anchors", defaults)
+            defaults.removeObject(forKey: key + ".contradictions")
+        }
     }
 
     private static func record(_ anchor: StoryStateAnchor, sessionID: UUID, defaults: UserDefaults) {
@@ -392,15 +499,20 @@ extension StoryContinuityLedgerStore {
 
     @discardableResult public static func applyManualStateAnchorEdit(sessionID: UUID, effectiveTurnIndex: Int, currentTime: String? = nil, currentLocation: String? = nil, presentCharacters: [String]? = nil, keyItems: [String]? = nil, defaults: UserDefaults = .standard) -> StoryStateAnchor {
         lock.withLock {
-            updateAnchor(.init(currentTime: currentTime, currentLocation: currentLocation, presentCharacters: presentCharacters, keyItems: keyItems), turn: effectiveTurnIndex, manual: true, sessionID: sessionID, defaults: defaults).0
+            let existing = loadStateAnchor(sessionID: sessionID, defaults: defaults)
+            let delta = StoryContinuityLedgerDelta(currentTime: currentTime, currentLocation: currentLocation,
+                                                   presentCharacters: presentCharacters, keyItems: keyItems)
+            let next = updatedAnchor(existing, delta: delta, turn: effectiveTurnIndex, manual: true).0
+            if next != existing { record(next, sessionID: sessionID, defaults: defaults) }
+            return next
         }
     }
 
-    private static func updateAnchor(_ delta: StoryContinuityLedgerDelta, turn: Int, manual: Bool, sessionID: UUID, defaults: UserDefaults) -> (StoryStateAnchor, StoryStateTransitionSignal) {
-        var anchor = loadStateAnchor(sessionID: sessionID, defaults: defaults)
+    private static func updatedAnchor(_ previous: StoryStateAnchor, delta: StoryContinuityLedgerDelta, turn: Int,
+                                      manual: Bool) -> (StoryStateAnchor, StoryStateTransitionSignal) {
+        var anchor = previous
         var signal = StoryStateTransitionSignal(turnIndex: turn)
         guard turn >= anchor.effectiveTurnIndex else { return (anchor, signal) }
-        let previous = anchor
         func assign<T>(_ value: T?, _ field: String, _ path: WritableKeyPath<StoryStateAnchor, T>) {
             guard let value, manual || !anchor.manuallyEditedFields.contains(field) else { return }
             anchor[keyPath: path] = value
@@ -423,10 +535,7 @@ extension StoryContinuityLedgerStore {
         signal.newlyMetCharacters = anchor.presentCharacters.filter { !known.contains($0.lowercased()) }
         anchor.metCharacters += signal.newlyMetCharacters
         if signal.hasTransition { anchor.lastTransitionSignal = signal }
-        if previous != anchor {
-            anchor.effectiveTurnIndex = turn
-            record(anchor, sessionID: sessionID, defaults: defaults)
-        }
+        if previous != anchor { anchor.effectiveTurnIndex = turn }
         return (anchor, signal)
     }
 

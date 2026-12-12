@@ -330,6 +330,151 @@ enum LibrarySchema {
                 );
                 """)
         }
+        // A conversation may be independent of a book. A linked conversation still owns a
+        // real versioned FK and follows its book on deletion. Keep the original table names
+        // throughout the rebuild so the evidence triggers and composite FKs remain valid.
+        migrator.registerMigration("v24-story-timeline", foreignKeyChecks: .deferred) { db in
+            guard try Int.fetchOne(db, sql: "PRAGMA foreign_keys") == 0 else { throw StoryTurnError.storage }
+            try db.execute(sql: """
+                CREATE TEMP TABLE v24Sessions AS SELECT * FROM storySessions;
+                CREATE TEMP TABLE v24Turns AS SELECT * FROM storyTurns;
+                DROP TABLE storyTurns;
+                DROP TABLE storySessions;
+                CREATE TABLE storySessions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    bookID TEXT REFERENCES books(id) ON DELETE CASCADE, versionID TEXT,
+                    bookTitle TEXT NOT NULL, roleKind TEXT NOT NULL CHECK(roleKind IN ('canon','original')),
+                    roleName TEXT NOT NULL, premise TEXT NOT NULL, opening TEXT NOT NULL,
+                    createdAt DOUBLE NOT NULL, presetID TEXT REFERENCES storyPresetVersions(id),
+                    parentSessionID TEXT, forkSequence INTEGER CHECK(
+                        (parentSessionID IS NULL AND forkSequence IS NULL) OR
+                        (parentSessionID IS NOT NULL AND typeof(forkSequence)='integer' AND forkSequence >= 0)),
+                    customOpening TEXT, profileJSON TEXT, chatHeader BLOB, pluginState BLOB, browserMetadata BLOB,
+                    historyRevision INTEGER NOT NULL DEFAULT 0,
+                    CHECK((bookID IS NULL) = (versionID IS NULL))
+                );
+                INSERT INTO storySessions(id,bookID,versionID,bookTitle,roleKind,roleName,premise,opening,
+                    createdAt,presetID,parentSessionID,forkSequence,customOpening,profileJSON)
+                SELECT id,bookID,versionID,bookTitle,roleKind,roleName,premise,opening,
+                    createdAt,presetID,parentSessionID,forkSequence,customOpening,profileJSON FROM v24Sessions;
+                CREATE INDEX storySessions_book ON storySessions(bookID);
+                CREATE TABLE storyTurns (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    sessionID TEXT NOT NULL REFERENCES storySessions(id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence >= 1),
+                    action TEXT NOT NULL, narration TEXT NOT NULL, consequence TEXT NOT NULL,
+                    sourceSessionID TEXT,
+                    sourceTurnID TEXT CHECK((sourceSessionID IS NULL) = (sourceTurnID IS NULL)),
+                    messageJSON BLOB,
+                    CHECK(messageJSON IS NOT NULL OR
+                        (trim(action,char(9,10,11,12,13,32))<>'' AND narration<>'' AND consequence<>'')),
+                    UNIQUE(sessionID,sequence)
+                );
+                INSERT INTO storyTurns(id,sessionID,sequence,action,narration,consequence,sourceSessionID,sourceTurnID)
+                SELECT id,sessionID,sequence,action,narration,consequence,sourceSessionID,sourceTurnID FROM v24Turns;
+                CREATE TRIGGER storyRecallClips_source BEFORE UPDATE OF narration ON storyTurns
+                WHEN NEW.narration IS NOT OLD.narration AND EXISTS(SELECT 1 FROM storyRecallClips WHERE turnID=OLD.id)
+                BEGIN SELECT RAISE(ABORT,'immutable recall source'); END;
+                DROP TABLE v24Turns;
+                DROP TABLE v24Sessions;
+
+                CREATE TRIGGER storyRevisionInsert AFTER INSERT ON storyTurns BEGIN
+                    UPDATE storySessions SET historyRevision=historyRevision+1 WHERE id=NEW.sessionID;
+                END;
+                CREATE TRIGGER storyRevisionDelete AFTER DELETE ON storyTurns BEGIN
+                    UPDATE storySessions SET historyRevision=historyRevision+1 WHERE id=OLD.sessionID;
+                END;
+                CREATE TRIGGER storyRevisionEdit AFTER UPDATE OF action,narration,messageJSON ON storyTurns BEGIN
+                    UPDATE storySessions SET historyRevision=historyRevision+1 WHERE id=NEW.sessionID;
+                END;
+                CREATE TRIGGER storyRevisionCast AFTER UPDATE OF profileJSON,roleName,customOpening,presetID ON storySessions
+                WHEN OLD.profileJSON IS NOT NEW.profileJSON OR OLD.roleName IS NOT NEW.roleName
+                    OR OLD.customOpening IS NOT NEW.customOpening OR OLD.presetID IS NOT NEW.presetID BEGIN
+                    UPDATE storySessions SET historyRevision=historyRevision+1 WHERE id=NEW.id;
+                END;
+
+                -- One content-addressed copy per distinct local state, shared by consecutive
+                -- turns. Frames belong to a position, even when its selected reply is replaced.
+                CREATE TABLE storyBranchSnapshots (
+                    sessionID TEXT NOT NULL REFERENCES storySessions(id) ON DELETE CASCADE,
+                    digest TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(sessionID,digest)
+                ) WITHOUT ROWID;
+                CREATE TABLE storyTurnFrames (
+                    sessionID TEXT NOT NULL REFERENCES storySessions(id) ON DELETE CASCADE,
+                    sequence INTEGER NOT NULL, beforeDigest TEXT, selected INTEGER NOT NULL DEFAULT 0 CHECK(selected>=0),
+                    legacyBaseline BLOB,
+                    PRIMARY KEY(sessionID,sequence),
+                    FOREIGN KEY(sessionID,beforeDigest) REFERENCES storyBranchSnapshots(sessionID,digest),
+                    FOREIGN KEY(sessionID,sequence) REFERENCES storyTurns(sessionID,sequence) DEFERRABLE INITIALLY DEFERRED
+                ) WITHOUT ROWID;
+                CREATE TABLE storyReplyChoices (
+                    sessionID TEXT NOT NULL, sequence INTEGER NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+                    payload BLOB NOT NULL, PRIMARY KEY(sessionID,sequence,ordinal),
+                    FOREIGN KEY(sessionID,sequence) REFERENCES storyTurnFrames(sessionID,sequence) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE TRIGGER storyPruneFrames AFTER DELETE ON storyTurnFrames WHEN OLD.beforeDigest IS NOT NULL BEGIN
+                    DELETE FROM storyBranchSnapshots WHERE sessionID=OLD.sessionID AND digest=OLD.beforeDigest
+                        AND NOT EXISTS(SELECT 1 FROM storyTurnFrames
+                                       WHERE sessionID=OLD.sessionID AND beforeDigest=OLD.beforeDigest);
+                END;
+                CREATE INDEX storyFrameState ON storyTurnFrames(sessionID,beforeDigest);
+
+                -- Rowid is not stable across restores or VACUUM. Preserve the legacy
+                -- insertion order for ties and never recycle it after removing a row.
+                ALTER TABLE storyWorldBookEntries ADD COLUMN tavernOrder INTEGER;
+                ALTER TABLE storyWorldBookEntries ADD COLUMN analysisHistory TEXT;
+                ALTER TABLE storyRegexRules ADD COLUMN tavernOrder INTEGER;
+                UPDATE storyWorldBookEntries SET tavernOrder=rowid;
+                UPDATE storyRegexRules SET tavernOrder=rowid;
+                -- Document content is immutable. Branch links carry a stable
+                -- version, so edits and removal cannot change a sibling's file.
+                CREATE TABLE storyDataBankFiles (
+                    digest TEXT PRIMARY KEY NOT NULL, length INTEGER NOT NULL CHECK(length>0),
+                    target INTEGER NOT NULL CHECK(target>0)
+                ) WITHOUT ROWID;
+                CREATE TABLE storyDataBankBlocks (
+                    digest TEXT NOT NULL REFERENCES storyDataBankFiles(digest) ON DELETE CASCADE,
+                    number INTEGER NOT NULL CHECK(number>=1), startUTF16 INTEGER NOT NULL CHECK(startUTF16>=0),
+                    content TEXT NOT NULL CHECK(length(content)>0),
+                    PRIMARY KEY(digest,number)
+                ) WITHOUT ROWID;
+                CREATE TABLE storyDataBankLinks (
+                    id TEXT NOT NULL PRIMARY KEY, version TEXT NOT NULL,
+                    sessionID TEXT REFERENCES storySessions(id) ON DELETE CASCADE, cardKey TEXT,
+                    title TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('related','always','off')),
+                    digest TEXT NOT NULL REFERENCES storyDataBankFiles(digest)
+                );
+                CREATE INDEX storyDataBankScope ON storyDataBankLinks(sessionID,cardKey);
+                CREATE INDEX storyDataBankUses ON storyDataBankLinks(digest);
+                CREATE TRIGGER storyDataBankRemove AFTER DELETE ON storyDataBankLinks BEGIN
+                    DELETE FROM storyDataBankFiles WHERE digest=OLD.digest
+                        AND NOT EXISTS (SELECT 1 FROM storyDataBankLinks WHERE digest=OLD.digest);
+                END;
+                CREATE TRIGGER storyDataBankReplace AFTER UPDATE OF digest ON storyDataBankLinks
+                WHEN NEW.digest<>OLD.digest BEGIN
+                    DELETE FROM storyDataBankFiles WHERE digest=OLD.digest
+                        AND NOT EXISTS (SELECT 1 FROM storyDataBankLinks WHERE digest=OLD.digest);
+                END;
+                CREATE TABLE storyDataBankPreferences (
+                    sessionID TEXT NOT NULL PRIMARY KEY REFERENCES storySessions(id) ON DELETE CASCADE,
+                    relatedCount INTEGER CHECK(relatedCount>0)
+                ) WITHOUT ROWID;
+                CREATE TABLE storyTavernOrderClock (
+                    id INTEGER PRIMARY KEY CHECK(id=1), lastOrder INTEGER NOT NULL
+                );
+                INSERT INTO storyTavernOrderClock VALUES(1, MAX(
+                    COALESCE((SELECT MAX(tavernOrder) FROM storyWorldBookEntries),0),
+                    COALESCE((SELECT MAX(tavernOrder) FROM storyRegexRules),0)));
+                CREATE TRIGGER storyEntryOrder AFTER INSERT ON storyWorldBookEntries WHEN NEW.tavernOrder IS NULL BEGIN
+                    UPDATE storyTavernOrderClock SET lastOrder=lastOrder+1;
+                    UPDATE storyWorldBookEntries SET tavernOrder=(SELECT lastOrder FROM storyTavernOrderClock) WHERE id=NEW.id;
+                END;
+                CREATE TRIGGER storyRuleOrder AFTER INSERT ON storyRegexRules WHEN NEW.tavernOrder IS NULL BEGIN
+                    UPDATE storyTavernOrderClock SET lastOrder=lastOrder+1;
+                    UPDATE storyRegexRules SET tavernOrder=(SELECT lastOrder FROM storyTavernOrderClock) WHERE id=NEW.id;
+                END;
+                """)
+        }
         return migrator
     }
 }

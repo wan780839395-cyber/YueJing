@@ -77,7 +77,7 @@ struct LibraryPlannedEntriesView: View {
             }
 
             Text(features.contains(.comics)
-                 ? "AI 故事已支持选书选角、预设导入、本局记忆补记、幕末分支及 BYOK 确认后生成；漫画聚合仍为规划入口。"
+                 ? "生成故事需要自备模型。也可以离线写消息、整理角色和查看已保存的分支。"
                  : "已支持本地 TXT 与非 DRM 可重排 EPUB 2/3（含内嵌封面与文字占位回退）；支持 EPUB 本地书签，不支持固定版式、DRM、脚本及联网资源。")
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
@@ -219,13 +219,13 @@ struct LibraryPlannedEntriesView: View {
 
     private func portalHeadline(_ feature: LibraryPlannedFeature) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("从藏书原典，亲历平行时空")
+            Text("把故事交到你手里")
                 .font(.system(.title3, design: .serif).weight(.bold))
                 .foregroundStyle(appearance.foreground)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("任选书架中的 TXT / EPUB，借原著人物双目或自创身份切入原著开篇；任意落定幕次均可另走一路，原路与证据完整保留。")
+            Text("用自己的身份参加群聊，或接着上次的对话。遇到想重选的那一刻，就从那里另开一条分支。")
                 .font(.footnote)
                 .lineSpacing(3.5)
                 .foregroundStyle(appearance.secondary)

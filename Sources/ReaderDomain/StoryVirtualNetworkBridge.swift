@@ -73,13 +73,127 @@ public struct StoryToolCoordinationResult: Sendable, Equatable {
     public let conflictNotice: String?
 }
 
+/// The two chat-completion function formats have different declaration,
+/// selection, assistant and result shapes. Never infer an execution grant from
+/// a response. Check the entire batch before running the first handler.
+struct StoryChatToolWire {
+    typealias Object = [String: Any]
+    let legacy: Bool
+    let declared: [Object]?
+    let choice: Any?
+
+    static func isMixed(_ root: Object) -> Bool {
+        (root["tools"] != nil || root["tool_choice"] != nil)
+            && (root["functions"] != nil || root["function_call"] != nil)
+    }
+
+    init(_ root: Object) throws {
+        guard !Self.isMixed(root) else { throw StoryModelTransportError.unsupportedTools }
+        let old = root["functions"] != nil || root["function_call"] != nil
+        legacy = old
+        choice = root[old ? "function_call" : "tool_choice"]
+        if let list = root[old ? "functions" : "tools"] {
+            guard let entries = list as? [Object] else { throw StoryModelTransportError.unsupportedTools }
+            var names = Set<String>()
+            declared = try entries.map { entry in
+                guard old || entry["type"] == nil || entry["type"] as? String == "function",
+                      let fn = old ? Optional(entry) : (entry["function"] as? Object),
+                      let name = fn["name"] as? String, !name.isEmpty, names.insert(name).inserted
+                else { throw StoryModelTransportError.unsupportedTools }
+                return fn
+            }
+        } else {
+            declared = nil
+        }
+    }
+
+    func check(_ calls: [StoryToolCall], requireDeclarations: Bool) throws {
+        guard let first = calls.first, !first.legacy || calls.count == 1,
+              !legacy || first.legacy,
+              (!requireDeclarations && !first.legacy) || declared != nil,
+              Set(calls.map(\.id)).count == calls.count else { throw StoryModelTransportError.unsupportedTools }
+        var forced: String?
+        if let choice {
+            if let mode = choice as? String {
+                guard mode == "auto" || (!legacy && mode == "required") else {
+                    throw StoryModelTransportError.unsupportedTools
+                }
+            } else {
+                guard let entry = choice as? Object,
+                      legacy || entry["type"] == nil || entry["type"] as? String == "function",
+                      let fn = legacy ? Optional(entry) : (entry["function"] as? Object),
+                      let name = fn["name"] as? String, !name.isEmpty
+                else { throw StoryModelTransportError.unsupportedTools }
+                forced = name
+            }
+        }
+        let names = declared.map { Set($0.compactMap { $0["name"] as? String }) }
+        for call in calls {
+            guard call.legacy == first.legacy, !call.id.isEmpty, !call.name.isEmpty,
+                  names?.contains(call.name) != false, forced == nil || forced == call.name else {
+                throw StoryModelTransportError.unsupportedTools
+            }
+            guard (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) is Object else {
+                throw StoryModelTransportError.malformed
+            }
+        }
+    }
+}
+
 /// Reconciles YueJing's native `tools` declarations with request payload edits made by a plugin's
 /// `window.fetch` hook: preserves native `tools` by default, and yields gracefully with diagnostics
 /// when a plugin injects or overrides its own foreign tool wrapper shell.
 public enum StoryToolCoordinationGuard {
+    public enum ModelApproval: Sendable, Equatable {
+        case script, additional, changedModel, multipleCandidates
+    }
+
+    /// The user's send covers one backend dispatch to the configured model. Reserve its
+    /// attempt slot before suspending so simultaneous fetches cannot both use that approval.
+    public static func approvalForBackendFetch(previousAttempts: Int, originalBody: Data,
+                                               mergedBody: Data, configuredModel: String) -> ModelApproval? {
+        guard previousAttempts == 0 else { return .additional }
+        guard let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any],
+              let merged = (try? JSONSerialization.jsonObject(with: mergedBody)) as? [String: Any] else {
+            return .script
+        }
+        if let model = merged["model"], (model as? String) != configuredModel { return .changedModel }
+        func expanded(_ before: [String: Any], _ after: [String: Any]) -> Bool {
+            for key in ["n", "best_of", "candidateCount", "candidate_count"] {
+                guard let value = after[key], !sameJSON(before[key], value) else { continue }
+                guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      number.doubleValue <= ((before[key] as? NSNumber)?.doubleValue ?? 1) else { return true }
+            }
+            return false
+        }
+        if expanded(original, merged) { return .multipleCandidates }
+        for key in ["generationConfig", "generation_config"] {
+            if let after = merged[key] as? [String: Any],
+               expanded(original[key] as? [String: Any] ?? [:], after) { return .multipleCandidates }
+        }
+        return nil
+    }
+
     private static let disallowedCredentialKeys: Set<String> = [
-        "api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers"
+        "api_key", "custom_url", "reverse_proxy", "proxy_password", "custom_include_headers",
+        "authorization", "api-key", "x-api-key", "headers", "access_token", "token", "password", "endpoint", "url",
+        "base_url", "api_url", "api_base", "api_token", "proxy_url", "proxy_authorization", "auth_token",
+        "cookie", "credentials", "custom_headers", "extra_headers"
     ]
+    private static let normalizedCredentialKeys = Set(disallowedCredentialKeys.map(normalizedKey))
+    private static func normalizedKey(_ key: String) -> String {
+        key.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+    /// Only transport metadata is filtered. Nested tool schemas may legitimately declare
+    /// arguments called url, token, or password and are not connection settings.
+    private static func removingTransportSettings(_ body: [String: Any]) -> [String: Any] {
+        var safe = body.filter { !normalizedCredentialKeys.contains(normalizedKey($0.key)) }
+        for (key, value) in body where ["customapi", "api", "connection", "settings", "proxy", "provider", "transport"]
+            .contains(normalizedKey(key)) {
+            if let object = value as? [String: Any] { safe[key] = removingTransportSettings(object) }
+        }
+        return safe
+    }
 
     private static let virtualMetadataKeys: Set<String> = [
         "type", "chat_completion_source", "custom_prompt_post_processing", "stream_openai",
@@ -93,11 +207,8 @@ public enum StoryToolCoordinationGuard {
     }
 
     private static func compare(_ original: [String: Any], _ merged: [String: Any]) -> StoryPluginNetworkReceipt.Comparison {
-        let excluded = virtualMetadataKeys.union(disallowedCredentialKeys).union([
-            "authorization", "api-key", "x-api-key", "headers", "access_token", "token", "password", "endpoint", "url"
-        ])
         func parameters(_ object: [String: Any]) -> [String: Any] {
-            object.filter { $0.key != "messages" && !excluded.contains($0.key.lowercased()) }
+            removingTransportSettings(object).filter { $0.key != "messages" && !virtualMetadataKeys.contains($0.key.lowercased()) }
         }
         func textCount(_ messages: [[String: Any]]?) -> Int? {
             guard let messages else { return nil }
@@ -139,35 +250,90 @@ public enum StoryToolCoordinationGuard {
         }
     }
 
+    /// The next request's local working copy must not replicate opaque
+    /// thought signatures into processor state. Reattach only to the same
+    /// unchanged assistant invocation in the same model's wire request.
+    private static func projectingToolSignatures(in body: inout [String: Any], from original: [String: Any]? = nil) {
+        typealias Object = [String: Any]
+        guard var messages = body["messages"] as? [Object] else { return }
+        let prior = original?["messages"] as? [Object] ?? []
+        let sameModel: Bool
+        if let name = body["model"] as? String, let source = original?["model"] as? String {
+            sameModel = name.utf8.elementsEqual(source.utf8)
+        } else { sameModel = false }
+        func withoutSignature(_ call: Object) -> Object {
+            var value = call
+            guard var extra = call["extra_content"] as? Object, var google = extra["google"] as? Object,
+                  google.removeValue(forKey: "thought_signature") != nil else { return call }
+            extra["google"] = google.isEmpty ? nil : google
+            value["extra_content"] = extra.isEmpty ? nil : extra
+            return value
+        }
+        for i in messages.indices {
+            guard let calls = messages[i]["tool_calls"] as? [Object] else { continue }
+            messages[i]["tool_calls"] = calls.map(withoutSignature)
+            guard sameModel, prior.indices.contains(i), prior[i]["role"] as? String == "assistant",
+                  let frozen = prior[i]["tool_calls"] as? [Object] else { continue }
+            var projected = prior[i]
+            projected["tool_calls"] = frozen.map(withoutSignature)
+            guard let expected = try? JSONSerialization.data(withJSONObject: projected, options: .sortedKeys),
+                  let current = try? JSONSerialization.data(withJSONObject: messages[i], options: .sortedKeys),
+                  expected == current else { continue }
+            messages[i]["tool_calls"] = frozen
+        }
+        body["messages"] = messages
+    }
+
     /// Decorate only the copy seen by the virtual ST fetch hook, never the confirmed wire body.
     public static func prepareVirtualPluginRequestBody(
         _ originalBody: Data,
         generationType: StoryGenerationType = .normal,
         chatCompletionSource: String = "custom"
     ) -> Data {
-        guard var body = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
-            return originalBody
+        guard let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
+            return Data("{}".utf8)
         }
+        var body = removingTransportSettings(original)
+        projectingToolSignatures(in: &body)
         if body["type"] == nil { body["type"] = generationType.rawValue }
         if body["chat_completion_source"] == nil {
             let source = chatCompletionSource.trimmingCharacters(in: .whitespacesAndNewlines)
             body["chat_completion_source"] = source.isEmpty ? "custom" : source
         }
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? originalBody
+        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
     }
 
     public static func nativeToolNames(fromBody body: Data) -> Set<String> {
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let tools = root["tools"] as? [[String: Any]] else {
+              !StoryChatToolWire.isMixed(root), root["tool_choice"] as? String != "none",
+              root["function_call"] as? String != "none",
+              let tools = (root["tools"] ?? root["functions"]) as? [[String: Any]] else {
             return []
         }
         return Set(tools.compactMap { toolName(in: $0) })
     }
 
+    public static func validateCalls(_ calls: [StoryVirtualResponseParser.ParsedCall], in body: Data?,
+                                     originalBody: Data? = nil) throws {
+        guard !calls.isEmpty else { return }
+        guard let body, let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            throw StoryModelTransportError.unsupportedTools
+        }
+        let batch = calls.map(\.wireCall)
+        try StoryChatToolWire(root).check(batch, requireDeclarations: true)
+        if let originalBody, let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] {
+            let originalChoice = original["tool_choice"] ?? original["function_call"]
+            if originalChoice is [String: Any] || originalChoice as? String == "none" {
+                try StoryChatToolWire(original).check(batch, requireDeclarations: true)
+            }
+        }
+    }
+
     public static func reconcile(
         originalBody: Data,
         pluginBody: Data,
-        nativeToolNames: Set<String>
+        nativeToolNames: Set<String>,
+        registeredScriptTools: Set<String> = []
     ) -> StoryToolCoordinationResult {
         // Even a malformed original must not let an unfiltered plugin payload reach the network.
         let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any]
@@ -182,9 +348,7 @@ public enum StoryToolCoordinationGuard {
             )
         }
 
-        for blocked in disallowedCredentialKeys {
-            merged.removeValue(forKey: blocked)
-        }
+        merged = removingTransportSettings(merged)
         // Strip only top-level ST additions. An explicitly configured vendor field wins on collision.
         for key in virtualMetadataKeys {
             merged[key] = originalObj[key]
@@ -197,18 +361,33 @@ public enum StoryToolCoordinationGuard {
            let origModel = originalObj["model"] {
             merged["model"] = origModel
         }
+        projectingToolSignatures(in: &merged, from: originalObj)
 
-        let pluginTools = merged["tools"] as? [[String: Any]]
+        let legacy = merged["functions"] != nil || merged["function_call"] != nil
+        let declarations = legacy ? "functions" : "tools"
+        let choiceKey = legacy ? "function_call" : "tool_choice"
+        let pluginTools = merged[declarations] as? [[String: Any]]
         let pluginToolNames = Set((pluginTools ?? []).compactMap { toolName(in: $0) })
-        let foreignToolNames = pluginToolNames.subtracting(nativeToolNames).sorted()
-        let forcedChoiceName = forcedFunctionName(in: merged["tool_choice"])
-        let choiceIsForeign = forcedChoiceName.map { !nativeToolNames.contains($0) } ?? false
+        let coordinated = nativeToolNames.union(registeredScriptTools)
+        let foreignToolNames = pluginToolNames.subtracting(coordinated).sorted()
+        let forcedChoiceName = forcedFunctionName(in: merged[choiceKey])
+        let choiceIsForeign = forcedChoiceName.map { !coordinated.contains($0) } ?? false
 
         var disablesNativeLoop = false
         var nativePreserved = !nativeToolNames.isEmpty
         var notice: String?
 
-        if !nativeToolNames.isEmpty {
+        if StoryChatToolWire.isMixed(merged) {
+            disablesNativeLoop = true
+            nativePreserved = false
+            notice = "请求同时含新旧两种工具格式，已阻止混用。"
+        } else if originalObj["tool_choice"] as? String == "none" || originalObj["function_call"] as? String == "none"
+                   || merged[choiceKey] as? String == "none" {
+            disablesNativeLoop = true
+            nativePreserved = false
+            merged[choiceKey] = "none"
+            notice = "本轮明确关闭了工具调用，未启用原生工具。"
+        } else if !nativeToolNames.isEmpty {
             if !foreignToolNames.isEmpty || choiceIsForeign {
                 disablesNativeLoop = true
                 nativePreserved = false
@@ -217,21 +396,18 @@ public enum StoryToolCoordinationGuard {
                     .joined(separator: "、")
                 notice = "检测到插件注入了自有工具外壳（\(namesText)），本轮已自动避让原生工具循环。"
             } else if pluginTools == nil || pluginTools?.isEmpty == true {
-                if let choice = merged["tool_choice"] as? String, choice == "none" {
+                let originalLegacy = originalObj["functions"] != nil
+                if originalLegacy == legacy || (merged[choiceKey] == nil && pluginTools == nil) {
+                    let originalKey = originalLegacy ? "functions" : "tools"
+                    let originalChoice = originalLegacy ? "function_call" : "tool_choice"
+                    merged[originalKey] = originalObj[originalKey]
+                    if merged[originalChoice] == nil { merged[originalChoice] = originalObj[originalChoice] }
+                } else {
                     disablesNativeLoop = true
                     nativePreserved = false
-                    notice = "检测到插件将 tool_choice 设为 none，本轮已自动避让原生工具调用。"
-                } else {
-                    if let origTools = originalObj["tools"] {
-                        merged["tools"] = origTools
-                    }
-                    if merged["tool_choice"] == nil, let origChoice = originalObj["tool_choice"] {
-                        merged["tool_choice"] = origChoice
-                    }
-                    nativePreserved = true
                 }
             }
-        } else if !foreignToolNames.isEmpty || forcedChoiceName != nil {
+        } else if !foreignToolNames.isEmpty || choiceIsForeign {
             disablesNativeLoop = true
             nativePreserved = false
         }
@@ -247,6 +423,25 @@ public enum StoryToolCoordinationGuard {
         )
     }
 
+    /// The second, native round cannot dispatch JavaScript tools. Never advertise
+    /// those tools there or replay a call that has already run in the web view.
+    public static func nativeFollowUpBody(_ data: Data?, scriptTools: Set<String>) -> Data? {
+        guard let data, !scriptTools.isEmpty,
+              var body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return data }
+        for key in ["tools", "functions"] {
+            guard let tools = body[key] as? [[String: Any]] else { continue }
+            let native = tools.filter { !scriptTools.contains(toolName(in: $0) ?? "") }
+            if native.isEmpty { body.removeValue(forKey: key) }
+            else { body[key] = native }
+        }
+        for key in ["tool_choice", "function_call"] {
+            if let name = forcedFunctionName(in: body[key]), scriptTools.contains(name) {
+                body.removeValue(forKey: key)
+            }
+        }
+        return try? JSONSerialization.data(withJSONObject: body)
+    }
+
     private static func toolName(in entry: [String: Any]) -> String? {
         if let fn = entry["function"] as? [String: Any],
            let name = fn["name"] as? String, !name.isEmpty {
@@ -259,12 +454,8 @@ public enum StoryToolCoordinationGuard {
     }
 
     private static func forcedFunctionName(in choice: Any?) -> String? {
-        guard let dict = choice as? [String: Any],
-              let fn = dict["function"] as? [String: Any],
-              let name = fn["name"] as? String, !name.isEmpty else {
-            return nil
-        }
-        return name
+        guard let dict = choice as? [String: Any] else { return nil }
+        return toolName(in: dict)
     }
 }
 
@@ -275,6 +466,11 @@ public enum StoryVirtualResponseParser {
         public let id: String
         public let name: String
         public let arguments: String
+        var legacy = false
+        var thoughtSignature: String? = nil
+        var wireCall: StoryToolCall {
+            StoryToolCall(id: id, name: name, arguments: arguments, legacy: legacy, thoughtSignature: thoughtSignature)
+        }
     }
 
     public struct Outcome: Sendable, Equatable {
@@ -333,7 +529,9 @@ public enum StoryVirtualResponseParser {
             _ = try parser.feed(10)
         }
         let reply = try parser.finishReply()
-        let calls = reply.calls.map { ParsedCall(id: $0.id, name: $0.name, arguments: $0.arguments) }
+        let calls = reply.calls.map {
+            ParsedCall(id: $0.id, name: $0.name, arguments: $0.arguments, legacy: $0.legacy, thoughtSignature: $0.thoughtSignature)
+        }
         return Outcome(text: reply.text, toolCalls: calls)
     }
 
@@ -385,6 +583,33 @@ public enum StoryVirtualResponseParser {
     }
 }
 
+/// Streams are identified by the native request, never by a plugin-supplied
+/// message index. The SSE parser only appends complete UTF-8 scalars. Counting
+/// Characters here would drop a combining mark added to the last grapheme.
+public struct StoryVirtualOutputStream: Sendable {
+    public private(set) var sequence = 0
+    public private(set) var received = 0
+    private var byteCount = 0
+    public init() {}
+
+    public mutating func append(_ parser: StoryModelSSEParser) -> String? {
+        let bytes = parser.text.utf8
+        guard bytes.count > byteCount else { return nil }
+        let delta = String(decoding: bytes.dropFirst(byteCount), as: UTF8.self)
+        byteCount = bytes.count
+        sequence += 1
+        return delta
+    }
+
+    /// A processor can withhold or coalesce several packets. Its visible
+    /// previews are cumulative, so a late acknowledgement must not rewind UI.
+    public mutating func acceptsPreview(_ number: Int) -> Bool {
+        guard number > received, number <= sequence else { return false }
+        received = number
+        return true
+    }
+}
+
 public struct StoryVirtualGenerationResult: Sendable {
     public let text: String
     public let rawCalls: [StoryVirtualResponseParser.ParsedCall]
@@ -407,6 +632,49 @@ public struct StoryVirtualGenerationResult: Sendable {
     }
 }
 
+/// One prepared preview can use one WebKit document. A native tool continuation
+/// may reuse that grant, but no other draft, generation type or page may do so.
+public struct StoryVirtualGenerationEligibility: Sendable {
+    public private(set) var requestID: UUID?
+    private var generation: StoryGenerationType?
+    private var page: String?
+    private var inFlight = false
+
+    public init() {}
+
+    public mutating func begin(_ id: UUID) {
+        self = Self()
+        requestID = id
+    }
+
+    public func preparing(_ id: UUID) -> Bool { requestID == id && page == nil }
+
+    public mutating func bind(_ id: UUID, generation: StoryGenerationType, page: String) {
+        guard preparing(id), !page.isEmpty else { return }
+        self.generation = generation
+        self.page = page
+    }
+
+    public mutating func claim(_ id: UUID, generation: StoryGenerationType, page: String) -> Bool {
+        guard requestID == id, self.generation == generation, self.page == page, !inFlight else { return false }
+        inFlight = true
+        return true
+    }
+
+    public mutating func finishRound(_ id: UUID, awaitingTool: Bool) {
+        guard requestID == id, inFlight else { return }
+        if awaitingTool { inFlight = false } else { self = Self() }
+    }
+
+    public mutating func invalidate(_ id: UUID? = nil) {
+        if id == nil || requestID == id { self = Self() }
+    }
+
+    public mutating func discardDocument() {
+        if page != nil { self = Self() }
+    }
+}
+
 /// App-level bridge seam registered by the active UI runtime so `StoryGeneration` can
 /// pass prepared payloads through an open ST-Host `window.fetch` hook without leaking credentials
 /// into WebKit or adding a WebKit dependency inside `ReaderDomainTests`.
@@ -423,6 +691,7 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
     ) async throws -> StoryVirtualGenerationResult?
 
     public typealias TurnExecutor = @Sendable (
+        _ requestID: UUID,
         _ sessionID: UUID,
         _ configuration: StoryModelConfiguration,
         _ body: Data,
@@ -436,7 +705,7 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
     private var registeredExecutor: TurnExecutor?
 
     public func register(_ executor: @escaping Executor) {
-        registerTurnExecutor { sessionID, configuration, body, _, names, approval, partial in
+        registerTurnExecutor { _, sessionID, configuration, body, _, names, approval, partial in
             try await executor(sessionID, configuration, body, names, approval, partial)
         }
     }
@@ -450,6 +719,7 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
     }
 
     func executeIfRegistered(
+        requestID: UUID = UUID(),
         sessionID: UUID,
         configuration: StoryModelConfiguration,
         body: Data,
@@ -460,6 +730,6 @@ public final class StoryVirtualGenerationBridge: @unchecked Sendable {
     ) async throws -> StoryVirtualGenerationResult? {
         let executor = lock.withLock { registeredExecutor }
         guard let executor else { return nil }
-        return try await executor(sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial)
+        return try await executor(requestID, sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial)
     }
 }

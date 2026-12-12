@@ -447,11 +447,12 @@ def parse_log_for_spec(group, spec, raw, code, timed_out, *, action="test"):
     # Signature-only adapter is explicit; line numbers and argument rows refer to ORIGINAL raw bytes.
     events["raw_sha256"] = compat.digest_bytes(raw)
     events["signature_adapter"] = sorted(arguments)
+    original_lines = raw.decode("utf-8").splitlines()
     for case in events["cases"]:
         for key in ("starts", "finishes", "skips", "issues"):
             for row in case[key]:
                 if "text" in row:
-                    row["text"] = raw.decode("utf-8").splitlines()[row["line"] - 1]
+                    row["text"] = original_lines[row["line"] - 1]
     require(events["parser_complete"] and not events["unexpected"] and not events["unknown_test_lines"], "Impure/incomplete events")
     require(events["totals"] == dict(passed=len(names), failed=0, skipped=0, unexecuted=0, unfinished=0, ambiguous=0), "Native case totals differ")
     for case in events["cases"]:

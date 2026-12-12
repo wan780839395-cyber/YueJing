@@ -78,7 +78,7 @@ class AggregationTests(unittest.TestCase):
         fake_evidence(self.root)
         result = reporting.build_report(self.root, HEAD, RUN, step_outcomes())
         self.assertTrue(result['passed'])
-        self.assertEqual(result['totals']['passed'], 214)
+        self.assertEqual(result['totals']['passed'], inventory.TOTAL)
         self.assertEqual(result['native_commands_started'], 0)
 
     def test_multiple_groups_and_multiple_cases_all_reported(self):
@@ -107,7 +107,9 @@ class AggregationTests(unittest.TestCase):
         put(host, dict(source_commit='wrong', run_id=RUN, run_attempt='1'))
         result = audit.audit_evidence(self.root, HEAD, RUN)
         self.assertEqual({e['target'] for e in result['errors']}, {'TXTCoreTests','ReaderDomainTests','TXTBlockDecoderTests','YueJingHostTests'})
-        self.assertEqual(result['groups'][-1]['totals']['passed'], 3)
+        by_target = {g['target']: g for g in result['groups']}
+        for target in ('YueJingCanvasTests', 'YueJingEPUBUITests'):
+            self.assertEqual(by_target[target]['totals']['passed'], inventory.COUNTS[target])
         self.assertFalse(result['full_selected_passed'])
 
     def test_missing_preparation_marks_every_group_unexecuted(self):
@@ -115,7 +117,7 @@ class AggregationTests(unittest.TestCase):
         steps['dependencies']['outcome'] = 'failure'
         result = reporting.build_report(self.root, HEAD, RUN, steps)
         self.assertFalse(result['passed'])
-        self.assertEqual(result['totals']['unexecuted'], 214)
+        self.assertEqual(result['totals']['unexecuted'], inventory.TOTAL)
         self.assertEqual(len(result['groups']), 8)
         self.assertTrue(any(p['target']=='dependencies' for p in result['problems']))
 
@@ -142,9 +144,9 @@ class AggregationTests(unittest.TestCase):
         self.assertTrue(all(n[0] in md.read_text(encoding='utf-8') for n in failures.values()))
 
     def test_strict_gate_collects_multiple_group_errors(self):
-        from check_task3_validation import synthetic_fixture
+        from check_task3_validation import synthetic_fixture, synthetic_export
         env = dict(GITHUB_SHA=HEAD,GITHUB_RUN_ID=RUN,GITHUB_RUN_ATTEMPT='1',GITHUB_EVENT_NAME='workflow_dispatch')
-        with patch.object(gate,'ROOT',self.root), patch.object(gate,'OUT',self.root/'task3'), patch.dict(os.environ,env):
+        with patch.object(gate,'ROOT',self.root), patch.object(gate,'OUT',self.root/'task3'), patch.dict(os.environ,env), synthetic_export(self.root):
             synthetic_fixture(self.root)
             self.assertTrue(gate.collect_all_test_evidence()['passed'])
             (self.root/'task3/TXTCoreTests-counts.json').write_text('{',encoding='utf-8')
@@ -169,7 +171,8 @@ class AggregationTests(unittest.TestCase):
 
     def test_actual_workflow_conditions_continue_after_two_failures(self):
         workflow = (ROOT/'.github/workflows/task3-validate.yml').read_text(encoding='utf-8')
-        blocks = re.split(r'^      - name: ',workflow,flags=re.M)[1:]
+        from check_task3_validation import workflow_job, check_job_timeouts
+        blocks = re.split(r'^      - name: ',workflow_job(workflow, 'validate'),flags=re.M)[1:]
         by_id = {re.search(r'^        id: (\w+)$',b,re.M)[1]:b for b in blocks if re.search(r'^        id: (\w+)$',b,re.M)}
         outcomes = step_outcomes()
         outcomes['host_preflight'] = dict(outcome='skipped')
@@ -194,7 +197,7 @@ class AggregationTests(unittest.TestCase):
         for key in reporting.GROUP_STEPS.values():
             self.assertFalse(condition(key), key)
         self.assertTrue(condition('validation_summary'))
-        self.assertEqual(re.findall(r'^\s+timeout-minutes: (\d+)\s*$',workflow,re.M),['60','12','23','10','30','45'])
+        check_job_timeouts(workflow)
         self.assertEqual(workflow.count('id: validation_summary'),1)
         self.assertEqual(workflow.count('python3 -B scripts/task3_validation_report.py'),1)
 

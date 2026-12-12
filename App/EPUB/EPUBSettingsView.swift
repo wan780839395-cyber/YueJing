@@ -20,13 +20,13 @@ struct EPUBSettingsView: View {
     let appearance: ReaderToolAppearance
     let userFontID: String?
     let onUserFontChange: @MainActor (EPUBUserFont?) -> Void
-    let onStartAIStory: (@MainActor () -> Void)?
     @State private var draft: ReaderPreferences
     @State private var showDiagnostics = false
     @State private var showRestore = false
     @State private var previewFontRevision = 0
     private enum SettingsGroup: String { case common, more }
     @State private var settingsGroup: SettingsGroup = .common
+    @Namespace private var groupMark
     @State private var focusSourceOnAppear = false
     @AccessibilityFocusState private var controlFocus: String?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -48,8 +48,7 @@ struct EPUBSettingsView: View {
         close: @escaping @MainActor () -> Void,
         appearance: ReaderToolAppearance,
         userFontID: String? = nil,
-        onUserFontChange: @escaping @MainActor (EPUBUserFont?) -> Void = { _ in },
-        onStartAIStory: (@MainActor () -> Void)? = nil
+        onUserFontChange: @escaping @MainActor (EPUBUserFont?) -> Void = { _ in }
     ) {
         _preferences = preferences
         _readingMode = readingMode
@@ -66,7 +65,6 @@ struct EPUBSettingsView: View {
         self.appearance = appearance
         self.userFontID = userFontID
         self.onUserFontChange = onUserFontChange
-        self.onStartAIStory = onStartAIStory
         _draft = State(initialValue: preferences.wrappedValue.validated)
     }
 
@@ -96,42 +94,6 @@ struct EPUBSettingsView: View {
                         commonContent
                     } else {
                         moreContent
-                        if let onStartAIStory {
-                            Button {
-                                close()
-                                onStartAIStory()
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "sparkles")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(appearance.accent)
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("从此书开启 AI 故事")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(appearance.foreground)
-                                        Text("以当前书目为世界观直接进入故事剧场")
-                                            .font(.caption)
-                                            .foregroundStyle(appearance.secondary)
-                                    }
-                                    Spacer(minLength: 4)
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(appearance.secondary)
-                                        .accessibilityHidden(true)
-                                }
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(appearance.accentSoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.75)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("reader.epub.settings.startAIStory")
-                        }
                     }
                     ReadingTimeSummary(scope: .currentBook)
                         .foregroundStyle(appearance.secondary)
@@ -195,6 +157,7 @@ struct EPUBSettingsView: View {
             groupButton("常用", symbol: "textformat.size", group: .common)
             groupButton("更多", symbol: "slider.horizontal.3", group: .more)
         }
+        .animation(reduceMotion ? nil : ReaderMotion.selectionFeedback, value: settingsGroup)
         .padding(4)
         .background(appearance.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
@@ -211,13 +174,7 @@ struct EPUBSettingsView: View {
         return Button {
             guard isActive() else { return }
             focusSourceOnAppear = false
-            if reduceMotion {
-                settingsGroup = group
-            } else {
-                withAnimation(ReaderMotion.selectionFeedback) {
-                    settingsGroup = group
-                }
-            }
+            settingsGroup = group
             if voiceOver { controlFocus = "group.\(group.rawValue)" }
         } label: {
             Label(title, systemImage: symbol)
@@ -228,11 +185,7 @@ struct EPUBSettingsView: View {
         }
         .buttonStyle(ReaderCompactButtonStyle(tint: selected ? appearance.accent : appearance.secondary, cornerRadius: 12))
         .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? appearance.elevatedSurface : .clear)
-                .shadow(color: selected ? appearance.subtleShadow : .clear, radius: 4, x: 0, y: 1)
-                .opacity(isActive() ? 1 : 0.4)
-                .allowsHitTesting(false).accessibilityHidden(true)
+            ReaderPanelSelection(selected: selected, appearance: appearance, tint: appearance.accent, namespace: groupMark)
         }
         .disabled(!isActive())
         .accessibilityValue(selected ? "已选择" : "未选择")
@@ -639,40 +592,7 @@ struct EPUBSettingsView: View {
             commitDraft()
         } label: {
             VStack(spacing: 8) {
-                // Miniature paper specimen swatch matching TXT reader
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("阅")
-                            .font(.system(size: 18, weight: .semibold, design: .serif))
-                            .foregroundStyle(Color(uiColor: theme.foreground))
-                        Spacer(minLength: 0)
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(appearance.accent)
-                            .opacity(selected ? 1 : 0)
-                            .animation(selectionAnimation, value: selectionMotionKey)
-                            .transaction { if reduceMotion { $0.animation = nil } }
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Capsule()
-                            .fill(Color(uiColor: theme.foreground).opacity(0.32))
-                            .frame(height: 2.5)
-                        Capsule()
-                            .fill(Color(uiColor: theme.foreground).opacity(0.20))
-                            .frame(width: 34, height: 2.5)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
-                .background(Color(uiColor: theme.background), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(
-                            selected ? appearance.accent : appearance.edge.opacity(0.85),
-                            lineWidth: selected ? 1.6 : 0.65
-                        )
-                }
-                .accessibilityHidden(true)
+                ReaderThemeSample(theme: theme, selected: selected, appearance: appearance)
 
                 Text(theme.title)
                     .font(.caption.weight(selected ? .semibold : .medium))

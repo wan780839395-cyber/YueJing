@@ -41,7 +41,7 @@ struct ReaderDirectoryChapterRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // Subtle vertical bookmark indicator for the active chapter
+            // The current chapter can be independent of any saved bookmarks.
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                 .fill(isCurrent ? appearance.accent : Color.clear)
                 .frame(width: 3, height: 22)
@@ -112,7 +112,7 @@ struct ReaderDirectoryChapterRow: View {
     @ViewBuilder
     private var currentCheckmark: some View {
         if isCurrent {
-            Image(systemName: "bookmark.fill")
+            Image(systemName: "book.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(appearance.accent)
                 .accessibilityHidden(true)

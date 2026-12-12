@@ -291,40 +291,7 @@ struct ReaderSettingsView: View {
             draft.theme = theme; commitDraft()
         } label: {
             VStack(spacing: 8) {
-                // Miniature paper specimen swatch
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("阅")
-                            .font(.system(size: 18, weight: .semibold, design: .serif))
-                            .foregroundStyle(Color(uiColor: theme.foreground))
-                        Spacer(minLength: 0)
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(appearance.accent)
-                            .opacity(selected ? 1 : 0)
-                            .animation(selectionAnimation, value: selectionMotionKey)
-                            .transaction { if reduceMotion { $0.animation = nil } }
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Capsule()
-                            .fill(Color(uiColor: theme.foreground).opacity(0.32))
-                            .frame(height: 2.5)
-                        Capsule()
-                            .fill(Color(uiColor: theme.foreground).opacity(0.20))
-                            .frame(width: 34, height: 2.5)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
-                .background(Color(uiColor: theme.background), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(
-                            selected ? appearance.accent : appearance.edge.opacity(0.85),
-                            lineWidth: selected ? 1.6 : 0.65
-                        )
-                }
-                .accessibilityHidden(true)
+                ReaderThemeSample(theme: theme, selected: selected, appearance: appearance)
 
                 Text(theme.title)
                     .font(.caption.weight(selected ? .semibold : .medium))

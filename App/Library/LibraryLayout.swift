@@ -2,6 +2,7 @@ import Foundation
 
 enum LibrarySection: String, CaseIterable, Sendable {
     case shelf, explore, settings
+    var topAnchor: String { "library.top." + rawValue }
     var title: String {
         switch self { case .shelf: "书架"; case .explore: "探索"; case .settings: "设置" }
     }

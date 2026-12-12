@@ -450,25 +450,26 @@ struct StoryCharacterAttributesAllocatorView: View {
             }
 
             if attributes.enabled {
-                HStack(spacing: 8) {
-                    Text("属性已用 \(attributes.totalAllocated) 点")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(goldAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(goldAccent.opacity(0.16), in: Capsule())
-
-                    if let rem = effectiveRemaining {
-                        Text("可用 \(rem) 点")
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(rem > 0 ? appearance.accent : appearance.secondary)
-                    } else {
-                        Text("∞ 无限点数")
-                            .font(.caption2.weight(.semibold))
+                StoryFittingRow {
+                    StoryFittingRow(spacing: 6, stackedSpacing: 3) {
+                        Text("属性已用 \(attributes.totalAllocated) 点")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(goldAccent)
-                    }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(goldAccent.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
 
-                    Spacer(minLength: 4)
+                        if let rem = effectiveRemaining {
+                            Text("可用 \(rem) 点")
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(rem > 0 ? appearance.accent : appearance.secondary)
+                        } else {
+                            Text("∞ 无限点数")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(goldAccent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Button {
                         StoryHaptics.selection()
@@ -480,6 +481,8 @@ struct StoryCharacterAttributesAllocatorView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(appearance.subtleSurface, in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("story.attributes.balanced")
@@ -504,6 +507,8 @@ struct StoryCharacterAttributesAllocatorView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(goldAccent.opacity(0.15), in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("story.attributes.random")
@@ -564,25 +569,20 @@ struct StoryCharacterAttributesAllocatorView: View {
         let canInc = score < StoryCharacterAttributes.maxScore && (effectiveRemaining.map { $0 > 0 } ?? true)
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(key.title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(goldAccent)
-                    .frame(width: 30, alignment: .leading)
+            StoryFittingRow(spacing: 6, stackedSpacing: 0) {
+                HStack(spacing: 6) {
+                    Text(key.title)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(goldAccent)
 
-                Text(tierText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tierTint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(tierTint.opacity(0.15), in: Capsule())
-
-                Text(key.detail)
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
+                    Text(tierText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tierTint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tierTint.opacity(0.15), in: Capsule())
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 6) {
                     Button {
@@ -594,8 +594,10 @@ struct StoryCharacterAttributesAllocatorView: View {
                         Image(systemName: "minus")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(canDec ? appearance.foreground : appearance.secondary.opacity(0.35))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .background(appearance.subtleSurface, in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canDec)
@@ -604,7 +606,8 @@ struct StoryCharacterAttributesAllocatorView: View {
                     Text("\(score)")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(tierTint)
-                        .frame(width: 22, alignment: .center)
+                        .fixedSize()
+                        .frame(minWidth: 22)
 
                     Button {
                         StoryHaptics.selection()
@@ -615,14 +618,21 @@ struct StoryCharacterAttributesAllocatorView: View {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(canInc ? appearance.foreground : appearance.secondary.opacity(0.35))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .background(appearance.subtleSurface, in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canInc)
                     .accessibilityLabel("增加\(key.title)")
                 }
             }
+
+            Text(key.detail)
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             GeometryReader { geo in
                 let fraction = CGFloat(score) / CGFloat(StoryCharacterAttributes.maxScore)
@@ -704,6 +714,8 @@ struct StoryAttributeRadarView: View {
     let goldAccent: Color
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .caption) private var legendWidth: CGFloat = 82
 
     private var keys: [StoryCharacterAttributeKey] {
         StoryCharacterAttributeKey.allCases
@@ -715,123 +727,24 @@ struct StoryAttributeRadarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            StoryFittingRow(stackedSpacing: 3) {
                 Text("六维面板（\(attributes.totalAllocated)/\(StoryCharacterAttributes.totalBudget)）")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(goldAccent)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("2 · 4 · 6 · 8 · 10")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(appearance.secondary.opacity(0.8))
             }
 
-            GeometryReader { geo in
-                let width = geo.size.width
-                let height = geo.size.height
-                let center = CGPoint(x: width * 0.5, y: height * 0.5)
-                let radarRadius = min(width * 0.27, height * 0.31)
-                let radarSize = radarRadius * 2
-
-                ZStack {
-                    // JOJO Stand-panel outer double concentric rings
-                    Circle()
-                        .stroke(goldAccent.opacity(0.24), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-                        .frame(width: radarSize + 18, height: radarSize + 18)
-                        .position(center)
-
-                    Circle()
-                        .stroke(goldAccent.opacity(0.45), lineWidth: 1.0)
-                        .frame(width: radarSize + 8, height: radarSize + 8)
-                        .position(center)
-
-                    // 5 concentric hexagon scale rings (2, 4, 6, 8, 10)
-                    ForEach([0.2, 0.4, 0.6, 0.8, 1.0], id: \.self) { level in
-                        StoryHexagonGridShape(scale: level)
-                            .stroke(
-                                level == 1.0 ? goldAccent.opacity(0.48) : appearance.edge.opacity(0.42),
-                                lineWidth: level == 1.0 ? 1.0 : 0.65
-                            )
-                            .frame(width: radarSize, height: radarSize)
-                            .position(center)
-                    }
-
-                    // 6 radial axes
-                    StoryHexagonAxesShape()
-                        .stroke(appearance.edge.opacity(0.45), lineWidth: 0.65)
-                        .frame(width: radarSize, height: radarSize)
-                        .position(center)
-
-                    // Data polygon fill + glow stroke
-                    StoryAttributeRadarPolygonShape(fractions: fractions)
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    goldAccent.opacity(appearance.isDarkSurface ? 0.46 : 0.36),
-                                    appearance.accent.opacity(appearance.isDarkSurface ? 0.24 : 0.18)
-                                ],
-                                center: .center,
-                                startRadius: 4,
-                                endRadius: radarRadius
-                            )
-                        )
-                        .frame(width: radarSize, height: radarSize)
-                        .position(center)
-                        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
-
-                    StoryAttributeRadarPolygonShape(fractions: fractions)
-                        .stroke(goldAccent, lineWidth: 1.8)
-                        .frame(width: radarSize, height: radarSize)
-                        .position(center)
-                        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
-
-                    // Highlighted vertex dots
-                    ForEach(0..<6, id: \.self) { idx in
-                        let angle = -CGFloat.pi / 2 + CGFloat(idx) * (CGFloat.pi / 3)
-                        let r = radarRadius * max(0.08, min(1.0, fractions[idx]))
-                        let vx = center.x + cos(angle) * r
-                        let vy = center.y + sin(angle) * r
-                        Circle()
-                            .fill(goldAccent)
-                            .frame(width: 6, height: 6)
-                            .overlay(Circle().stroke(Color.white.opacity(0.85), lineWidth: 1))
-                            .position(x: vx, y: vy)
-                            .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
-                    }
-
-                    // 6 outer vertex labels: dimension + score + tier badge
-                    ForEach(0..<6, id: \.self) { idx in
-                        let key = keys[idx]
-                        let score = attributes[key]
-                        let tierTint = storyAttributeTierColor(for: score, appearance: appearance, goldAccent: goldAccent)
-                        let angle = -CGFloat.pi / 2 + CGFloat(idx) * (CGFloat.pi / 3)
-                        let isTopOrBottom = (idx == 0 || idx == 3)
-                        let labelRadiusX = radarRadius + (isTopOrBottom ? 0 : 42)
-                        let labelRadiusY = radarRadius + (isTopOrBottom ? 25 : 22)
-                        let lx = center.x + cos(angle) * labelRadiusX
-                        let ly = center.y + sin(angle) * labelRadiusY
-
-                        VStack(spacing: 2) {
-                            HStack(spacing: 3) {
-                                Text(key.title)
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundStyle(appearance.foreground)
-                                Text("\(score)")
-                                    .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
-                                    .foregroundStyle(tierTint)
-                            }
-                            Text(key.tierLabel(for: score))
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(tierTint)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(tierTint.opacity(0.16), in: Capsule())
-                        }
-                        .fixedSize()
-                        .position(x: lx, y: ly)
-                    }
+            if typeSize > .large {
+                radarWithLegend
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    radarChart(inlineLabels: true).frame(minWidth: 254)
+                    radarWithLegend
                 }
             }
-            .frame(height: 244)
         }
         .padding(10)
         .background(appearance.subtleSurface.opacity(0.52), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -843,17 +756,179 @@ struct StoryAttributeRadarView: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("story.profile.attributeRadar")
     }
+
+    private var radarWithLegend: some View {
+        VStack(spacing: 8) {
+            radarChart(inlineLabels: false)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: legendWidth), spacing: 6)], spacing: 8) {
+                ForEach(keys, id: \.rawValue) { key in
+                    radarLabel(key)
+                }
+            }
+        }
+    }
+
+    private func radarLabel(_ key: StoryCharacterAttributeKey) -> some View {
+        let score = attributes[key]
+        let tint = storyAttributeTierColor(for: score, appearance: appearance, goldAccent: goldAccent)
+        return VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Text(key.title).foregroundStyle(appearance.foreground)
+                Text("\(score)").monospacedDigit().foregroundStyle(tint)
+            }
+            .font(.caption.weight(.bold))
+            Text(key.tierLabel(for: score))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(tint.opacity(0.16), in: Capsule())
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func radarChart(inlineLabels: Bool) -> some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let height = geo.size.height
+            let center = CGPoint(x: width * 0.5, y: height * 0.5)
+            let radarRadius = inlineLabels ? min(width * 0.27, height * 0.29) : min(width, height) * 0.38
+            let radarSize = radarRadius * 2
+
+            ZStack {
+                // JOJO Stand-panel outer double concentric rings
+                Circle()
+                    .stroke(goldAccent.opacity(0.24), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                    .frame(width: radarSize + 18, height: radarSize + 18)
+                    .position(center)
+
+                Circle()
+                    .stroke(goldAccent.opacity(0.45), lineWidth: 1.0)
+                    .frame(width: radarSize + 8, height: radarSize + 8)
+                    .position(center)
+
+                // 5 concentric hexagon scale rings (2, 4, 6, 8, 10)
+                ForEach([0.2, 0.4, 0.6, 0.8, 1.0], id: \.self) { level in
+                    StoryHexagonGridShape(scale: level)
+                        .stroke(
+                            level == 1.0 ? goldAccent.opacity(0.48) : appearance.edge.opacity(0.42),
+                            lineWidth: level == 1.0 ? 1.0 : 0.65
+                        )
+                        .frame(width: radarSize, height: radarSize)
+                        .position(center)
+                }
+
+                // 6 radial axes
+                StoryHexagonAxesShape()
+                    .stroke(appearance.edge.opacity(0.45), lineWidth: 0.65)
+                    .frame(width: radarSize, height: radarSize)
+                    .position(center)
+
+                // Data polygon fill + glow stroke
+                StoryAttributeRadarPolygonShape(fractions: fractions)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                goldAccent.opacity(appearance.isDarkSurface ? 0.46 : 0.36),
+                                appearance.accent.opacity(appearance.isDarkSurface ? 0.24 : 0.18)
+                            ],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: radarRadius
+                        )
+                    )
+                    .frame(width: radarSize, height: radarSize)
+                    .position(center)
+                    .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
+
+                StoryAttributeRadarPolygonShape(fractions: fractions)
+                    .stroke(goldAccent, lineWidth: 1.8)
+                    .frame(width: radarSize, height: radarSize)
+                    .position(center)
+                    .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
+
+                // Highlighted vertex dots
+                ForEach(0..<6, id: \.self) { idx in
+                    let angle = -CGFloat.pi / 2 + CGFloat(idx) * (CGFloat.pi / 3)
+                    let r = radarRadius * max(0.08, min(1.0, fractions[idx]))
+                    let vx = center.x + cos(angle) * r
+                    let vy = center.y + sin(angle) * r
+                    Circle()
+                        .fill(goldAccent)
+                        .frame(width: 6, height: 6)
+                        .overlay(Circle().stroke(Color.white.opacity(0.85), lineWidth: 1))
+                        .position(x: vx, y: vy)
+                        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82), value: fractions)
+                }
+
+                if inlineLabels {
+                    ForEach(0..<6, id: \.self) { idx in
+                        let angle = -CGFloat.pi / 2 + CGFloat(idx) * (CGFloat.pi / 3)
+                        let offset: CGFloat = idx == 0 || idx == 3 ? 29 : 22
+                        radarLabel(keys[idx])
+                            .fixedSize()
+                            .position(
+                                x: center.x + cos(angle) * (radarRadius + 42),
+                                y: center.y + sin(angle) * (radarRadius + offset)
+                            )
+                    }
+                }
+            }
+        }
+        .frame(height: inlineLabels ? 244 : 154)
+    }
 }
 
-/// Three-Kingdoms-Kill style collectible vertical 3D card:
-/// drag to tilt in 3D with metallic specular highlight, spring snap-back on release,
-/// double-tap or flip button for 180° unmirrored card flip.
+/// Fit all available actions into equal columns, then wrap by the scaled short-label width.
+@MainActor
+private struct StoryPortraitActionGrid<Content: View>: View {
+    let count: Int
+    private let content: Content
+    @ScaledMetric(relativeTo: .caption) private var minimumWidth: CGFloat = 52
+
+    init(count: Int, @ViewBuilder content: () -> Content) {
+        self.count = count
+        self.content = content()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { content }
+                .frame(minWidth: minimumWidth * CGFloat(count) + CGFloat(count - 1) * 6)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumWidth), spacing: 6)], spacing: 6) {
+                content
+            }
+        }
+        .buttonStyle(StoryPortraitActionStyle())
+    }
+}
+
+@MainActor
+private struct StoryPortraitActionLabel: View {
+    let title: String
+    let symbol: String
+    var isDrawing = false
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if isDrawing {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+            } else {
+                Image(systemName: symbol).font(.subheadline.weight(.semibold)).accessibilityHidden(true)
+            }
+            Text(title).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 11))
+    }
+}
+
 struct StoryPortraitActionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.caption.weight(.semibold))
-            .frame(minWidth: 44, minHeight: 44)
-            .padding(.horizontal, 4)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.65 : 1)
     }
@@ -907,7 +982,7 @@ struct StoryPortraitHeader: View {
                 Text(sequence > 0 ? "\(relation) · 第 \(sequence) 幕提及" : relation).font(.caption).lineLimit(1)
             }
             Spacer(minLength: 0)
-            Image(systemName: motif.symbol).accessibilityHidden(true)
+            Image(systemName: StorySafeSymbol.resolved(motif.symbol, fallback: "book.closed")).accessibilityHidden(true)
         }
         .foregroundStyle(tint)
         .task(id: turns.isEmpty) {
@@ -1025,11 +1100,10 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
                     .allowsHitTesting(false)
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(borderTint.opacity(0.38), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 15.5, style: .continuous)
+                    .strokeBorder(borderTint.opacity(0.28), lineWidth: 0.5)
                     .padding(5)
                     .allowsHitTesting(false)
-                StoryWorldCornerOrnament(motif: worldMotif, tint: borderTint.opacity(0.76)).padding(12)
             }
             .shadow(
                 color: Color.black.opacity(isDarkSurface ? 0.48 : 0.16),
@@ -1485,92 +1559,82 @@ struct StoryCharacterProfileSheet: View {
                 .background(cardBackdropGradient)
             }
             .accessibilityIdentifier("story.profile.protagonistCard")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let onCallCharacter {
-                        Button { dismiss(); onCallCharacter(session.roleName) } label: { Label("调用", systemImage: "at") }
-                            .accessibilityIdentifier("story.profile.callProtagonist")
-                    }
-                    Button { StoryHaptics.cardTick(); isProtagonistFlipped.toggle() } label: {
-                        Label("翻面", systemImage: "rectangle.2.swap")
-                    }
-                    .accessibilityIdentifier("story.profile.flipProtagonist")
-                    let protagonistHasPortrait = protagonistVisualSheet?.referenceImagePath?.isEmpty == false
-                    let isDrawingProtagonist = generatingPortraitID != nil && generatingPortraitID == protagonistVisualSheet?.id
-                    Button {
-                        StoryHaptics.selection()
-                        triggerDirectProtagonistPortrait()
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isDrawingProtagonist {
-                                ProgressView()
-                                    .tint(goldAccent)
-                                    .scaleEffect(0.68)
-                            } else {
-                                Image(systemName: protagonistHasPortrait ? "arrow.clockwise" : "sparkles")
-                                    .font(.caption2.weight(.semibold))
-                                    .accessibilityHidden(true)
-                            }
-                            Text(isDrawingProtagonist ? "绘制中…" : (protagonistHasPortrait ? "按主画风重绘" : "生成定妆照"))
-                                .font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(goldAccent)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(goldAccent.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(StoryPortraitActionStyle())
-                    .disabled(generatingPortraitID != nil)
-                    .accessibilityIdentifier("story.profile.generateProtagonistPortrait")
-
-                    Button {
-                        StoryHaptics.selection()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            isEditingProfile.toggle()
-                        }
-                    } label: {
-                        Label(isEditingProfile ? "收起编辑" : "编辑档案", systemImage: "pencil")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
-                    }
-                    .buttonStyle(StoryPortraitActionStyle())
-                    .accessibilityIdentifier("story.profile.toggleEdit")
-
-                    if let onOpenVisuals {
-                        Button {
-                            StoryHaptics.selection()
-                            dismiss()
-                            onOpenVisuals()
-                        } label: {
-                            Label("形象库", systemImage: "photo.badge.plus")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(appearance.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(appearance.subtleSurface.opacity(0.85), in: Capsule())
-                        }
-                        .buttonStyle(StoryPortraitActionStyle())
-                        .accessibilityIdentifier("story.profile.openVisuals")
-                    }
-                }
-            }
-            .buttonStyle(StoryPortraitActionStyle())
-            .foregroundStyle(appearance.accent)
+            protagonistActions
         }
     }
 
+    private var protagonistActions: some View {
+        let hasPortrait = protagonistVisualSheet?.referenceImagePath?.isEmpty == false
+        let isDrawing = generatingPortraitID != nil && generatingPortraitID == protagonistVisualSheet?.id
+        let count = 3 + (onCallCharacter == nil ? 0 : 1) + (onOpenVisuals == nil ? 0 : 1)
+        return StoryPortraitActionGrid(count: count) {
+            if let onCallCharacter {
+                Button { dismiss(); onCallCharacter(session.roleName) } label: {
+                    StoryPortraitActionLabel(title: "调用", symbol: "at")
+                }
+                .accessibilityIdentifier("story.profile.callProtagonist")
+            }
+            Button { StoryHaptics.cardTick(); isProtagonistFlipped.toggle() } label: {
+                StoryPortraitActionLabel(title: "翻面", symbol: StorySafeSymbol.resolved("rectangle.2.swap", fallback: "arrow.triangle.2.circlepath"))
+            }
+            .accessibilityIdentifier("story.profile.flipProtagonist")
+
+            Button {
+                StoryHaptics.selection()
+                triggerDirectProtagonistPortrait()
+            } label: {
+                portraitGenerationLabel(hasPortrait: hasPortrait, isDrawing: isDrawing)
+                    .foregroundStyle(goldAccent)
+                    .tint(goldAccent)
+            }
+            .disabled(generatingPortraitID != nil)
+            .accessibilityIdentifier("story.profile.generateProtagonistPortrait")
+
+            Button {
+                StoryHaptics.selection()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    isEditingProfile.toggle()
+                }
+            } label: {
+                StoryPortraitActionLabel(title: isEditingProfile ? "收起" : "编辑", symbol: "pencil")
+                    .foregroundStyle(appearance.foreground)
+            }
+            .accessibilityLabel(isEditingProfile ? "收起编辑" : "编辑档案")
+            .accessibilityIdentifier("story.profile.toggleEdit")
+
+            if let onOpenVisuals {
+                Button {
+                    StoryHaptics.selection()
+                    dismiss()
+                    onOpenVisuals()
+                } label: {
+                    StoryPortraitActionLabel(title: "形象库", symbol: StorySafeSymbol.resolved("photo.on.rectangle.angled", fallback: "photo"))
+                        .foregroundStyle(appearance.secondary)
+                }
+                .accessibilityIdentifier("story.profile.openVisuals")
+            }
+        }
+        .foregroundStyle(appearance.accent)
+    }
+
+    private func portraitGenerationLabel(hasPortrait: Bool, isDrawing: Bool) -> some View {
+        StoryPortraitActionLabel(
+            title: isDrawing ? "绘制中" : (hasPortrait ? "重绘" : "定妆"),
+            symbol: hasPortrait ? "arrow.clockwise" : "sparkles",
+            isDrawing: isDrawing
+        )
+        .accessibilityLabel(isDrawing ? "绘制中" : (hasPortrait ? "按主画风重绘" : "生成定妆照"))
+    }
+
     private var templateToolbarRow: some View {
-        HStack(spacing: 10) {
+        StoryFittingRow(spacing: 10) {
             Button {
                 saveCurrentAsTemplate()
             } label: {
                 Label("存为角色卡模板", systemImage: "square.and.arrow.down")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.accent)
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -1583,7 +1647,7 @@ struct StoryCharacterProfileSheet: View {
                 Label("载入模板（\(savedTemplates.count)）", systemImage: "rectangle.stack")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1695,43 +1759,26 @@ struct StoryCharacterProfileSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(cardBackdropGradient)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let onCallCharacter {
-                        Button { dismiss(); onCallCharacter(sheet.name) } label: { Label("调用", systemImage: "at") }
-                            .accessibilityIdentifier("story.profile.callSupporting.\(sheet.id.uuidString)")
+            StoryPortraitActionGrid(count: onCallCharacter == nil ? 2 : 3) {
+                if let onCallCharacter {
+                    Button { dismiss(); onCallCharacter(sheet.name) } label: {
+                        StoryPortraitActionLabel(title: "调用", symbol: "at")
                     }
-                    Button { StoryHaptics.cardTick(); isFlippedBinding.wrappedValue.toggle() } label: {
-                        Label("翻面", systemImage: "rectangle.2.swap")
-                    }
-                    Button {
-                        StoryHaptics.selection()
-                        triggerDirectPortrait(for: sheet, profile: nil)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isDrawing {
-                                ProgressView()
-                                    .tint(appearance.accent)
-                                    .scaleEffect(0.65)
-                            } else {
-                                Image(systemName: hasPortrait ? "arrow.clockwise" : "sparkles")
-                                    .font(.caption2.weight(.semibold))
-                                    .accessibilityHidden(true)
-                            }
-                            Text(isDrawing ? "绘制中…" : (hasPortrait ? "按主画风重绘" : "生成定妆照"))
-                                .font(.caption2.weight(.medium))
-                        }
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(appearance.accentSoft.opacity(0.8), in: Capsule())
-                    }
-                    .buttonStyle(StoryPortraitActionStyle())
-                    .disabled(generatingPortraitID != nil)
-                    .accessibilityIdentifier("story.profile.generateSupportingPortrait.\(sheet.id.uuidString)")
+                    .accessibilityIdentifier("story.profile.callSupporting.\(sheet.id.uuidString)")
                 }
+                Button { StoryHaptics.cardTick(); isFlippedBinding.wrappedValue.toggle() } label: {
+                    StoryPortraitActionLabel(title: "翻面", symbol: StorySafeSymbol.resolved("rectangle.2.swap", fallback: "arrow.triangle.2.circlepath"))
+                }
+                Button {
+                    StoryHaptics.selection()
+                    triggerDirectPortrait(for: sheet, profile: nil)
+                } label: {
+                    portraitGenerationLabel(hasPortrait: hasPortrait, isDrawing: isDrawing)
+                        .tint(appearance.accent)
+                }
+                .disabled(generatingPortraitID != nil)
+                .accessibilityIdentifier("story.profile.generateSupportingPortrait.\(sheet.id.uuidString)")
             }
-            .buttonStyle(StoryPortraitActionStyle())
             .foregroundStyle(appearance.accent)
         }
     }
@@ -1760,8 +1807,7 @@ struct StoryCharacterProfileSheet: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                StoryWorldCornerOrnament(motif: worldMotif, tint: tint.opacity(0.65))
-                    .frame(width: 88, height: 108)
+                StoryWorldSeal(motif: worldMotif, tint: tint, size: 26).offset(y: 48)
                 Text(monogram.isEmpty ? "角" : monogram)
                     .font(.system(size: 38, weight: .bold, design: .serif))
                     .foregroundStyle(tint)
@@ -2407,7 +2453,7 @@ struct StoryCharacterVisualManagerSheet: View {
 
                     if sheets.isEmpty {
                         VStack(spacing: 8) {
-                            Image(systemName: "person.2.crop.square.stack")
+                            Image(systemName: StorySafeSymbol.resolved("person.2.crop.square.stack", fallback: "person.2"))
                                 .font(.title2)
                                 .foregroundStyle(appearance.secondary.opacity(0.7))
                             Text("暂未登记角色视觉形象")
@@ -2551,7 +2597,7 @@ struct StoryCharacterVisualManagerSheet: View {
                                 .tint(appearance.accent)
                                 .scaleEffect(0.75)
                         } else {
-                            Image(systemName: "person.crop.rectangle.stack")
+                            Image(systemName: StorySafeSymbol.resolved("person.crop.rectangle.stack", fallback: "person.crop.circle"))
                         }
                         Text(isGenerating ? "生成中…" : (hasPortrait ? "重生成定妆照" : "生成定妆照"))
                     }
@@ -2631,7 +2677,7 @@ struct StoryCharacterVisualManagerSheet: View {
     private var worldAnchorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "globe.asia.australia")
+                Image(systemName: StorySafeSymbol.resolved("globe.asia.australia", fallback: "globe"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.accent)
                     .accessibilityHidden(true)
@@ -2992,7 +3038,7 @@ struct StoryActionTemplatesSheet: View {
                             newFavText = trimmed
                             isAddingFavorite = true
                         } label: {
-                            Label("将当前输入框内容存为常用收藏", systemImage: "star.badge.plus")
+                            Label("将当前输入框内容存为常用收藏", systemImage: StorySafeSymbol.resolved("star.badge.plus", fallback: "star"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(appearance.accent)
                                 .padding(.horizontal, 12)
@@ -3208,7 +3254,7 @@ struct StoryContinuityAndSummarySection: View {
     private var stateAnchorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("当前场景与随身状态锚点（State Anchor）", systemImage: "location.viewfinder")
+                Label("当前场景与随身状态锚点（State Anchor）", systemImage: StorySafeSymbol.resolved("location.viewfinder", fallback: "location"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                 Spacer()
@@ -3410,7 +3456,7 @@ struct StoryContinuityAndSummarySection: View {
 
             if !contradictions.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("已拦截设定冲突诊断（\(contradictions.count)）", systemImage: "exclamationmark.shield.fill")
+                    Label("已拦截设定冲突诊断（\(contradictions.count)）", systemImage: StorySafeSymbol.resolved("exclamationmark.shield.fill", fallback: "exclamationmark.triangle.fill"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.sealAccent)
                     ForEach(Array(contradictions.enumerated()), id: \.offset) { _, item in
@@ -3444,7 +3490,7 @@ struct StoryContinuityAndSummarySection: View {
     private var stageSummaryCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("自动阶段摘要", systemImage: "doc.text.magnifyingglass")
+                Label("自动阶段摘要", systemImage: StorySafeSymbol.resolved("doc.text.magnifyingglass", fallback: "magnifyingglass"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                 Spacer()
@@ -3716,6 +3762,28 @@ extension LibraryService {
 }
 
 @MainActor
+private struct StoryHostScopePicker<Option: RawRepresentable & Hashable>: View where Option.RawValue == String {
+    let title: String
+    let options: [Option]
+    let selection: Binding<Option>
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var picker: some View {
+        Picker(title, selection: selection) {
+            ForEach(options, id: \.self) { item in Text(item.rawValue).tag(item) }
+        }
+    }
+
+    var body: some View {
+        if typeSize > .large {
+            picker.pickerStyle(.menu).frame(minHeight: 44)
+        } else {
+            picker.pickerStyle(.segmented)
+        }
+    }
+}
+
+@MainActor
 struct StoryPresetScheduledTasksSheet: View {
     enum TaskScopeTab: String, CaseIterable, Identifiable {
         case global = "全局任务"
@@ -3754,19 +3822,17 @@ struct StoryPresetScheduledTasksSheet: View {
     @State private var newTaskPrompt = ""
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
 
+    @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage("story.globalPresetDisabled") private var presetDisabled = false
     private var resolvedPresetID: String? {
-        if let trimmed = presetID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            return trimmed
-        }
-        let global = UserDefaults.standard.string(forKey: "story.globalPresetID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return global.isEmpty ? nil : global
+        StoryPresetSelection.active(sessionPresetID: presetID, globalID: globalPresetID, disabled: presetDisabled)
     }
 
     private var allEnabledButtonTasks: [StoryPresetScheduledTask] {
         var seen = Set<String>()
         var result: [StoryPresetScheduledTask] = []
         let combined = globalTasks + (hasActiveSession ? characterTasks : []) + (version?.scheduledTasks ?? [])
-        for task in combined where task.buttonActivated && !task.disabled {
+        for task in combined where task.buttonActivated && task.usesBrowserHost && !task.disabled {
             if seen.insert(task.id).inserted {
                 result.append(task)
             }
@@ -3858,21 +3924,17 @@ struct StoryPresetScheduledTasksSheet: View {
                 if !allEnabledButtonTasks.isEmpty {
                     quickLaunchButtonsBar(allEnabledButtonTasks)
                 }
-                Picker("任务作用域", selection: $selectedScope) {
-                    ForEach(TaskScopeTab.allCases) { scope in
-                        Text(scope.rawValue).tag(scope)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("story.scheduledTasks.scopeSegmented")
+                StoryHostScopePicker(title: "任务范围", options: TaskScopeTab.allCases, selection: $selectedScope)
+                    .accessibilityIdentifier("story.scheduledTasks.scopeSegmented")
 
                 if let statusMessage, !statusMessage.isEmpty {
                     Text(statusMessage)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(appearance.accent)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .yuePaper(appearance, selected: true, radius: 12)
+                        .yueRevealTransition()
                 }
 
                 switch selectedScope {
@@ -3926,100 +3988,60 @@ struct StoryPresetScheduledTasksSheet: View {
     }
 
     private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles.tv")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                Text(version.map { "当前预设：\($0.summary.name)" } ?? "未选择活跃预设")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 4)
-                if let count = version?.scheduledTasks.count, count > 0 {
-                    Text("\(count) 项任务")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(appearance.accentSoft, in: Capsule())
-                }
-            }
-            Text("动态解析当前导入预设内的 scheduledTasks、关联条目开关与 <<taskjs>> 交互脚本面板；所有修改自动持久化至预设快照与当前分支变量。")
-                .font(.caption2)
-                .foregroundStyle(appearance.secondary)
-            Divider()
-                .overlay(appearance.edge.opacity(0.6))
-                .padding(.vertical, 4)
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用循环任务")
-                        .font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                YueSeal(systemImage: "clock.arrow.circlepath", appearance: appearance, selected: masterTasksEnabled)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(masterTasksEnabled ? "自动任务已开启" : "自动任务已暂停")
+                        .font(.headline)
                         .foregroundStyle(appearance.foreground)
-                    Text("总开关：控制预设与自定义周期任务，以及随预设附带的 `<<taskjs>>` 后台脚本。关闭后仅保留手动面板运行。")
-                        .font(.caption2)
+                    Text(version.map { "\($0.summary.name) · \($0.scheduledTasks.count) 项预设任务" } ??
+                         (isLoading ? "正在读取预设…" : "未选择预设"))
+                        .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 0)
                 Toggle("启用循环任务", isOn: $masterTasksEnabled)
                     .labelsHidden()
                     .tint(appearance.accent)
+                    .fixedSize()
                     .accessibilityLabel("启用循环任务")
                     .accessibilityIdentifier("story.presetTasks.masterToggle")
             }
+            Text(masterTasksEnabled
+                 ? "只有已开启的任务才会按各自条件运行。使用模型的自动任务还需单独授权。"
+                 : "已暂停周期任务和预设后台脚本。仍可手动打开任务面板，已安装的扩展按各自开关运行。")
+                .font(.footnote)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .padding(16)
+        .yuePaper(appearance, selected: masterTasksEnabled)
     }
 
     private func quickLaunchButtonsBar(_ buttonTasks: [StoryPresetScheduledTask]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "capsule.lefthalf.filled")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                Text("按钮栏")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 4)
-                Text("\(buttonTasks.count) 个快捷脚本")
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(buttonTasks) { task in
-                        Button {
-                            activeScriptTask = task
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "terminal.fill")
-                                    .font(.caption2.weight(.semibold))
-                                Text(task.name)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                            }
+        VStack(alignment: .leading, spacing: 10) {
+            YueSectionTitle(title: "快捷运行 · \(buttonTasks.count)", detail: "点按后打开面板并执行该脚本。", appearance: appearance)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 8)], spacing: 8) {
+                ForEach(buttonTasks) { task in
+                    Button {
+                        openScript(task)
+                    } label: {
+                        Label(task.name, systemImage: "play.circle")
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(appearance.accentSoft.opacity(0.85), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .yuePaper(appearance, selected: true, radius: 13)
                     }
+                    .buttonStyle(YuePressStyle())
+                    .disabled(!canOpenScript(task))
                 }
             }
-        }
-        .padding(12)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
         }
     }
 
@@ -4045,7 +4067,7 @@ struct StoryPresetScheduledTasksSheet: View {
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
     private func customTasksActionBar(scope: StoryCustomTaskScope) -> some View {
-        HStack(spacing: 8) {
+        StoryFittingRow(spacing: 10) {
             Button {
                 newTaskName = ""
                 newTaskInterval = 3
@@ -4056,15 +4078,14 @@ struct StoryPresetScheduledTasksSheet: View {
                 HStack(spacing: 5) {
                     Image(systemName: "plus.circle.fill")
                         .font(.caption.weight(.semibold))
-                    Text("+ 新建任务")
-                        .font(.caption.weight(.semibold))
+                    Text("新建任务")
+                        .font(.subheadline.weight(.semibold))
                 }
-                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
+                .foregroundStyle(appearance.page)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(appearance.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             }
-            .buttonStyle(.plain)
 
             Button {
                 pickerHandoff.present(kind: .pluginRuleJSON, allowedExtensions: ["json"]) { _, outcome in
@@ -4074,23 +4095,21 @@ struct StoryPresetScheduledTasksSheet: View {
                 HStack(spacing: 5) {
                     Image(systemName: "square.and.arrow.down")
                         .font(.caption.weight(.semibold))
-                    Text("导入任务 (.json)")
-                        .font(.caption.weight(.semibold))
+                    Text("导入任务 JSON")
+                        .font(.subheadline.weight(.semibold))
                 }
                 .foregroundStyle(appearance.accent)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(appearance.accentSoft.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .yuePaper(appearance, selected: true, radius: 13)
             }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 0)
         }
+        .buttonStyle(YuePressStyle())
     }
 
     private func emptyCustomTasksCard(scopeTitle: String) -> some View {
         StoryWorldEmptyState(motif: .plain, tint: appearance.accent, title: "暂无\(scopeTitle)",
-                             subtitle: "从上方新建或导入任务，让日常整理按幕进行。")
+                             subtitle: "从上方新建或导入任务，可手动运行，也可设置消息间隔。")
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -4098,7 +4117,7 @@ struct StoryPresetScheduledTasksSheet: View {
 
     private var inactiveCharacterScopeCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("未进入故事剧场", systemImage: "person.crop.circle.badge.exclamationmark")
+            Label("未进入故事剧场", systemImage: StorySafeSymbol.resolved("person.crop.circle.badge.exclamationmark", fallback: "person.crop.circle"))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(appearance.foreground)
             Text("请在具体故事剧场中运行/绑定当前角色任务")
@@ -4117,28 +4136,20 @@ struct StoryPresetScheduledTasksSheet: View {
         return NavigationStack {
             Form {
                 Section {
-                    TextField("任务名称（例如：剧情状态总结）", text: $newTaskName)
+                    TextField("任务名称，例如剧情状态总结", text: $newTaskName)
                         .foregroundStyle(appearance.foreground)
-                    Stepper(value: $newTaskInterval, in: 0...100) {
-                        HStack {
-                            Text("自动间隔")
-                                .foregroundStyle(appearance.foreground)
-                            Spacer()
-                            Text(newTaskInterval <= 0 ? "0（仅手动）" : "每 \(newTaskInterval) 幕")
-                                .foregroundStyle(appearance.secondary)
-                        }
+                    Stepper(value: $newTaskInterval, in: 0...Int.max) {
+                        Text(newTaskInterval == 0 ? "仅手动运行" : "每 \(newTaskInterval) 条角色消息")
+                            .foregroundStyle(appearance.foreground)
                     }
-                    Stepper(value: $newTaskHistoryDepth, in: 1...100) {
-                        HStack {
-                            Text("历史幕数 (historyDepth)")
-                                .foregroundStyle(appearance.foreground)
-                            Spacer()
-                            Text("\(newTaskHistoryDepth) 幕")
-                                .foregroundStyle(appearance.secondary)
-                        }
+                    Stepper(value: $newTaskHistoryDepth, in: 0...Int.max) {
+                        Text("历史深度 · \(newTaskHistoryDepth)")
+                            .foregroundStyle(appearance.foreground)
                     }
                 } header: {
                     Text("任务基础信息").foregroundStyle(appearance.secondary)
+                } footer: {
+                    Text("纯酒馆的历史深度按消息数计算，故事按幕计算。自动调用模型还需在任务卡中单独开启。")
                 }
                 .listRowBackground(appearance.surface)
                 Section {
@@ -4180,7 +4191,7 @@ struct StoryPresetScheduledTasksSheet: View {
                             autoEnabled: newTaskInterval > 0,
                             extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
                             scaffold: scaffold,
-                            historyDepth: max(1, newTaskHistoryDepth)
+                            historyDepth: max(0, newTaskHistoryDepth)
                         )
                         let updated = StoryCustomScheduledTaskStore.upsert(newTask, scope: targetScope)
                         switch targetScope {
@@ -4203,7 +4214,7 @@ struct StoryPresetScheduledTasksSheet: View {
         in currentVersion: StoryPresetVersion?,
         customScope: StoryCustomTaskScope?
     ) -> some View {
-        let hasTaskJS = task.buttonActivated || (task.commands.contains("<<taskjs>>") && task.scaffold.isEmpty)
+        let schedule = TaskSchedule(task, isPreset: customScope == nil)
         let relatedEntryIndices: [Int] = {
             guard customScope == nil, let currentVersion else { return [] }
             return currentVersion.entries.indices.filter { idx in
@@ -4219,6 +4230,8 @@ struct StoryPresetScheduledTasksSheet: View {
             if let assignedProfile {
                 return "\(assignedProfile.name) · \(assignedProfile.model)"
             }
+            if task.assignedProfileID != nil { return "所选本机模型已不可用" }
+            if task.requiresModelBinding { return "还需绑定本机模型" }
             if let defaultSummaryModelName, !defaultSummaryModelName.isEmpty {
                 return "默认摘要 · \(defaultSummaryModelName)"
             }
@@ -4226,9 +4239,9 @@ struct StoryPresetScheduledTasksSheet: View {
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
+            StoryFittingRow(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                    StoryFittingRow(spacing: 6, stackedSpacing: 4) {
                         Text(task.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(appearance.foreground)
@@ -4241,81 +4254,77 @@ struct StoryPresetScheduledTasksSheet: View {
                                 .background(appearance.accentSoft, in: Capsule())
                         }
                         if !task.scaffold.isEmpty {
-                            Text("轨迹提示词 \(task.scaffold.count) 条")
+                            Text("提示词 \(task.scaffold.count) 条")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
                         }
                     }
-                    Text("时机：\(task.triggerTiming) · 楼层：\(task.floorType)")
-                        .font(.caption2)
+                    Text(schedule.summary)
+                        .font(.footnote)
                         .foregroundStyle(appearance.secondary)
-                    HStack(spacing: 4) {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(activeModelBadgeText)
-                            .font(.caption2)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(assignedProfile != nil ? appearance.accent : appearance.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        (assignedProfile != nil ? appearance.accentSoft.opacity(0.75) : appearance.subtleSurface),
-                        in: Capsule()
-                    )
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Toggle(
-                    "自动运行",
+                    "启用任务",
                     isOn: Binding(
-                        get: { task.autoEnabled && !task.disabled },
+                        get: { !task.disabled },
                         set: { enabled in
                             var updated = task
-                            updated.autoEnabled = enabled
                             updated.disabled = !enabled
                             Task { await saveTask(updated, customScope: customScope) }
                         }
                     )
                 )
-                .labelsHidden()
+                .font(.subheadline.weight(.medium))
                 .tint(appearance.accent)
+                .fixedSize()
+                .accessibilityLabel("启用任务 \(task.name)")
+                .disabled(savingTaskID != nil || isRunning)
             }
 
-            if hasTaskJS {
+            if task.disabled {
+                Label("任务已停用。启用后才能运行。", systemImage: "pause.circle")
+                    .font(.footnote).foregroundStyle(appearance.secondary)
+            }
+            taskTriggerControls(task, schedule: schedule, scope: customScope)
+
+            if task.usesBrowserHost {
                 Button {
-                    activeScriptTask = task
+                    openScript(task)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "terminal.fill")
+                        Image(systemName: StorySafeSymbol.resolved("terminal.fill", fallback: "curlybraces"))
                             .font(.caption.weight(.semibold))
-                        Text("打开脚本面板 (WebView 宿主兼容)")
+                        Text(task.scaffold.isEmpty ? "打开并运行脚本" : "手动执行脚本")
                             .font(.caption.weight(.semibold))
                         Spacer(minLength: 4)
-                        Image(systemName: "arrow.up.forward.app")
+                        Image(systemName: StorySafeSymbol.resolved("arrow.up.forward.app", fallback: "arrow.up.right.square"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .frame(minHeight: 44)
                     .background(appearance.accentSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
+                .disabled(!canOpenScript(task))
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                StoryFittingRow(spacing: 8) {
                     Text("执行模型")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(appearance.foreground)
-                    Spacer(minLength: 4)
                     Menu {
                         Button {
                             var updated = task
                             updated.assignedProfileID = nil
+                            updated.automaticModelCallsAllowed = false
                             Task { await saveTask(updated, customScope: customScope) }
                         } label: {
                             HStack {
-                                Text("跟随默认摘要模型")
+                                Text(task.requiresModelBinding ? "取消本机模型绑定" : "跟随默认摘要模型")
                                 if task.assignedProfileID == nil {
                                     Image(systemName: "checkmark")
                                 }
@@ -4326,6 +4335,7 @@ struct StoryPresetScheduledTasksSheet: View {
                             ForEach(availableTextProfiles) { profile in
                                 Button {
                                     var updated = task
+                                    if updated.assignedProfileID != profile.id { updated.automaticModelCallsAllowed = false }
                                     updated.assignedProfileID = profile.id
                                     Task { await saveTask(updated, customScope: customScope) }
                                 } label: {
@@ -4340,60 +4350,62 @@ struct StoryPresetScheduledTasksSheet: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(assignedProfile.map { "\($0.name) · \($0.model)" } ?? "跟随默认摘要模型")
+                            Text(activeModelBadgeText)
                                 .font(.caption.weight(.medium))
-                                .lineLimit(1)
+                                .fixedSize(horizontal: false, vertical: true)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 10, weight: .semibold))
                         }
                         .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .frame(minHeight: 44)
                         .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
-                Stepper(
-                    value: Binding(
-                        get: { max(0, task.interval) },
-                        set: { newVal in
-                            var updated = task
-                            updated.interval = max(0, newVal)
-                            Task { await saveTask(updated, customScope: customScope) }
-                        }
-                    ),
-                    in: 0...100
-                ) {
-                    HStack {
-                        Text("自动间隔")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Spacer()
-                        Text(task.interval <= 0 ? "0（仅手动）" : "每 \(task.interval) 幕自动运行")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(appearance.accent)
+                if task.requiresModelBinding || (!task.usesBrowserHost && !task.scaffold.isEmpty) {
+                    let needsSelection = task.requiresModelBinding || task.assignedProfileID != nil
+                    let available = !needsSelection || assignedProfile != nil
+                    if !available {
+                        Text("请先选择可用的本机模型。原任务的独立接口和密钥不会自动启用。")
+                            .font(.footnote).foregroundStyle(appearance.secondary)
+                    } else if task.usesBrowserHost {
+                        Text("脚本可申请使用「\(activeModelBadgeText)」。通过阅境单独调用模型时，每次都要确认，可能产生额外用量。")
+                            .font(.footnote).foregroundStyle(appearance.secondary)
+                    } else if schedule.interval != nil {
+                        Text("开启后，满足自动触发条件时会请求「\(activeModelBadgeText)」，可能产生额外用量。关闭后仍可手动运行。")
+                            .font(.footnote).foregroundStyle(appearance.secondary)
+                    }
+                    if schedule.canAutoStart || schedule.interval != nil || task.automaticModelCallsAllowed {
+                        Toggle(task.usesBrowserHost ? "允许自动触发时申请模型" : "允许此任务自动调用模型", isOn: Binding(
+                            get: { task.automaticModelCallsAllowed },
+                            set: { enabled in
+                                var updated = task
+                                updated.automaticModelCallsAllowed = enabled && available
+                                Task { await saveTask(updated, customScope: customScope) }
+                            }
+                        ))
+                        .disabled((!available && !task.automaticModelCallsAllowed) || savingTaskID != nil)
                     }
                 }
-
                 Stepper(
                     value: Binding(
-                        get: { max(1, task.historyDepth ?? 5) },
+                        get: { max(0, task.historyDepth ?? 5) },
                         set: { newVal in
                             var updated = task
-                            updated.historyDepth = max(1, newVal)
+                            updated.historyDepth = max(0, newVal)
                             Task { await saveTask(updated, customScope: customScope) }
                         }
                     ),
-                    in: 1...100
+                    in: 0...Int.max
                 ) {
-                    HStack {
-                        Text("历史幕数 (historyDepth)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(appearance.foreground)
-                        Spacer()
-                        Text("\(max(1, task.historyDepth ?? 5)) 幕")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
-                    }
+                    let depth = task.historyDepth.map { String(max(0, $0)) } ?? (task.usesBrowserHost ? "默认 5" : "全部")
+                    Text("历史深度 · \(depth)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(appearance.foreground)
+                }
+                if !task.usesBrowserHost {
+                    Text("纯酒馆按消息数计算，故事按幕计算。")
+                        .font(.footnote).foregroundStyle(appearance.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -4450,20 +4462,20 @@ struct StoryPresetScheduledTasksSheet: View {
                         }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(appearance.accent)
-                        .buttonStyle(.plain)
+                        .buttonStyle(YuePressStyle())
                     }
                 }
             }
             .padding(10)
             .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            if !task.scaffold.isEmpty || (customScope != nil && !task.commands.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            if !task.usesBrowserHost && !task.scaffold.isEmpty {
                 Button {
                     Task { await runTaskNow(task, presetID: currentVersion?.summary.id, customScope: customScope) }
                 } label: {
                     HStack(spacing: 6) {
                         if isRunning {
-                            ProgressView().tint(Color.white).scaleEffect(0.8)
+                            ProgressView().tint(appearance.page)
                         } else {
                             Image(systemName: "play.fill")
                                 .font(.caption.weight(.semibold))
@@ -4471,17 +4483,18 @@ struct StoryPresetScheduledTasksSheet: View {
                         Text(isRunning ? "正在运行任务…" : (hasActiveSession ? "立即运行任务" : "请在故事剧场中运行"))
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(appearance.page)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 46)
                     .background(hasActiveSession ? appearance.accent : appearance.secondary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .disabled(runningTaskID != nil || !hasActiveSession)
+                .buttonStyle(YuePressStyle())
+                .disabled(task.disabled || runningTaskID != nil || savingTaskID != nil || !hasActiveSession ||
+                          ((task.requiresModelBinding || task.assignedProfileID != nil) && assignedProfile == nil))
             }
 
-            HStack(spacing: 8) {
+            StoryFittingRow(spacing: 8) {
                 Button {
                     exportTaskJSON(task)
                 } label: {
@@ -4489,10 +4502,10 @@ struct StoryPresetScheduledTasksSheet: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .frame(minHeight: 44)
                         .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
 
                 if let customScope {
                     Button(role: .destructive) {
@@ -4502,12 +4515,11 @@ struct StoryPresetScheduledTasksSheet: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color.red)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .frame(minHeight: 44)
                             .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YuePressStyle())
                 }
-                Spacer(minLength: 0)
             }
 
             if !relatedEntryIndices.isEmpty, let currentVersion {
@@ -4569,12 +4581,98 @@ struct StoryPresetScheduledTasksSheet: View {
             }
         }
         .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
+        .yuePaper(appearance, selected: isRunning)
+    }
+
+    /// Derive labels from the same timing predicates used during generation.
+    /// Enabling a temporary copy only identifies a native hook while it is off.
+    private struct TaskSchedule {
+        let summary: String
+        let canAutoStart: Bool
+        let canSetInterval: Bool
+        let interval: StoryPresetInterval?
+
+        init(_ task: StoryPresetScheduledTask, isPreset: Bool) {
+            var enabled = task
+            enabled.disabled = false
+            enabled.autoEnabled = true
+            let native = isPreset && enabled.hasLiteralNativeHook
+            let hasRunner = task.usesBrowserHost || !task.scaffold.isEmpty
+            let starts = !native && task.startsBrowserWithHost
+            canAutoStart = native || starts
+            canSetInterval = !native && hasRunner &&
+                task.correctingSchedule(every: 1, floor: task.floorType, timing: task.triggerTiming) != nil
+            interval = !native && hasRunner ? task.messageInterval : nil
+
+            var timing: [String] = []
+            if native {
+                timing.append("构建提示词前执行")
+            } else if starts {
+                if task.helperScriptJSON != nil {
+                    timing.append("助手随宿主启动")
+                } else if task.presetStart {
+                    timing.append("预设脚本随宿主启动")
+                } else {
+                    timing.append("随宿主启动")
+                }
+            }
+            if let interval { timing.append(interval.label) }
+            if timing.isEmpty {
+                if !hasRunner { timing.append("没有可执行的脚本或提示词模板") }
+                else if task.buttonActivated || task.interval <= 0 { timing.append("仅手动运行") }
+                else { timing.append("触发时机与消息类型不匹配，仅可手动运行") }
+            }
+            summary = timing.joined(separator: " · ")
         }
+    }
+
+    @ViewBuilder
+    private func taskTriggerControls(_ task: StoryPresetScheduledTask, schedule: TaskSchedule,
+                                     scope: StoryCustomTaskScope?) -> some View {
+        if schedule.canAutoStart || schedule.interval != nil {
+            Toggle("允许自动触发", isOn: Binding(
+                get: { task.autoEnabled },
+                set: { allowed in
+                    var updated = task
+                    updated.autoEnabled = allowed
+                    Task { await saveTask(updated, customScope: scope) }
+                }
+            ))
+            .font(.subheadline)
+            .tint(appearance.accent)
+            .disabled(task.disabled || savingTaskID != nil)
+            if !task.disabled && (!task.autoEnabled || !masterTasksEnabled) {
+                Text(masterTasksEnabled ? "当前只允许手动运行。" : "已暂停所有自动任务。")
+                    .font(.footnote).foregroundStyle(appearance.secondary)
+            }
+        }
+        if schedule.canSetInterval {
+            Stepper(
+                value: Binding(
+                    get: { max(0, task.interval) },
+                    set: { count in
+                        var updated = task
+                        updated.interval = max(0, count)
+                        Task { await saveTask(updated, customScope: scope) }
+                    }
+                ), in: 0...Int.max
+            ) {
+                Text(task.interval > 0 ? "消息间隔 · \(task.interval) 条" : "消息间隔已关闭")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(appearance.foreground)
+            }
+            .disabled(savingTaskID != nil)
+        }
+    }
+
+    private func canOpenScript(_ task: StoryPresetScheduledTask) -> Bool {
+        guard !task.disabled, task.usesBrowserHost, runningTaskID == nil, savingTaskID == nil else { return false }
+        return !task.requiresModelBinding || availableTextProfiles.contains { $0.id == task.assignedProfileID }
+    }
+
+    private func openScript(_ task: StoryPresetScheduledTask) {
+        guard canOpenScript(task) else { return }
+        activeScriptTask = task
     }
 
     private func latestTask(id: String, customScope: StoryCustomTaskScope?) -> StoryPresetScheduledTask? {
@@ -4619,10 +4717,12 @@ struct StoryPresetScheduledTasksSheet: View {
             isLoading = true
             defer { isLoading = false }
             do {
-                if let pid = resolvedPresetID {
-                    version = try await service.storyPresetVersion(id: pid)
-                } else {
-                    version = nil
+                let requested = resolvedPresetID
+                if version?.summary.id != requested { version = nil }
+                if let requested {
+                    let loaded = try await service.storyPresetVersion(id: requested)
+                    guard !Task.isCancelled, requested == resolvedPresetID else { return }
+                    version = loaded
                 }
                 if hasActiveSession {
                     variables = try await service.storyTavernVariables(sessionID: sessionID)
@@ -4651,11 +4751,12 @@ struct StoryPresetScheduledTasksSheet: View {
         }
         guard let service, var current = version else { return }
         guard let idx = current.scheduledTasks.firstIndex(where: { $0.id == updatedTask.id }) else { return }
+        let original = current
         current.scheduledTasks[idx] = updatedTask
         savingTaskID = updatedTask.id
         defer { savingTaskID = nil }
         do {
-            let saved = try await service.updateStoryPresetVersion(current)
+            let saved = try await service.editStoryPreset(current, replacing: original)
             version = saved
             statusMessage = "已保存「\(updatedTask.name)」任务设置。"
         } catch {
@@ -4721,21 +4822,11 @@ struct StoryPresetScheduledTasksSheet: View {
 
     private func toggleRelatedEntry(at index: Int, enabled: Bool) async {
         guard let service, var current = version, current.entries.indices.contains(index) else { return }
+        let original = current
         let old = current.entries[index]
-        current.entries[index] = StoryPresetEntry(
-            identifier: old.identifier,
-            name: old.name,
-            role: old.role,
-            enabled: enabled,
-            content: old.content,
-            isHistory: old.isHistory,
-            injectionPosition: old.injectionPosition,
-            injectionDepth: old.injectionDepth,
-            injectionOrder: old.injectionOrder,
-            injectionTriggers: old.injectionTriggers
-        )
+        current.entries[index].enabled = enabled
         do {
-            let saved = try await service.updateStoryPresetVersion(current)
+            let saved = try await service.editStoryPreset(current, replacing: original)
             version = saved
             statusMessage = "已\(enabled ? "开启" : "关闭")关联条目「\(old.name.isEmpty ? old.identifier : old.name)」。"
         } catch {
@@ -4748,7 +4839,8 @@ struct StoryPresetScheduledTasksSheet: View {
         presetID: String?,
         customScope: StoryCustomTaskScope?
     ) async {
-        guard let service else { return }
+        guard let service, !task.disabled, !task.scaffold.isEmpty, !task.usesBrowserHost,
+              runningTaskID == nil, savingTaskID == nil else { return }
         guard hasActiveSession else {
             statusMessage = "请在具体故事剧场中运行/绑定当前角色任务"
             return
@@ -4807,25 +4899,28 @@ struct StoryExtensionsAndStateHubSheet: View {
     @StateObject private var pluginLogCenter = StoryPluginExecutionLogCenter.shared
     @State private var selectedTab: Tab = .presetTasks
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
+    @State private var reviewedInstallations: [String: UUID] = [:]
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
-    @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+    @State private var pluginChangeError: String?
     @State private var resolvedPresetName: String?
     @State private var isPresentingUniversalHost = false
+    @State private var loadingPlugins = true
+    @State private var loadAttempt = UUID()
+    @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage("story.globalPresetDisabled") private var presetDisabled = false
+
+    private var activePresetID: String? {
+        StoryPresetSelection.active(sessionPresetID: presetID, globalID: globalPresetID, disabled: presetDisabled)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("扩展与状态分区", selection: $selectedTab) {
-                    ForEach(Tab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
-                .background(appearance.page)
-                .accessibilityIdentifier("story.extensionsHub.segmented")
+                StoryHostScopePicker(title: "扩展与状态分区", options: Tab.allCases, selection: $selectedTab)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(appearance.page)
+                    .accessibilityIdentifier("story.extensionsHub.segmented")
 
                 Divider()
                     .overlay(appearance.edge.opacity(0.6))
@@ -4867,6 +4962,15 @@ struct StoryExtensionsAndStateHubSheet: View {
                         .background(appearance.page.ignoresSafeArea())
                     case .importedScripts:
                         importedScriptsTabContent
+                            .task(id: loadAttempt) { await loadPlugins() }
+                            .task(id: activePresetID) {
+                                resolvedPresetName = nil
+                                if let activePresetID, let service,
+                                   let preset = try? await service.store.storyPreset(id: activePresetID),
+                                   !Task.isCancelled {
+                                    resolvedPresetName = preset.summary.name
+                                }
+                            }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4885,139 +4989,73 @@ struct StoryExtensionsAndStateHubSheet: View {
                         .accessibilityIdentifier("story.extensionsHub.close")
                 }
             }
-            .onAppear {
-                Task {
-                    let loaded = await Task.detached(priority: .userInitiated) {
-                        (
-                            plugins: StoryDeclarativePluginSettings.loadAll(),
-                            meta: StoryDeclarativePluginSettings.loadMetadataMap()
-                        )
-                    }.value
-                    await MainActor.run {
-                        importedPlugins = loaded.plugins
-                        pluginMetadataMap = loaded.meta
-                    }
-                }
-            }
-            .task(id: presetID) {
-                resolvedPresetName = nil
-                if let presetID, let service, let preset = try? await service.store.storyPreset(id: presetID), !Task.isCancelled {
-                    resolvedPresetName = preset.summary.name
-                }
-            }
             .sheet(isPresented: $isPresentingUniversalHost) {
-                let aggregatedButtons = importedPlugins.filter(\.enabled).flatMap { plugin in
-                    pluginMetadataMap[plugin.id]?.scriptButtons ?? []
-                }
-                StoryUniversalExtensionsHostSheet(
-                    sessionID: sessionID,
-                    service: service,
-                    appearance: appearance,
-                    initialScriptButtons: aggregatedButtons
-                )
-            }
-            .sheet(item: $activeScriptPlugin) { plugin in
-                let hostTask = StoryPresetScheduledTask(
-                    id: plugin.id,
-                    name: plugin.name,
-                    commands: plugin.scriptSource ?? "",
-                    interval: 0,
-                    floorType: "all",
-                    triggerTiming: "after_ai",
-                    disabled: false,
-                    buttonActivated: true,
-                    autoEnabled: false,
-                    extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
-                    scaffold: [],
-                    specialIndex: nil,
-                    specialRoleType: nil,
-                    historyDepth: nil,
-                    includeWorldInfo: false,
-                    userPrefEnabled: false,
-                    userPrefRole: "user",
-                    userPrefBefore: "",
-                    userPrefAfter: "",
-                    userPrefInsertAt: nil,
-                    userPrefText: "",
-                    cleanAnchors: [],
-                    cleanBlockTags: [],
-                    cleanStripComments: false,
-                    archiveCallEnabled: false,
-                    archiveAutoSync: false,
-                    archiveEntries: [:]
-                )
-                let emptyVersion = StoryPresetVersion(
-                    summary: StoryPresetSummary(id: "tavern-script", name: plugin.name, canSelect: true),
-                    entries: [],
-                    issues: [],
-                    parameters: [:],
-                    ignoredFields: [],
-                    regexRules: []
-                )
-                let initialButtons = StoryDeclarativePluginSettings.loadMetadataMap()[plugin.id]?.scriptButtons ?? []
-                StoryTaskJSWebViewSheet(
-                    sessionID: sessionID,
-                    task: hostTask,
-                    version: emptyVersion,
-                    variables: [:],
-                    service: service,
-                    appearance: appearance,
-                    initialScriptButtons: initialButtons,
-                    onVersionUpdated: { _ in },
-                    onVariablesUpdated: { _ in }
-                )
+                StoryUniversalExtensionsHostSheet(sessionID: sessionID, service: service, appearance: appearance)
             }
         }
         .accessibilityIdentifier("story.extensionsHub.sheet")
     }
 
+    private func loadPlugins() async {
+        loadingPlugins = true
+        let reviews = StoryDeclarativePluginSettings.installationIDs
+        let loaded = await Task.detached(priority: .userInitiated) {
+            (plugins: StoryDeclarativePluginSettings.loadAll(), meta: StoryDeclarativePluginSettings.loadMetadataMap())
+        }.value
+        guard !Task.isCancelled else { return }
+        loadingPlugins = false
+        guard reviews == StoryDeclarativePluginSettings.installationIDs else {
+            pluginChangeError = "载入期间扩展发生了变更，请重新读取后核对。"
+            importedPlugins = []
+            return
+        }
+        importedPlugins = loaded.plugins
+        reviewedInstallations = reviews
+        pluginMetadataMap = loaded.meta
+        pluginChangeError = nil
+    }
+
     private var importedScriptsTabContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                StoryWorkshopRunSummary(sessionID: sessionID, presetName: resolvedPresetName,
-                                        enabledCount: importedPlugins.filter(\.enabled).count, appearance: appearance)
-                Button {
-                    isPresentingUniversalHost = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "puzzlepiece.extension.fill")
-                            .font(.footnote.weight(.semibold))
-                        Text("打开本局扩展面板")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .opacity(0.75)
-                    }
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(appearance.accent.opacity(0.28), lineWidth: 0.6)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.extensionsHub.universalHost")
-
-                StoryPluginBridgeControlsCard(appearance: appearance)
-                StorySharedNetworkReceipt(sessionID: sessionID, appearance: appearance)
-
-                if importedPlugins.isEmpty {
-                    StoryWorldEmptyState(motif: .plain, tint: appearance.accent, title: "还没有扩展脚本",
-                                         subtitle: "从酒馆工坊导入扩展后，可在这里打开面板并查看本局回执。")
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            VStack(alignment: .leading, spacing: 16) {
+                if loadingPlugins {
+                    ProgressView("正在读取已安装扩展…")
+                        .frame(maxWidth: .infinity, minHeight: 72)
+                        .tint(appearance.accent)
                 } else {
-                    ForEach(importedPlugins) { plugin in
-                        importedPluginCard(plugin)
+                    if pluginChangeError == nil || !importedPlugins.isEmpty {
+                        StoryWorkshopRunSummary(sessionID: sessionID, presetName: resolvedPresetName,
+                                                enabledCount: importedPlugins.filter(\.enabled).count, appearance: appearance)
+                        openExtensionsPanel
+                    }
+                    StoryPluginBridgeControlsCard(appearance: appearance)
+                    if let pluginChangeError {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(pluginChangeError, systemImage: "exclamationmark.circle")
+                                .font(.subheadline).foregroundStyle(appearance.sealAccent)
+                            Button("重新读取扩展") { loadAttempt = UUID() }
+                                .frame(minHeight: 44)
+                                .buttonStyle(YuePressStyle())
+                        }
+                        .yueRevealTransition()
+                    }
+                    if !importedPlugins.isEmpty {
+                        YueSectionTitle(title: "已安装的扩展 · \(importedPlugins.count)",
+                                        detail: "在酒馆工坊导入扩展。核对来源和联网权限后，打开需要的开关。启用状态适用于所有对话。",
+                                        appearance: appearance)
+                        ForEach(importedPlugins) { plugin in
+                            importedPluginCard(plugin)
+                        }
+                    } else if pluginChangeError == nil {
+                        StoryWorldEmptyState(motif: .plain, tint: appearance.accent, title: "还没有安装扩展",
+                                             subtitle: "到酒馆工坊导入扩展，再回到这里核对来源、启用和运行。")
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .yuePaper(appearance)
                     }
                 }
-
+                YueSectionTitle(title: "检查本局运行", detail: "根据最近的执行记录和联网结果核对扩展是否生效。", appearance: appearance)
+                StorySharedNetworkReceipt(sessionID: sessionID, appearance: appearance)
                 StoryPluginExecutionLogSection(
                     entries: pluginLogCenter.entries,
                     sessionID: sessionID,
@@ -5030,6 +5068,33 @@ struct StoryExtensionsAndStateHubSheet: View {
             .padding(16)
         }
         .background(appearance.page.ignoresSafeArea())
+    }
+
+    private var openExtensionsPanel: some View {
+        Button { isPresentingUniversalHost = true } label: {
+            HStack(spacing: 12) {
+                YueSeal(systemImage: StorySafeSymbol.resolved("puzzlepiece.extension.fill", fallback: "square.grid.2x2"),
+                        appearance: appearance, selected: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("打开本局扩展面板")
+                        .font(.headline)
+                        .foregroundStyle(appearance.foreground)
+                    Text("载入已启用的脚本。只有提供操作界面的扩展才会显示在面板中。")
+                        .font(.footnote)
+                        .foregroundStyle(appearance.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+            }
+            .padding(14)
+            .yuePaper(appearance, selected: true)
+        }
+        .buttonStyle(YuePressStyle())
+        .accessibilityIdentifier("story.extensionsHub.universalHost")
     }
 
     private func importedPluginCard(_ plugin: StoryDeclarativePluginSpec) -> some View {
@@ -5047,47 +5112,58 @@ struct StoryExtensionsAndStateHubSheet: View {
         }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(plugin.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    HStack(spacing: 6) {
-                        Text(hasScript ? "扩展脚本" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(1)
-                        if let tier {
-                            StoryPluginCompatibilityBadgePill(tier: tier, appearance: appearance)
-                        }
-                    }
-                    if let latestLog {
-                        StoryPluginLatestRunReceiptLine(entry: latestLog, appearance: appearance)
-                    }
-                }
-                Spacer(minLength: 4)
+            StoryFittingRow(spacing: 10) {
+                Text(plugin.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Toggle(
                     "启用脚本",
                     isOn: Binding(
                         get: { plugin.enabled },
                         set: { enabled in
-                            if let idx = importedPlugins.firstIndex(where: { $0.id == plugin.id }) {
-                                importedPlugins[idx] = StoryDeclarativePluginSettings.updatingEnabled(importedPlugins[idx], to: enabled)
-                                StoryDeclarativePluginSettings.saveAll(importedPlugins)
+                            do {
+                                importedPlugins = try StoryDeclarativePluginSettings.change(
+                                    plugin, enabled: enabled, reviewedInstallation: reviewedInstallations[plugin.id]
+                                )
+                                reviewedInstallations = StoryDeclarativePluginSettings.installationIDs
+                                pluginChangeError = nil
+                            } catch {
+                                importedPlugins = StoryDeclarativePluginSettings.loadAll()
+                                pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
+                                reviewedInstallations = StoryDeclarativePluginSettings.installationIDs
+                                pluginChangeError = "插件已变更或文件不可用，已刷新列表。"
                             }
                         }
                     )
                 )
                 .labelsHidden()
                 .tint(appearance.accent)
+                .fixedSize()
+                .accessibilityLabel("启用 \(plugin.name)")
+            }
+            StoryFittingRow(spacing: 6, stackedSpacing: 4) {
+                Label(plugin.enabled ? "已启用" : "已停用", systemImage: plugin.enabled ? "checkmark.circle" : "pause.circle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(plugin.enabled ? appearance.accent : appearance.secondary)
+                Text(hasScript ? "扩展脚本" : "工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                if let tier {
+                    StoryPluginCompatibilityBadgePill(tier: tier, appearance: appearance)
+                }
+            }
+            if let latestLog {
+                StoryPluginLatestRunReceiptLine(entry: latestLog, appearance: appearance)
             }
 
             NavigationLink {
                 StoryPluginRunDetail(plugin: plugin, sessionID: sessionID, appearance: appearance)
             } label: {
-                Label("运行详情与最近回执", systemImage: "list.bullet.rectangle")
+                Label("运行详情与最近回执", systemImage: StorySafeSymbol.resolved("list.bullet.rectangle", fallback: "list.bullet"))
                     .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
+            .buttonStyle(YuePressStyle())
             if let tier, tier == .partialWithBrowserNetworkHook {
                 let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
                 DisclosureGroup("高级详情") {
@@ -5097,37 +5173,118 @@ struct StoryExtensionsAndStateHubSheet: View {
             }
 
             if hasScript {
+                Text(StoryDeclarativePluginSettings.scriptNotice)
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
                 Button {
-                    activeScriptPlugin = plugin
+                    guard reviewedInstallations[plugin.id] == StoryDeclarativePluginSettings.installationIDs[plugin.id],
+                          StoryDeclarativePluginSettings.mayOpen(plugin) else {
+                        pluginChangeError = "扩展已变更或脚本不可用，请重新读取后核对。"
+                        return
+                    }
+                    isPresentingUniversalHost = true
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "terminal.fill")
+                        Image(systemName: StorySafeSymbol.resolved("terminal.fill", fallback: "curlybraces"))
                             .font(.caption.weight(.semibold))
-                        Text("打开脚本面板")
-                            .font(.caption.weight(.semibold))
+                        Text("前往本局扩展面板")
+                            .font(.subheadline.weight(.semibold))
                         Spacer(minLength: 4)
-                        Image(systemName: "arrow.up.forward.app")
+                        Image(systemName: StorySafeSymbol.resolved("arrow.up.forward.app", fallback: "arrow.up.right.square"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .frame(minHeight: 44)
                     .background(appearance.accentSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
+                .disabled(!plugin.enabled)
             }
         }
         .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .yuePaper(appearance, selected: plugin.enabled)
     }
 }
 
 // MARK: - <<taskjs>> WebView Host Sheet
+
+/// In a story, display the existing page. Re-evaluating the entry as a loose
+/// script loses ES-module dependencies and duplicates startup listeners.
+@MainActor
+struct StoryInstalledPluginPanel: View {
+    let sessionID: UUID?
+    let plugin: StoryDeclarativePluginSpec
+    let service: LibraryService?
+    let appearance: LibraryAppearance
+    let buttons: [String]
+    @State private var temporarySessionID = UUID()
+
+    var body: some View {
+        if !StoryDeclarativePluginSettings.mayOpen(plugin) {
+            StoryWorldEmptyState(
+                motif: .plain, tint: appearance.accent, title: "当前版本未就绪",
+                subtitle: "请先在酒馆工坊核对脚本来源，并启用当前版本。"
+            ).padding()
+        } else if let sessionID {
+            StoryUniversalExtensionsHostSheet(sessionID: sessionID, service: service, appearance: appearance)
+        } else if StoryPluginBundleStorage.load(forPluginID: plugin.id)?.files.isEmpty == false {
+            StoryWorldEmptyState(
+                motif: .plain, tint: appearance.accent, title: "请在剧场打开此扩展",
+                subtitle: "此扩展需要一起加载模块和资源。在剧场的「扩展与状态」选择「本局运行」，再打开本局扩展面板。"
+            ).padding()
+        } else {
+            let hostTask = StoryPresetScheduledTask(
+                id: plugin.id,
+                name: plugin.name,
+                commands: plugin.scriptSource ?? "",
+                interval: 0,
+                floorType: "all",
+                triggerTiming: "after_ai",
+                disabled: false,
+                buttonActivated: true,
+                autoEnabled: false,
+                extractRegex: StoryPresetScheduledTask.defaultExtractRegex,
+                scaffold: [],
+                specialIndex: nil,
+                specialRoleType: nil,
+                historyDepth: nil,
+                includeWorldInfo: false,
+                userPrefEnabled: false,
+                userPrefRole: "user",
+                userPrefBefore: "",
+                userPrefAfter: "",
+                userPrefInsertAt: nil,
+                userPrefText: "",
+                cleanAnchors: [],
+                cleanBlockTags: [],
+                cleanStripComments: false,
+                archiveCallEnabled: false,
+                archiveAutoSync: false,
+                archiveEntries: [:]
+            )
+            let emptyVersion = StoryPresetVersion(
+                summary: StoryPresetSummary(id: "tavern-script", name: plugin.name, canSelect: true),
+                entries: [],
+                issues: [],
+                parameters: [:],
+                ignoredFields: [],
+                regexRules: []
+            )
+            StoryTaskJSWebViewSheet(
+                sessionID: temporarySessionID,
+                task: hostTask,
+                version: emptyVersion,
+                variables: [:],
+                service: service,
+                appearance: appearance,
+                initialScriptButtons: buttons,
+                onVersionUpdated: { _ in },
+                onVariablesUpdated: { _ in }
+            )
+        }
+    }
+}
 
 @MainActor
 struct StoryTaskJSWebViewSheet: View {
@@ -5143,31 +5300,29 @@ struct StoryTaskJSWebViewSheet: View {
     let onVariablesUpdated: ([String: String]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var bridgeNotice: String?
+    @ObservedObject private var popupCenter = StoryHostPopupCenter.shared
     @State private var isRunningTask = false
+    @State private var savingPage = false
+    @State private var closingPage = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let bridgeNotice, !bridgeNotice.isEmpty {
-                    HStack(spacing: 6) {
-                        if isRunningTask {
-                            ProgressView().tint(appearance.accent).scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(appearance.accent)
-                        }
-                        Text(bridgeNotice)
-                            .font(.caption)
-                            .foregroundStyle(appearance.foreground)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(appearance.surface)
+                    StoryHostPanelNotice(message: bridgeNotice, appearance: appearance,
+                                         working: isRunningTask || savingPage || closingPage)
+                        .yueRevealTransition()
+                } else if isRunningTask || savingPage || closingPage {
+                    StoryHostPanelNotice(
+                        message: closingPage ? "正在保存并关闭…" : (savingPage ? "正在保存…" : "正在执行任务…"),
+                        appearance: appearance, working: true
+                    )
                 }
 
+                if let service {
+                    StoryPresetSwitchBar(sessionID: sessionID, service: service, manual: true) { dismiss() }
+                        .disabled(savingPage || closingPage || isRunningTask)
+                }
                 StoryTaskJSWebViewRepresentable(
                     sessionID: sessionID,
                     task: task,
@@ -5184,18 +5339,36 @@ struct StoryTaskJSWebViewSheet: View {
                     },
                     onVersionUpdated: onVersionUpdated,
                     onVariablesUpdated: onVariablesUpdated,
+                    closeRequested: closingPage,
+                    onSavingChanged: { savingPage = $0 },
                     onClose: {
                         dismiss()
                     }
                 )
-                .ignoresSafeArea(edges: .bottom)
+                .id(sessionID.uuidString + ":" + task.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sheet(item: Binding<StoryHostPopupRequest?>(
+                    get: {
+                        guard let popup = popupCenter.activePopup,
+                              popup.kind == .service || popup.kind == .regex || popup.kind == .model ||
+                              popup.kind == .worldbook || popup.kind == .imageCopy,
+                              popup.presentWhenInteractive, popup.sessionID == sessionID else { return nil }
+                        return popup
+                    },
+                    set: { _ in }
+                )) { popup in
+                    StoryHostPopupModalSheet(request: popup, appearance: appearance)
+                        .presentationDetents([.medium, .large])
+                }
             }
             .background(appearance.page.ignoresSafeArea())
             .navigationTitle(task.name)
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(savingPage || closingPage)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button(closingPage ? "正在关闭…" : "关闭") { closingPage = true }
+                        .disabled(closingPage)
                         .foregroundStyle(appearance.secondary)
                 }
             }
@@ -5216,6 +5389,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
     let onRunningChanged: (Bool) -> Void
     let onVersionUpdated: (StoryPresetVersion) -> Void
     let onVariablesUpdated: ([String: String]) -> Void
+    var closeRequested = false
+    var onSavingChanged: (Bool) -> Void = { _ in }
     var onClose: () -> Void = {}
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -5228,6 +5403,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         config.userContentController = controller
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .clear
         context.coordinator.webView = webView
@@ -5236,36 +5412,184 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.parent.sessionID != sessionID ||
+            context.coordinator.parent.version.summary.id != version.summary.id ||
+            context.coordinator.parent.task.id != task.id ||
+            (!context.coordinator.parent.task.disabled && task.disabled) {
+            context.coordinator.retireHearingPage()
+        }
         context.coordinator.parent = self
+        if closeRequested { context.coordinator.requestClose() }
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelClose()
+        coordinator.detach()
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, StoryHostTurnConsumer {
         var parent: StoryTaskJSWebViewRepresentable
         weak var webView: WKWebView?
         private var currentVersion: StoryPresetVersion
+        private let switchOwner = UUID()
+        private var mountedSelection: String?
         private var currentVariables: [String: String]
         private var snapshotTurnsByID: [UUID: StoryTurn] = [:]
+        private var projectedSpeaker: StorySession?
+        private let metadataPage = StoryTavernMetadataPage()
+        private let helperGzipPage = StoryHelperGzipPage()
+        private let worldbookApprovals = StoryWorldbookApprovals()
+        private let extensionPromptEdits = StoryExtensionPromptEdits()
+        private var awaitingInitialPage = true
+        private let externalAllowedOnBoot = StoryPluginBridgeSettings.allowsExternalNetwork()
+        private let pageWrites = StoryTavernPageWrites()
+        private var newestWrite: UUID?
+        private var closeTask: Task<Void, Never>?
+        private var operations: [UUID: Task<Void, Never>] = [:]
+        private var serviceOperations: [String: UUID] = [:]
+
+        func retireHearingPage() {
+            guard let page = webView else { return }
+            detach()
+            Task { @MainActor [weak self] in self?.parent.onSavingChanged(false) }
+            snapshotTurnsByID.removeAll()
+            projectedSpeaker = nil
+            page.navigationDelegate = nil
+            page.stopLoading()
+            page.loadHTMLString("<!doctype html><p>任务、预设、聊天记录、成员、知情范围或服务连接已变化。请回到任务列表核对后重新打开。</p>", baseURL: nil)
+        }
+
+        func detach() {
+            Task { @MainActor [switchOwner] in StoryPresetSwitchCenter.shared.closeManualPage(switchOwner) }
+            helperGzipPage.reset()
+            extensionPromptEdits.reset()
+            webView = nil
+            StoryHostLiveBridgeState.shared.stopObserving(self)
+            metadataPage.detach()
+            newestWrite = nil
+            pageWrites.cancelAll()
+            cancelOperations()
+        }
+
+        private func cancelOperations() {
+            worldbookApprovals.discard()
+            for operation in operations.values { operation.cancel() }
+            operations.removeAll()
+            serviceOperations.removeAll()
+        }
+
+        func requestClose() {
+            guard closeTask == nil else { return }
+            // Freeze acceptance, not the database operations already queued.
+            // Prompts, service requests and model calls are never part of this wait.
+            webView?.isUserInteractionEnabled = false
+            cancelOperations()
+            let accepted = pageWrites.tail
+            closeTask = Task { @MainActor [weak self] in
+                await accepted?.value
+                guard !Task.isCancelled, let self else { return }
+                self.parent.onClose()
+            }
+        }
+
+        func cancelClose() {
+            closeTask?.cancel()
+            closeTask = nil
+        }
+
+        private func startOperation(serviceCall: String? = nil, _ perform: @escaping @MainActor (Coordinator) async -> Void) {
+            let id = UUID()
+            if let serviceCall {
+                guard serviceOperations[serviceCall] == nil else { return }
+                serviceOperations[serviceCall] = id
+            }
+            operations[id] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.operations.removeValue(forKey: id)
+                    if let serviceCall, self.serviceOperations[serviceCall] == id {
+                        self.serviceOperations.removeValue(forKey: serviceCall)
+                    }
+                }
+                guard self.webView != nil, !Task.isCancelled else { return }
+                await perform(self)
+            }
+        }
+
+        private func enqueueSave(_ operation: @escaping @MainActor () async -> Void) {
+            guard closeTask == nil else { return }
+            let id = UUID()
+            if newestWrite == nil { parent.onSavingChanged(true) }
+            newestWrite = id
+            let sessionID = parent.sessionID
+            pageWrites.enqueue { [weak self] in
+                guard let self, self.parent.sessionID == sessionID, self.webView != nil, !Task.isCancelled else { return }
+                await operation()
+                guard !Task.isCancelled, self.newestWrite == id else { return }
+                self.newestWrite = nil
+                self.parent.onSavingChanged(false)
+            }
+        }
 
         init(parent: StoryTaskJSWebViewRepresentable) {
             self.parent = parent
             self.currentVersion = parent.version
             self.currentVariables = parent.variables
+            super.init()
+            StoryHostLiveBridgeState.shared.observe(self) { [weak self] id in
+                guard let self, id == nil || self.parent.sessionID == id else { return }
+                self.retireHearingPage()
+            }
+            metadataPage.observe { [weak self, sessionID = parent.sessionID] updated in
+                guard let self, let webView = self.webView, self.parent.sessionID == sessionID,
+                      updated.sessionID == sessionID, self.metadataPage.replace(updated) else { return }
+                webView.evaluateJavaScript(self.metadataPage.script, completionHandler: nil)
+            }
+        }
+
+        func receiveHostEdit(_ edit: StoryHostLiveBridgeState.Edit) {
+            guard let webView, let speaker = projectedSpeaker, parent.sessionID == edit.sessionID,
+                  snapshotTurnsByID[edit.original.id] == edit.original else { return }
+            guard !speaker.heardTurn(edit.updated).isHearingProjection else {
+                retireHearingPage()
+                return
+            }
+            snapshotTurnsByID[edit.original.id] = edit.updated
+            webView.evaluateJavaScript(edit.pageScript, completionHandler: nil)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard let target = action.targetFrame, webView === self.webView else { return .cancel }
+            if !target.isMainFrame {
+                return StoryTavernBrowserRuntime.permitsChildNavigation(
+                    to: action.request.url, externalOnBoot: externalAllowedOnBoot
+                ) ? .allow : .cancel
+            }
+            guard awaitingInitialPage, action.navigationType == .other,
+                  let url = action.request.url, ["about:blank", "https://localhost/"].contains(url.absoluteString)
+            else { return .cancel }
+            awaitingInitialPage = false
+            return .allow
         }
 
         func loadScriptHTML(into webView: WKWebView) {
             Task { @MainActor [weak self, weak webView] in
-                guard let self, let webView else { return }
+                guard let self, let webView, self.closeTask == nil, self.webView === webView else { return }
+                guard !self.parent.task.disabled else {
+                    self.parent.onNotice("此任务已停用。请先返回任务列表启用。")
+                    return
+                }
+                let sessionID = self.parent.sessionID
                 var turns: [StoryTurn] = []
                 var userName = "User"
                 var charName = "Character"
+                var activeSession: StorySession?
                 if let service = self.parent.service {
                     turns = (try? await service.store.storyTurns(sessionID: self.parent.sessionID)) ?? []
-                    self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
                     if self.currentVariables.isEmpty,
                        let latestVars = try? await service.storyTavernVariables(sessionID: self.parent.sessionID),
                        !latestVars.isEmpty {
@@ -5273,38 +5597,85 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     }
                     if let sessions = try? await service.store.storySessions(),
                        let session = sessions.first(where: { $0.id == self.parent.sessionID }) {
-                        let trimmedRole = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        activeSession = session
+                        let trimmedRole = session.playerName.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmedRole.isEmpty { userName = trimmedRole }
-                        let trimmedBook = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedBook = session.characterName.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmedBook.isEmpty { charName = trimmedBook }
                     }
                 }
-                let html = self.makeHTML(turns: turns, name1: userName, name2: charName)
+                let catalogPayload = await StoryTavernBrowserRuntime.catalog(
+                    self.parent.service, sessionID: self.parent.sessionID, character: charName,
+                    preset: self.currentVersion, session: activeSession
+                )
+                await self.metadataPage.refresh(service: self.parent.service, sessionID: sessionID)
+                guard self.parent.sessionID == sessionID, self.webView === webView, self.closeTask == nil,
+                      !Task.isCancelled else { return }
+                guard !self.parent.task.disabled else {
+                    self.parent.onNotice("加载期间此任务已停用。")
+                    return
+                }
+                self.projectedSpeaker = activeSession
+                self.mountedSelection = StoryPresetSelection.active(sessionPresetID: activeSession?.presetID)
+                let projected = activeSession.map { StoryTavernChatProjection.heardIncludingOpening(turns, session: $0) } ?? []
+                self.snapshotTurnsByID = activeSession.map { StoryTavernChatProjection.editableOriginals(projected, session: $0) } ?? [:]
+                let html = self.makeHTML(turns: projected, name1: userName, name2: charName, catalogPayload: catalogPayload)
                 webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
             }
         }
 
-        static func serializePersistedWebStorageForJS() -> String {
-            let map = StoryPluginWebStorageStore.shared.loadLocalStorage()
-            guard let data = try? JSONSerialization.data(withJSONObject: map, options: []),
-                  let json = String(data: data, encoding: .utf8) else {
-                return "{}"
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard webView === self.webView else { return }
+            // A second surface may have committed while the document loaded.
+            webView.evaluateJavaScript(metadataPage.script, completionHandler: nil)
+        }
+
+        private var preferencePage = StoryPluginWebStorageStore.Page()
+
+        static func serializePersistedExtensionSettingsForJS(
+            _ data: Data, rewindSessionID: UUID? = nil
+        ) -> String {
+            guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "{}" }
+            object.removeValue(forKey: "regexBinding_scriptId")
+            removeProjectedGlobals(from: &object)
+            if let rewindSessionID {
+                object = StoryTavernBrowserRuntime.sharedSwitches(object, duringRewindOf: rewindSessionID)
             }
-            return json
+            return StoryTavernBrowserRuntime.payload(object)
         }
 
-        static func serializePersistedExtensionSettingsForJS() -> String {
-            let data = StoryPluginWebStorageStore.shared.loadExtensionSettingsJSONData()
-            return String(data: data, encoding: .utf8) ?? "{}"
+        private static func removeProjectedGlobals(from settings: inout [String: Any]) {
+            settings.removeValue(forKey: "apiKey")
+            settings.removeValue(forKey: "apiUrl")
+            guard var values = settings["variables"] as? [String: Any] else { return }
+            values.removeValue(forKey: "global")
+            settings["variables"] = values.isEmpty ? nil : values
         }
 
-        static func persistExtensionSettingsFromJS(_ rawDict: [String: Any]) {
-            guard JSONSerialization.isValidJSONObject(rawDict),
-                  let data = try? JSONSerialization.data(withJSONObject: rawDict, options: []) else { return }
-            StoryPluginWebStorageStore.shared.saveExtensionSettingsJSONData(data)
+        static func persistExtensionSettingsFromJS(
+            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page
+        ) -> Bool {
+            var shared = rawDict
+            // Set by the active regex-binding helper at startup. A later
+            // preset or session may have a different helper for this role.
+            shared.removeValue(forKey: "regexBinding_scriptId")
+            removeProjectedGlobals(from: &shared)
+            for key in ["LittleWhiteBox", "xiaobai_ext", "connectionManager"] {
+                guard var settings = shared[key] as? [String: Any] else { continue }
+                for injected in ["presetTasks", "scheduledTasks", "profiles"] {
+                    settings.removeValue(forKey: injected)
+                }
+                shared[key] = settings
+            }
+            let dataOnly = StoryTavernHostData.sanitized(shared)
+            guard JSONSerialization.isValidJSONObject(dataOnly),
+                  let data = try? JSONSerialization.data(withJSONObject: dataOnly, options: [.sortedKeys]) else { return false }
+            return page.saveSettings(data)
         }
 
-        static func persistWebStorageFromJS(_ rawDict: [String: Any]) {
+        static func persistWebStorageFromJS(
+            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page
+        ) -> Bool {
             var normalized: [String: String] = [:]
             for (k, v) in rawDict {
                 if let str = v as? String {
@@ -5315,23 +5686,56 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                           let data = try? JSONSerialization.data(withJSONObject: v),
                           let str = String(data: data, encoding: .utf8) {
                     normalized[k] = str
-                }
+                } else { return false }
             }
-            StoryPluginWebStorageStore.shared.replaceLocalStorage(normalized)
+            return page.saveStorage(normalized)
         }
 
-        func makeHTML(turns: [StoryTurn] = [], name1: String = "User", name2: String = "Character") -> String {
+        func makeHTML(turns: [StoryTurn] = [], name1: String = "User", name2: String = "Character", catalogPayload: String = "{}") -> String {
+            let metadataPayload = StoryTavernBrowserRuntime.payload(metadataPage.projection)
             let rawScript = Self.stripTaskJSTag(from: parent.task.commands)
             let rewrittenScript = Self.rewriteRelativeImports(in: rawScript)
-            let tasksPayload = Self.serializeTasksForJS(currentVersion.scheduledTasks)
-            let activeModelName = (try? StoryModelVault.load())?.model
-            let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion.entries, modelName: activeModelName)
+            helperGzipPage.reset()
+            let tasksPayload = Self.serializeTasksForJS(currentVersion, sessionID: parent.sessionID,
+                                                       helperPage: helperGzipPage)
+            // The manual page calls the task's reviewed binding. Projecting
+            // the speaker's profile here would advertise a different model.
+            let activeModel = try? StoryTavernBrowserRuntime.approvedProfile(for: parent.task, automatic: false)
+            let activeModelName = activeModel?.model
+            let limits = try? StoryTavernTokenLimits(runtime: activeModel?.runtime ?? .init(), preset: currentVersion)
+            let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion, modelName: activeModelName,
+                                                                   limits: limits, runtime: activeModel?.runtime)
             let hiddenModelControls = Self.hiddenModelControlsHTML(modelName: activeModelName)
+            let jqShim = Self.jQueryShimJS()
             let variablesPayload = Self.serializeVariablesForJS(currentVariables)
+            let globalVarsPayload = Self.serializeVariablesForJS(StoryGlobalVariablesStore.load())
+            var manualItems: [[String: Any]] = []
+            // Only the standalone, mayOpen-checked entry owns a plugin bundle.
+            // A preset task can have the same id and must retain its own data.
+            if currentVersion.summary.id == "tavern-script",
+               let bundle = StoryPluginBundleStorage.load(forPluginID: parent.task.id), bundle.files.isEmpty,
+               let metadata = bundle.helperScriptJSON {
+                let helper = StoryTavernHostData.object(metadata)
+                let id = helper["id"] as? String ?? parent.task.id
+                let key = StoryTavernBrowserRuntime.variableKey(preset: currentVersion, scope: "global", id: id)
+                var item: [String: Any] = [
+                    "id": parent.task.id, "name": parent.task.name, "scope": "global", "helper": helper,
+                    "disabled": false
+                ]
+                item["gzipToken"] = helperGzipPage.register(
+                    id: parent.task.id, source: rewrittenScript,
+                    original: parent.task.commands.trimmingCharacters(in: .whitespacesAndNewlines),
+                    helperID: id, metadata: metadata
+                )
+                item["savedData"] = StoryTavernScriptState.load(parent.sessionID)[key]
+                manualItems.append(item)
+            }
+            let manualItemsPayload = StoryTavernBrowserRuntime.payload(manualItems)
             let chatPayload = Self.serializeChatForJS(turns: turns, name1: name1, name2: name2)
             let savedProfilesPayload = Self.serializeSavedProfilesForJS()
-            let persistedStoragePayload = Self.serializePersistedWebStorageForJS()
-            let persistedExtSettingsPayload = Self.serializePersistedExtensionSettingsForJS()
+            preferencePage.load()
+            let persistedStoragePayload = StoryTavernBrowserRuntime.payload(preferencePage.storage)
+            let persistedExtSettingsPayload = Self.serializePersistedExtensionSettingsForJS(preferencePage.settings)
             let presetNameJSON = Self.jsonLiteral(currentVersion.summary.name)
             let name1JSON = Self.jsonLiteral(name1)
             let name2JSON = Self.jsonLiteral(name2)
@@ -5357,6 +5761,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             <html>
             <head>
               <meta charset="utf-8">
+              \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()))
               <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
               <style>
                 body {
@@ -5392,17 +5797,23 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               </style>
               <script>
               (function() {
+                let flushPendingStorage;
                 (function setupSafeStorage() {
                   const memStore = Object.assign({}, \(persistedStoragePayload));
-                  let flushTimer = null;
+                  // A manual sheet may close in the same event as setItem.
+                  // Batch synchronous changes but do not wait for a timer.
+                  let pending = false;
+                  flushPendingStorage = function() {
+                    if (!pending) return;
+                    pending = false;
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
+                      window.webkit.messageHandlers.xbTaskBridge.postMessage({ type: 'syncWebStorage', items: memStore });
+                    }
+                  };
                   function scheduleStorageFlush() {
-                    if (flushTimer) return;
-                    flushTimer = setTimeout(function() {
-                      flushTimer = null;
-                      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
-                        window.webkit.messageHandlers.xbTaskBridge.postMessage({ type: 'syncWebStorage', items: memStore });
-                      }
-                    }, 80);
+                    if (pending) return;
+                    pending = true;
+                    Promise.resolve().then(flushPendingStorage);
                   }
                   const safeStorage = {
                     getItem: function(k) { return Object.prototype.hasOwnProperty.call(memStore, String(k)) ? memStore[String(k)] : null; },
@@ -5422,298 +5833,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   } catch (_) {}
                 })();
 
-                (function setupJQueryShim() {
-                  if (window.jQuery && window.$) return;
-                  function isHtmlString(str) {
-                    return typeof str === 'string' && str.trim().charAt(0) === '<';
-                  }
-                  function parseHtml(html) {
-                    const tpl = document.createElement('template');
-                    tpl.innerHTML = String(html || '').trim();
-                    return Array.prototype.slice.call(tpl.content.childNodes);
-                  }
-                  function toNodes(input) {
-                    if (!input) return [];
-                    if (input instanceof JQ) return input.els.slice();
-                    if (typeof input === 'string') {
-                      return isHtmlString(input) ? parseHtml(input) : [document.createTextNode(input)];
-                    }
-                    if (input.nodeType) return [input];
-                    if (Array.isArray(input) || (typeof input.length === 'number' && typeof input !== 'function')) {
-                      const out = [];
-                      for (let i = 0; i < input.length; i++) {
-                        const sub = toNodes(input[i]);
-                        for (let j = 0; j < sub.length; j++) out.push(sub[j]);
-                      }
-                      return out;
-                    }
-                    return [];
-                  }
-                  function JQ(selector, context) {
-                    this.els = [];
-                    if (!selector) {
-                      this.length = 0;
-                      return;
-                    }
-                    if (typeof selector === 'function') {
-                      if (document.readyState === 'loading') {
-                        document.addEventListener('DOMContentLoaded', selector);
-                      } else {
-                        setTimeout(selector, 0);
-                      }
-                      this.length = 0;
-                      return;
-                    }
-                    if (selector instanceof JQ) {
-                      this.els = selector.els.slice();
-                    } else if (typeof selector === 'string') {
-                      const trimmed = selector.trim();
-                      if (isHtmlString(trimmed)) {
-                        this.els = parseHtml(trimmed);
-                      } else {
-                        const root = (context instanceof JQ ? context.els[0] : context) || document;
-                        try {
-                          this.els = Array.prototype.slice.call(root.querySelectorAll(trimmed));
-                        } catch (_) {
-                          this.els = [];
-                        }
-                      }
-                    } else if (selector === window || selector === document || selector.nodeType) {
-                      this.els = [selector];
-                    } else if (Array.isArray(selector) || typeof selector.length === 'number') {
-                      this.els = Array.prototype.slice.call(selector).filter(Boolean);
-                    }
-                    this.length = this.els.length;
-                    for (let i = 0; i < this.els.length; i++) this[i] = this.els[i];
-                  }
-                  JQ.prototype.each = function(fn) {
-                    for (let i = 0; i < this.els.length; i++) {
-                      if (fn.call(this.els[i], i, this.els[i]) === false) break;
-                    }
-                    return this;
-                  };
-                  JQ.prototype.map = function(fn) {
-                    const out = [];
-                    for (let i = 0; i < this.els.length; i++) {
-                      const v = fn.call(this.els[i], i, this.els[i]);
-                      if (v !== null && v !== undefined) out.push(v);
-                    }
-                    return new JQ(out);
-                  };
-                  JQ.prototype.append = function() {
-                    const args = arguments;
-                    return this.each(function(idx, el) {
-                      if (!el || !el.appendChild) return;
-                      for (let a = 0; a < args.length; a++) {
-                        const nodes = toNodes(args[a]);
-                        for (let n = 0; n < nodes.length; n++) {
-                          el.appendChild(idx === 0 ? nodes[n] : nodes[n].cloneNode(true));
-                        }
-                      }
-                    });
-                  };
-                  JQ.prototype.prepend = function() {
-                    const args = arguments;
-                    return this.each(function(idx, el) {
-                      if (!el || !el.insertBefore) return;
-                      for (let a = args.length - 1; a >= 0; a--) {
-                        const nodes = toNodes(args[a]);
-                        for (let n = nodes.length - 1; n >= 0; n--) {
-                          el.insertBefore(idx === 0 ? nodes[n] : nodes[n].cloneNode(true), el.firstChild);
-                        }
-                      }
-                    });
-                  };
-                  JQ.prototype.html = function(val) {
-                    if (arguments.length === 0) return this.els[0] ? (this.els[0].innerHTML || '') : '';
-                    return this.each(function(_, el) { if (el) el.innerHTML = String(val == null ? '' : val); });
-                  };
-                  JQ.prototype.text = function(val) {
-                    if (arguments.length === 0) return this.els.map(function(e) { return e.textContent || ''; }).join('');
-                    return this.each(function(_, el) { if (el) el.textContent = String(val == null ? '' : val); });
-                  };
-                  JQ.prototype.val = function(val) {
-                    if (arguments.length === 0) return this.els[0] ? this.els[0].value : undefined;
-                    return this.each(function(_, el) { if (el) el.value = val == null ? '' : val; });
-                  };
-                  JQ.prototype.attr = function(name, val) {
-                    if (typeof name === 'object' && name) {
-                      const keys = Object.keys(name);
-                      return this.each(function(_, el) {
-                        if (!el || !el.setAttribute) return;
-                        keys.forEach(function(k) { el.setAttribute(k, String(name[k])); });
-                      });
-                    }
-                    if (arguments.length === 1) return this.els[0] && this.els[0].getAttribute ? this.els[0].getAttribute(name) : undefined;
-                    return this.each(function(_, el) {
-                      if (!el || !el.setAttribute) return;
-                      if (val === null) el.removeAttribute(name);
-                      else el.setAttribute(name, String(val));
-                    });
-                  };
-                  JQ.prototype.prop = function(name, val) {
-                    if (arguments.length === 1) return this.els[0] ? this.els[0][name] : undefined;
-                    return this.each(function(_, el) { if (el) el[name] = val; });
-                  };
-                  JQ.prototype.data = function(key, val) {
-                    if (arguments.length === 0) return this.els[0] && this.els[0].dataset ? Object.assign({}, this.els[0].dataset) : {};
-                    if (arguments.length === 1) return this.els[0] && this.els[0].dataset ? this.els[0].dataset[key] : undefined;
-                    return this.each(function(_, el) { if (el && el.dataset) el.dataset[key] = String(val); });
-                  };
-                  JQ.prototype.on = function(events, selectorOrFn, maybeFn) {
-                    const evList = String(events || '').split(/\\s+/).filter(Boolean);
-                    const delegated = typeof selectorOrFn === 'string' && typeof maybeFn === 'function';
-                    const handler = delegated ? maybeFn : selectorOrFn;
-                    if (typeof handler !== 'function') return this;
-                    return this.each(function(_, el) {
-                      if (!el || !el.addEventListener) return;
-                      el.__jqHandlers = el.__jqHandlers || [];
-                      evList.forEach(function(ev) {
-                        const baseEv = ev.split('.')[0];
-                        const wrapped = function(e) {
-                          if (delegated) {
-                            const matched = e.target && e.target.closest ? e.target.closest(selectorOrFn) : null;
-                            if (matched && el.contains(matched)) handler.call(matched, e);
-                          } else {
-                            handler.call(el, e);
-                          }
-                        };
-                        el.__jqHandlers.push({ ev: ev, baseEv: baseEv, orig: handler, wrapped: wrapped });
-                        el.addEventListener(baseEv, wrapped);
-                      });
-                    });
-                  };
-                  JQ.prototype.off = function(events, handler) {
-                    const evList = events ? String(events).split(/\\s+/).filter(Boolean) : null;
-                    return this.each(function(_, el) {
-                      if (!el || !el.__jqHandlers) return;
-                      el.__jqHandlers = el.__jqHandlers.filter(function(item) {
-                        const matchEv = !evList || evList.indexOf(item.ev) !== -1 || evList.indexOf(item.baseEv) !== -1;
-                        const matchFn = !handler || item.orig === handler;
-                        if (matchEv && matchFn) {
-                          el.removeEventListener(item.baseEv, item.wrapped);
-                          return false;
-                        }
-                        return true;
-                      });
-                    });
-                  };
-                  JQ.prototype.click = function(fn) { return fn ? this.on('click', fn) : this.trigger('click'); };
-                  JQ.prototype.change = function(fn) { return fn ? this.on('change', fn) : this.trigger('change'); };
-                  JQ.prototype.trigger = function(ev) {
-                    const name = String(ev || '').split('.')[0];
-                    return this.each(function(_, el) {
-                      if (!el || !el.dispatchEvent) return;
-                      el.dispatchEvent(new Event(name, { bubbles: true, cancelable: true }));
-                    });
-                  };
-                  JQ.prototype.find = function(sel) {
-                    const out = [];
-                    this.each(function(_, el) {
-                      if (!el || !el.querySelectorAll) return;
-                      try {
-                        const found = el.querySelectorAll(sel);
-                        for (let i = 0; i < found.length; i++) if (out.indexOf(found[i]) === -1) out.push(found[i]);
-                      } catch (_) {}
-                    });
-                    return new JQ(out);
-                  };
-                  JQ.prototype.children = function(sel) {
-                    const out = [];
-                    this.each(function(_, el) {
-                      if (!el || !el.children) return;
-                      for (let i = 0; i < el.children.length; i++) {
-                        const ch = el.children[i];
-                        if (!sel || (ch.matches && ch.matches(sel))) out.push(ch);
-                      }
-                    });
-                    return new JQ(out);
-                  };
-                  JQ.prototype.parent = function() {
-                    const out = [];
-                    this.each(function(_, el) {
-                      if (el && el.parentElement && out.indexOf(el.parentElement) === -1) out.push(el.parentElement);
-                    });
-                    return new JQ(out);
-                  };
-                  JQ.prototype.closest = function(sel) {
-                    const out = [];
-                    this.each(function(_, el) {
-                      if (el && el.closest) {
-                        const m = el.closest(sel);
-                        if (m && out.indexOf(m) === -1) out.push(m);
-                      }
-                    });
-                    return new JQ(out);
-                  };
-                  JQ.prototype.addClass = function(cls) {
-                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
-                    return this.each(function(_, el) { if (el && el.classList) parts.forEach(function(c) { el.classList.add(c); }); });
-                  };
-                  JQ.prototype.removeClass = function(cls) {
-                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
-                    return this.each(function(_, el) { if (el && el.classList) parts.forEach(function(c) { el.classList.remove(c); }); });
-                  };
-                  JQ.prototype.toggleClass = function(cls, force) {
-                    const parts = String(cls || '').split(/\\s+/).filter(Boolean);
-                    return this.each(function(_, el) {
-                      if (el && el.classList) parts.forEach(function(c) {
-                        if (force === undefined) el.classList.toggle(c);
-                        else el.classList.toggle(c, !!force);
-                      });
-                    });
-                  };
-                  JQ.prototype.hasClass = function(cls) {
-                    return this.els.some(function(el) { return !!(el && el.classList && el.classList.contains(cls)); });
-                  };
-                  JQ.prototype.css = function(prop, val) {
-                    if (typeof prop === 'object' && prop) {
-                      const keys = Object.keys(prop);
-                      return this.each(function(_, el) {
-                        if (!el || !el.style) return;
-                        keys.forEach(function(k) { el.style[k] = prop[k]; });
-                      });
-                    }
-                    if (arguments.length === 1) return this.els[0] ? getComputedStyle(this.els[0])[prop] : '';
-                    return this.each(function(_, el) { if (el && el.style) el.style[prop] = val; });
-                  };
-                  JQ.prototype.show = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = ''; }); };
-                  JQ.prototype.hide = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = 'none'; }); };
-                  JQ.prototype.is = function(sel) {
-                    if (sel === ':checked') return !!(this.els[0] && this.els[0].checked);
-                    if (sel === ':visible') return !!(this.els[0] && this.els[0].style && this.els[0].style.display !== 'none');
-                    return this.els.some(function(el) { return !!(el && el.matches && el.matches(sel)); });
-                  };
-                  JQ.prototype.remove = function() {
-                    return this.each(function(_, el) { if (el && el.parentNode) el.parentNode.removeChild(el); });
-                  };
-                  JQ.prototype.empty = function() {
-                    return this.each(function(_, el) { if (el) el.innerHTML = ''; });
-                  };
-                  JQ.prototype.ready = function(fn) {
-                    if (typeof fn === 'function') {
-                      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn);
-                      else setTimeout(fn, 0);
-                    }
-                    return this;
-                  };
-                  function $(selector, context) { return new JQ(selector, context); }
-                  $.fn = JQ.prototype;
-                  $.ajax = function(opts) {
-                    const url = typeof opts === 'string' ? opts : (opts && opts.url ? String(opts.url) : '');
-                    const isRelative = url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) && !url.startsWith('//');
-                    if (!isRelative) {
-                      return Promise.reject(new Error('External $.ajax blocked by YueJing sandbox: ' + url));
-                    }
-                    return fetch(url, {
-                      method: (opts && opts.type) || (opts && opts.method) || 'GET',
-                      headers: (opts && opts.headers) || undefined,
-                      body: (opts && opts.data && typeof opts.data !== 'string') ? JSON.stringify(opts.data) : (opts && opts.data)
-                    }).then(function(r) { return r.text(); });
-                  };
-                  window.$ = $;
-                  window.jQuery = $;
-                })();
+                \(jqShim)
 
                 const presetName = \(presetNameJSON);
                 const initialTasks = \(tasksPayload);
@@ -5730,7 +5850,19 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     return JSON.parse(new TextDecoder('utf-8').decode(bytes));
                   } catch (_) { return []; }
                 })("\(initialButtonsBase64)");
-                let currentVariables = \(variablesPayload);
+                function hydrateVariables(values) {
+                  const out = Object.create(null);
+                  for (const [key,value] of Object.entries(values || {})) {
+                    if (typeof value === 'string' && /^[\\[{]/.test(value.trim())) {
+                      try {out[key] = JSON.parse(value);continue;} catch (_) {}
+                    }
+                    out[key] = value;
+                  }
+                  return out;
+                }
+                let currentVariables = hydrateVariables(\(variablesPayload));
+                let currentGlobalVariables = hydrateVariables(\(globalVarsPayload));
+                function variablesType(opts) { return typeof opts === 'string' ? opts : opts?.type || 'chat'; }
                 const presetTaskMap = {};
                 presetTaskMap[presetName] = initialTasks;
 
@@ -5806,9 +5938,10 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
 
                 function saveAllToHost() {
+                  flushPendingStorage();
                   syncPresetEntriesToHost();
                   postBridge({ type: 'saveAllTasks', tasks: initialTasks });
-                  postBridge({ type: 'syncExtensionSettings', data: extSettings });
+                  postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
                 }
 
                 window.__stScriptModule = {
@@ -5827,15 +5960,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 };
 
                 window.__stOpenAIModule = {
-                  oai_settings: initialOAISettings,
-                  sendOpenAIRequest: async function() { return ''; }
+                  oai_settings: initialOAISettings
                 };
 
                 window.__stWorldInfoModule = {
                   world_info: {},
-                  selected_world_info: [],
-                  loadWorldInfo: async function() { return { entries: {} }; },
-                  saveWorldInfo: async function() { return true; }
+                  selected_world_info: []
                 };
 
                 window.oai_settings = initialOAISettings;
@@ -5854,6 +5984,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   const entry = pendingHostCalls[callId];
                   if (!entry) return;
                   delete pendingHostCalls[callId];
+                  entry.detach?.();
                   if (error) {
                     entry.reject(new Error(String(error)));
                   } else {
@@ -5861,38 +5992,27 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   }
                 };
 
-                const eventListeners = {};
-
-                function deepMergeObject(target, source) {
-                  if (!target || typeof target !== 'object' || !source || typeof source !== 'object') return target;
-                  Object.keys(source).forEach(function(key) {
-                    const srcVal = source[key];
-                    const tgtVal = target[key];
-                    if (srcVal && typeof srcVal === 'object' && !Array.isArray(srcVal) &&
-                        tgtVal && typeof tgtVal === 'object' && !Array.isArray(tgtVal)) {
-                      deepMergeObject(tgtVal, srcVal);
-                    } else {
-                      target[key] = srcVal;
-                    }
-                  });
-                  return target;
-                }
+                const eventListeners = Object.create(null);
 
                 window.TavernHelper = {
                   getVariables: function(opts) {
-                    return Object.assign({}, currentVariables);
+                    const type = variablesType(opts);
+                    const values = type==='global' ? currentGlobalVariables : type==='chat' ? currentVariables : {};
+                    return JSON.parse(JSON.stringify(values || {}));
                   },
                   replaceVariables: function(nextVars, opts) {
-                    if (nextVars && typeof nextVars === 'object') {
-                      const normalized = {};
-                      Object.keys(nextVars).forEach(function(k) {
-                        const v = nextVars[k];
-                        normalized[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
-                      });
-                      currentVariables = normalized;
-                      postBridge({ type: 'replaceVariables', variables: currentVariables });
+                    const type = variablesType(opts);
+                    if (!nextVars || typeof nextVars !== 'object') return this.getVariables(opts);
+                    const values = hydrateVariables(nextVars);
+                    if (type==='global') currentGlobalVariables = values;
+                    else if (type==='chat') currentVariables = values;
+                    else return {};
+                    const normalized = Object.create(null);
+                    for (const [key,value] of Object.entries(values)) {
+                      normalized[key] = value == null ? '' : typeof value==='string' ? value : JSON.stringify(value);
                     }
-                    return Object.assign({}, currentVariables);
+                    postBridge({type:type==='global' ? 'replaceGlobalVariables' : 'replaceVariables', variables:normalized});
+                    return {...values};
                   },
                   eventOn: function(eventName, handler) {
                     const key = String(eventName || '');
@@ -5908,12 +6028,14 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     const key = String(eventName || '');
                     const args = Array.prototype.slice.call(arguments, 1);
                     const list = eventListeners[key] ? eventListeners[key].slice() : [];
+                    let failed=0;
                     for (let i = 0; i < list.length; i++) {
                       try {
                         await list[i].apply(null, args);
-                      } catch (_) {}
+                      } catch (_) { failed++; }
                     }
-                    postBridge({ type: 'eventEmit', event: key });
+                    if (list.length) postBridge({type:'eventReceipt',event:Object.values(stEventTypes).includes(key)?key:'custom',
+                                                listeners:list.length,failed});
                     return true;
                   },
                   generateRaw: function(opts) {
@@ -5972,12 +6094,6 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     }
                     return window.TavernHelper.generateRaw('');
                   },
-                  triggerSlash: async function(cmd) {
-                    return await window.STscript(cmd);
-                  },
-                  getButtonEvent: function(name) {
-                    return 'xb_script_btn_' + String(name || '');
-                  },
                   getScriptButtons: function() {
                     return scriptButtons.map(function(b) { return { name: b.name, visible: b.visible !== false }; });
                   },
@@ -5998,68 +6114,22 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     renderScriptButtonsBar();
                     return window.TavernHelper.getScriptButtons();
                   },
-                  insertOrAssignVariables: function(vars) {
-                    if (vars && typeof vars === 'object') {
-                      Object.keys(vars).forEach(function(k) {
-                        const v = vars[k];
-                        currentVariables[k] = (v === undefined || v === null) ? '' : (typeof v === 'string' ? v : JSON.stringify(v));
-                      });
-                      postBridge({ type: 'replaceVariables', variables: currentVariables });
-                    }
-                    return Object.assign({}, currentVariables);
-                  },
-                  updateVariablesWith: function(fn) {
-                    if (typeof fn === 'function') {
-                      const draft = Object.assign({}, currentVariables);
-                      const res = fn(draft);
-                      return window.TavernHelper.replaceVariables(res && typeof res === 'object' ? res : draft);
-                    }
-                    return Object.assign({}, currentVariables);
-                  },
-                  deleteVariable: function(key) {
-                    const k = String(key || '');
-                    if (k && Object.prototype.hasOwnProperty.call(currentVariables, k)) {
-                      delete currentVariables[k];
-                      postBridge({ type: 'replaceVariables', variables: currentVariables });
-                    }
-                    return Object.assign({}, currentVariables);
-                  },
-                  getChatMessages: function(range, opts) {
-                    const list = Array.isArray(initialChat) ? initialChat.map(function(m, idx) {
-                      return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
-                    }) : [];
-                    if (range === undefined || range === null) return list;
-                    if (typeof range === 'number') {
-                      const i = range < 0 ? list.length + range : range;
-                      return (i >= 0 && i < list.length) ? [list[i]] : [];
-                    }
-                    if (typeof range === 'string') {
-                      const parts = range.split('-').map(function(s) { return parseInt(s.trim(), 10); });
-                      if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-                        const start = parts[0] < 0 ? Math.max(0, list.length + parts[0]) : parts[0];
-                        const end = parts[1] < 0 ? list.length + parts[1] : parts[1];
-                        return list.slice(start, end + 1);
-                      }
-                      const single = parseInt(range.trim(), 10);
-                      if (!isNaN(single)) {
-                        const i = single < 0 ? list.length + single : single;
-                        return (i >= 0 && i < list.length) ? [list[i]] : [];
-                      }
-                    }
-                    return list;
-                  },
                   setChatMessages: function(messages) {
                     const updates = [];
                     if (Array.isArray(messages)) {
                       messages.forEach(function(item) {
                         if (!item || typeof item !== 'object') return;
-                        const id = typeof item.message_id === 'number' ? item.message_id : -1;
-                        if (id >= 0 && id < initialChat.length) {
+                        const index = item.message_id;
+                        if (!Number.isInteger(index)) return;
+                        const id = index < 0 ? initialChat.length + index : index;
+                        if (id >= 0 && id < initialChat.length && initialChat[id].sequence !== 0 && !initialChat[id].is_hearing_projection) {
                           const nextText = typeof item.message === 'string'
                             ? item.message
                             : (typeof item.mes === 'string' ? item.mes : null);
                           if (nextText !== null) {
                             initialChat[id].mes = nextText;
+                            initialChat[id].message = nextText;
+                            window.__yjSyncChatDOM?.(initialChat);
                             if (initialChat[id].turn_id) {
                               updates.push({
                                 turn_id: String(initialChat[id].turn_id),
@@ -6086,90 +6156,36 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     postBridge({ type: 'uninjectPrompts', ids: idList });
                     return true;
                   },
-                  setExtensionPrompt: function(key, value, position, depth, scan, role) {
-                    const id = String(key || '').trim();
-                    if (!id) return false;
-                    const text = value == null ? '' : String(value);
-                    if (!text.trim()) {
-                      postBridge({ type: 'uninjectPrompts', ids: [id] });
-                    } else {
-                      const posMap = ['after_prompt', 'in_chat', 'before_prompt'];
-                      const roleMap = ['system', 'user', 'assistant'];
-                      const pos = typeof position === 'number' ? (posMap[position] || 'before_prompt') : String(position || 'before_prompt');
-                      const mappedRole = typeof role === 'number' ? (roleMap[role] || 'system') : String(role || 'system');
-                      postBridge({
-                        type: 'injectPrompts',
-                        items: [{ id: id, role: mappedRole, content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
-                      });
-                    }
-                    return true;
-                  },
-                  getWorldbookNames: function() {
-                    return ['default'];
-                  },
-                  getCharWorldbookNames: function() {
-                    return { primary: 'default', additional: [] };
-                  },
-                  getWorldbook: function(name) {
-                    const callId = 'call_' + (nextHostCallId++);
-                    return new Promise(function(resolve, reject) {
-                      pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                      postBridge({ type: 'getWorldbook', callId: callId, name: String(name || 'default') });
-                    });
-                  },
-                  createWorldbookEntries: function(name, entries) {
-                    const callId = 'call_' + (nextHostCallId++);
-                    const list = Array.isArray(entries) ? entries : (entries ? [entries] : []);
-                    return new Promise(function(resolve, reject) {
-                      pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                      postBridge({ type: 'upsertWorldbookEntries', callId: callId, name: String(name || 'default'), entries: list });
-                    });
-                  },
-                  updateWorldbookWith: async function(name, updater) {
-                    const current = await window.TavernHelper.getWorldbook(name);
-                    if (typeof updater === 'function') {
-                      const updated = await updater(Array.isArray(current) ? current : []);
-                      if (Array.isArray(updated)) {
-                        await window.TavernHelper.createWorldbookEntries(name, updated);
-                        return updated;
-                      }
-                    }
-                    return current;
-                  },
                   getPreset: function(name) {
                     return initialOAISettings;
                   },
                   setPreset: function(name, data) {
+                    if (name && name !== 'current' && name !== 'in_use' && name !== presetName)
+                      throw new Error('Only the active preset can be edited');
                     if (data && typeof data === 'object') {
                       deepMergeObject(initialOAISettings, data);
                       syncPresetEntriesToHost();
                     }
                     return initialOAISettings;
+                  },
+                  loadPreset: function(name) {
+                    const callId = 'call_' + (nextHostCallId++);
+                    return new Promise(function(resolve, reject) {
+                      pendingHostCalls[callId] = { resolve: resolve, reject: reject };
+                      postBridge({ type: 'loadPreset', callId: callId, name: String(name || '') });
+                    });
                   }
                 };
 
-                window.getVariables = window.TavernHelper.getVariables;
-                window.replaceVariables = window.TavernHelper.replaceVariables;
-                window.insertOrAssignVariables = window.TavernHelper.insertOrAssignVariables;
-                window.updateVariablesWith = window.TavernHelper.updateVariablesWith;
-                window.deleteVariable = window.TavernHelper.deleteVariable;
-                window.getChatMessages = window.TavernHelper.getChatMessages;
-                window.setChatMessages = window.TavernHelper.setChatMessages;
                 window.injectPrompts = window.TavernHelper.injectPrompts;
                 window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
-                window.getWorldbookNames = window.TavernHelper.getWorldbookNames;
-                window.getCharWorldbookNames = window.TavernHelper.getCharWorldbookNames;
-                window.getWorldbook = window.TavernHelper.getWorldbook;
-                window.createWorldbookEntries = window.TavernHelper.createWorldbookEntries;
-                window.updateWorldbookWith = window.TavernHelper.updateWorldbookWith;
                 window.getPreset = window.TavernHelper.getPreset;
                 window.setPreset = window.TavernHelper.setPreset;
+                window.loadPreset = window.TavernHelper.loadPreset;
                 window.eventOn = window.TavernHelper.eventOn;
                 window.eventEmit = window.TavernHelper.eventEmit;
                 window.generateRaw = window.TavernHelper.generateRaw;
                 window.generateQuietPrompt = window.TavernHelper.generateQuietPrompt;
-                window.triggerSlash = window.TavernHelper.triggerSlash;
-                window.getButtonEvent = window.TavernHelper.getButtonEvent;
                 window.getScriptButtons = window.TavernHelper.getScriptButtons;
                 window.appendInexistentScriptButtons = window.TavernHelper.appendInexistentScriptButtons;
                 window.replaceScriptButtons = window.TavernHelper.replaceScriptButtons;
@@ -6248,6 +6264,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   getContext: function() {
                     return {
                       extensionSettings: extSettings,
+                      maxContext: initialOAISettings.openai_max_context,
                       chatCompletionSettings: initialOAISettings,
                       oai_settings: initialOAISettings,
                       chat: initialChat,
@@ -6262,7 +6279,17 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       getPresetManager: function() {
                         return {
                           getSelectedPresetName: function() { return presetName; },
-                          getCompletionPresetByName: function() { return initialOAISettings; }
+                          getCurrentPresetName: function() { return presetName; },
+                          getPresetList: function() {
+                            return {presets:[initialOAISettings],preset_names:{[presetName]:0}};
+                          },
+                          getCompletionPresetByName: function(name) {
+                            return name==null || name===presetName ? initialOAISettings : undefined;
+                          },
+                          selectPreset: function(indexOrName) {
+                            const name = typeof indexOrName === 'number' ? [presetName][indexOrName] : indexOrName;
+                            return name ? window.TavernHelper.loadPreset(name) : Promise.resolve(false);
+                          }
                         };
                       },
                       saveSettings: saveAllToHost,
@@ -6278,196 +6305,41 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   }
                 };
 
-                function splitSlashPipeline(raw) {
-                  const out = [];
-                  let cur = '';
-                  let quote = null;
-                  let escaped = false;
-                  for (let i = 0; i < raw.length; i++) {
-                    const ch = raw[i];
-                    if (escaped) {
-                      cur += ch;
-                      escaped = false;
-                      continue;
-                    }
-                    if (ch === '\\\\') {
-                      cur += ch;
-                      escaped = true;
-                      continue;
-                    }
-                    if (quote) {
-                      cur += ch;
-                      if (ch === quote) quote = null;
-                      continue;
-                    }
-                    if (ch === '"' || ch === "'" || ch === '`') {
-                      quote = ch;
-                      cur += ch;
-                      continue;
-                    }
-                    if (ch === '|') {
-                      const trimmed = cur.trim();
-                      if (trimmed) out.push(trimmed);
-                      cur = '';
-                      continue;
-                    }
-                    cur += ch;
-                  }
-                  const tail = cur.trim();
-                  if (tail) out.push(tail);
-                  return out;
-                }
-
-                function decodeUrlSafeBase64UTF8(b64) {
-                  const norm = String(b64 || '').replace(/-/g, '+').replace(/_/g, '/');
-                  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
-                  const bin = atob(norm + pad);
-                  const bytes = new Uint8Array(bin.length);
-                  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                  return new TextDecoder('utf-8').decode(bytes);
-                }
-
-                function parseTop64Prompts(decoded) {
-                  const ordered = [];
-                  const regex = /(sys|user|assistant)\\s*=\\s*\\{([\\s\\S]*?)\\}(?=\\s*;\\s*(?:sys|user|assistant)\\s*=|\\s*;?\\s*$)/gi;
-                  let match;
-                  while ((match = regex.exec(decoded)) !== null) {
-                    const rawRole = String(match[1] || '').toLowerCase();
-                    const role = rawRole === 'sys' ? 'system' : rawRole;
-                    ordered.push({ role: role, content: match[2] });
-                  }
-                  if (ordered.length === 0 && decoded.trim()) {
-                    ordered.push({ role: 'user', content: decoded });
-                  }
-                  return ordered;
-                }
-
-                function unquoteSlashValue(val) {
-                  const s = String(val || '').trim();
-                  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`'))) {
-                    return s.slice(1, -1);
-                  }
-                  return s;
-                }
-
-                window.STscript = async function(cmd) {
-                  const raw = String(cmd || '').trim();
-                  if (!raw) return '';
-                  const segments = splitSlashPipeline(raw);
-                  let lastResult = '';
-                  for (let i = 0; i < segments.length; i++) {
-                    const seg = segments[i].trim();
-                    if (!seg) continue;
-                    if (/^\\/echo\\b/i.test(seg)) {
-                      let rest = seg.replace(/^\\/echo\\s*/i, '');
-                      let severity = 'info';
-                      rest = rest.replace(/(?:^|\\s)severity=([a-zA-Z]+)/i, function(_, sev) {
-                        severity = String(sev || 'info').toLowerCase();
-                        return ' ';
-                      }).trim();
-                      const msg = unquoteSlashValue(rest);
-                      if (window.toastr && typeof window.toastr[severity] === 'function') {
-                        window.toastr[severity](msg);
-                      } else {
-                        postBridge({ type: 'toast', level: severity, message: msg });
+                \(StoryTavernBrowserRuntime.javascript)
+                const runtime = window.__yjInstall(
+                  {...\(StoryTavernBrowserRuntime.configuration(preset: currentVersion, sessionID: parent.sessionID, automatic: false)),catalog:\(catalogPayload),metadata:\(metadataPayload)},
+                  initialTasks, \(manualItemsPayload), postBridge, (payload,progress,signal) => new Promise((resolve,reject)=>{
+                    const callId = 'call_' + (nextHostCallId++);
+                    pendingHostCalls[callId] = {resolve,reject,progress};
+                    if (signal && (payload.type==='serviceFetch' || payload.type==='generateRaw')) {
+                      if (signal.aborted) {
+                        delete pendingHostCalls[callId];
+                        reject(new DOMException('Aborted','AbortError'));
+                        return;
                       }
-                      lastResult = msg;
-                    } else if (/^\\/getvar\\b/i.test(seg)) {
-                      const keyMatch = seg.match(/(?:^|\\s)key=([^\\s]+)/i);
-                      const idxMatch = seg.match(/(?:^|\\s)index=([^\\s]+)/i);
-                      const key = keyMatch ? unquoteSlashValue(keyMatch[1]) : unquoteSlashValue(seg.replace(/^\\/getvar\\s*/i, ''));
-                      const idx = idxMatch ? unquoteSlashValue(idxMatch[1]) : null;
-                      const fullKey = idx ? (key + '.' + idx) : key;
-                      lastResult = currentVariables[fullKey] !== undefined ? String(currentVariables[fullKey]) : '';
-                    } else if (/^\\/setvar\\b/i.test(seg)) {
-                      let rest = seg.replace(/^\\/setvar\\s*/i, '');
-                      let key = '';
-                      let idx = null;
-                      rest = rest.replace(/(?:^|\\s)key=([^\\s]+)/i, function(_, k) {
-                        key = unquoteSlashValue(k);
-                        return ' ';
-                      });
-                      rest = rest.replace(/(?:^|\\s)index=([^\\s]+)/i, function(_, ix) {
-                        idx = unquoteSlashValue(ix);
-                        return ' ';
-                      }).trim();
-                      if (key) {
-                        const fullKey = idx ? (key + '.' + idx) : key;
-                        const val = unquoteSlashValue(rest);
-                        currentVariables[fullKey] = val;
-                        postBridge({ type: 'replaceVariables', variables: currentVariables });
-                        lastResult = val;
-                      }
-                    } else if (/^\\/xbqte\\b/i.test(seg)) {
-                      const taskName = unquoteSlashValue(seg.replace(/^\\/xbqte\\s*/i, '').replace(/^task:/i, ''));
-                      const callId = 'call_' + (nextHostCallId++);
-                      lastResult = await new Promise(function(resolve, reject) {
-                        pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                        postBridge({ type: 'runTask', callId: callId, name: taskName });
-                      });
-                    } else if (/^\\/(?:genraw|gen)\\b/i.test(seg)) {
-                      let rest = seg.replace(/^\\/(?:genraw|gen)\\s*/i, '');
-                      const top64Match = rest.match(/(?:^|\\s)top64=([^\\s]+)/i);
-                      if (top64Match) {
-                        const decoded = decodeUrlSafeBase64UTF8(top64Match[1]);
-                        const orderedPrompts = parseTop64Prompts(decoded);
-                        lastResult = await window.TavernHelper.generateRaw({ ordered_prompts: orderedPrompts });
-                      } else {
-                        const promptText = unquoteSlashValue(rest.replace(/(?:^|\\s)[a-zA-Z0-9_]+=[^\\s]+/g, ' ').trim() || rest);
-                        lastResult = await window.TavernHelper.generateRaw({ prompt: promptText });
-                      }
-                    } else {
-                      postBridge({ type: 'stscript', command: seg });
+                      const cancel=()=>{
+                        const entry=pendingHostCalls[callId];
+                        if (!entry) return;
+                        delete pendingHostCalls[callId];
+                        entry.detach?.();
+                        postBridge({type:'abortServiceFetch',callId});
+                        reject(new DOMException('Aborted','AbortError'));
+                      };
+                      pendingHostCalls[callId].detach=()=>signal.removeEventListener('abort',cancel);
+                      signal.addEventListener('abort',cancel,{once:true});
+                      if (!pendingHostCalls[callId]) return;
                     }
-                  }
-                  return lastResult;
-                };
-
-                window.XBTasks = {
-                  list: function() {
-                    return initialTasks.map(function(t) {
-                      return { task: t, scope: 'preset' };
-                    });
-                  },
-                  find: function(name, scope) {
-                    for (let i = 0; i < initialTasks.length; i++) {
-                      if (initialTasks[i].name === name || initialTasks[i].id === name) {
-                        return { task: initialTasks[i], scope: 'preset' };
-                      }
-                    }
-                    return null;
-                  },
-                  setProps: async function(name, props, scope) {
-                    const ref = window.XBTasks.find(name, scope);
-                    const target = (ref && ref.task) ? ref.task : ref;
-                    if (target && props && typeof props === 'object') {
-                      deepMergeObject(target, props);
-                      if (props.x && props.x.LittleWhiteBox) {
-                        target.LittleWhiteBox = target.LittleWhiteBox || {};
-                        deepMergeObject(target.LittleWhiteBox, props.x.LittleWhiteBox);
-                        deepMergeObject(target, props.x.LittleWhiteBox);
-                      }
-                    }
-                    postBridge({ type: 'setProps', name: String(name || ''), props: props || {} });
-                    return true;
-                  }
-                };
-
-                const manualRunCallable = async function(nameOrId) {
-                  const targetName = String(nameOrId || '').replace(/^task:/, '');
-                  postBridge({ type: 'runTask', name: targetName });
-                  return true;
-                };
-                window.__xbManualRunTasks = new Proxy(manualRunCallable, {
-                  set: function(target, prop, value) {
-                    target[prop] = value;
-                    if (value) {
-                      const targetName = String(prop || '').replace(/^task:/, '');
-                      postBridge({ type: 'runTask', name: targetName });
-                    }
-                    return true;
-                  }
-                });
+                    postBridge({...payload,callId});
+                  }));
+                window.__yjTaskProgress=(id,text,streaming)=>pendingHostCalls[id]?.progress?.(text,streaming);
+                Object.defineProperty(window,'__yjCloseTaskPanel',{value:async function() {
+                  // Drain queued metadata/message receipts before asking
+                  // native code to stop accepting writes on this document.
+                  await Promise.resolve();
+                  await runtime.drainWrites();
+                  flushPendingStorage();
+                  postBridge({type:'closePanel'});
+                }});
               })();
               </script>
             </head>
@@ -6477,8 +6349,17 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               <div id="extensions_settings"></div>
               <div id="extensions_settings2"></div>
               <div id="rm_extensions_block"></div>
-              <div id="chat" style="display:none"></div>
-              <form id="send_form" style="display:none"><textarea id="send_textarea"></textarea></form>
+              <div id="extensionsMenu"></div>
+              <div id="qr--bar"><div class="qr--buttons"></div></div>
+              <div id="yj-current-settings" hidden></div>
+              <div id="user_avatar_block" hidden><div class="avatar-con selected"><div class="avatar"><img alt=""></div></div></div>
+              <div id="yj-message-tools" hidden>
+                <button id="yj-previous-message" type="button">上一条</button>
+                <span id="yj-message-label" aria-live="polite"></span>
+                <button id="yj-next-message" type="button">下一条</button>
+              </div>
+              <div id="chat"></div>
+              <form id="send_form"><textarea id="send_textarea" hidden></textarea><button id="send_but" type="button" hidden></button></form>
               <button id="update_oai_preset" style="display:none"></button>
               \(hiddenModelControls)
               <div id="xb-taskjs-host"></div>
@@ -6505,9 +6386,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       seenVisiblePanels.add(id);
                     } else if (seenVisiblePanels.has(id) && !closePosted) {
                       closePosted = true;
-                      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
-                        window.webkit.messageHandlers.xbTaskBridge.postMessage({ type: 'closePanel' });
-                      }
+                      window.__yjCloseTaskPanel();
                     }
                   }
                 });
@@ -6521,6 +6400,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
               })();
               (async function() {
+                await window.__yjHostDOMReady;
                 function decodeB64UTF8(b64) {
                   if (!b64) return '';
                   const binary = atob(b64);
@@ -6535,15 +6415,16 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   try {
                     const source = decodeB64UTF8(primaryB64);
                     if (source.trim()) {
-                      const fn = new AsyncFunction(source);
-                      await fn();
+                      const id = \(Self.jsonLiteral(parent.task.id));
+                      const item = window.__yjRuntime.selectedItem(id);
+                      await window.__yjRuntime.execute({...item,manual:true},source);
                     }
                   } catch (err) {
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
                       window.webkit.messageHandlers.xbTaskBridge.postMessage({
                         type: 'toast',
                         level: 'error',
-                        message: '脚本执行异常: ' + (err && err.message ? err.message : String(err))
+                        message: '脚本执行异常，请检查入口与依赖。'
                       });
                     }
                   }
@@ -6562,22 +6443,15 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                         window.webkit.messageHandlers.xbTaskBridge.postMessage({
                           type: 'toast',
                           level: 'error',
-                          message: '扩展脚本 #' + (i + 1) + ' 异常: ' + (err && err.message ? err.message : String(err))
+                          message: '扩展脚本 #' + (i + 1) + ' 执行失败'
                         });
                       }
                     }
                   }
                 }
                 if (window.__xbRenderScriptButtonsBar) window.__xbRenderScriptButtonsBar();
-                if (Array.isArray(window.TavernHelper && window.TavernHelper.getScriptButtons ? window.TavernHelper.getScriptButtons() : null)) {
-                  const currentBtns = window.TavernHelper.getScriptButtons();
-                  if (currentBtns.length === 1 && currentBtns[0] && currentBtns[0].name) {
-                    const autoBtnName = currentBtns[0].name;
-                    setTimeout(function() {
-                      window.TavernHelper.eventEmit(window.TavernHelper.getButtonEvent(autoBtnName));
-                    }, 150);
-                  }
-                }
+                await window.__yjRuntime.announceExtras();
+                await window.TavernHelper.eventEmit(window.tavern_events.APP_READY);
               })();
               </script>
             </body>
@@ -6586,9 +6460,125 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let dict = message.body as? [String: Any],
+            guard closeTask == nil, message.frameInfo.isMainFrame, let webView, message.webView === webView,
+                  let dict = message.body as? [String: Any],
                   let type = dict["type"] as? String else { return }
             switch type {
+            case "clearPrompts":
+                StoryHostPromptInjectionStore.clear(sessionID: parent.sessionID, scope: nil)
+            case "eventReceipt":
+                StoryTavernBrowserRuntime.recordEvent(dict, sessionID: parent.sessionID)
+            case "bindCharacterWorldbook":
+                guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
+                startOperation { coordinator in
+                    guard coordinator.webView === webView, coordinator.closeTask == nil else { return }
+                    await coordinator.resolveHostCallRaw(
+                        callId: callID, rawJSON: "null", error: "请在剧场前台的扩展面板绑定讲者主书。"
+                    )
+                }
+            case "savePluginTranscript", "readPluginTranscript", "generatePluginTurn":
+                guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
+                startOperation { coordinator in
+                    guard coordinator.webView === webView, coordinator.closeTask == nil else { return }
+                    await coordinator.resolveHostCallRaw(
+                        callId: callID, rawJSON: "null", error: StoryPluginTranscriptHost.Failure.unavailable.message
+                    )
+                }
+            case "saveBase64AsFile":
+                guard let callID = dict["callId"] as? String else { return }
+                let sessionID = parent.sessionID
+                let taskID = parent.task.id
+                let target = projectedSpeaker
+                startOperation { coordinator in
+                    let result = await StoryPluginGalleryImageHost.save(
+                        dict, service: coordinator.parent.service, sessionID: sessionID, session: target, interactive: true
+                    ) {
+                        !Task.isCancelled && coordinator.closeTask == nil && coordinator.webView === webView &&
+                        coordinator.parent.sessionID == sessionID && coordinator.parent.task.id == taskID &&
+                        coordinator.projectedSpeaker == target
+                    }
+                    await coordinator.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
+                }
+            case "replaceTavernRegexes":
+                guard let callID = dict["callId"] as? String else { return }
+                let sessionID = parent.sessionID
+                let taskID = parent.task.id
+                let target = projectedSpeaker
+                startOperation { coordinator in
+                    let result = await StoryTavernRegexHost.replace(
+                        dict, service: coordinator.parent.service, sessionID: sessionID, interactive: true,
+                        speaker: target, didSaveCard: { coordinator.projectedSpeaker = $0 }
+                    ) {
+                        !Task.isCancelled && coordinator.closeTask == nil && coordinator.webView === webView &&
+                        coordinator.parent.sessionID == sessionID && coordinator.parent.task.id == taskID &&
+                        (dict["scope"] as? String != "character" || coordinator.projectedSpeaker == target)
+                    }
+                    await coordinator.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
+                }
+            case "refreshIframeHeights":
+                StoryLiveWKWebViewPool.shared.remeasure(sessionID: parent.sessionID)
+            case "helperProbe":
+                let detail = StoryTavernBrowserRuntime.recordHelperProbe(dict, sessionID: parent.sessionID)
+                if !detail.isEmpty { parent.onNotice(detail) }
+            case "inflateHelper":
+                guard let callID = dict["callId"] as? String, let id = dict["taskID"] as? String,
+                      let scope = dict["scope"] as? String, let bytes = dict["payload"] as? String else { return }
+                let selected = parent.task
+                let currentID = parent.sessionID
+                let token = dict["gzipToken"] as? String
+                startOperation { host in
+                    @MainActor func current() -> Bool {
+                        !Task.isCancelled && host.webView === webView && host.parent.sessionID == currentID &&
+                        id == selected.id && !selected.disabled && !host.parent.task.disabled &&
+                        host.parent.task.id == selected.id && host.parent.task.commands.utf8.elementsEqual(selected.commands.utf8)
+                    }
+                    var result = "null"
+                    if let token, host.currentVersion.summary.id == "tavern-script" {
+                        result = await host.helperGzipPage.unpack(
+                            bytes, token: token, id: id, scope: scope, service: nil,
+                            current: current, cardScope: { nil }
+                        )
+                    } else if token == nil, current(), host.currentVersion.summary.id != "tavern-script",
+                              let source = host.helperGzipPage.source(
+                                for: selected, scope: scope, preset: host.currentVersion.summary.id
+                              ) {
+                        result = await StoryTavernBrowserRuntime.unpackHelper(
+                            bytes, task: selected, source: source, scope: scope, presetID: host.currentVersion.summary.id,
+                            sessionID: currentID, service: host.parent.service, automatic: false
+                        )
+                    }
+                    guard !Task.isCancelled, host.webView === webView, host.parent.sessionID == currentID,
+                          host.parent.task.id == selected.id else { return }
+                    if !current() { result = "null" }
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
+                }
+            case "serviceFetch":
+                guard let callID = dict["callId"] as? String, let method = dict["method"] as? String,
+                      let path = dict["path"] as? String else { return }
+                let body = dict["body"] as? String
+                let extrasID = dict["extrasID"] as? String
+                startOperation(serviceCall: callID) { coordinator in
+                    let response = await StoryTavernServiceConnection.request(
+                        sessionID: coordinator.parent.sessionID, method: method, path: path,
+                        body: body, interactive: true, networkAllowedOnBoot: coordinator.externalAllowedOnBoot, extrasID: extrasID
+                    )
+                    guard !Task.isCancelled, coordinator.webView === webView else { return }
+                    await coordinator.resolveHostCallRaw(callId: callID, rawJSON: response, error: nil)
+                }
+            case "abortServiceFetch":
+                if let call = dict["callId"] as? String, let id = serviceOperations[call] {
+                    operations[id]?.cancel()
+                }
+            case "runtimeIssue":
+                parent.onNotice(StoryTavernBrowserRuntime.issue(dict["kind"] as? String))
+            case "scriptVariables":
+                do {
+                    try StoryTavernBrowserRuntime.saveScriptData(dict, sessionID: parent.sessionID, preset: currentVersion)
+                } catch { parent.onNotice(StoryTavernBrowserRuntime.issue("state")) }
+            case "composeInput":
+                if let text = dict["value"] as? String {
+                    StoryHostLiveBridgeState.shared.compose(text, for: parent.sessionID)
+                }
             case "toast":
                 if let msg = dict["message"] as? String, !msg.isEmpty {
                     parent.onNotice(msg)
@@ -6596,64 +6586,148 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             case "setProps":
                 let targetName = (dict["name"] as? String) ?? parent.task.name
                 let props = (dict["props"] as? [String: Any]) ?? [:]
-                Task { await applySetProps(targetName: targetName, props: props) }
+                if let scope = dict["scope"] as? String, scope == "character" || scope == "global" {
+                    guard var task = StoryTavernBrowserRuntime.task(targetName, scope: scope, preset: currentVersion, sessionID: parent.sessionID) else { return }
+                    Self.mergeJSProps(props, into: &task)
+                    StoryCustomScheduledTaskStore.upsert(task, scope: scope == "global" ? .global : .character(parent.sessionID))
+                    return
+                }
+                enqueueSave { await self.applySetProps(targetName: targetName, props: props) }
             case "saveAllTasks":
                 if let tasksArray = dict["tasks"] as? [[String: Any]] {
-                    Task { await applySaveAllTasks(tasksArray) }
+                    enqueueSave { await self.applySaveAllTasks(tasksArray) }
+                }
+            case "savePreset":
+                guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
+                enqueueSave {
+                    guard let edit = StoryTavernPresetWrite(dict, version: self.currentVersion) else {
+                        await self.resolveHostCallRaw(callId: callID, rawJSON: "null", error: StoryTavernPresetWrite.failure)
+                        return
+                    }
+                    let saved = await self.applySyncPresetEntries(order: edit.order, prompts: edit.prompts, confirm: true)
+                    await self.resolveHostCallRaw(callId: callID, rawJSON: saved ? StoryTavernPresetWrite.committed : "null",
+                                                  error: saved ? nil : StoryTavernPresetWrite.failure)
                 }
             case "syncPresetEntries":
                 let orderArray = (dict["order"] as? [[String: Any]]) ?? []
                 let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
-                Task { await applySyncPresetEntries(order: orderArray, prompts: promptsArray) }
+                enqueueSave { _ = await self.applySyncPresetEntries(order: orderArray, prompts: promptsArray) }
+            case "loadPreset":
+                guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
+                let name = dict["name"] as? String ?? ""
+                startOperation { host in
+                    let loaded = await host.requestPreset(name, from: webView)
+                    guard !Task.isCancelled, host.webView === webView, host.closeTask == nil else { return }
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: loaded ? "true" : "false", error: nil)
+                }
+            case "replaceGlobalVariables":
+                if let vars = dict["variables"] as? [String: String] { StoryGlobalVariablesStore.save(vars) }
             case "replaceVariables":
                 if let rawVars = dict["variables"] as? [String: Any] {
-                    Task { await applyReplaceVariables(rawVars) }
+                    enqueueSave { await self.applyReplaceVariables(rawVars) }
                 }
             case "generateRaw":
-                let callId = (dict["callId"] as? String) ?? ""
-                let prompt = (dict["prompt"] as? String) ?? ""
-                let systemPrompt = dict["systemPrompt"] as? String
-                Task { await handleGenerateRaw(callId: callId, prompt: prompt, systemPrompt: systemPrompt) }
+                guard let callId = dict["callId"] as? String, !callId.isEmpty else { return }
+                startOperation(serviceCall: callId) { coordinator in
+                    guard coordinator.webView === webView else { return }
+                    await coordinator.handleGenerateRaw(callId: callId, message: dict)
+                }
             case "runTask", "manualRun":
                 let callId = dict["callId"] as? String
                 let targetName = (dict["name"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "^task:", with: "", options: .regularExpression) ?? ""
-                Task { await triggerManualRun(targetName: targetName, callId: callId) }
+                let scope = dict["scope"] as? String ?? "preset"
+                startOperation { coordinator in await coordinator.triggerManualRun(targetName: targetName, scope: scope, callId: callId) }
             case "closePanel":
-                parent.onClose()
+                requestClose()
+            case "extensionPromptEdit":
+                extensionPromptEdits.apply(dict, sessionID: parent.sessionID, scope: nil)
             case "injectPrompts":
                 if let items = dict["items"] as? [[String: Any]] {
                     applyInjectPrompts(items)
                 }
             case "uninjectPrompts":
                 if let ids = dict["ids"] as? [String] {
-                    StoryHostPromptInjectionStore.remove(ids: ids, sessionID: parent.sessionID)
+                    StoryHostPromptInjectionStore.remove(ids: ids, sessionID: parent.sessionID, scope: nil)
                 }
-            case "getWorldbook":
-                let callId = (dict["callId"] as? String) ?? ""
-                let name = (dict["name"] as? String) ?? "default"
-                Task { await handleGetWorldbook(callId: callId, name: name) }
-            case "upsertWorldbookEntries":
-                let callId = (dict["callId"] as? String) ?? ""
-                let name = (dict["name"] as? String) ?? "default"
-                let entries = (dict["entries"] as? [[String: Any]]) ?? []
-                Task { await handleUpsertWorldbookEntries(callId: callId, name: name, entries: entries) }
+            case "getWorldbook", "upsertWorldbookEntries", "bindChatWorldbook", "createLocalWorldbook",
+                 "previewWorldbook", "reviewWorldbookDeletion":
+                guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
+                let binding = type == "bindChatWorldbook"
+                let naming = binding || type == "createLocalWorldbook"
+                let name = (dict["name"] as? String) ?? (naming ? "" : "default")
+                let writing = type == "upsertWorldbookEntries"
+                let entries = writing ? dict["entries"] as? [[String: Any]] : nil
+                let sessionID = parent.sessionID
+                startOperation { host in
+                    guard !writing || entries != nil else {
+                        await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: "世界书条目列表无效。")
+                        return
+                    }
+                    let result = await StoryTavernBrowserRuntime.worldbook(
+                        host.parent.service, sessionID: sessionID, name: name, entries: entries,
+                        session: host.projectedSpeaker, bindChatBook: binding, request: dict,
+                        approvals: host.worldbookApprovals, interactive: true
+                    ) {
+                        !Task.isCancelled && host.webView === webView && host.parent.sessionID == sessionID &&
+                            host.closeTask == nil
+                    }
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
+                }
+            case "worldbookCatalog":
+                let callID = (dict["callId"] as? String) ?? ""
+                let character = (dict["name"] as? String) ?? ""
+                startOperation { host in
+                    let result = await StoryTavernBrowserRuntime.catalog(
+                        host.parent.service, sessionID: host.parent.sessionID, character: character, session: host.projectedSpeaker
+                    )
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
+                }
             case "syncWebStorage":
                 if let items = dict["items"] as? [String: Any] {
-                    Self.persistWebStorageFromJS(items)
+                    if !Self.persistWebStorageFromJS(items, page: &preferencePage) {
+                        parent.onNotice(StoryTavernBrowserRuntime.issue("storage"))
+                    }
                 }
             case "syncExtensionSettings":
                 if let rawSettings = dict["data"] as? [String: Any] {
-                    Self.persistExtensionSettingsFromJS(rawSettings)
+                    if !Self.persistExtensionSettingsFromJS(rawSettings, page: &preferencePage) {
+                        parent.onNotice(StoryTavernBrowserRuntime.issue("storage"))
+                    }
+                }
+            case "saveMetadata":
+                guard let callID = dict["callId"] as? String else { return }
+                let sessionID = parent.sessionID
+                enqueueSave { [weak self] in
+                    guard let self, self.parent.sessionID == sessionID else { return }
+                    let result = await self.metadataPage.save(dict, sessionID: sessionID, service: self.parent.service)
+                    guard !Task.isCancelled, self.webView != nil, self.parent.sessionID == sessionID else { return }
+                    await self.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: nil)
+                }
+            case "replaceMessageVariables":
+                guard let write = StoryHostMessageWrite(dict) else { return }
+                let sessionID = parent.sessionID
+                enqueueSave { [weak self] in
+                    guard let self, self.parent.sessionID == sessionID else { return }
+                    var success = false
+                    if let service = self.parent.service, let original = self.snapshotTurnsByID[write.turnID],
+                       let reply = try? await write.save(expected: original, sessionID: sessionID, service: service),
+                       !Task.isCancelled, self.webView != nil, self.parent.sessionID == sessionID,
+                       self.snapshotTurnsByID[write.turnID] == original {
+                        success = reply.saved
+                        StoryHostLiveBridgeState.shared.publish(sessionID: sessionID, original: original, updated: reply.turn)
+                    }
+                    let json = write.reply(current: self.snapshotTurnsByID[write.turnID], saved: success)
+                    await self.resolveHostCallRaw(callId: write.callID, rawJSON: json, error: nil)
                 }
             case "setChatMessages":
                 if let updates = dict["updates"] as? [[String: Any]] {
-                    Task { await applySetChatMessages(updates) }
+                    enqueueSave { await self.applySetChatMessages(updates) }
                 }
             case "stscript":
                 if let cmd = dict["command"] as? String, !cmd.isEmpty {
-                    parent.onNotice("已执行脚本命令：\(cmd)")
+                    parent.onNotice("该快捷命令没有可用的本机处理器。")
                 }
             default:
                 break
@@ -6665,17 +6739,18 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             for raw in updates {
                 guard let idText = raw["turn_id"] as? String,
                       let turnID = UUID(uuidString: idText),
-                      let snapshot = snapshotTurnsByID[turnID],
+                      let snapshot = snapshotTurnsByID[turnID], !snapshot.isSystem, !Task.isCancelled,
                       let message = raw["message"] as? String else { continue }
                 let isUser = (raw["is_user"] as? Bool) ?? false
+                guard (isUser ? snapshot.userText : snapshot.assistantText) != nil else { continue }
                 if let saved = try? await service.editStoryTurn(
                     sessionID: parent.sessionID,
                     turnID: turnID,
                     action: isUser ? message : nil,
                     narration: isUser ? nil : message,
                     expected: snapshot
-                ) {
-                    snapshotTurnsByID[turnID] = saved
+                ), !Task.isCancelled, webView != nil, snapshotTurnsByID[turnID] == snapshot {
+                    StoryHostLiveBridgeState.shared.publish(sessionID: parent.sessionID, original: snapshot, updated: saved)
                 }
             }
         }
@@ -6703,88 +6778,37 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
+        private func requestPreset(_ name: String, from page: WKWebView) async -> Bool {
+            guard let service = parent.service, let speaker = projectedSpeaker,
+                  speaker.id == parent.sessionID, webView === page else { return false }
+            let versionID = currentVersion.summary.id
+            let taskID = parent.task.id
+            guard versionID == mountedSelection || versionID == "custom-task" || versionID == "tavern-script",
+                  let catalog = try? await service.store.storyPresets(),
+                  !Task.isCancelled, webView === page, closeTask == nil, parent.task.id == taskID,
+                  parent.version.summary.id == versionID, projectedSpeaker?.id == speaker.id,
+                  let target = StoryPresetSwitchRequest.resolve(name, in: catalog) else { return false }
+            let request = StoryPresetSwitchRequest(sessionID: speaker.id, sessionPresetID: speaker.presetID,
+                                                   sourceID: mountedSelection, target: target)
+            guard request.isCurrent() else { return false }
+            if target.id == mountedSelection { return currentVersion.summary == target }
+            _ = StoryPresetSwitchCenter.shared.propose(
+                request, automatic: false, stopping: false, manualPage: switchOwner
+            ) { [weak self, weak page] in
+                guard let self, let page else { return false }
+                return self.webView === page && self.closeTask == nil && self.newestWrite == nil &&
+                    self.parent.sessionID == request.sessionID && self.parent.task.id == taskID &&
+                    self.parent.version.summary.id == versionID && self.operations.isEmpty
+            }
+            return false
+        }
+
         private func resolveHostCallRaw(callId: String, rawJSON: String, error: String?) async {
-            guard let webView else { return }
+            guard let webView, !Task.isCancelled else { return }
             let callIdJSON = Self.jsonLiteral(callId)
             let errorJSON = error.map { Self.jsonLiteral($0) } ?? "null"
-            let js = "window.__stResolveHostCall && window.__stResolveHostCall(\(callIdJSON), \(rawJSON), \(errorJSON));"
+            let js = "window.__stResolveHostCall && window.__stResolveHostCall(\(callIdJSON), \(rawJSON), \(errorJSON)); void 0;"
             _ = try? await webView.evaluateJavaScript(js)
-        }
-
-        private func handleGetWorldbook(callId: String, name: String) async {
-            guard !callId.isEmpty else { return }
-            guard let service = parent.service else {
-                await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: nil)
-                return
-            }
-            do {
-                let records = try await service.storyWorldBookEntries(sessionID: parent.sessionID)
-                let mapped: [[String: Any]] = records.map { rec in
-                    [
-                        "uid": rec.id,
-                        "id": rec.id,
-                        "name": rec.groupName ?? name,
-                        "key": rec.keywords,
-                        "keys": rec.keywords,
-                        "content": rec.content,
-                        "constant": rec.constant,
-                        "enabled": rec.enabled,
-                        "order": rec.priority,
-                        "priority": rec.priority,
-                        "depth": rec.scanDepth
-                    ]
-                }
-                let data = (try? JSONSerialization.data(withJSONObject: mapped, options: [])) ?? Data("[]".utf8)
-                let json = String(data: data, encoding: .utf8) ?? "[]"
-                await resolveHostCallRaw(callId: callId, rawJSON: json, error: nil)
-            } catch {
-                await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: error.localizedDescription)
-            }
-        }
-
-        private func handleUpsertWorldbookEntries(callId: String, name: String, entries: [[String: Any]]) async {
-            guard let service = parent.service else {
-                if !callId.isEmpty {
-                    await resolveHostCallRaw(callId: callId, rawJSON: "false", error: "服务不可用")
-                }
-                return
-            }
-            do {
-                for item in entries {
-                    let content = (item["content"] as? String) ?? ""
-                    guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                    let id = (item["uid"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
-                    let keywords: [String] = (item["key"] as? [String])
-                        ?? (item["keys"] as? [String])
-                        ?? (item["keywords"] as? [String])
-                        ?? []
-                    let constant = (item["constant"] as? Bool) ?? false
-                    let enabled = (item["enabled"] as? Bool) ?? true
-                    let priority = (item["order"] as? Int) ?? (item["priority"] as? Int) ?? 0
-                    let scanDepth = (item["depth"] as? Int) ?? 4
-                    let groupName = (item["name"] as? String) ?? name
-                    let record = StoryWorldBookRecord(
-                        id: id,
-                        sessionID: parent.sessionID,
-                        keywords: keywords,
-                        content: content,
-                        constant: constant,
-                        priority: priority,
-                        scanDepth: max(0, scanDepth),
-                        position: .beforeHistory,
-                        enabled: enabled,
-                        groupName: groupName
-                    )
-                    try await service.saveStoryWorldBookEntry(record)
-                }
-                if !callId.isEmpty {
-                    await resolveHostCallRaw(callId: callId, rawJSON: "true", error: nil)
-                }
-            } catch {
-                if !callId.isEmpty {
-                    await resolveHostCallRaw(callId: callId, rawJSON: "false", error: error.localizedDescription)
-                }
-            }
         }
 
         private func applySetProps(targetName: String, props: [String: Any]) async {
@@ -6795,11 +6819,13 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
             Self.mergeJSProps(props, into: &updated.scheduledTasks[idx])
             do {
-                let saved = try await service.updateStoryPresetVersion(updated)
+                let saved = try await service.editStoryPreset(updated, replacing: currentVersion)
+                guard webView != nil, !Task.isCancelled else { return }
                 currentVersion = saved
                 parent.onVersionUpdated(saved)
                 parent.onNotice("已同步「\(updated.scheduledTasks[idx].name)」配置。")
             } catch {
+                guard webView != nil, !Task.isCancelled else { return }
                 parent.onNotice("保存任务属性失败：\(error.localizedDescription)")
             }
         }
@@ -6808,7 +6834,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             guard let service = parent.service else { return }
             var updated = currentVersion
             var changed = false
-            for item in tasksArray {
+            for item in tasksArray where (item["scope"] as? String ?? "preset") == "preset" {
                 let id = (item["id"] as? String) ?? ""
                 let name = (item["name"] as? String) ?? id
                 if let idx = updated.scheduledTasks.firstIndex(where: { $0.id == id || $0.name == name }) {
@@ -6816,30 +6842,37 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     changed = true
                 }
             }
-            guard changed else { return }
+            guard changed, currentVersion != updated else { return }
             do {
-                let saved = try await service.updateStoryPresetVersion(updated)
+                let saved = try await service.editStoryPreset(updated, replacing: currentVersion)
+                guard webView != nil, !Task.isCancelled else { return }
                 currentVersion = saved
                 parent.onVersionUpdated(saved)
                 parent.onNotice("已保存脚本面板配置。")
             } catch {
+                guard webView != nil, !Task.isCancelled else { return }
                 parent.onNotice("保存配置失败：\(error.localizedDescription)")
             }
         }
 
-        private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]]) async {
-            guard let service = parent.service else { return }
+        private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]], confirm: Bool = false) async -> Bool {
+            guard let service = parent.service else { return false }
             let merged = Self.mergedPresetEntries(existing: currentVersion.entries, order: order, prompts: prompts)
-            guard merged.changed else { return }
+            guard merged.changed || confirm else { return true }
             var updated = currentVersion
             updated.entries = merged.entries
             do {
-                let saved = try await service.updateStoryPresetVersion(updated)
+                let saved = try await StoryTavernPresetWrite.persist(updated, replacing: currentVersion, service: service)
+                guard webView != nil, !Task.isCancelled else { return false }
+                guard merged.changed else { return true }
                 currentVersion = saved
                 parent.onVersionUpdated(saved)
                 parent.onNotice("已同步预设条目开关与内容。")
+                return true
             } catch {
+                guard webView != nil, !Task.isCancelled else { return false }
                 parent.onNotice("同步预设条目失败：\(error.localizedDescription)")
+                return false
             }
         }
 
@@ -6857,35 +6890,70 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     normalized[key] = str
                 }
             }
-            currentVariables = normalized
             do {
                 try await service.importStoryVariables(
                     StoryVariableSnapshot(sessionID: parent.sessionID, values: normalized)
                 )
+                guard webView != nil, !Task.isCancelled else { return }
+                currentVariables = normalized
                 parent.onVariablesUpdated(normalized)
             } catch {
+                guard webView != nil, !Task.isCancelled else { return }
                 parent.onNotice("更新变量失败：\(error.localizedDescription)")
             }
         }
 
-        private func handleGenerateRaw(callId: String, prompt: String, systemPrompt: String?) async {
-            guard !callId.isEmpty else { return }
+        private func taskTransport(_ config: StoryModelConfiguration, callID: String?) -> StoryModelTransport {
+            let sessionID = parent.sessionID
+            let owner = parent.task.id
+            return StoryHostModelApproval.transport(configuration: config, sessionID: sessionID, interactive: true) {
+                [weak self] text, streaming in
+                guard let callID else { return }
+                await self?.taskProgress(callID, text: text, streaming: streaming, sessionID: sessionID, owner: owner)
+            }
+        }
+
+        private func taskProgress(_ callID: String, text: String, streaming: Bool, sessionID: UUID, owner: String) {
+            guard !Task.isCancelled, let webView, parent.sessionID == sessionID, parent.task.id == owner else { return }
+            let args = StoryTavernBrowserRuntime.payload([callID, text, streaming] as [Any])
+            webView.evaluateJavaScript("window.__yjTaskProgress?.(...\(args)); void 0;", completionHandler: nil)
+        }
+
+        private func handleGenerateRaw(callId: String, message: [String: Any]) async {
             guard let service = parent.service else {
                 await resolveHostCall(callId: callId, result: nil, error: "服务不可用")
                 return
             }
+            let sessionID = parent.sessionID, owner = parent.task.id
             parent.onRunningChanged(true)
-            defer { parent.onRunningChanged(false) }
+            defer {
+                if webView != nil, parent.sessionID == sessionID, parent.task.id == owner { parent.onRunningChanged(false) }
+            }
             do {
-                let output = try await service.runStoryHostRawGeneration(
-                    sessionID: parent.sessionID,
-                    prompt: prompt,
-                    systemPrompt: systemPrompt,
-                    profileID: parent.task.assignedProfileID
+                let request = try StoryHostGenerationRequest(message)
+                let task: StoryPresetScheduledTask
+                if request.taskID.isEmpty || request.taskID == owner {
+                    task = parent.task
+                } else if let selected = StoryTavernBrowserRuntime.task(request.taskID, scope: request.scope,
+                                                                         preset: currentVersion, sessionID: sessionID) {
+                    task = selected
+                } else {
+                    throw StoryTavernBrowserRuntime.ConfigurationError.unavailable
+                }
+                let config = try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: false)
+                let output = try await request.perform(
+                    service: service, sessionID: sessionID, transport: taskTransport(config, callID: callId),
+                    allowCustomEndpoint: externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
                 )
+                guard !Task.isCancelled, webView != nil, parent.sessionID == sessionID, parent.task.id == owner else { return }
                 await resolveHostCall(callId: callId, result: output, error: nil)
             } catch {
-                await resolveHostCall(callId: callId, result: nil, error: error.localizedDescription)
+                guard !Task.isCancelled, webView != nil, parent.sessionID == sessionID, parent.task.id == owner else { return }
+                let safe = error is StoryTavernBrowserRuntime.ConfigurationError
+                    ? "请先在任务中绑定本机模型并核对授权。"
+                    : (error as? StoryHostGenerationRequest.Failure)?.errorDescription ?? StoryAuxiliaryModelFailure.safeMessage(for: error)
+                parent.onNotice(safe)
+                await resolveHostCall(callId: callId, result: nil, error: safe)
             }
         }
 
@@ -6898,25 +6966,35 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             _ = try? await webView.evaluateJavaScript(js)
         }
 
-        private func triggerManualRun(targetName: String, callId: String? = nil) async {
+        private func triggerManualRun(targetName: String, scope: String, callId: String? = nil) async {
             guard let service = parent.service else {
                 if let callId, !callId.isEmpty {
                     await resolveHostCall(callId: callId, result: nil, error: "服务不可用")
                 }
                 return
             }
-            let resolvedTask = currentVersion.scheduledTasks.first(where: {
-                $0.name == targetName || $0.id == targetName
-            }) ?? currentVersion.scheduledTasks.first(where: { !$0.scaffold.isEmpty }) ?? parent.task
+            guard let resolvedTask = StoryTavernBrowserRuntime.task(targetName, scope: scope, preset: currentVersion, sessionID: parent.sessionID),
+                  !resolvedTask.disabled, !resolvedTask.usesBrowserHost, !resolvedTask.scaffold.isEmpty,
+                  !resolvedTask.requiresModelBinding || resolvedTask.assignedProfileID != nil else {
+                if let callId { await resolveHostCall(callId: callId, result: nil, error: "任务不可用或尚未绑定模型") }
+                return
+            }
             parent.onRunningChanged(true)
             parent.onNotice("正在运行「\(resolvedTask.name)」…")
-            defer { parent.onRunningChanged(false) }
+            defer { if webView != nil { parent.onRunningChanged(false) } }
             do {
-                let extracted = try await service.runStoryPresetScheduledTask(
-                    sessionID: parent.sessionID,
-                    taskID: resolvedTask.id,
-                    presetID: currentVersion.summary.id
-                )
+                let extracted: [String: String]
+                let config = try StoryTavernBrowserRuntime.approvedProfile(for: resolvedTask, automatic: false)
+                let transport = taskTransport(config, callID: callId)
+                if scope == "preset" {
+                    extracted = try await service.runStoryPresetScheduledTask(
+                        sessionID: parent.sessionID, taskID: resolvedTask.id, presetID: currentVersion.summary.id,
+                        transport: transport
+                    )
+                } else {
+                    extracted = try await service.runStoryCustomScheduledTask(sessionID: parent.sessionID,
+                                                                              task: resolvedTask, transport: transport)
+                }
                 let latestVars = try await service.storyTavernVariables(sessionID: parent.sessionID)
                 currentVariables = latestVars
                 parent.onVariablesUpdated(latestVars)
@@ -6947,29 +7025,23 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         static func rewriteRelativeImports(in source: String) -> String {
-            let rules: [(pattern: String, replacement: String)] = [
-                (#"import\s*\(\s*['"](\/script\.js|\.\.?\/[^'"]*script\.js)['"]\s*\)"#, "Promise.resolve(window.__stScriptModule)"),
-                (#"import\s*\(\s*['"](\/scripts\/openai\.js|\.\.?\/[^'"]*openai\.js)['"]\s*\)"#, "Promise.resolve(window.__stOpenAIModule)"),
-                (#"import\s*\(\s*['"](\/scripts\/world-info\.js|\.\.?\/[^'"]*world-info\.js)['"]\s*\)"#, "Promise.resolve(window.__stWorldInfoModule)")
-            ]
-            var output = source
-            for rule in rules {
-                if let regex = try? NSRegularExpression(pattern: rule.pattern) {
-                    let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                    output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: rule.replacement)
-                }
-            }
-            return output
+            StoryTavernRemoteInstaller.rewriteHostImports(in: source)
         }
 
         static func mergeJSProps(_ props: [String: Any], into task: inout StoryPresetScheduledTask) {
-            if let disabled = props["disabled"] as? Bool {
-                task.disabled = disabled
-                task.autoEnabled = !disabled
+            // Neither setProps nor the older save-all API is a local permission grant.
+            // In particular a JS edit to a native prompt must not start a paid job.
+            guard !task.disabled else { return }
+            let original = task
+            defer {
+                if !original.autoEnabled || task.disabled { task.autoEnabled = false }
+                if task != original, !task.usesBrowserHost, !task.scaffold.isEmpty {
+                    task.autoEnabled = false
+                    task.automaticModelCallsAllowed = false
+                }
             }
-            if let autoEnabled = props["autoEnabled"] as? Bool {
-                task.autoEnabled = autoEnabled
-            }
+            if props["disabled"] as? Bool == true { task.disabled = true }
+            if props["autoEnabled"] as? Bool == false { task.autoEnabled = false }
             if let interval = props["interval"] as? Int {
                 task.interval = max(0, interval)
             } else if let intervalNum = props["interval"] as? NSNumber {
@@ -6987,9 +7059,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let box = (props["x"] as? [String: Any])?["LittleWhiteBox"] as? [String: Any]
                 ?? (props["LittleWhiteBox"] as? [String: Any])
                 ?? props
-            if let autoEnabled = box["autoEnabled"] as? Bool {
-                task.autoEnabled = autoEnabled
-            }
+            if box["autoEnabled"] as? Bool == false { task.autoEnabled = false }
             if let extractRegex = box["extractRegex"] as? String {
                 task.extractRegex = extractRegex
             }
@@ -7088,8 +7158,25 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
-        static func serializeTasksForJS(_ tasks: [StoryPresetScheduledTask]) -> String {
-            let objects: [[String: Any]] = tasks.map { t in
+        static func serializeTasksForJS(_ preset: StoryPresetVersion, sessionID: UUID,
+                                        allowTaskBodies: Bool = true,
+                                        scriptState: [String: [String: Any]]? = nil,
+                                        helperPage: StoryHelperGzipPage? = nil) -> String {
+            let tasks = StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID)
+            let stored = scriptState ?? StoryTavernScriptState.load(sessionID)
+            let objects: [[String: Any]] = tasks.map { entry in
+                let t = entry.task
+                if !allowTaskBodies || t.disabled {
+                    var blocked: [String: Any] = [
+                        "id": t.id, "scope": entry.scope, "name": t.name, "disabled": true,
+                        "commands": "", "autoRuns": false, "autoEnabled": false
+                    ]
+                    if let raw = t.helperScriptJSON {
+                        let id = StoryTavernHostData.object(raw)["id"] as? String ?? t.id
+                        blocked["helper"] = ["id": id, "name": t.name, "enabled": false] as [String: Any]
+                    }
+                    return blocked
+                }
                 let scaffoldArr: [[String: Any]] = t.scaffold.map { ["role": $0.role, "text": $0.text] }
                 let tplDict: [String: Any] = [
                     "scaffold": scaffoldArr,
@@ -7127,21 +7214,35 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "autoSync": t.archiveAutoSync,
                     "entries": archiveEntriesDict
                 ]
-                let genDict: [String: Any] = [:]
-                let apiDict: [String: Any] = [:]
-                let lwbDict: [String: Any] = [
+                var ext = StoryTavernHostData.object(t.taskExtensionJSON)
+                var lwbDict = ext["LittleWhiteBox"] as? [String: Any] ?? [:]
+                let genDict = lwbDict["gen"] as? [String: Any] ?? [:]
+                let apiDict: [String: Any]
+                if let profileID = t.assignedProfileID,
+                   let config = try? StoryModelVault.loadConfiguration(forProfileID: profileID) {
+                    apiDict = ["url": "/api/backends/chat-completions/generate", "model": config.model]
+                } else { apiDict = [:] }
+                let templateRaw = lwbDict["tplRaw"] as? [String: Any] ?? tplDict
+                let fields: [String: Any] = [
                     "autoEnabled": t.autoEnabled,
                     "extractRegex": t.extractRegex,
                     "tpl": tplDict,
-                    "tplRaw": tplDict,
+                    "tplRaw": templateRaw,
                     "userPref": prefDict,
                     "clean": cleanDict,
                     "archiveCall": archiveCallDict,
                     "gen": genDict,
                     "api": apiDict
                 ]
-                return [
-                    "id": t.id,
+                lwbDict.merge(fields) { _, value in value }
+                ext["LittleWhiteBox"] = lwbDict
+                ext["presetStart"] = t.presetStart
+                var row: [String: Any] = [
+                    "id": t.id, "scope": entry.scope, "presetStart": t.presetStart,
+                    "autoRuns": entry.autoRuns,
+                    "requiresModelBinding": t.requiresModelBinding,
+                    "automaticModelCallsAllowed": t.automaticModelCallsAllowed,
+                    "hasModel": t.assignedProfileID != nil,
                     "name": t.name,
                     "commands": t.commands,
                     "interval": t.interval,
@@ -7152,21 +7253,34 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "autoEnabled": t.autoEnabled,
                     "extractRegex": t.extractRegex,
                     "tpl": tplDict,
-                    "tplRaw": tplDict,
+                    "tplRaw": templateRaw,
                     "userPref": prefDict,
                     "clean": cleanDict,
                     "archiveCall": archiveCallDict,
                     "gen": genDict,
                     "api": apiDict,
-                    "x": ["LittleWhiteBox": lwbDict],
+                    "x": ext,
                     "LittleWhiteBox": lwbDict
                 ]
+                if let raw = t.helperScriptJSON {
+                    let metadata = StoryTavernHostData.object(raw)
+                    row["helper"] = metadata
+                    let id = metadata["id"] as? String ?? t.id
+                    row["savedData"] = stored[StoryTavernBrowserRuntime.variableKey(preset: preset, scope: entry.scope, id: id)]
+                }
+                if t.usesBrowserHost && t.commands.contains("import") {
+                    let input = stripTaskJSTag(from: t.commands)
+                    let output = rewriteRelativeImports(in: input)
+                    if output != input { row["browserSource"] = output }
+                }
+                if let helperPage, t.helperScriptJSON != nil, t.commands.contains("H4sI"),
+                   t.commands.contains("DecompressionStream") {
+                    let source = row["browserSource"] as? String ?? stripTaskJSTag(from: t.commands)
+                    helperPage.mount(entry, preset: preset.summary.id, source: source)
+                }
+                return row
             }
-            guard let data = try? JSONSerialization.data(withJSONObject: objects),
-                  let str = String(data: data, encoding: .utf8) else {
-                return "[]"
-            }
-            return str
+            return StoryTavernBrowserRuntime.payload(objects)
         }
 
         static func inferModelMetadata(modelName: String?) -> (source: String, model: String) {
@@ -7257,7 +7371,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let rawRole = (raw?["role"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let role = (rawRole != nil && validRoles.contains(rawRole!)) ? rawRole! : (old?.role ?? "system")
                 let content = (raw?["content"] as? String) ?? old?.content ?? ""
-                let isHistory = (raw?["marker"] as? Bool) ?? old?.isHistory ?? (id == "chatHistory")
+                // Tavern marks built-in placeholders (including world info)
+                // as well as history. Only chatHistory is the history slot.
+                let isHistory = id == "chatHistory"
 
                 let rawPos = (raw?["injection_position"] as? Int) ?? (raw?["injection_position"] as? NSNumber)?.intValue
                 let injectionPosition = (rawPos == 0 || rawPos == 1) ? rawPos! : (old?.injectionPosition ?? 0)
@@ -7285,7 +7401,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     injectionPosition: injectionPosition,
                     injectionDepth: injectionDepth,
                     injectionOrder: injectionOrder,
-                    injectionTriggers: injectionTriggers
+                    isBuiltinSlot: old?.isBuiltinSlot,
+                    injectionTriggers: injectionTriggers,
+                    menuGroup: old?.menuGroup,
+                    menuLabel: old?.menuLabel,
+                    isRadioMenu: old?.isRadioMenu ?? false,
+                    forbidOverrides: old?.forbidOverrides ?? false
                 )
             }
 
@@ -7303,10 +7424,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     result.append(created)
                 }
             }
-            if !emitted.contains("chatHistory"),
-               let chatHistory = existingByID["chatHistory"] {
-                result.append(chatHistory)
-            }
+            for entry in existing where !emitted.contains(entry.identifier) { result.append(entry) }
 
             let changed = result != existing
             return (result, changed)
@@ -7315,248 +7433,503 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         static func jQueryShimJS() -> String {
             return """
             (function setupJQueryShim() {
-              if (window.jQuery && window.$) return;
-              function isHtmlString(str) {
-                return typeof str === 'string' && str.trim().charAt(0) === '<';
+              // Only projected rows from the current page enter this read-only view.
+              const domReady = document.readyState === 'loading' ?
+                new Promise(resolve=>document.addEventListener('DOMContentLoaded',()=>resolve(),{once:true})) :
+                Promise.resolve();
+              window.__yjHostDOMReady=domReady;
+              window.__yjFlushDocumentReady=()=>{
+                // A user-supplied jQuery has its own ready queue. Enqueue the
+                // barrier behind the synchronous part of the extension callbacks.
+                const jq=window.jQuery;
+                return typeof jq==='function' && typeof jq.fn?.jquery==='string'
+                  ? new Promise(resolve=>jq(()=>resolve())) : domReady;
+              };
+              const projected=new Map();
+              let mounted=null,active=null,controls=[],observer=null,lastMarked=null;
+              const node=(tag,cls,parent)=>{
+                const item=document.createElement(tag);
+                if(cls)item.className=cls;
+                if(parent)parent.appendChild(item);
+                return item;
+              };
+              function toolSelection(){
+                const bar=document.getElementById('yj-message-tools');
+                if (!bar || !mounted) return;
+                controls=Array.from(projected.values()).filter(record=>record.buttons.childElementCount>0 &&
+                  record.el.parentElement===mounted).sort((a,b)=>a.index-b.index);
+                const target=controls.includes(active)?active:controls[controls.length-1];
+                if(active!==target)active?.el.removeAttribute('data-yj-selected');
+                active=target;
+                bar.hidden=!active;
+                if(!active)return;
+                active.el.setAttribute('data-yj-selected','true');
+                const label=document.getElementById('yj-message-label');
+                if(label)label.textContent='#'+active.index+' '+active.name.textContent;
+                const index=controls.indexOf(active);
+                document.getElementById('yj-previous-message').disabled=index===0;
+                document.getElementById('yj-next-message').disabled=index===controls.length-1;
               }
-              function parseHtml(html) {
-                const tpl = document.createElement('template');
-                tpl.innerHTML = String(html || '').trim();
-                return Array.prototype.slice.call(tpl.content.childNodes);
+              function chooseTools(offset){
+                const next=controls[controls.indexOf(active)+offset];
+                if(!next)return;
+                active?.el.removeAttribute('data-yj-selected');
+                active=next;
+                toolSelection();
               }
-              function toNodes(input) {
-                if (!input) return [];
-                if (input instanceof JQ) return input.els.slice();
-                if (typeof input === 'string') {
-                  return isHtmlString(input) ? parseHtml(input) : [document.createTextNode(input)];
+              function mount(chat){
+                if(chat===mounted)return;
+                observer?.disconnect?.();
+                projected.clear();
+                active=null;
+                mounted=chat;
+                document.getElementById('yj-previous-message')?.addEventListener?.('click',()=>chooseTools(-1));
+                document.getElementById('yj-next-message')?.addEventListener?.('click',()=>chooseTools(1));
+                if(typeof MutationObserver==='function'){
+                  observer=new MutationObserver(list=>{
+                    if(list.some(mutation=>mutation.target.closest?.('.mes_buttons')))toolSelection();
+                  });
+                  observer.observe(chat,{childList:true,subtree:true});
                 }
-                if (input.nodeType) return [input];
-                if (Array.isArray(input) || (typeof input.length === 'number' && typeof input !== 'function')) {
-                  const out = [];
-                  for (let i = 0; i < input.length; i++) {
-                    const sub = toNodes(input[i]);
-                    for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+              }
+              function makeRow(){
+                const el=node('div','mes');
+                const avatar=node('div','mesAvatarWrapper',el);
+                const image=node('img','',node('div','avatar',avatar));
+                const number=node('span','mesIDDisplay',avatar);
+                const body=node('div','mes_block',el);
+                const head=node('div','ch_name',body);
+                const name=node('span','name_text',head);
+                const buttons=node('div','mes_buttons',head);
+                const text=node('div','mes_text',body);
+                // Text is available for selectors, never reinterpreted as HTML.
+                for(const part of [avatar,name,text])part.hidden=true;
+                return {el,image,number,name,buttons,text};
+              }
+              function showSetting(id,value,checkbox=false){
+                const holder=document.getElementById('yj-current-settings');
+                if(!holder)return;
+                let field=document.getElementById(id);
+                if(value==null){if(field?.parentElement===holder)field.remove();return;}
+                if(field && field.parentElement!==holder)return;
+                if(!field){
+                  field=node(checkbox?'input':'select','',holder);
+                  field.id=id;
+                  field.disabled=true;
+                  if(checkbox)field.type='checkbox';
+                  else node('option','',field);
+                }
+                if(checkbox)field.checked=!!value;
+                else {
+                  field.firstElementChild.textContent=String(value);
+                  field.firstElementChild.value=String(value);
+                  field.value=String(value);
+                }
+              }
+              function syncSettings(){
+                const context=window.SillyTavern?.getContext?.();
+                if(!context)return;
+                showSetting('settings_preset_openai',context.getLoadedPresetName?.() || context.getPresetManager?.()?.getCurrentPresetName?.());
+                showSetting('function_calling',context.isToolCallingSupported?.(),true);
+                showSetting('custom_prompt_post_processing',window.__stOpenAIModule?.oai_settings?.custom_prompt_post_processing);
+              }
+              window.__yjSyncChatDOM=rows=>{
+                const chat=document.getElementById?.('chat');
+                if(!chat?.insertBefore || !document.createElement || !Array.isArray(rows))return;
+                mount(chat);
+                syncSettings();
+                const api=window.SillyTavern?.getContext?.();
+                const keep=new Set();
+                let previous=null;
+                for(let i=0;i<rows.length;i++){
+                  const row=rows[i];
+                  if(!row || row.is_system || row.is_hidden || row.hidden)continue;
+                  const value=row.mes ?? row.message;
+                  if(typeof value!=='string' || !value.trim())continue;
+                  const user=!!row.is_user, who=String(row.name ?? '');
+                  const key=JSON.stringify([row.turn_id ?? i,user,!!row.is_hearing_projection,row.swipe_id ?? 0]);
+                  if(keep.has(key))continue;
+                  keep.add(key);
+                  let record=projected.get(key);
+                  if(!record){record=makeRow();projected.set(key,record);}
+                  const {el,image,number,name,text}=record;
+                  if(record.index!==i){
+                    el.setAttribute('mesid',String(i));
+                    el.setAttribute('is_user',String(user));
+                    el.setAttribute('is_system','false');
+                    el.setAttribute('swipeid',String(row.swipe_id ?? 0));
+                    number.textContent='#'+i;
+                    record.index=i;
                   }
-                  return out;
+                  if(name.textContent!==who){
+                    name.textContent=who;
+                    el.setAttribute('ch_name',who);
+                    image.alt=who;
+                  }
+                  if(typeof api?.getThumbnailUrl==='function') {
+                    const icon=api.getThumbnailUrl(user?'persona':'avatar',row.original_avatar);
+                    if(icon && record.icon!==icon) {image.setAttribute('src',icon);record.icon=icon;}
+                  }
+                  if(record.value!==value){
+                    text.textContent=value;
+                    record.value=value;
+                  }
+                  const target=previous?previous.nextElementSibling:chat.firstElementChild;
+                  if(el!==target)chat.insertBefore(el,target || null);
+                  previous=el;
                 }
+                if(lastMarked!==previous){
+                  lastMarked?.classList.remove('last_mes');
+                  previous?.classList.add('last_mes');
+                  lastMarked=previous;
+                }
+                for(const [key,record] of projected){
+                  if(keep.has(key))continue;
+                  record.text.textContent='';
+                  record.name.textContent='';
+                  record.el.remove();
+                  projected.delete(key);
+                }
+                toolSelection();
+              };
+              domReady.then(()=>{
+                if(document.head?.appendChild && document.createElement){
+                  const style=node('style','',document.head);
+                  style.textContent=[
+                    '#chat>.mes:not([data-yj-selected]), #chat .mes_text[hidden], #chat .mesAvatarWrapper[hidden], #chat .name_text[hidden],',
+                    '#yj-message-tools[hidden], #user_avatar_block[hidden], #send_form>[hidden] {display:none!important}',
+                    '#chat>.mes[data-yj-selected] .mes_buttons, #yj-message-tools:not([hidden]), #qr--bar .qr--buttons {display:flex;align-items:center;flex-wrap:wrap;gap:.5em}',
+                    '#yj-message-tools {margin:1em 0 .5em} #yj-message-label {overflow-wrap:anywhere;flex:1;text-align:center}',
+                    '#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer {border:1px solid #8885;border-radius:10px;margin:.6em 0;padding:.7em}',
+                    '.inline-drawer-toggle {display:flex;align-items:center;justify-content:space-between;cursor:pointer}',
+                    '.inline-drawer-content {display:none;padding-top:.5em} .inline-drawer-icon.down:empty:after {content:"⌄"}',
+                    '.inline-drawer-icon.up:empty:after {content:"⌃"}',
+                    '#chat .mes_buttons [title]:empty:after, #extensionsMenu [title]:empty:after {content:attr(title);font:inherit}',
+                    '#chat .mes_buttons, #extensionsMenu .list-group-item {overflow-wrap:anywhere;cursor:pointer}',
+                    '#extensions_settings :is(input,select,textarea), #extensions_settings2 :is(input,select,textarea) {max-width:100%;box-sizing:border-box}'
+                  ].join(' ');
+                }
+                window.__yjSyncChatDOM(window.SillyTavern?.getContext?.()?.chat);
+                document.getElementById?.('yj-current-settings')?.addEventListener?.('change',syncSettings);
+                document.getElementById?.('send_form')?.addEventListener?.('submit',event=>event.preventDefault());
+                document.addEventListener?.('click',event=>{
+                  const toggle=event.target?.closest?.('.inline-drawer-toggle');
+                  const drawer=toggle?.closest('.inline-drawer');
+                  const content=drawer?.querySelector('.inline-drawer-content');
+                  if(!toggle || !content || event.target?.closest?.('input,select,textarea,button,a'))return;
+                  const before=content.style.display, hidden=content.hidden;
+                  // Let an extension's own toggle win. ST normally supplies this handler.
+                  queueMicrotask(()=>{
+                    if(event.defaultPrevented || content.style.display!==before || content.hidden!==hidden)return;
+                    const open=hidden || (window.getComputedStyle?.(content)?.display ?? before)==='none';
+                    content.hidden=false;
+                    content.style.display=open?'block':'none';
+                    toggle.setAttribute('aria-expanded',String(open));
+                    const icon=toggle.querySelector('.inline-drawer-icon');
+                    icon?.classList.toggle('down',!open);
+                    icon?.classList.toggle('up',open);
+                    icon?.classList.toggle('fa-circle-chevron-down',!open);
+                    icon?.classList.toggle('fa-circle-chevron-up',open);
+                  });
+                },true);
+              });
+              if (window.jQuery && window.$) return;
+              // Fallback for classic extensions. A supplied jQuery takes precedence.
+              const handlers=new WeakMap(), values=new WeakMap(), displays=new WeakMap();
+              const list=s=>String(s||'').split(/\\s+/).filter(Boolean);
+              const unique=array=>Array.from(new Set(array));
+              function html(text){
+                const template=document.createElement('template');
+                template.innerHTML=text.trim();
+                return Array.from(template.content.childNodes);
+              }
+              function nodes(value){
+                if(value instanceof JQ)return value.els;
+                if(value?.nodeType)return [value];
+                if(typeof value==='string')return value.trim().startsWith('<')?html(value):[document.createTextNode(value)];
+                if(value && typeof value.length==='number')return Array.from(value).flatMap(nodes);
                 return [];
               }
-              function JQ(selector, context) {
-                this.els = [];
-                if (!selector) { this.length = 0; return; }
-                if (typeof selector === 'function') {
-                  if (document.readyState === 'loading') {
-                    document.addEventListener('DOMContentLoaded', selector);
-                  } else {
-                    setTimeout(selector, 0);
-                  }
-                  this.length = 0;
-                  return;
-                }
-                if (selector instanceof JQ) {
-                  this.els = selector.els.slice();
-                } else if (typeof selector === 'string') {
-                  const trimmed = selector.trim();
-                  if (isHtmlString(trimmed)) {
-                    this.els = parseHtml(trimmed);
-                  } else {
-                    const root = (context instanceof JQ ? context.els[0] : context) || document;
-                    try {
-                      this.els = Array.prototype.slice.call(root.querySelectorAll(trimmed));
-                    } catch (_) {
-                      this.els = [];
-                    }
-                  }
-                } else if (selector === window || selector === document || selector.nodeType) {
-                  this.els = [selector];
-                } else if (Array.isArray(selector) || typeof selector.length === 'number') {
-                  this.els = Array.prototype.slice.call(selector).filter(Boolean);
-                }
-                this.length = this.els.length;
-                for (let i = 0; i < this.els.length; i++) this[i] = this.els[i];
+              function visible(el){
+                return !el.hidden && el.style?.display!=='none' && (!el.getClientRects || !!el.getClientRects().length);
               }
-              JQ.prototype.each = function(fn) {
-                for (let i = 0; i < this.els.length; i++) {
-                  if (fn.call(this.els[i], i, this.els[i]) === false) break;
+              function select(selector,root){
+                const tail=selector.match(/:(visible|hidden|first|last|eq\\((-?\\d+)\\))$/);
+                const query=tail?selector.slice(0,tail.index)||'*':selector;
+                let rows;
+                try {rows=Array.from(root.querySelectorAll(query));}catch(_){return [];}
+                if(!tail)return rows;
+                if(tail[1]==='visible'||tail[1]==='hidden')return rows.filter(el=>visible(el)===(tail[1]==='visible'));
+                const index=tail[1]==='first'?0:tail[1]==='last'?-1:Number(tail[2]);
+                return rows.length?[rows.at(index)].filter(Boolean):[];
+              }
+              function matches(el,test,index){
+                if(typeof test==='function')return !!test.call(el,index,el);
+                if(test instanceof JQ)return test.els.includes(el);
+                if(typeof test!=='string')return el===test;
+                if(test===':visible' || test===':hidden')return visible(el)===(test===':visible');
+                try{return !!el.matches?.(test);}catch(_){return false;}
+              }
+              function ready(fn){
+                domReady.then(()=>fn.call(document,$)).catch(()=>{
+                  window.webkit?.messageHandlers?.xbTaskBridge?.postMessage?.({type:'runtimeIssue',kind:'load',pluginID:'ready'});
+                });
+              }
+              function JQ(input,context){
+                let rows=[];
+                if(typeof input==='function'){ready(input);rows=[document];}
+                else if(input instanceof JQ)rows=input.els.slice();
+                else if(typeof input==='string'){
+                  const text=input.trim();
+                  if(text.startsWith('<'))rows=html(text);
+                  else {
+                    const roots=context instanceof JQ?context.els:typeof context==='string'?select(context,document):[context||document];
+                    rows=unique(roots.flatMap(root=>select(text,root)));
+                  }
+                }else if(input===window || input===document || input?.nodeType)rows=[input];
+                else if(input && typeof input.length==='number')rows=Array.from(input).filter(el=>el!=null);
+                this.els=rows;
+                this.length=rows.length;
+                rows.forEach((row,i)=>this[i]=row);
+              }
+              function $(input,context){
+                const result=new JQ(input,context);
+                if(typeof input==='string' && input.trim().startsWith('<') && context &&
+                   typeof context==='object' && !context.nodeType && !(context instanceof JQ)){
+                  for(const [key,value] of Object.entries(context)){
+                    if(['text','html','val','css','click','change'].includes(key))result[key](value);
+                    else result.attr(key,value);
+                  }
                 }
+                return result;
+              }
+              $.fn=JQ.prototype;
+              const fn=$.fn;
+              fn[Symbol.iterator]=function(){return this.els[Symbol.iterator]();};
+              fn.ready=function(callback){if(typeof callback==='function')ready(callback);return this;};
+              fn.each=function(callback){
+                for(const [i,el] of this.els.entries())if(callback.call(el,i,el)===false)break;
                 return this;
               };
-              JQ.prototype.map = function(fn) {
-                const out = [];
-                for (let i = 0; i < this.els.length; i++) {
-                  const v = fn.call(this.els[i], i, this.els[i]);
-                  if (v !== null && v !== undefined) out.push(v);
-                }
-                return new JQ(out);
-              };
-              JQ.prototype.append = function() {
-                const args = arguments;
-                return this.each(function(idx, el) {
-                  if (!el || !el.appendChild) return;
-                  for (let a = 0; a < args.length; a++) {
-                    const nodes = toNodes(args[a]);
-                    for (let n = 0; n < nodes.length; n++) {
-                      el.appendChild(idx === 0 ? nodes[n] : nodes[n].cloneNode(true));
+              fn.get=function(i){return i==null?this.els.slice():this.els.at(Number(i));};
+              fn.toArray=function(){return this.get();};
+              fn.eq=function(i){return $([this.get(i)]);};
+              fn.first=function(){return this.eq(0);};
+              fn.last=function(){return this.eq(-1);};
+              fn.map=function(callback){return $(this.els.flatMap((el,i)=>callback.call(el,i,el)));};
+              fn.find=function(sel){return $(unique(this.els.flatMap(el=>select(sel,el))));};
+              fn.filter=function(sel){return $(this.els.filter((el,i)=>matches(el,sel,i)));};
+              fn.not=function(sel){return $(this.els.filter((el,i)=>!matches(el,sel,i)));};
+              fn.is=function(sel){return this.els.some((el,i)=>matches(el,sel,i));};
+              fn.closest=function(sel){return $(unique(this.els.map(el=>el.closest?.(sel)).filter(Boolean)));};
+              for(const [name,read] of Object.entries({
+                children:el=>Array.from(el.children||[]),parent:el=>[el.parentElement],next:el=>[el.nextElementSibling],
+                prev:el=>[el.previousElementSibling],siblings:el=>Array.from(el.parentElement?.children||[]).filter(node=>node!==el)
+              })){
+                fn[name]=function(sel){
+                  const result=$(unique(this.els.flatMap(read).filter(Boolean)));
+                  return sel?result.filter(sel):result;
+                };
+              }
+              for(const name of ['append','prepend','before','after','replaceWith']){
+                fn[name]=function(...args){
+                  const targets=this.els;
+                  return this.each((index,el)=>{
+                    const out=args.flatMap(value=>nodes(typeof value==='function'?value.call(el,index,el.innerHTML):value))
+                      .map(item=>index===targets.length-1?item:item.cloneNode(true));
+                    if(name==='append')for(const item of out)el.appendChild(item);
+                    else if(name==='prepend'){const ref=el.firstChild;for(const item of out)el.insertBefore(item,ref);}
+                    else if(el.parentNode){
+                      const ref=name==='after'?el.nextSibling:el;
+                      for(const item of out)el.parentNode.insertBefore(item,ref);
+                      if(name==='replaceWith')el.remove();
                     }
-                  }
-                });
-              };
-              JQ.prototype.prepend = function() {
-                const args = arguments;
-                return this.each(function(idx, el) {
-                  if (!el || !el.insertBefore) return;
-                  for (let a = args.length - 1; a >= 0; a--) {
-                    const nodes = toNodes(args[a]);
-                    for (let n = nodes.length - 1; n >= 0; n--) {
-                      el.insertBefore(idx === 0 ? nodes[n] : nodes[n].cloneNode(true), el.firstChild);
-                    }
-                  }
-                });
-              };
-              JQ.prototype.val = function(v) {
-                if (arguments.length === 0) {
-                  const el = this.els[0];
-                  if (!el) return '';
-                  return el.value !== undefined ? el.value : '';
-                }
-                return this.each(function(_, el) { if (el && 'value' in el) el.value = v == null ? '' : String(v); });
-              };
-              JQ.prototype.text = function(v) {
-                if (arguments.length === 0) return this.els.map(function(el) { return el.textContent || ''; }).join('');
-                return this.each(function(_, el) { el.textContent = v == null ? '' : String(v); });
-              };
-              JQ.prototype.html = function(v) {
-                if (arguments.length === 0) return this.els[0] ? (this.els[0].innerHTML || '') : '';
-                return this.each(function(_, el) { el.innerHTML = v == null ? '' : String(v); });
-              };
-              JQ.prototype.attr = function(k, v) {
-                if (arguments.length === 1) return this.els[0] && this.els[0].getAttribute ? this.els[0].getAttribute(k) : undefined;
-                return this.each(function(_, el) { if (el && el.setAttribute) el.setAttribute(k, String(v)); });
-              };
-              JQ.prototype.prop = function(k, v) {
-                if (arguments.length === 1) return this.els[0] ? this.els[0][k] : undefined;
-                return this.each(function(_, el) { if (el) el[k] = v; });
-              };
-              JQ.prototype.data = function(k, v) {
-                if (arguments.length === 1) return this.els[0] && this.els[0].dataset ? this.els[0].dataset[k] : undefined;
-                return this.each(function(_, el) { if (el && el.dataset) el.dataset[k] = String(v); });
-              };
-              JQ.prototype.on = function(events, selectorOrHandler, maybeHandler) {
-                const handler = typeof selectorOrHandler === 'function' ? selectorOrHandler : maybeHandler;
-                const delegateSel = typeof selectorOrHandler === 'string' ? selectorOrHandler : null;
-                if (typeof handler !== 'function') return this;
-                const evList = String(events || '').split(/\\s+/).filter(Boolean);
-                return this.each(function(_, el) {
-                  if (!el || !el.addEventListener) return;
-                  evList.forEach(function(ev) {
-                    const baseEv = ev.split('.')[0];
-                    if (!baseEv) return;
-                    el.addEventListener(baseEv, function(e) {
-                      if (delegateSel) {
-                        const target = e.target && e.target.closest ? e.target.closest(delegateSel) : null;
-                        if (target && el.contains(target)) handler.call(target, e);
-                      } else {
-                        handler.call(el, e);
-                      }
-                    });
                   });
-                });
-              };
-              JQ.prototype.off = function() { return this; };
-              JQ.prototype.trigger = function(ev) {
-                const name = typeof ev === 'string' ? ev.split('.')[0] : (ev && ev.type ? ev.type : '');
-                if (!name) return this;
-                return this.each(function(_, el) {
-                  if (el && el.dispatchEvent) {
-                    try { el.dispatchEvent(new Event(name, { bubbles: true, cancelable: true })); } catch (_) {}
+                };
+              }
+              for(const [method,place] of Object.entries({appendTo:'append',prependTo:'prepend',insertBefore:'before',insertAfter:'after',replaceAll:'replaceWith'})){
+                fn[method]=function(target){$(target)[place](this);return this;};
+              }
+              fn.clone=function(copyEvents=false){
+                return $(this.els.map(el=>{
+                  const result=el.cloneNode(true);
+                  if(copyEvents){
+                    for(const item of handlers.get(el)||[])bind(result,item.spec,item.selector,item.handler,item.once);
+                    if(values.has(el))values.set(result,{...values.get(el)});
                   }
-                });
+                  return result;
+                }));
               };
-              JQ.prototype.click = function(fn) { return typeof fn === 'function' ? this.on('click', fn) : this.trigger('click'); };
-              JQ.prototype.change = function(fn) { return typeof fn === 'function' ? this.on('change', fn) : this.trigger('change'); };
-              JQ.prototype.find = function(sel) {
-                const out = [];
-                this.each(function(_, el) {
-                  if (!el || !el.querySelectorAll) return;
-                  try {
-                    const found = el.querySelectorAll(sel);
-                    for (let i = 0; i < found.length; i++) out.push(found[i]);
-                  } catch (_) {}
-                });
-                return new JQ(out);
-              };
-              JQ.prototype.children = function() {
-                const out = [];
-                this.each(function(_, el) {
-                  if (el && el.children) {
-                    for (let i = 0; i < el.children.length; i++) out.push(el.children[i]);
+              fn.remove=function(){return this.each((_,el)=>el.remove?.());};
+              fn.detach=fn.remove;
+              fn.empty=function(){return this.each((_,el)=>el.textContent='');};
+              for(const [name,prop] of Object.entries({text:'textContent',html:'innerHTML',val:'value'})){
+                fn[name]=function(value){
+                  if(!arguments.length)return name==='text'?this.els.map(el=>el.textContent||'').join(''):this[0]?.[prop]??'';
+                  return this.each((i,el)=>{
+                    const next=typeof value==='function'?value.call(el,i,el[prop]):value;
+                    el[prop]=String(next??'');
+                  });
+                };
+              }
+              for(const name of ['attr','prop','css']){
+                const get=(el,key)=>{
+                  if(name==='attr')return el?.getAttribute?.(key)??undefined;
+                  if(name==='prop')return el?.[key];
+                  return el?.style?.[key] || (el && window.getComputedStyle?.(el)?.[key]) || '';
+                };
+                fn[name]=function(key,value){
+                  if(key && typeof key==='object'){
+                    for(const [k,v] of Object.entries(key))this[name](k,v);
+                    return this;
                   }
-                });
-                return new JQ(out);
-              };
-              JQ.prototype.parent = function() {
-                const out = [];
-                this.each(function(_, el) { if (el && el.parentElement) out.push(el.parentElement); });
-                return new JQ(out);
-              };
-              JQ.prototype.closest = function(sel) {
-                const out = [];
-                this.each(function(_, el) {
-                  if (el && el.closest) {
-                    const hit = el.closest(sel);
-                    if (hit) out.push(hit);
+                  if(arguments.length===1)return get(this[0],key);
+                  return this.each((i,el)=>{
+                    const next=typeof value==='function'?value.call(el,i,get(el,key)):value;
+                    if(name==='attr'){if(next==null)el.removeAttribute(key);else el.setAttribute(key,String(next));}
+                    else if(name==='prop')el[key]=next;
+                    else if(el.style){
+                      if(key.startsWith('--'))el.style.setProperty(key,next);
+                      else el.style[key]=typeof next==='number' && /^(width|height|top|left|right|bottom|margin|padding)/i.test(key)?next+'px':next;
+                    }
+                  });
+                };
+              }
+              fn.removeAttr=function(keys){return this.each((_,el)=>list(keys).forEach(k=>el.removeAttribute(k)));};
+              fn.data=function(key,value){
+                if(key && typeof key==='object'){for(const [k,v] of Object.entries(key))this.data(k,v);return this;}
+                const k=String(key).replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+                if(arguments.length<2){
+                  const el=this[0],data=values.get(el);
+                  if(!arguments.length)return {...el?.dataset,...data};
+                  if(data && Object.hasOwn(data,k))return data[k];
+                  const raw=el?.dataset?.[k];
+                  if(raw==='true'||raw==='false'||raw==='null'||String(Number(raw))===raw||/^[\\[{]/.test(raw||'')){
+                    try{return JSON.parse(raw);}catch(_){}
                   }
-                });
-                return new JQ(out);
-              };
-              JQ.prototype.addClass = function(c) {
-                const list = String(c || '').split(/\\s+/).filter(Boolean);
-                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.add(n); }); });
-              };
-              JQ.prototype.removeClass = function(c) {
-                const list = String(c || '').split(/\\s+/).filter(Boolean);
-                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.remove(n); }); });
-              };
-              JQ.prototype.toggleClass = function(c) {
-                const list = String(c || '').split(/\\s+/).filter(Boolean);
-                return this.each(function(_, el) { if (el && el.classList) list.forEach(function(n) { el.classList.toggle(n); }); });
-              };
-              JQ.prototype.hasClass = function(c) {
-                return !!(this.els[0] && this.els[0].classList && this.els[0].classList.contains(c));
-              };
-              JQ.prototype.css = function(k, v) {
-                if (typeof k === 'object' && k) {
-                  return this.each(function(_, el) { if (el && el.style) Object.assign(el.style, k); });
+                  return raw;
                 }
-                if (arguments.length === 1) return this.els[0] && this.els[0].style ? this.els[0].style[k] : '';
-                return this.each(function(_, el) { if (el && el.style) el.style[k] = v; });
+                return this.each((_,el)=>{const data=values.get(el)||Object.create(null);data[k]=value;values.set(el,data);});
               };
-              JQ.prototype.show = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = ''; }); };
-              JQ.prototype.hide = function() { return this.each(function(_, el) { if (el && el.style) el.style.display = 'none'; }); };
-              JQ.prototype.is = function(sel) {
-                const el = this.els[0];
-                if (!el || !el.matches) return false;
-                try { return el.matches(sel); } catch (_) { return false; }
+              fn.removeData=function(key){return this.each((_,el)=>{if(key==null)values.delete(el);else if(values.has(el))delete values.get(el)[key];});};
+              fn.hasClass=function(cls){return this.els.some(el=>el.classList?.contains(cls));};
+              for(const [name,action] of Object.entries({addClass:'add',removeClass:'remove',toggleClass:'toggle'})){
+                fn[name]=function(names,force){
+                  return this.each((_,el)=>{
+                    if(!el.classList)return;
+                    if(action==='remove' && names===undefined)el.className='';
+                    for(const cls of list(names)){
+                      if(action==='toggle' && typeof force==='boolean')el.classList.toggle(cls,force);
+                      else el.classList[action](cls);
+                    }
+                  });
+                };
+              }
+              fn.toggle=function(force){
+                return this.each((_,el)=>{
+                  if(!el.style)return;
+                  const show=typeof force==='boolean'?force:!visible(el);
+                  if(!show){
+                    if(el.style.display!=='none')displays.set(el,el.style.display);
+                    el.style.display='none';
+                  } else {
+                    el.style.display=displays.get(el)||'';
+                    if(window.getComputedStyle?.(el)?.display==='none')el.style.display='block';
+                  }
+                });
               };
-              JQ.prototype.remove = function() { return this.each(function(_, el) { if (el && el.parentNode) el.parentNode.removeChild(el); }); };
-              JQ.prototype.empty = function() { return this.each(function(_, el) { if (el) el.innerHTML = ''; }); };
-              JQ.prototype.ready = function(fn) {
-                if (typeof fn === 'function') {
-                  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn);
-                  else setTimeout(fn, 0);
+              fn.show=function(){return this.toggle(true);};
+              fn.hide=function(){return this.toggle(false);};
+              fn.focus=function(handler){return handler?this.on('focus',handler):this.each((_,el)=>el.focus?.());};
+              fn.blur=function(handler){return handler?this.on('blur',handler):this.each((_,el)=>el.blur?.());};
+              function unbind(el,item) {
+                el.removeEventListener(item.type,item.listener);
+                handlers.get(el)?.delete(item);
+              }
+              function bind(el,spec,selector,handler,once){
+                const [type,...scope]=spec.split('.');
+                if(!type || !el?.addEventListener)return;
+                const item={spec,type,scope,selector,handler,once};
+                item.listener=function(event){
+                  if(event.__yjScope && !event.__yjScope.every(part=>scope.includes(part)))return;
+                  const target=selector?event.target?.closest?.(selector):el;
+                  if(!target || (selector && el!==window && el!==document && !el.contains(target)))return;
+                  if(once)unbind(el,item);
+                  const e=selector?new Proxy(event,{get(source,key){
+                    if(key==='currentTarget')return target;
+                    if(key==='delegateTarget')return el;
+                    const value=Reflect.get(source,key,source);
+                    return typeof value==='function'?value.bind(source):value;
+                  }}):event;
+                  if(handler.call(target,e,...(event.__yjArgs||[]))===false){event.preventDefault();event.stopPropagation();}
+                };
+                if(!handlers.has(el))handlers.set(el,new Set());
+                handlers.get(el).add(item);
+                el.addEventListener(type,item.listener);
+              }
+              for(const method of ['on','one','off']){
+                fn[method]=function(events,selector,handler){
+                  if(events && typeof events==='object'){
+                    for(const [spec,callback] of Object.entries(events))this[method](spec,selector,callback);
+                    return this;
+                  }
+                  if(typeof selector==='function'){handler=selector;selector=undefined;}
+                  const specs=list(events);
+                  return this.each((_,el)=>{
+                    if(method!=='off'){
+                      if(typeof handler==='function')for(const spec of specs)bind(el,spec,selector,handler,method==='one');
+                      return;
+                    }
+                    for(const item of handlers.get(el)||[]){
+                      if(selector!=null && selector!==item.selector || handler && handler!==item.handler)continue;
+                      if(!specs.length || specs.some(spec=>{
+                        const [type,...scope]=spec.split('.');
+                        return (!type || item.type===type) && scope.every(part=>item.scope.includes(part));
+                      }))unbind(el,item);
+                    }
+                  });
+                };
+              }
+              fn.trigger=function(event,details){
+                const [type,...scope]=String(event?.type||event||'').split('.');
+                if(!type)return this;
+                return this.each((_,el)=>{
+                  const e=event instanceof Event?event:new Event(type,{bubbles:true,cancelable:true});
+                  e.__yjScope=scope;
+                  e.__yjArgs=details==null?[]:Array.isArray(details)?details:[details];
+                  el?.dispatchEvent?.(e);
+                });
+              };
+              for(const event of ['click','change','input','keydown','keyup','dblclick']){
+                fn[event]=function(callback){return typeof callback==='function'?this.on(event,callback):this.trigger(event);};
+              }
+              $.each=(object,callback)=>{
+                for(const [key,value] of Object.entries(object||{})){
+                  if(callback.call(value,Array.isArray(object)?Number(key):key,value)===false)break;
                 }
-                return this;
+                return object;
               };
-              const $ = function(sel, ctx) { return new JQ(sel, ctx); };
-              $.fn = JQ.prototype;
-              $.ajax = function() { return Promise.reject(new Error('Blocked in headless hook')); };
-              window.$ = $;
-              window.jQuery = $;
+              $.trim=value=>String(value??'').trim();
+              $.ajax=function(options){
+                // Preserve the manual panel's relative-only policy. The resident host
+                // permits only assets and approval paths installed by the browser bridge.
+                const opts=typeof options==='string'?{url:options}:options||{};
+                const url=String(opts.url||'').trim();
+                if(window.__stOrigFetch || !url || url.includes('\\\\') || /^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url))
+                  return Promise.reject(new Error('Request outside the local panel'));
+                return fetch(url,{method:opts.type||opts.method||'GET',headers:opts.headers,
+                  body:opts.data && typeof opts.data!=='string'?JSON.stringify(opts.data):opts.data
+                }).then(response=>response.text());
+              };
+              window.$=$;
+              window.jQuery=$;
             })();
             """
         }
 
-        static func serializeOAISettingsForJS(_ entries: [StoryPresetEntry], modelName: String? = nil) -> String {
+        static func serializeOAISettingsForJS(_ preset: StoryPresetVersion, modelName: String? = nil,
+                                              limits: StoryTavernTokenLimits? = nil, runtime: StoryModelRuntimeSettings? = nil) -> String {
+            let entries = preset.entries
             let meta = inferModelMetadata(modelName: modelName)
             let prompts: [[String: Any]] = entries.map { entry in
                 [
@@ -7565,7 +7938,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "role": entry.role,
                     "enabled": entry.enabled,
                     "content": entry.content,
-                    "marker": entry.isHistory,
+                    "marker": entry.isHistory || entry.isBuiltinSlot,
+                    "forbid_overrides": entry.forbidOverrides,
+                    "injection_trigger": entry.injectionTriggers,
                     "injection_position": entry.injectionPosition,
                     "injection_depth": entry.injectionDepth,
                     "injection_order": entry.injectionOrder
@@ -7579,6 +7954,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
             var payload: [String: Any] = [
                 "chat_completion_source": meta.source,
+                "model": meta.model,
                 "openai_model": meta.model,
                 "custom_model": meta.model,
                 "prompts": prompts,
@@ -7589,6 +7965,36 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     ]
                 ]
             ]
+            let budget = limits ?? (try? StoryTavernTokenLimits(preset: preset))
+            // Expose only recognized numeric sampler fields. The preset's
+            // original provider, URL, headers and arbitrary body stay private.
+            let samplers: [(String, String, Double?)] = [
+                ("temperature", "temp_openai", runtime?.defaultTemperature),
+                ("top_p", "top_p_openai", runtime?.defaultTopP), ("top_k", "top_k_openai", nil),
+                ("presence_penalty", "pres_pen_openai", runtime?.defaultPresencePenalty),
+                ("frequency_penalty", "freq_pen_openai", runtime?.defaultFrequencyPenalty)
+            ]
+            for (name, alias, fallback) in samplers {
+                guard preset.chatFormat?.customExcludeBodyKeys?.contains(name) != true,
+                      let number = preset.parameters[name].flatMap({ Double($0) }) ?? fallback, number.isFinite else { continue }
+                payload[name] = number
+                payload[alias] = number
+            }
+            payload["stream_openai"] = runtime?.streamEnabled
+            if let format = preset.chatFormat {
+                payload["names_behavior"] = format.namesBehavior
+                payload["scenario_format"] = format.scenarioFormat
+                payload["personality_format"] = format.personalityFormat
+                payload["wi_format"] = format.wiFormat
+                payload["new_chat_prompt"] = format.newChatPrompt
+                payload["new_group_chat_prompt"] = format.newGroupChatPrompt
+                payload["new_example_chat_prompt"] = format.newExampleChatPrompt
+                payload["group_nudge_prompt"] = format.groupNudgePrompt
+                payload["impersonation_prompt"] = format.impersonationPrompt
+                payload["continue_nudge_prompt"] = format.continueNudge
+            }
+            payload["openai_max_context"] = budget?.context
+            payload["openai_max_tokens"] = budget?.response
             if meta.source == "makersuite" {
                 payload["google_model"] = meta.model
             } else if meta.source == "claude" {
@@ -7610,32 +8016,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         static func serializeChatForJS(turns: [StoryTurn], name1: String, name2: String) -> String {
-            var messages: [[String: Any]] = []
-            for turn in turns {
-                let action = turn.action.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !action.isEmpty {
-                    messages.append([
-                        "turn_id": turn.id.uuidString,
-                        "is_user": true,
-                        "name": name1,
-                        "mes": action
-                    ])
-                }
-                let narration = turn.narration.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !narration.isEmpty {
-                    messages.append([
-                        "turn_id": turn.id.uuidString,
-                        "is_user": false,
-                        "name": name2,
-                        "mes": narration
-                    ])
-                }
-            }
-            guard let data = try? JSONSerialization.data(withJSONObject: messages),
-                  let str = String(data: data, encoding: .utf8) else {
-                return "[]"
-            }
-            return str
+            StoryTavernChatProjection.json(turns: turns, name1: name1, name2: name2)
         }
 
         static func serializeSavedProfilesForJS() -> String {
@@ -7645,7 +8026,6 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "id": profile.id.uuidString,
                     "name": profile.name,
                     "role": profile.role.rawValue,
-                    "endpoint": profile.endpoint,
                     "model": profile.model
                 ]
             }
@@ -7672,7 +8052,6 @@ struct StoryUniversalExtensionsHostSheet: View {
     let sessionID: UUID
     let service: LibraryService?
     let appearance: LibraryAppearance
-    var initialScriptButtons: [String] = []
 
     var body: some View {
         StoryPersistentWebHostInteractiveSheet(
@@ -7708,20 +8087,33 @@ enum StoryPresetScriptHookRunner {
     }
 
     static func applyPreGenerationHooks(
+        requestID: UUID = UUID(),
         session: StorySession,
         preset: StoryPresetVersion?,
         turns: [StoryTurn],
         modelName: String? = nil,
-        service: LibraryService
+        generationType: StoryGenerationType = .normal,
+        service: LibraryService,
+        workspace: StoryTavernHookWorkspace? = nil
     ) async -> StoryPresetVersion? {
+        guard !Task.isCancelled else { workspace?.cancel(); return preset }
+        if let workspace {
+            guard workspace.requestID == requestID, workspace.sessionID == session.id, !workspace.isSealed else {
+                workspace.cancel()
+                return preset
+            }
+        }
+        let pool = StoryPersistentWebHostPool.shared
+        pool.prepareGeneration(session: session, requestID: requestID, usesHooks: true)
         let resolvedModel = modelName ?? (try? StoryModelVault.load())?.model
-        let result = await StoryPersistentWebHostPool.shared.host(for: session.id).runHooks(
+        let result = await pool.host(for: session.id).runHooks(
             session: session,
             preset: preset,
             turns: turns,
             modelName: resolvedModel,
             service: service,
-            phase: .preGeneration
+            phase: .preGeneration(generationType, requestID: requestID),
+            workspace: workspace
         )
         return result.preset
     }
@@ -7732,6 +8124,7 @@ enum StoryPresetScriptHookRunner {
         preset: StoryPresetVersion? = nil,
         turns: [StoryTurn],
         replyText: String,
+        sentUserMessage: Bool = false,
         modelName: String? = nil,
         service: LibraryService
     ) async -> [StoryTurn] {
@@ -7742,7 +8135,7 @@ enum StoryPresetScriptHookRunner {
             turns: turns,
             modelName: resolvedModel,
             service: service,
-            phase: .postReply(replyText: replyText)
+            phase: .postReply(replyText: replyText, sentUserMessage: sentUserMessage)
         )
         return result.updatedTurns
     }

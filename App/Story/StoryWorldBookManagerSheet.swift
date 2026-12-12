@@ -14,7 +14,12 @@ struct StoryWorldBookManagerSheet: View {
     var onDidMutate: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @FocusState private var searchFocused: Bool
     @State private var entries: [StoryWorldBookRecord] = []
+    @State private var session: StorySession?
+    @State private var owners = StoryWorldBookOwnerOptions(session: nil)
+    @State private var groupMap: [String: String] = [:]
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var scopeFilter: ScopeFilter = .all
@@ -28,12 +33,14 @@ struct StoryWorldBookManagerSheet: View {
         case all = "全部"
         case global = "全局"
         case session = "本局"
+        case applicable = "当前适用"
 
         var id: String { rawValue }
     }
 
     private var filteredEntries: [StoryWorldBookRecord] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty && scopeFilter == .all { return entries }
         return entries.filter { entry in
             switch scopeFilter {
             case .all:
@@ -42,11 +49,16 @@ struct StoryWorldBookManagerSheet: View {
                 guard entry.sessionID == nil else { return false }
             case .session:
                 guard entry.sessionID != nil else { return false }
+            case .applicable:
+                guard let session, entry.applies(to: session) else { return false }
             }
             guard !query.isEmpty else { return true }
-            let inKeywords = entry.keywords.contains { $0.lowercased().contains(query) }
-            let inContent = entry.content.lowercased().contains(query)
-            return inKeywords || inContent
+            return entry.triggers?.label?.localizedCaseInsensitiveContains(query) == true
+                || entry.keywords.contains { $0.localizedCaseInsensitiveContains(query) }
+                || entry.groupName?.localizedCaseInsensitiveContains(query) == true
+                || StoryWorldBookSource.label(entry, groups: groupMap).localizedCaseInsensitiveContains(query)
+                || owners.label(entry.worldBookOwner).localizedCaseInsensitiveContains(query)
+                || entry.content.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -56,10 +68,13 @@ struct StoryWorldBookManagerSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     summaryHeaderCard
 
-                    if sessionID != nil {
-                        scopePickerBar
+                    if let service {
+                        StoryWorldBookExportButton(store: service.store, sessionID: sessionID)
+                            .disabled(isLoading || entries.isEmpty)
+                        StoryWorldBookScanPanel(appearance: appearance, service: service, sessionID: sessionID,
+                                                entries: entries, groups: groupMap)
                     }
-
+                    if sessionID != nil { scopePickerBar }
                     searchBar
 
                     if let errorMessage {
@@ -74,6 +89,10 @@ struct StoryWorldBookManagerSheet: View {
             .storyKeyboardDismissible()
             .navigationTitle("世界书管理")
             .navigationBarTitleDisplayMode(.inline)
+            .tint(appearance.accent)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -86,9 +105,10 @@ struct StoryWorldBookManagerSheet: View {
                         Label("新增条目", systemImage: "plus")
                     }
                     .accessibilityIdentifier("story.worldBook.add")
+                    .disabled(service == nil || sessionID != nil && session == nil)
                 }
             }
-            .task {
+            .task(id: sessionID) {
                 await loadEntries()
             }
             .sheet(isPresented: $isPresentingNewEntry) {
@@ -96,8 +116,9 @@ struct StoryWorldBookManagerSheet: View {
                     appearance: appearance,
                     existing: nil,
                     defaultSessionID: sessionID,
+                    owners: owners,
                     onSave: { record in
-                        await saveEntry(record)
+                        await saveEntry(record, replacing: nil)
                     }
                 )
             }
@@ -106,8 +127,9 @@ struct StoryWorldBookManagerSheet: View {
                     appearance: appearance,
                     existing: entry,
                     defaultSessionID: sessionID,
+                    owners: owners,
                     onSave: { record in
-                        await saveEntry(record)
+                        await saveEntry(record, replacing: entry)
                     }
                 )
             }
@@ -148,6 +170,7 @@ struct StoryWorldBookManagerSheet: View {
 
     @ViewBuilder
     private var entriesContent: some View {
+        let matches = filteredEntries
         if isLoading && entries.isEmpty {
             HStack(spacing: 8) {
                 ProgressView()
@@ -158,13 +181,18 @@ struct StoryWorldBookManagerSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.vertical, 28)
-        } else if filteredEntries.isEmpty {
+        } else if matches.isEmpty {
             emptyStateCard
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(filteredEntries) { entry in
+            LazyVStack(alignment: .leading, spacing: 12) {
+                YueSectionTitle(title: "\(scopeFilter.rawValue) · \(matches.count) 条", appearance: appearance)
+                    .yueMotion(value: scopeFilter)
+                ForEach(matches) { entry in
                     StoryWorldBookEntryRow(
                         entry: entry,
+                        sourceLabel: StoryWorldBookSource.label(entry, groups: groupMap),
+                        ownerLabel: owners.label(entry.worldBookOwner),
+                        applies: session.map { entry.applies(to: $0) },
                         appearance: appearance,
                         onToggleEnabled: { newValue in
                             toggleEntry(entry, enabled: newValue)
@@ -182,38 +210,30 @@ struct StoryWorldBookManagerSheet: View {
     }
 
     private var summaryHeaderCard: some View {
-        let enabledCount = entries.filter(\.enabled).count
-        let globalCount = entries.filter { $0.sessionID == nil }.count
-        let localCount = entries.count - globalCount
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "book.closed.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityHidden(true)
-                    Text(sessionTitle.map { "当前剧场：\($0)" } ?? "全局世界书")
-                        .font(.subheadline.weight(.semibold))
+        let totals = entries.reduce(into: (enabled: 0, global: 0)) { result, entry in
+            if entry.enabled { result.enabled += 1 }
+            if entry.sessionID == nil { result.global += 1 }
+        }
+        var metrics: [StoryWorkshopMetrics.Item] = [.init("全局", "\(totals.global)")]
+        if sessionID != nil { metrics.append(.init("本局", "\(entries.count - totals.global)")) }
+        metrics.append(.init("已启用", "\(totals.enabled)/\(entries.count)"))
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                YueSeal(systemImage: "books.vertical.fill", appearance: appearance, selected: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(sessionTitle ?? (sessionID != nil ? "本局世界书" : "全局世界书"))
+                        .font(.headline)
                         .foregroundStyle(appearance.foreground)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("已启用 \(enabledCount)/\(entries.count)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(appearance.accentSoft, in: Capsule())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(sessionID == nil ? "全局条目可供多局使用。用试扫检查关键词和预算。"
+                         : "切换讲者或玩家后，可用「当前适用」核对归属。其他人的条目仍保留。")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("全局 \(globalCount) 条\(sessionID != nil ? " · 本局 \(localCount) 条" : "")。命中关键词或设为常驻的启用条目会自动注入本局上下文。")
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Rectangle()
-                .fill(appearance.edge.opacity(0.45))
-                .frame(height: 0.6)
-                .accessibilityHidden(true)
+            StoryWorkshopMetrics(appearance: appearance, items: metrics)
 
             Button {
                 isPresentingDistillSheet = true
@@ -227,10 +247,10 @@ struct StoryWorldBookManagerSheet: View {
                         Text("从原著提炼")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.accent)
-                        Text("按关键词检索原著原文并整理为结构化条目")
-                            .font(.caption2)
+                        Text("按关键词查找原文，整理成条目")
+                            .font(.caption)
                             .foregroundStyle(appearance.secondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
                     Image(systemName: "chevron.right")
@@ -253,21 +273,17 @@ struct StoryWorldBookManagerSheet: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .yuePaper(appearance)
     }
 
     private var scopePickerBar: some View {
-        Picker("范围筛选", selection: $scopeFilter) {
-            ForEach(ScopeFilter.allCases) { scope in
-                Text(scope.rawValue).tag(scope)
-            }
+        let picker = Picker("范围筛选", selection: $scopeFilter) {
+            ForEach(ScopeFilter.allCases) { scope in Text(scope.rawValue).tag(scope) }
         }
-        .pickerStyle(.segmented)
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize { picker.pickerStyle(.menu) }
+            else { picker.pickerStyle(.segmented) }
+        }
         .accessibilityIdentifier("story.worldBook.scopePicker")
     }
 
@@ -277,8 +293,9 @@ struct StoryWorldBookManagerSheet: View {
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .accessibilityHidden(true)
-            TextField("搜索关键词、设定内容或分组名", text: $searchText)
+            TextField("搜索关键词、设定、来源或分组", text: $searchText)
                 .font(.subheadline)
+                .focused($searchFocused)
                 .foregroundStyle(appearance.foreground)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -288,21 +305,20 @@ struct StoryWorldBookManagerSheet: View {
                     searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                        .font(.body)
                         .foregroundStyle(appearance.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
                 .accessibilityLabel("清空搜索")
+                .yueRevealTransition()
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.6), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .frame(minHeight: 48)
+        .yuePaper(appearance, selected: searchFocused, radius: 14)
+        .yueMotion(value: searchText.isEmpty)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -323,10 +339,19 @@ struct StoryWorldBookManagerSheet: View {
             Text(entries.isEmpty ? "暂无世界书条目" : "没有匹配当前筛选的条目")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(appearance.foreground)
-            Text("点按「从原著提炼」或右上角「+」即可新建设定条目，也可在酒馆工坊导入角色卡附带的世界书。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .multilineTextAlignment(.center)
+            if entries.isEmpty {
+                Text("点按「从原著提炼」或右上角「+」新建条目，也可在酒馆工坊导入世界书，或随角色开局载入卡内世界书。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .multilineTextAlignment(.center)
+            } else {
+                Button("清空搜索并查看全部") {
+                    searchText = ""
+                    scopeFilter = .all
+                    searchFocused = false
+                }
+                .buttonStyle(.bordered)
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity)
@@ -343,7 +368,19 @@ struct StoryWorldBookManagerSheet: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            entries = try await service.storyWorldBookEntries(sessionID: sessionID)
+            let current: StorySession?
+            if let sessionID {
+                guard let found = try await service.store.storySessions().first(where: { $0.id == sessionID }) else {
+                    throw StoryTurnError.unavailableSession
+                }
+                current = found
+            } else { current = nil }
+            let records = try await service.storyWorldBookEntries(sessionID: sessionID)
+            try Task.checkCancellation()
+            session = current
+            owners = StoryWorldBookOwnerOptions(session: current)
+            entries = records
+            groupMap = StoryWorldBookGroupSettings.loadMap()
             errorMessage = nil
         } catch {
             errorMessage = "读取世界书失败：\(error.localizedDescription)"
@@ -359,25 +396,31 @@ struct StoryWorldBookManagerSheet: View {
         }
         Task {
             do {
-                try await service.saveStoryWorldBookEntry(updated)
-                errorMessage = nil
+                try await service.saveOwnedStoryWorldBookEntry(updated, replacing: entry, in: sessionID)
+                await loadEntries()
                 onDidMutate?()
             } catch {
-                errorMessage = "更新开关失败：\(error.localizedDescription)"
                 await loadEntries()
+                errorMessage = "更新开关失败，请检查最新条目后重试。"
             }
         }
     }
 
-    private func saveEntry(_ record: StoryWorldBookRecord) async {
-        guard let service else { return }
+    private func saveEntry(_ record: StoryWorldBookRecord, replacing original: StoryWorldBookRecord?) async -> Bool {
+        guard let service else { return false }
         do {
-            try await service.saveStoryWorldBookEntry(record)
-            entries = try await service.storyWorldBookEntries(sessionID: sessionID)
-            errorMessage = nil
+            var updated = record
+            if let original, original.sessionID != record.sessionID, let group = groupMap[original.id] {
+                updated.groupName = group
+            }
+            try await service.saveOwnedStoryWorldBookEntry(updated, replacing: original, in: sessionID)
             onDidMutate?()
+            await loadEntries()
+            return true
         } catch {
-            errorMessage = "保存条目失败：\(error.localizedDescription)"
+            await loadEntries()
+            errorMessage = "未保存，条目或当前角色可能已变化。请核对最新内容。"
+            return false
         }
     }
 
@@ -401,19 +444,22 @@ struct StoryWorldBookManagerSheet: View {
 @MainActor
 private struct StoryWorldBookEntryRow: View {
     let entry: StoryWorldBookRecord
+    let sourceLabel: String
+    let ownerLabel: String
+    let applies: Bool?
     let appearance: LibraryAppearance
     let onToggleEnabled: (Bool) -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
+    @State private var showingFullText = false
 
     private var titleSummary: String {
+        if let label = entry.triggers?.label, !label.isEmpty { return label }
         if !entry.keywords.isEmpty {
             return entry.keywords.prefix(3).joined(separator: " / ")
         }
-        let firstLine = entry.content
-            .components(separatedBy: .newlines)
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let firstLine = String(entry.content.prefix(while: { !$0.isNewline }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return firstLine.isEmpty ? "未命名条目" : String(firstLine.prefix(24))
     }
 
@@ -440,12 +486,17 @@ private struct StoryWorldBookEntryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     badgesRow
-
-                    Text(entry.content)
+                    if entry.isIdentityBound {
+                        Text(ownerLabel + (applies == false ? " · 当前不适用" : ""))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(applies == false ? appearance.secondary : appearance.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(sourceLabel)
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
-                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
+
                 }
 
                 Spacer(minLength: 4)
@@ -459,33 +510,42 @@ private struct StoryWorldBookEntryRow: View {
                 .accessibilityLabel("启用世界书条目 \(titleSummary)")
             }
 
-            HStack(spacing: 12) {
-                Text("优先级 \(entry.priority) · 扫描 \(entry.scanDepth) 轮")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(appearance.secondary.opacity(0.85))
-                Spacer(minLength: 4)
-                Button("编辑", action: onEdit)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(appearance.accent)
-                    .buttonStyle(.plain)
-                Button("删除", role: .destructive, action: onDelete)
-                    .font(.caption.weight(.medium))
+            Text(verbatim: entry.content)
+                .font(showingFullText ? .body : .subheadline)
+                .foregroundStyle(showingFullText ? appearance.foreground : appearance.secondary)
+                .lineLimit(showingFullText ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+            StoryFittingRow(spacing: 12) {
+                Text("优先级 \(entry.priority) · 扫描 \(entry.scanDepth) \(entry.triggers?.messageDepth == true ? "条消息" : "轮")")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+                HStack(spacing: 8) {
+                    Button { showingFullText.toggle() } label: {
+                        Label(showingFullText ? "收起" : "全文", systemImage: showingFullText ? "chevron.up" : "chevron.down")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel(showingFullText ? "收起条目全文" : "展开条目全文")
+                    Button(action: onEdit) {
+                        Text("编辑").frame(minWidth: 44, minHeight: 44)
+                    }
+                    Button(role: .destructive, action: onDelete) {
+                        Text("删除").frame(minWidth: 44, minHeight: 44)
+                    }
                     .foregroundStyle(appearance.sealAccent)
-                    .buttonStyle(.plain)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .buttonStyle(YuePressStyle())
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    entry.enabled ? appearance.edge.opacity(0.75) : appearance.edge.opacity(0.35),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-        }
-        .opacity(entry.enabled ? 1.0 : 0.72)
+        .yuePaper(appearance, selected: showingFullText, radius: 16)
     }
 
     private var badgesRow: some View {
@@ -574,7 +634,8 @@ private struct StoryWorldBookEntryEditorSheet: View {
     let appearance: LibraryAppearance
     let existing: StoryWorldBookRecord?
     let defaultSessionID: UUID?
-    let onSave: (StoryWorldBookRecord) async -> Void
+    let owners: StoryWorldBookOwnerOptions
+    let onSave: (StoryWorldBookRecord) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var keywordsText: String
@@ -584,18 +645,23 @@ private struct StoryWorldBookEntryEditorSheet: View {
     @State private var isEnabled: Bool
     @State private var priority: Int
     @State private var scanDepth: Int
-    @State private var bindToSession: Bool
+    @State private var triggerDraft: StoryWorldBookTriggerDraft
+    @State private var owner: StoryWorldBook.Owner
+    @State private var confirmingChange = false
+    @State private var failed = false
     @State private var isSaving = false
 
     init(
         appearance: LibraryAppearance,
         existing: StoryWorldBookRecord?,
         defaultSessionID: UUID?,
-        onSave: @escaping (StoryWorldBookRecord) async -> Void
+        owners: StoryWorldBookOwnerOptions,
+        onSave: @escaping (StoryWorldBookRecord) async -> Bool
     ) {
         self.appearance = appearance
         self.existing = existing
         self.defaultSessionID = defaultSessionID
+        self.owners = owners
         self.onSave = onSave
         _keywordsText = State(initialValue: existing?.keywords.joined(separator: ", ") ?? "")
         _contentText = State(initialValue: existing?.content ?? "")
@@ -604,18 +670,30 @@ private struct StoryWorldBookEntryEditorSheet: View {
         _isEnabled = State(initialValue: existing?.enabled ?? true)
         _priority = State(initialValue: existing?.priority ?? 0)
         _scanDepth = State(initialValue: existing?.scanDepth ?? 4)
-        _bindToSession = State(initialValue: existing != nil ? (existing?.sessionID != nil) : (defaultSessionID != nil))
+        _triggerDraft = State(initialValue: StoryWorldBookTriggerDraft(record: existing))
+        _owner = State(initialValue: existing?.worldBookOwner ?? (defaultSessionID == nil ? .global : .session))
     }
 
     private var canSave: Bool {
-        !contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving
+        !contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving && scanDepth >= 0
+            && owner != .invalid && (owner.isGlobal || defaultSessionID != nil)
+            && (triggerDraft.destination != "outlet" || !triggerDraft.outlet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && (triggerDraft.destination != "depth" || triggerDraft.injectionDepth >= 0)
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                if failed {
+                    Text("未保存，编辑内容已保留。请核对条目或角色是否已变化。")
+                        .font(.footnote).foregroundStyle(appearance.sealAccent)
+                }
+                if defaultSessionID != nil || existing?.isIdentityBound == true {
+                    StoryWorldBookOwnerPicker(selection: $owner, options: owners, appearance: appearance)
+                }
                 Section {
-                    TextField("例如：青云宗, 灵石, 师尊", text: $keywordsText)
+                    TextField("条目名称（可选）", text: $triggerDraft.label)
+                    TextField("例如：青云宗, 灵石, 师尊", text: $keywordsText, axis: .vertical)
                         .foregroundStyle(appearance.foreground)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -644,16 +722,25 @@ private struct StoryWorldBookEntryEditorSheet: View {
                 .listRowBackground(appearance.surface)
 
                 Section {
-                    if defaultSessionID != nil && existing == nil {
-                        Toggle("仅作用于当前剧场", isOn: $bindToSession)
-                            .tint(appearance.accent)
+                    LabeledContent("优先级") {
+                        TextField("0", value: $priority, format: .number)
+                            .multilineTextAlignment(.trailing).keyboardType(.numbersAndPunctuation)
                     }
-                    Stepper("优先级：\(priority)", value: $priority, in: -100...999)
-                    Stepper("扫描轮数：\(scanDepth)", value: $scanDepth, in: 1...30)
+                    Toggle("按酒馆消息数扫描和计时", isOn: $triggerDraft.messageDepth)
+                    LabeledContent(triggerDraft.messageDepth ? "扫描消息数" : "扫描轮数") {
+                        TextField("4", value: $scanDepth, format: .number)
+                            .multilineTextAlignment(.trailing).keyboardType(.numberPad)
+                    }
+                    if triggerDraft.messageDepth {
+                        Text("当前输入计作一条消息。设为 0 时仅使用递归和额外匹配来源。")
+                            .font(.caption).foregroundStyle(appearance.secondary)
+                    }
                 } header: {
                     Text("注入参数").foregroundStyle(appearance.secondary)
                 }
                 .listRowBackground(appearance.surface)
+
+                StoryWorldBookTriggerForm(draft: $triggerDraft, appearance: appearance)
             }
             .scrollContentBackground(.hidden)
             .background(appearance.page.ignoresSafeArea())
@@ -665,53 +752,60 @@ private struct StoryWorldBookEntryEditorSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                         .foregroundStyle(appearance.secondary)
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        commitSave()
+                        if let existing, existing.worldBookOwner != owner { confirmingChange = true }
+                        else { commitSave() }
                     }
                     .foregroundStyle(appearance.accent)
                     .disabled(!canSave)
                 }
             }
+            .interactiveDismissDisabled(isSaving)
+            .confirmationDialog("更改世界书条目归属？", isPresented: $confirmingChange, titleVisibility: .visible) {
+                Button("确认更改") { commitSave() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("此条目将移到「\(owners.label(owner))」，原归属不再保留，之前的持续和冷却计时会清除。"
+                     + (owner.isGlobal ? "其他对话也可能使用此条目。" : ""))
+            }
         }
     }
 
     private func commitSave() {
-        let parsedKeywords = keywordsText
-            .replacingOccurrences(of: "，", with: ",")
-            .replacingOccurrences(of: "、", with: ",")
-            .components(separatedBy: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let trimmedContent = contentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedKeywords: [String]
+        if let existing, keywordsText == existing.keywords.joined(separator: ", ") {
+            parsedKeywords = existing.keywords
+        } else { parsedKeywords = StoryWorldBook.splitKeywords(keywordsText) }
+        let trimmedContent = existing?.content == contentText ? contentText : contentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedContent.isEmpty else { return }
 
-        let targetSessionUUID: UUID?
-        if let existing {
-            targetSessionUUID = existing.sessionID.flatMap(UUID.init(uuidString:))
-        } else {
-            targetSessionUUID = bindToSession ? defaultSessionID : nil
-        }
-
-        let record = StoryWorldBookRecord(
+        guard canSave else { return }
+        var record = StoryWorldBookRecord(
             id: existing?.id ?? UUID().uuidString,
-            sessionID: targetSessionUUID,
+            sessionID: owner.isGlobal ? nil : defaultSessionID,
             keywords: parsedKeywords,
             content: trimmedContent,
             constant: isConstant,
             priority: priority,
-            scanDepth: scanDepth,
-            position: existing?.position ?? .beforeHistory,
+            scanDepth: max(0, scanDepth),
+            position: triggerDraft.position,
             enabled: isEnabled,
             groupName: existing?.groupName,
             spoilerGuard: spoilerGuard
         )
+        var triggers = triggerDraft.updatedTriggers
+        triggers.assignOwner(owner)
+        record.triggers = triggers
         isSaving = true
+        failed = false
         Task {
-            await onSave(record)
+            let saved = await onSave(record)
             isSaving = false
-            dismiss()
+            if saved { dismiss() }
+            else { failed = true }
         }
     }
 }
@@ -1344,7 +1438,7 @@ private struct StoryDistillBookAndKeywordsSection: View {
                             .scaleEffect(0.8)
                         Text("正在检索原著片段…")
                     } else {
-                        Image(systemName: "text.magnifyingglass")
+                        Image(systemName: StorySafeSymbol.resolved("text.magnifyingglass", fallback: "magnifyingglass"))
                             .accessibilityHidden(true)
                         Text("检索原著片段")
                     }

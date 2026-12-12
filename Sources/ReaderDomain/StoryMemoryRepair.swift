@@ -5,8 +5,11 @@ public struct StoryMemoryRepairDraft: Identifiable, Sendable {
     public let id: UUID
     public let sessionID: UUID
     public let sequence: Int
-    public let endpoint: URL
-    public let model: String
+    // The same URL and model may have different chat and summary credentials.
+    // Freeze only the routing metadata. The transport still checks the live vault.
+    let configuration: StoryModelConfiguration
+    public var endpoint: URL { configuration.endpoint }
+    public var model: String { configuration.model }
     public let messages: [StoryModelMessage]
     let turnID: UUID
     let narration: String
@@ -37,7 +40,8 @@ extension LibraryService {
         let messages = [StoryModelMessage(role: "system", content: StoryMemoryProtocol.instruction + "\n现在是对已保存回合的补记。只返回候选 JSON 数组，不要分隔符，不要续写、改写或输出正文。只用本幕可证实的事实，不把对白、尝试、假设或传闻当成事实。"), StoryModelMessage(role: "user", content: turn.narration)]
         let payload = try JSONSerialization.data(withJSONObject: ["model":configuration.model, "stream":false, "messages":messages.map { ["role":$0.role, "content":$0.content] }], options: .sortedKeys)
         guard payload.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        return .init(id: UUID(), sessionID:sessionID, sequence:turn.sequence, endpoint: configuration.endpoint, model: configuration.model, messages:messages, turnID:turn.id, narration:turn.narration, body:payload)
+        return .init(id: UUID(), sessionID: sessionID, sequence: turn.sequence, configuration: configuration,
+                     messages: messages, turnID: turn.id, narration: turn.narration, body: payload)
     }
 
     public func repairStoryMemory(_ draft: StoryMemoryRepairDraft) async throws {
@@ -53,7 +57,7 @@ extension LibraryService {
         let pending = try await store.storyMemoryPending(sessionID: draft.sessionID)
         guard pending.contains(where: { $0.id == draft.turnID && $0.sequence == draft.sequence && $0.narration.utf8.elementsEqual(draft.narration.utf8) }) else { throw StoryTurnError.staleCount }
         try Task.checkCancellation()
-        let reply = try await completion(.init(endpoint: draft.endpoint, model: draft.model), draft.body)
+        let reply = try await completion(draft.configuration, draft.body)
         let changes = try StoryMemoryProtocol.parseChanges(reply, narration: draft.narration)
         try Task.checkCancellation()
         try await store.applyMemory(sessionID:draft.sessionID, turnID:draft.turnID, narration:draft.narration, changes:changes)

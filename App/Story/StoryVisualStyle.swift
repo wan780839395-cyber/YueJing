@@ -1,6 +1,24 @@
 import Foundation
 import ReaderDomain
 import SwiftUI
+import UIKit
+
+@MainActor
+enum StorySafeSymbol {
+    private static var availability: [String: Bool] = [:]
+
+    private static func available(_ name: String) -> Bool {
+        if let found = availability[name] { return found }
+        let found = UIImage(systemName: name) != nil
+        availability[name] = found
+        return found
+    }
+
+    static func resolved(_ primary: String, fallback: String = "circle") -> String {
+        if available(primary) { return primary }
+        return available(fallback) ? fallback : "circle"
+    }
+}
 
 /// Reading spacing density tier for Story theater prose.
 enum StoryReadingDensity: String, CaseIterable, Equatable, Sendable {
@@ -632,34 +650,20 @@ enum StoryTheaterRecipeStore {
     }
 }
 
-/// Discontinuous corner strokes provide the frame; one small emblem carries the world identity.
-struct StoryWorldCornerOrnament: View {
+/// A small decorative seal, never a full-bleed frame over the artwork.
+struct StoryWorldSeal: View {
     let motif: StoryWorldMotif
     let tint: Color
+    var size: CGFloat = 44
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width, h = geo.size.height
-            let stroke = min(12, min(w, h) * 0.22)
-            Path { path in
-                for x in [CGFloat.zero, w] {
-                    for y in [CGFloat.zero, h] {
-                        let dx: CGFloat = x == 0 ? 1 : -1
-                        let dy: CGFloat = y == 0 ? 1 : -1
-                        path.move(to: CGPoint(x: x + dx * stroke, y: y))
-                        path.addLine(to: CGPoint(x: x + dx * 2, y: y))
-                        path.move(to: CGPoint(x: x, y: y + dy * 2))
-                        path.addLine(to: CGPoint(x: x, y: y + dy * stroke))
-                    }
-                }
-            }
-            .stroke(tint, style: StrokeStyle(lineWidth: 0.9, lineCap: .round))
-            Image(systemName: motif.symbol)
-                .font(.system(size: min(14, w / 4), weight: .medium))
-                .foregroundStyle(tint)
-                .position(x: w / 2, y: 4)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        Image(systemName: StorySafeSymbol.resolved(motif.symbol, fallback: "book.closed"))
+            .font(.system(size: size * 0.42, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: size, height: size)
+            .background(tint.opacity(0.09), in: Circle())
+            .overlay { Circle().strokeBorder(tint.opacity(0.32), lineWidth: 0.5) }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -670,7 +674,7 @@ struct StoryWorldEmptyState: View {
     let subtitle: String
     var body: some View {
         VStack(spacing: 10) {
-            StoryWorldCornerOrnament(motif: motif, tint: tint).frame(width: 64, height: 28)
+            StoryWorldSeal(motif: motif, tint: tint)
             Text(title).font(.system(.title3, design: .serif).weight(.semibold)).accessibilityAddTraits(.isHeader)
             Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
         }

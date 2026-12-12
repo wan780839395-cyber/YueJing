@@ -17,7 +17,6 @@ enum LibraryShelfFormatFilter: String, CaseIterable, Sendable {
 struct LibraryHeaderView: View {
     let bookCount: Int
     let appearance: LibraryAppearance
-    var showsShelfTitle: Bool = true
     var txtCount: Int = 0
     var epubCount: Int = 0
     var selectedFilter: LibraryShelfFormatFilter = .all
@@ -32,48 +31,33 @@ struct LibraryHeaderView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            if showsShelfTitle || onImport != nil {
-                shelfTopRow
-            }
-
-            HStack(alignment: .center, spacing: 10) {
-                YueJingBrandMark(
-                    tint: appearance.accent,
-                    sealTint: appearance.sealAccent,
-                    size: 28,
-                    animated: false
-                )
-
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 43, animated: true)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text("阅境 · 浑仪书阁")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent.opacity(0.86))
-                        Circle()
-                            .fill(appearance.sealAccent)
-                            .frame(width: 4, height: 4)
-                            .accessibilityHidden(true)
-                        Text(appearance.appAppearance.title)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(appearance.secondary)
-                    }
-
-                    Text("开卷观星，自有一境。")
-                        .font(.system(.title3, design: .serif).weight(.bold))
+                    Text("书架")
+                        .font(.system(.title, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
+                    Text(subtitle)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Spacer(minLength: 8)
-
-                Text("\(bookCount) 册")
-                    .font(.footnote.weight(.medium).monospacedDigit())
-                    .foregroundStyle(appearance.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                if let onImport {
+                    Button(action: onImport) {
+                        Label("导入", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16)
+                            .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
+                            .fixedSize(horizontal: true, vertical: true)
+                    }
+                    .buttonStyle(AppControlButtonStyle(foreground: appearance.page, surface: appearance.accent))
+                    .accessibilityLabel("导入书籍")
+                    .disabled(!canImport)
+                    .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
+                }
             }
 
             if showsInteractiveFilter {
@@ -83,66 +67,17 @@ struct LibraryHeaderView: View {
                         filterChip(.epub, count: epubCount)
                         filterChip(.txt, count: txtCount)
                     }
-                    .padding(.vertical, 2)
-                }
-            } else if bookCount > 0 && (txtCount > 0 || epubCount > 0) {
-                HStack(spacing: 8) {
-                    if epubCount > 0 {
-                        statChip("EPUB", count: epubCount, tint: appearance.accent, fill: appearance.accentSoft)
-                    }
-                    if txtCount > 0 {
-                        statChip("TXT", count: txtCount, tint: appearance.secondary, fill: appearance.subtleSurface)
-                    }
-                    Spacer(minLength: 0)
                 }
             }
         }
-        .foregroundStyle(appearance.foreground)
-        .padding(.top, 6)
+        .padding(.top, 10)
         .padding(.bottom, 4)
     }
 
-    private var shelfTopRow: some View {
-        HStack(alignment: .center, spacing: 12) {
-            if showsShelfTitle {
-                Text("书架")
-                    .font(.system(.title2, design: .serif).weight(.bold))
-                    .foregroundStyle(appearance.foreground)
-                    .accessibilityAddTraits(.isHeader)
-            }
-
-            Spacer(minLength: 8)
-
-            if let onImport {
-                Button(action: onImport) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.caption.weight(.bold))
-                        Text("导入")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .foregroundStyle(appearance.foreground)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .padding(.horizontal, 12)
-                    .frame(minWidth: 44, minHeight: 36)
-                    .background {
-                        Capsule()
-                            .fill(appearance.surface.opacity(appearance.isDarkSurface ? 0.56 : 0.68))
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(appearance.edge.opacity(0.72), lineWidth: 0.75)
-                            }
-                    }
-                    .frame(minHeight: LibraryAppearance.minimumControlHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("导入书籍")
-                .disabled(!canImport)
-                .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
-            }
-        }
-        .padding(.bottom, 2)
+    private var subtitle: String {
+        if bookCount == 0 { return "阅境 · 浑仪书阁" }
+        if showsInteractiveFilter { return "阅境 · \(bookCount) 册藏书" }
+        return "\(epubCount > 0 ? "EPUB" : "TXT") · \(bookCount) 册藏书"
     }
 
     private func filterChip(_ filter: LibraryShelfFormatFilter, count: Int) -> some View {
@@ -192,28 +127,12 @@ struct LibraryHeaderView: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(YuePressStyle())
         .accessibilityLabel("筛选\(filter.title)，共 \(count) 册")
         .accessibilityValue(selected ? "已选择" : "未选择")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("library.shelf.filter.\(filter.rawValue)")
     }
 
-    private func statChip(_ label: String, count: Int, tint: Color, fill: Color) -> some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-            Text("\(count)")
-                .font(.caption2.monospacedDigit())
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4.5)
-        .background(fill, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(tint.opacity(0.22), lineWidth: 0.6)
-                .allowsHitTesting(false)
-        }
-    }
+
 }

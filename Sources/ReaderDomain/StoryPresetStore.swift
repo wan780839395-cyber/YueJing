@@ -2,30 +2,59 @@ import Foundation
 import GRDB
 
 public enum StoryPresetStorageError: Error, LocalizedError {
-    case invalidFile, tooLarge, unavailable, blocked, storage
+    case invalidFile, tooLarge, unavailable, blocked, storage, changed
     public var errorDescription: String? {
         switch self {
         case .invalidFile: return "请选择可读取的 JSON 文件，不要选择目录或链接。"
         case .tooLarge: return "预设超过 64 MiB，未导入。"
         case .unavailable: return "找不到这个预设版本。"
         case .blocked: return "这个预设有未支持的设置，不能用于新故事。"
+        case .changed: return "预设已在其他页面更新，请重新打开后再编辑。"
         case .storage: return "预设未能读取或保存，请重试。"
         }
     }
 }
 
 extension LibraryService {
-    /// Read only a user-picked local/provider file; no bookmarks, logs, raw payload storage or networking.
+    public func chooseStoryPresetRegexBinding(_ preferBound: Bool, for version: StoryPresetVersion) async throws -> StoryPresetVersion {
+        try Task.checkCancellation()
+        let updated = try version.selectingRegexBinding(preferBound)
+        try Task.checkCancellation()
+        return try await store.editStoryPreset(updated, replacing: version)
+    }
+
+    /// Read only a user-picked local/provider file; no bookmarks, logs or networking.
     public func importStoryPreset(from url: URL) async throws -> StoryPresetVersion {
         guard url.isFileURL, url.pathExtension.lowercased() == "json" else { throw StoryPresetStorageError.invalidFile }
         let bytes = try Self.readPresetFile(url)
         try Task.checkCancellation()
-        let version = try StoryPresetParser.parse(bytes, fallbackName: url.deletingPathExtension().lastPathComponent)
+        let name = url.deletingPathExtension().lastPathComponent
+        var version: StoryPresetVersion
+        do {
+            version = try StoryPresetParser.parse(bytes, fallbackName: name)
+        } catch StoryPresetParseError.fallbackGroup {
+            // Ambiguity is an editing state, not permission to mix two characters' instructions.
+            version = try StoryPresetParser.parse(bytes, fallbackName: name, selectedOrderIndex: 0)
+            version.issues.append("请先选择要使用的提示词排序组。")
+            version.summary = .init(id: version.summary.id, name: version.summary.name, canSelect: false)
+        }
         return try await store.saveStoryPreset(version)
     }
 
     public func updateStoryPresetVersion(_ version: StoryPresetVersion) async throws -> StoryPresetVersion {
         try await store.updateStoryPreset(version)
+    }
+
+    public func editStoryPreset(_ snapshot: StoryPresetVersion, replacing expected: StoryPresetVersion,
+                                selectingOrder index: Int? = nil) async throws -> StoryPresetVersion {
+        let value = try index.map { try snapshot.selectingOrder($0) } ?? snapshot
+        try Task.checkCancellation()
+        return try await store.editStoryPreset(value, replacing: expected)
+    }
+
+    public func exportStoryPreset(_ snapshot: StoryPresetVersion) throws -> Data {
+        try Task.checkCancellation()
+        return try snapshot.exportSillyTavernJSON()
     }
 
     private static func readPresetFile(_ url: URL) throws -> Data {
@@ -60,6 +89,16 @@ extension LibraryService {
         } catch is CancellationError { throw CancellationError() }
         catch let e as StoryPresetStorageError { throw e }
         catch { throw StoryPresetStorageError.invalidFile }
+    }
+}
+
+extension LibraryStore {
+    // No suspension between the actor's version check and update.
+    func editStoryPreset(_ value: StoryPresetVersion, replacing expected: StoryPresetVersion) throws -> StoryPresetVersion {
+        guard value.summary.id == expected.summary.id, try storyPreset(id: value.summary.id) == expected else {
+            throw StoryPresetStorageError.changed
+        }
+        return try updateStoryPreset(value)
     }
 }
 
@@ -102,11 +141,34 @@ enum StoryPresetRows {
                 let existing = Dictionary(stored.entries.map { (Data($0.identifier.utf8), $0) }, uniquingKeysWith: { first, _ in first })
                 upgraded.entries = value.entries.map { imported in
                     guard var edited = existing[Data(imported.identifier.utf8)] else { return imported }
-                    edited.injectionTriggers = imported.injectionTriggers
+                    if stored.snapshotRevision < 4 { edited.injectionTriggers = imported.injectionTriggers }
+                    edited.forbidOverrides = imported.forbidOverrides
                     return edited
+                }
+                let tasks = Dictionary(stored.scheduledTasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                upgraded.scheduledTasks = value.scheduledTasks.map { imported in
+                    guard var edited = tasks[imported.id] else { return imported }
+                    edited.helperScriptJSON = imported.helperScriptJSON
+                    edited.taskExtensionJSON = imported.taskExtensionJSON
+                    edited.presetStart = imported.presetStart
+                    edited.requiresModelBinding = imported.requiresModelBinding
+                    return edited
+                }
+                let ids = Set(value.scheduledTasks.map(\.id))
+                upgraded.scheduledTasks += stored.scheduledTasks.filter { !ids.contains($0.id) }
+                if var format = stored.chatFormat {
+                    format.fillMissingTemplates(from: value.chatFormat)
+                    upgraded.chatFormat = format
                 }
             }
             return try update(upgraded, in: db)
+        }
+        // Reimport of the exact same file can fill the notice omitted by an earlier
+        // snapshot. Never replace an edited order, task authorization or regex choice.
+        if stored.logUploadNotice == nil, let notice = value.logUploadNotice {
+            var refreshed = stored
+            refreshed.logUploadNotice = notice
+            return try update(refreshed, in: db)
         }
         try Task.checkCancellation()
         return stored
@@ -127,11 +189,9 @@ enum StoryPresetRows {
                 || !(0...1).contains(entry.injectionPosition) || entry.injectionDepth < 0
         }) { issues.append(invalidEntry) }
         let summary = StoryPresetSummary(id: version.summary.id, name: version.summary.name, canSelect: issues.isEmpty)
-        var updated = StoryPresetVersion(summary: summary, entries: version.entries, issues: issues,
-                                         parameters: version.parameters, ignoredFields: version.ignoredFields,
-                                         regexRules: version.regexRules, scheduledTasks: version.scheduledTasks)
-        updated.chatFormat = version.chatFormat
-        updated.snapshotRevision = version.snapshotRevision
+        var updated = version
+        updated.summary = summary
+        updated.issues = issues
         try db.execute(sql: "UPDATE storyPresetVersions SET name=?,canSelect=?,snapshot=? WHERE id=?",
                        arguments: [summary.name, summary.canSelect, try JSONEncoder().encode(updated), summary.id])
         guard db.changesCount == 1 else { throw StoryPresetStorageError.unavailable }

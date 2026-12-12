@@ -132,10 +132,8 @@ struct AppControlButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = isEnabled && configuration.isPressed
-        let animatePress = isEnabled && !reduceMotion
         return configuration.label
             .foregroundStyle(foreground)
-            .scaleEffect(pressed && animatePress ? 0.972 : 1.0)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(surface)
@@ -164,9 +162,7 @@ struct AppControlButtonStyle: ButtonStyle {
                     }
                     .allowsHitTesting(false)
             }
-            .animation(animatePress ? .spring(response: 0.24, dampingFraction: 0.76) : nil, value: pressed)
-            .transaction { if !animatePress { $0.animation = nil } }
-            .opacity(isEnabled ? 1 : 0.42)
+            .yuePressed(pressed, enabled: isEnabled, reduceMotion: reduceMotion)
     }
 }
 
@@ -180,6 +176,7 @@ struct YueJingBrandMark: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var orbitPhase = false
+    @Environment(\.isReaderMounted) private var readerMounted
 
     var body: some View {
         let radius = size * 0.30
@@ -211,7 +208,7 @@ struct YueJingBrandMark: View {
                     style: StrokeStyle(lineWidth: max(0.8, size * 0.032), lineCap: .round, dash: [size * 0.10, size * 0.07])
                 )
                 .frame(width: size * 0.78, height: size * 0.78)
-                .rotationEffect(.degrees(animated && !reduceMotion && orbitPhase ? 360 : -24))
+                .rotationEffect(.degrees(animated && !reduceMotion && !readerMounted && orbitPhase ? 24 : -24))
 
             Path { path in
                 let s = size / 24.0
@@ -247,5 +244,9 @@ struct YueJingBrandMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+        .onAppear {
+            guard animated, !readerMounted, !reduceMotion, !orbitPhase else { return }
+            withAnimation(.spring(response: 0.72, dampingFraction: 0.78)) { orbitPhase = true }
+        }
     }
 }

@@ -21,6 +21,40 @@ def put(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def workflow_job(workflow, name):
+    # Step IDs are local to jobs. For example several independent device
+    # routes also have a "package" step and must not replace validate's step.
+    matches = re.findall(r"^  " + re.escape(name) + r":\s*\n(.*?)(?=^  [\w-]+:\s*$|\Z)",
+                         workflow, re.MULTILINE | re.DOTALL)
+    assert len(matches) == 1, name
+    return matches[0]
+
+
+def check_job_timeouts(workflow):
+    for job, expected in (("validate", ["60", "12", "23", "10"]),
+                          ("package_reused", ["30"]), ("epub_compat", ["45"])):
+        actual = re.findall(r"^\s+timeout-minutes: (.+?)\s*$", workflow_job(workflow, job), re.MULTILINE)
+        assert actual == expected, (job, actual)
+
+
+def parameter_tree():
+    return {"testNodes": [
+        dict(name=name + spec["signature"], result="Passed", children=[
+            dict(name=f"({spec['argument']}: {value})", result="Passed") for value in spec["values"]
+        ]) for name, spec in inventory.PARAMETERIZED.items()
+    ]}
+
+
+def synthetic_export(root):
+    """Only replace the native subprocess in a temporary synthetic fixture.
+    The real argument parser, comparison and count checks still run.
+    """
+    def export(bundle, section):
+        assert bundle == root / "task3/ReaderDomainTests.xcresult" and section == "tests"
+        return json.dumps(parameter_tree()).encode("utf-8")
+    return patch("run_epub_freeze_validation.xcresult_export", side_effect=export)
+
+
 def synthetic_fixture(root):
     """Intentionally fake evidence. Isolated from all real artifacts and native processes."""
     out = root / "task3"
@@ -33,10 +67,16 @@ def synthetic_fixture(root):
     put(out / "candidate-sources.json", dict(source_commit="synthetic-sha", run_id="synthetic-run", run_attempt="1",
         files=gate.candidate_files(), inventory=inventory.validate_source()))
     for group in inventory.SWIFT_GROUPS:
-        log = "\n".join(
-            f"Test {n}() started.\nTest {n}() passed after 0.1 seconds."
-            for n in inventory.expected_names(group)
-        )
+        lines = []
+        for name in inventory.expected_names(group):
+            spec = inventory.PARAMETERIZED.get(name)
+            signature = name + (spec["signature"] if spec else "()")
+            lines.append(f"Test {signature} started.")
+            if spec:
+                lines.extend(f"Passing 1 argument {spec['argument']} → {value} to {signature}" for value in spec["values"])
+                put(out / (group + "-xcresult-tests.json"), parameter_tree())
+            lines.append(f"Test {signature} passed after 0.1 seconds.")
+        log = "\n".join(lines)
         log += f"\nTest run with {inventory.COUNTS[group]} tests passed after 1 seconds.\n** TEST SUCCEEDED **"
         path = out / (group + ".log")
         path.write_text(log, encoding="utf-8")
@@ -150,7 +190,7 @@ def main():
     assert workflow.index("test-counts YueJingCanvasTests") < workflow.index("all-test-gate") < workflow.index("generic/platform=iOS")
     assert "workflow_dispatch:" in workflow and "runs-on: macos-15" in workflow
     # Approved aggregate UI headroom; Host and individual case deadlines stay unchanged.
-    assert re.findall(r"^\s+timeout-minutes: (\d+)\s*$", workflow, re.MULTILINE) == ["60", "12", "23", "10", "30", "45"]
+    check_job_timeouts(workflow)
     runner = (ROOT / "scripts/run_reading_ui_tests.py").read_text(encoding="utf-8")
     assert 'timeout_seconds = 480 if target == "YueJingHostTests" else 1200' in runner
     assert '"-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "180"' in runner
@@ -162,18 +202,30 @@ def main():
         for body in bodies:
             # -n parses only. No commands from the workflow are executed.
             text = "\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines())
-            subprocess.run([str(bash), "-n"], input=text, text=True, check=True, capture_output=True)
+            subprocess.run([str(bash), "-n"], input=text, text=True, encoding="utf-8", check=True, capture_output=True)
         checked.append("bash-parse-only-" + str(len(bodies)) + "-run-blocks")
     else:
         checked.append("bash-syntax-not-checked-tool-unavailable")
     env = dict(GITHUB_SHA="synthetic-sha", GITHUB_RUN_ID="synthetic-run", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_NAME="workflow_dispatch")
     with tempfile.TemporaryDirectory(prefix="yuejing-gate-synthetic-", dir=os.environ.get("PI_SCRATCH_DIR")) as folder:
         root = Path(folder)
-        with patch.object(gate, "ROOT", root), patch.object(gate, "OUT", root / "task3"), patch.dict(os.environ, env):
+        with patch.object(gate, "ROOT", root), patch.object(gate, "OUT", root / "task3"), patch.dict(os.environ, env), synthetic_export(root):
             synthetic_fixture(root)
             result = gate.all_test_evidence()
             assert result["passed"] is True and not result["errors"]
-            assert result["native_passed"] == inventory.TOTAL == 214 and len(result["groups"]) == 8
+            assert result["native_passed"] == inventory.TOTAL and len(result["groups"]) == 8
+            assert result["verified_executions"] == inventory.EXECUTION_TOTAL
+            export = root / "task3/ReaderDomainTests-xcresult-tests.json"
+            altered = parameter_tree()
+            altered["testNodes"][0]["children"].pop()
+            put(export, altered)
+            try:
+                gate.all_test_evidence()
+            except ValueError:
+                checked.append("aggregate-reject-missing-bool-leaf")
+            else:
+                raise AssertionError("Aggregate accepted missing Bool leaf")
+            put(export, parameter_tree())
             checked.append("synthetic-eight-group-aggregate-accept")
             target = root / "task3/ReaderDomainTests-counts.json"
             for field, value in (("source_commit", "old-sha"), ("run_id", "old-run"), ("expected", 89), ("selection", [])):

@@ -186,7 +186,7 @@ struct StoryOnboardingOverlayView: View {
     private var retryOpeningStage: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: "sparkles.rectangle.stack")
+                Image(systemName: StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "sparkles"))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(style.accent)
                     .accessibilityHidden(true)
@@ -310,6 +310,7 @@ struct StoryOnboardingOverlayView: View {
                             preset: presetVersion
                         )
                     }
+                    try Task.checkCancellation()
                     let openingResult = try await StoryImmersiveOpeningGenerator.generateOpeningWithDossier(draft) { partial in
                         await MainActor.run {
                             if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

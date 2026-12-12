@@ -3,9 +3,20 @@ import Foundation
 import NaturalLanguage
 import TXTCore
 
-struct StoryBookSnippet: Sendable {
-    let text: String
-    let spoilerGuard: Bool
+public struct StoryBookSnippet: Sendable {
+    public let text: String
+    public let spoilerGuard: Bool
+    public internal(set) var source: StoryBookEvidence?
+}
+
+/// Local coordinates refer to the same managed version that supplied the quote. EPUB
+/// offsets use the newline-joined text nodes in one spine item, TXT uses decoded UTF-16.
+public struct StoryBookEvidence: Sendable {
+    public let bookID: String
+    public let versionID: String
+    public let spineIndex: Int?
+    public let utf16Offset: Int
+    public let nearbyText: String
 }
 
 extension LibraryService {
@@ -87,24 +98,54 @@ extension LibraryService {
     }
 
     /// Search the managed version without opening a reading session or touching progress.
-    func storyBookSnippets(for session: StorySession, keywords: [String]) async throws -> [StoryBookSnippet] {
-        guard !keywords.isEmpty, let book = try await store.book(id: session.bookID),
+    func storyBookSnippets(for session: StorySession, keywords: [String], settings: StoryReferenceSettings = .init()) async throws -> [StoryBookSnippet] {
+        guard settings.scope != .openingOnly, !keywords.isEmpty, let book = try await store.book(id: session.bookID),
               book.versionID == session.versionID else { return [] }
-        return try await scanBookSnippets(for: keywords, book: book, maxSnippets: 3, opening: session.opening)
+        return try await scanBookSnippets(for: keywords, book: book, maxSnippets: settings.excerptCount,
+                                          opening: session.opening, scope: settings.scope)
     }
 
     func localBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int? = nil) async throws -> [String] {
         try await scanBookSnippets(for: keywords, book: book, maxSnippets: maxSnippets, opening: nil).map(\.text)
     }
 
-    private func scanBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int?, opening: String?) async throws -> [StoryBookSnippet] {
+    private func scanBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int?, opening: String?,
+                                  scope: StoryReferenceScope = .guarded) async throws -> [StoryBookSnippet] {
         guard !keywords.isEmpty else { return [] }
         guard let current = try await store.book(id: book.id), current.versionID == book.versionID,
               current.format == book.format, current.addedAt == book.addedAt else { throw LibraryError.missingBook }
         var snippets: [StoryBookSnippet] = [], seen = Set<String>()
-        func collect(_ text: String, guarded: Bool) {
+        let needsProgress = opening != nil && scope != .unrestricted
+        // readEnd is exclusive, in the same units as source.utf16Offset. In guarded mode
+        // a hit straddling the cursor stays whole and private. In read-only mode callers
+        // truncate before matching, including the context used to display the evidence.
+        func collect(_ text: String, readEnd: Int, base: Int = 0, spine: Int? = nil) {
             for hit in StoryBookFactExtractor.extractSnippets(for: keywords, from: text, maxSnippets: maxSnippets) where seen.insert(hit).inserted {
-                snippets.append(.init(text: hit, spoilerGuard: guarded))
+                guard opening != nil else {
+                    snippets.append(.init(text: hit, spoilerGuard: false))
+                    if snippets.count == maxSnippets { break }
+                    continue
+                }
+                let range = text.range(of: hit, options: .literal)
+                let isRead = range.map { base + $0.upperBound.utf16Offset(in: text) <= readEnd } ?? false
+                if scope == .throughReading && !isRead { continue }
+                let disclosed = opening?.range(of: hit, options: .literal) != nil
+                var snippet = StoryBookSnippet(text: hit, spoilerGuard: scope == .guarded && !isRead && !disclosed)
+                if let range {
+                    let offset = base + range.lowerBound.utf16Offset(in: text)
+                    let context: String
+                    if !isRead && disclosed {
+                        // The exact excerpt is known. Adjacent lines may not be.
+                        context = hit
+                    } else {
+                        let end = isRead && readEnd - base < text.utf16.count
+                            ? String.Index(utf16Offset: readEnd - base, in: text) : text.endIndex
+                        context = String(text[..<range.lowerBound].suffix(160)) + hit + String(text[range.upperBound..<end].prefix(160))
+                    }
+                    snippet.source = .init(bookID: book.id, versionID: book.versionID, spineIndex: spine,
+                                           utf16Offset: offset, nearbyText: context)
+                }
+                snippets.append(snippet)
                 if snippets.count == maxSnippets { break }
             }
         }
@@ -114,51 +155,60 @@ extension LibraryService {
             guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
             let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
             guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
-            let currentChapter = opening == nil ? 0 : try await store.storyReadingSpineIndex(in: snapshot.package)
+            let position: EPUBReadingPosition?
+            do { position = needsProgress ? try await store.storyReadingEPUBPosition(in: snapshot.package) : nil }
+            catch EPUBError.invalidPosition { position = nil }
+            let currentSpine = position.flatMap { snapshot.package.spine.firstIndex(of: $0.path) }
             for (index, path) in snapshot.package.spine.enumerated() {
                 try Task.checkCancellation()
-                if let nodes = try snapshot.package.nodes(at: path) { collect(nodes.joined(separator: "\n"), guarded: index > currentChapter) }
+                if scope == .throughReading && index > (currentSpine ?? -1) { break }
+                if let nodes = try snapshot.package.nodes(at: path) {
+                    let text = nodes.joined(separator: "\n")
+                    let readEnd: Int
+                    if !needsProgress || index < (currentSpine ?? -1) { readEnd = text.utf16.count }
+                    else if let position, index == currentSpine {
+                        // checkedEPUBProgress validated the exact package, node and grapheme.
+                        // The evidence string inserts one newline between DOM text nodes.
+                        readEnd = nodes.prefix(position.node).reduce(position.utf16Offset) { $0 + $1.utf16.count + 1 }
+                    } else { readEnd = 0 }
+                    if scope == .throughReading && readEnd < text.utf16.count {
+                        let end = String.Index(utf16Offset: readEnd, in: text)
+                        collect(String(text[..<end]), readEnd: readEnd, spine: index)
+                    } else { collect(text, readEnd: readEnd, spine: index) }
+                }
                 if snippets.count == maxSnippets { break }
             }
         case .txt:
+            let anchor = needsProgress ? try await store.storyReadingAnchor(for: book) : nil
+            if scope == .throughReading && anchor == nil { return [] }
             let budget = try ReaderStoragePolicy.budget()
             let source = try await openDerivedBook(id: book.id, budget: budget, rebuildIfNeeded: true)
             do {
                 let total = source.metadata.utf16Count
                 var cursor = 0, partialLine = ""
                 guard source.metadata.versionID == book.versionID else { throw LibraryError.changedFile }
-                var readEnd = total
-                if let opening {
-                    let anchor = try await store.storyReadingAnchor(for: book)
-                    let chapter: TXTChapter?
-                    if let anchor, anchor.rawByteOffset >= source.metadata.bomByteCount {
-                        let page = try await ReadingDirectory.locate(anchor: anchor, chapterCount: source.metadata.chapterCount,
-                            byteCount: book.byteCount, load: { try await source.chapters(start: $0, limit: $1) })
-                        chapter = page.currentIndex.map { page.chapters[$0 - page.start] }
-                    } else {
-                        chapter = try await source.chapters(start: 0, limit: 1).first
-                    }
-                    if let chapter, chapter.title != nil {
-                        readEnd = chapter.utf16Range.end.value
-                    } else {
-                        // An unsectioned TXT is not one giant already-read chapter.
-                        let raw = max(anchor?.rawByteOffset ?? 0, source.metadata.bomByteCount)
-                        let offset = try await source.utf16Offset(for: RawByteOffset(raw)).value
-                        readEnd = try await source.composedStart(at: min(total, max(opening.utf16.count, offset)))
+                var readEnd = needsProgress ? 0 : total
+                if let anchor, anchor.rawByteOffset >= source.metadata.bomByteCount {
+                    do {
+                        let offset = try await source.utf16Offset(for: RawByteOffset(anchor.rawByteOffset)).value
+                        readEnd = try await source.composedStart(at: offset)
+                    } catch TXTError.invalidByteBoundary {
+                        // Incompatible progress cannot authorize any extra text.
+                        readEnd = 0
                     }
                 }
-                while cursor < total {
+                let segmentEnd = scope == .throughReading ? readEnd : total
+                while cursor < segmentEnd {
                     try Task.checkCancellation()
-                    let guarded = cursor >= readEnd
-                    let segmentEnd = guarded ? total : readEnd
+                    let base = cursor - partialLine.utf16.count
                     let end = try await source.composedStart(at: cursor + min(segmentEnd - cursor, budget.maximumReadUTF16))
                     guard end > cursor else { throw DerivedStorageError.budgetExceeded }
                     let range = try UTF16Range(location: UTF16Offset(cursor), length: end - cursor)
                     let text = try await source.text(in: range).text
                     // Preserve words and their excerpt context on either side of a read boundary.
-                    if end == segmentEnd { collect(partialLine + text, guarded: guarded); partialLine = "" }
+                    if end == segmentEnd { collect(partialLine + text, readEnd: readEnd, base: base); partialLine = "" }
                     else if let newline = text.lastIndex(where: \.isNewline) {
-                        collect(partialLine + text[..<newline], guarded: guarded)
+                        collect(partialLine + text[..<newline], readEnd: readEnd, base: base)
                         partialLine = String(text[text.index(after: newline)...])
                     } else { partialLine += text }
                     if snippets.count == maxSnippets { break }
@@ -542,13 +592,18 @@ public enum StoryImmersiveOpeningGenerator {
 
     public static func prepareOpeningDraft(session: StorySession, configuration: StoryModelConfiguration,
                                            preset: StoryPresetVersion? = nil) throws -> Draft {
-        let stage = session.profile?.entryHook.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let persona = session.profile?.cast?.activePersona
+        let profile = persona?.usesCharacterProfile == false ? nil : session.profile
+        let stage = profile?.entryHook.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let identity = persona == nil
+            ? (profile?.promptText ?? session.activePremise)
+            : [session.playerName, session.personaText, session.activePremise].filter { !$0.isEmpty }.joined(separator: "\n")
         let stageRule = stage.isEmpty ? "" : "请判断开局舞台、人际关系与近期目标能否自然接入原著开篇：能则自然相遇；若身处别峰或独立门庭，就从玩家所在地与身边人物写起，把原著开篇当作同期背景线索，不强行同地，也不提前达成目标。\n"
         let prompt = """
-        先在 <character_dossier> 与 </character_dossier> 之间用 180–300 字整理人物小传：可辨的外观与仪态、说话腔调与反差癖好、与开篇相接的来历、眼下牵挂。将看似矛盾的回答合理并置，尊重玩家原意；不改变性别、年龄、种族、境界、特质，不赠宝或虚抬战力，未有依据的留白不当作原著事实。
+        先在 <character_dossier> 与 </character_dossier> 之间按角色设定的丰富程度整理人物小传：可辨的外观与仪态、说话腔调与反差癖好、与开篇相接的来历、眼下牵挂。将看似矛盾的回答合理并置，尊重玩家原意；不改变性别、年龄、种族、境界、特质，不赠宝或虚抬战力，未有依据的留白不当作原著事实。
         再在 <opening_prose> 与 </opening_prose> 之间写本分支序幕，以可立即回应的入场钩子收尾。不替玩家决定行动。
         """ + "\n"
-            + stageRule + (session.profile?.promptText ?? session.premise)
+            + stageRule + identity
         var seed = session
         seed.customOpening = nil
         let draft = try StoryGenerationBuilder.prepare(session: seed, turns: [], preset: preset, action: prompt,
@@ -720,13 +775,13 @@ public enum StoryImmersiveOpeningGenerator {
         if let pair = bestTagPair(in: dossierPairs, text: text) {
             if let close = pair.close {
                 let body = text[pair.body].trimmingCharacters(in: .whitespacesAndNewlines)
-                dossier = body.isEmpty ? nil : String(body.prefix(300))
+                dossier = body.isEmpty ? nil : body
                 dossierRemovalRanges.append(pair.open.lowerBound..<close.upperBound)
             } else if !final {
                 dossierRemovalRanges.append(pair.open.lowerBound..<text.endIndex)
             } else if let prose = chosenProse, pair.open.upperBound <= prose.open.lowerBound {
                 let body = text[pair.open.upperBound..<prose.open.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-                dossier = body.isEmpty ? nil : String(body.prefix(300))
+                dossier = body.isEmpty ? nil : body
                 dossierRemovalRanges.append(pair.open.lowerBound..<prose.open.lowerBound)
             } else {
                 dossierRemovalRanges.append(pair.open.lowerBound..<text.endIndex)
@@ -775,7 +830,10 @@ public enum StoryImmersiveOpeningGenerator {
     }
 
     public static func composeOfflineOpening(session: StorySession) -> String {
-        composeOfflineOpening(excerpt: session.opening, roleName: session.roleName, premise: session.premise, profile: session.profile)
+        let persona = session.profile?.cast?.activePersona
+        let profile = persona?.usesCharacterProfile == false ? nil : session.profile
+        let premise = [persona?.description ?? "", session.activePremise].filter { !$0.isEmpty }.joined(separator: "\n")
+        return composeOfflineOpening(excerpt: session.opening, roleName: session.playerName, premise: premise, profile: profile)
     }
 
     public static func composeOfflineOpening(excerpt: String, roleName: String, premise: String, profile: StoryCharacterProfile?) -> String {

@@ -2,8 +2,8 @@ import Foundation
 
 // Keyed Foundation decoders discard duplicate members, and coercion via NSNumber loses
 // distinctions ST relies on (false vs 0, 100001 vs 100001.0). Keep those distinctions
-// until the preset has been projected onto the explicit snapshot allowlist.
-enum StoryPresetJSON {
+// through editing and re-export, even in metadata unknown to this version of the app.
+enum StoryPresetJSON: Equatable, Sendable {
     case object([String: Self]), array([Self]), string(String), number(String), bool(Bool), null
 
     var object: [String: Self]? { if case let .object(value) = self { return value }; return nil }
@@ -19,7 +19,7 @@ enum StoryPresetParseError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .limit: "预设超过大小、条目或文本上限。"
+        case .limit: "预设超过本机读取缓冲区或 JSON 嵌套过深。"
         case .json: "不是有效的 UTF-8 JSON。"
         case .duplicateKey: "JSON 对象含有重复字段。"
         case .format: "不是支持的 Chat Completion 预设。"
@@ -34,7 +34,6 @@ enum StoryPresetParseError: Error, LocalizedError {
 struct StoryPresetJSONReader {
     private let bytes: [UInt8]
     private var index = 0
-    private var nodes = 0
     private let decoder = JSONDecoder()
 
     init(_ data: Data) throws {
@@ -62,8 +61,8 @@ struct StoryPresetJSONReader {
     }
 
     private mutating func value(depth: Int) throws -> StoryPresetJSON {
-        nodes += 1
-        guard nodes <= 2_000_000, depth <= 256 else { throw StoryPresetParseError.limit }
+        // Bound parser stack use independently of the number or length of prompts.
+        guard depth <= 256 else { throw StoryPresetParseError.limit }
         whitespace()
         switch next {
         case 123: // object
@@ -72,9 +71,7 @@ struct StoryPresetJSONReader {
             if take(125) { return .object(result) }
             repeat {
                 whitespace()
-                guard result.count < 16_384 else { throw StoryPresetParseError.limit }
                 let key = try string()
-                guard key.utf8.count <= 4096 else { throw StoryPresetParseError.limit }
                 guard result[key] == nil else { throw StoryPresetParseError.duplicateKey }
                 whitespace(); guard take(58) else { throw StoryPresetParseError.json }
                 result[key] = try value(depth: depth + 1); whitespace()
@@ -86,7 +83,6 @@ struct StoryPresetJSONReader {
             var result: [StoryPresetJSON] = []
             if take(93) { return .array(result) }
             repeat {
-                guard result.count < 65_536 else { throw StoryPresetParseError.limit }
                 result.append(try value(depth: depth + 1)); whitespace()
             } while take(44)
             guard take(93) else { throw StoryPresetParseError.json }
@@ -118,7 +114,6 @@ struct StoryPresetJSONReader {
                     }
                     text = decoded
                 } else { text = utf8 }
-                guard text.utf8.count <= 16 * 1024 * 1024 else { throw StoryPresetParseError.limit }
                 return text
             }
             if byte == 92 { escaped = true; guard next != nil else { break }; index += 1 }

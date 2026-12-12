@@ -14,6 +14,7 @@ struct StoryConfigCenterView: View {
     var onSessionCreated: ((StorySession) -> Void)? = nil
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
+    @AppStorage("story.globalPresetDisabled") private var globalPresetDisabled = false
     @AppStorage(StoryCustomScheduledTaskStore.masterEnabledKey) private var scheduledTasksEnabled = true
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
@@ -39,27 +40,15 @@ struct StoryConfigCenterView: View {
     @State private var importFeedbackMessage: String?
     @State private var importErrorMessage: String?
     @State private var importTask: Task<Void, Never>?
+    @State private var privateWorldBookImport: StoryWorldBookPrivateImport?
     @State private var importedCard: StoryTavernCard?
-    @State private var selectedGreetingIndex: Int = 0
-    @State private var isStartingCardStory = false
-    @State private var isPresentingCardBookPicker = false
-    @State private var cardStartTask: Task<Void, Never>?
+    @State private var isPresentingCardSetup = false
     @Environment(\.dismiss) private var dismiss
 
     private var modelSummaryText: String {
-        var extraRoles: [String] = []
-        if summaryModelName != nil { extraRoles.append("摘要") }
-        if imageModelName != nil { extraRoles.append("生图") }
-        if let textModelName {
-            if extraRoles.isEmpty {
-                return textModelName
-            }
-            return "\(textModelName) · +\(extraRoles.joined(separator: "/"))"
-        }
-        if !extraRoles.isEmpty {
-            return "主对话未配 · \(extraRoles.joined(separator: "/"))"
-        }
-        return "未配置"
+        let configured = [textModelName, summaryModelName, imageModelName].compactMap { $0 }.count
+        if configured == 0 { return "未配置" }
+        return textModelName == nil ? "缺主对话" : "已配 \(configured)/3"
     }
 
     private var presetSummaryText: String {
@@ -169,17 +158,18 @@ struct StoryConfigCenterView: View {
                 coordinator: pickerHandoff.coordinator(for: attempt)
             )
         }
-        .sheet(isPresented: $isPresentingCardBookPicker) {
-            if let card = importedCard {
-                StoryConfigBookPickerSheet(
-                    appearance: appearance,
-                    books: model.books,
-                    cardName: card.name,
-                    onSelectBook: { book in
-                        isPresentingCardBookPicker = false
-                        startStory(from: card, book: book)
+        .sheet(isPresented: $isPresentingCardSetup) {
+            if let service = model.service, let card = importedCard {
+                StoryTavernLaunchView(service: service, books: model.books, card: card) { created in
+                    isPresentingCardSetup = false
+                    if let onSessionCreated {
+                        dismiss()
+                        onSessionCreated(created)
+                    } else {
+                        importFeedbackMessage = "已创建「\(created.bookTitle)」，可在故事大厅进入。"
                     }
-                )
+                }
+                .tint(appearance.accent)
             }
         }
         .sheet(isPresented: $isPresentingRequestLog) {
@@ -203,14 +193,13 @@ struct StoryConfigCenterView: View {
             localSummariesTask = nil
             importTask?.cancel()
             importTask = nil
-            cardStartTask?.cancel()
-            cardStartTask = nil
             pickerHandoff.reset()
         }
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetSummary()
             onPresetChanged?()
         }
+        .onChange(of: globalPresetDisabled) { _ in refreshActivePresetSummary() }
         .preferredColorScheme(appearance.appAppearance == .ink ? .dark : nil)
         .accessibilityIdentifier("story.config.center")
     }
@@ -223,7 +212,6 @@ struct StoryConfigCenterView: View {
             summaryModelName: summaryModelName,
             imageModelName: imageModelName,
             activePresetName: activePresetName,
-            extensionSummaryText: extensionSummaryText,
             configureModel: { isPresentingModelConfig = true }
         )
     }
@@ -366,7 +354,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "person.text.rectangle",
                         title: "角色卡与世界书导入",
-                        subtitle: "一键导入 PNG / JSON 角色卡或独立世界书并快速开局",
+                        subtitle: "保存角色卡原件、自由开局或追加独立世界书",
                         badgeText: importedCard != nil ? "已导入" : "进入",
                         isHighlighted: importedCard != nil
                     )
@@ -412,6 +400,14 @@ struct StoryConfigCenterView: View {
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
         .navigationTitle("角色卡与世界书导入")
+        .sheet(item: $privateWorldBookImport) { pending in
+            if let service = model.service {
+                StoryWorldBookImportReview(pending: pending, store: service.store) { count in
+                    importErrorMessage = nil
+                    importFeedbackMessage = "已按所选归属导入 \(count) 条世界书设定。"
+                }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(appearance.page, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
@@ -430,8 +426,8 @@ struct StoryConfigCenterView: View {
                     StoryConfigActionRow(
                         appearance: appearance,
                         icon: "person.text.rectangle",
-                        title: "导入角色卡（PNG / JSON）",
-                        subtitle: "解析 V2 / V3 角色卡，自动导入内置世界书条目",
+                        title: "导入角色卡",
+                        subtitle: "PNG、APNG、JSON 或 CHARX。内置世界书仅在新局创建时按选择写入",
                         badgeText: isImportingTavernFile ? "导入中…" : "选择文件",
                         isHighlighted: false
                     )
@@ -452,7 +448,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "book.closed",
                         title: "导入独立世界书（JSON）",
-                        subtitle: "追加导入 SillyTavern 世界书条目，不覆盖已有设定",
+                        subtitle: sessionID == nil ? "追加到全局世界书，供各局使用" : "只追加到当前故事的世界书",
                         badgeText: isImportingTavernFile ? "导入中…" : "选择文件",
                         isHighlighted: false
                     )
@@ -473,50 +469,12 @@ struct StoryConfigCenterView: View {
                     if let card = importedCard {
                         Divider()
                             .overlay(appearance.edge.opacity(0.45))
-                        let nonEmptyGreetings = ([card.firstMessage] + card.alternateGreetings)
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                        if !card.alternateGreetings.isEmpty, nonEmptyGreetings.count > 1 {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    Text("开场白选择")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(appearance.foreground)
-                                    Spacer(minLength: 8)
-                                    Picker("开场白选择", selection: $selectedGreetingIndex) {
-                                        ForEach(Array(nonEmptyGreetings.enumerated()), id: \.offset) { index, _ in
-                                            Text(index == 0 ? "主开场白" : "备选开场白 \(index)")
-                                                .tag(index)
-                                        }
-                                    }
-                                    .pickerStyle(.menu)
-                                    .tint(appearance.accent)
-                                    .accessibilityIdentifier("story.config.card.greetingPicker")
-                                }
-                                let previewText = nonEmptyGreetings.indices.contains(selectedGreetingIndex)
-                                    ? nonEmptyGreetings[selectedGreetingIndex]
-                                    : (nonEmptyGreetings.first ?? "")
-                                if !previewText.isEmpty {
-                                    Text(previewText)
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            Divider()
-                                .overlay(appearance.edge.opacity(0.45))
-                        }
                         StoryConfigCardQuickStartBar(
                             appearance: appearance,
                             cardName: card.name,
-                            hasFirstMessage: !card.firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                            isStarting: isStartingCardStory,
-                            onStart: {
-                                handleQuickStartFromImportedCard(card)
-                            }
+                            hasFirstMessage: card.sessionOpening != nil,
+                            isStarting: false,
+                            onStart: { isPresentingCardSetup = true }
                         )
                     }
                 } else if let error = importErrorMessage {
@@ -538,10 +496,9 @@ struct StoryConfigCenterView: View {
         importFeedbackMessage = nil
         importErrorMessage = nil
         importedCard = nil
-        selectedGreetingIndex = 0
         pickerHandoff.present(
             kind: .characterCard,
-            allowedExtensions: ["png", "json"]
+            allowedExtensions: ["png", "apng", "json", "charx"]
         ) { _, outcome in
             handleCharacterCardPickerOutcome(outcome)
         }
@@ -550,6 +507,7 @@ struct StoryConfigCenterView: View {
     private func presentStandaloneWorldBookPicker() {
         importFeedbackMessage = nil
         importErrorMessage = nil
+        importedCard = nil
         pickerHandoff.present(
             kind: .worldBookJSON,
             allowedExtensions: ["json"]
@@ -563,20 +521,19 @@ struct StoryConfigCenterView: View {
         case .cancelled:
             return
         case .unsupported:
-            importErrorMessage = "仅支持 PNG 或 JSON 格式的 V2 / V3 角色卡文件。"
+            importErrorMessage = "请选择 PNG、APNG、JSON 或 CHARX 角色卡文件。"
             return
         case .unavailable:
             importErrorMessage = "无法读取所选文件，请重试。"
             return
         case .selected(let url):
-            guard let service = model.service else {
+            guard model.service != nil else {
                 importErrorMessage = "故事服务尚未就绪，请稍后重试。"
                 return
             }
             isImportingTavernFile = true
             importErrorMessage = nil
             importFeedbackMessage = nil
-            let targetSessionID = sessionID
             importTask?.cancel()
             importTask = Task { @MainActor in
                 defer {
@@ -584,107 +541,19 @@ struct StoryConfigCenterView: View {
                     importTask = nil
                 }
                 do {
-                    let data = try StoryDocumentFilePicker.readData(from: url)
-                    let card = try StoryTavernCardParser.parse(data: data)
-                    var importedCount = 0
-                    if !card.worldBookEntries.isEmpty {
-                        importedCount = try await service.importTavernWorldBook(
-                            data: data,
-                            sessionID: targetSessionID
-                        )
-                    }
+                    let card = try await StoryCharacterCardArchive.shared.importCard(at: url)
+                    try Task.checkCancellation()
                     importedCard = card
-                    selectedGreetingIndex = 0
-                    let displayName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let nameLabel = displayName.isEmpty ? "未命名角色" : displayName
-                    if importedCount > 0 {
-                        importFeedbackMessage = "已导入角色卡「\(nameLabel)」，并写入 \(importedCount) 条内置世界书。"
-                    } else {
-                        importFeedbackMessage = "已解析角色卡「\(nameLabel)」（该卡不含内置世界书条目）。"
-                    }
+                    let name = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = name.isEmpty ? "未命名角色" : name
+                    importFeedbackMessage = "「\(label)」已存入本机卡库。内置世界书 \(card.worldBookEntries.count) 条，可在创建新局时选择带入。"
                 } catch is CancellationError {
                     return
                 } catch {
-                    importErrorMessage = "角色卡解析或导入失败：\(error.localizedDescription)"
+                    importErrorMessage = "角色卡未导入，请核对文件内容、卡片元数据与可用存储空间。"
                 }
             }
         }
-    }
-
-    private func handleQuickStartFromImportedCard(_ card: StoryTavernCard) {
-        guard !isStartingCardStory else { return }
-        guard model.service != nil else {
-            importErrorMessage = "故事服务尚未就绪，请稍后重试。"
-            return
-        }
-        guard !model.books.isEmpty else {
-            importErrorMessage = "书架暂无可用书籍，请先在书架导入一本书后再用角色卡开局。"
-            return
-        }
-        if model.books.count == 1, let onlyBook = model.books.first {
-            startStory(from: card, book: onlyBook)
-        } else {
-            isPresentingCardBookPicker = true
-        }
-    }
-
-    private func startStory(from card: StoryTavernCard, book: LibraryBook) {
-        guard let service = model.service else {
-            importErrorMessage = "故事服务尚未就绪，请稍后重试。"
-            return
-        }
-        let trimmedName = card.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let roleName = trimmedName.isEmpty ? "未命名角色" : trimmedName
-        let premiseParts = [
-            card.scenario.trimmingCharacters(in: .whitespacesAndNewlines),
-            card.description.trimmingCharacters(in: .whitespacesAndNewlines),
-            card.personality.trimmingCharacters(in: .whitespacesAndNewlines)
-        ].filter { !$0.isEmpty }
-        let premise = premiseParts.isEmpty ? "以角色卡「\(roleName)」展开故事" : premiseParts.joined(separator: "\n")
-        let trimmedPreset = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let presetID: String? = trimmedPreset.isEmpty ? nil : trimmedPreset
-
-        isStartingCardStory = true
-        importErrorMessage = nil
-        cardStartTask?.cancel()
-        cardStartTask = Task { @MainActor in
-            defer {
-                isStartingCardStory = false
-                cardStartTask = nil
-            }
-            do {
-                let created = try await service.startStory(
-                    book: book,
-                    roleKind: .original,
-                    roleName: roleName,
-                    premise: premise,
-                    presetID: presetID,
-                    profile: card.sessionProfile,
-                    customOpening: selectedCardOpening(for: card)
-                )
-                if let onSessionCreated {
-                    dismiss()
-                    onSessionCreated(created)
-                } else {
-                    importFeedbackMessage = "已用角色卡「\(roleName)」在《\(book.title)》开局，可在故事大厅进入。"
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                importErrorMessage = "角色卡开局失败：\(error.localizedDescription)"
-            }
-        }
-    }
-
-    private func selectedCardOpening(for card: StoryTavernCard) -> String? {
-        let all = ([card.firstMessage] + card.alternateGreetings)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !all.isEmpty else { return card.sessionOpening }
-        if all.indices.contains(selectedGreetingIndex) {
-            return all[selectedGreetingIndex]
-        }
-        return all.first
     }
 
     private func handleStandaloneWorldBookPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
@@ -714,20 +583,26 @@ struct StoryConfigCenterView: View {
                 }
                 do {
                     let data = try StoryDocumentFilePicker.readData(from: url)
-                    let parsedEntries = try StoryTavernCardParser.parseStandaloneWorldBook(data: data)
-                    guard !parsedEntries.isEmpty else {
+                    let importedCount: Int
+                    do {
+                        importedCount = try await service.importTavernWorldBook(data: data, sessionID: targetSessionID)
+                    } catch StoryWorldBookExportError.requiresScopeConfirmation {
+                        try Task.checkCancellation()
+                        let entries = try StoryTavernCardParser.parseStandaloneWorldBook(data: data)
+                        privateWorldBookImport = .init(entries: entries, sessionID: targetSessionID)
+                        return
+                    }
+                    guard importedCount > 0 else {
                         importErrorMessage = "未在文件中找到可导入的世界书条目。"
                         return
                     }
-                    let importedCount = try await service.importTavernWorldBook(
-                        data: data,
-                        sessionID: targetSessionID
-                    )
                     importFeedbackMessage = "已导入独立世界书，共写入 \(importedCount) 条目。"
                 } catch is CancellationError {
                     return
+                } catch is DecodingError {
+                    importErrorMessage = "请选择独立世界书 JSON。若文件是角色卡，请使用「导入角色卡」。"
                 } catch {
-                    importErrorMessage = "独立世界书导入失败：\(error.localizedDescription)"
+                    importErrorMessage = "独立世界书未导入。请检查文件内容与可用存储空间。"
                 }
             }
         }
@@ -766,7 +641,7 @@ struct StoryConfigCenterView: View {
     private func refreshActivePresetSummary() {
         presetRefreshTask?.cancel()
         let targetID = globalPresetID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetID.isEmpty, let store = model.service?.store else {
+        guard !globalPresetDisabled, !targetID.isEmpty, let store = model.service?.store else {
             activePresetName = nil
             return
         }
@@ -797,22 +672,32 @@ private struct StoryConfigReadinessHeroCard: View {
     let summaryModelName: String?
     let imageModelName: String?
     let activePresetName: String?
-    let extensionSummaryText: String
     let configureModel: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("故事 · 扉页").font(.system(.title2, design: .serif).weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                StoryWorldCornerOrnament(motif: .plain, tint: appearance.accent).frame(width: 42, height: 24)
+            Text("故事 · 扉页").font(.system(.title2, design: .serif).weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            Label("新故事 · 随世界自动配色", systemImage: "book.closed")
+                .font(.footnote.weight(.medium)).foregroundStyle(appearance.accent)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 14))
+            StoryFittingRow(stackedSpacing: 2) {
+                Text("主对话")
+                Text(textModelName ?? "未配置").fontWeight(.medium)
             }
-            Text("主对话  \(textModelName ?? "未配置")").font(.callout)
-            Text("叙事预设  \(activePresetName ?? "原生默认")").font(.callout)
-            Text("摘要  \(summaryModelName ?? "未配置") · 绘图  \(imageModelName ?? "未配置")")
-                .font(.footnote).foregroundStyle(appearance.secondary)
-            Text(extensionSummaryText).font(.footnote).foregroundStyle(appearance.secondary)
+            .font(.subheadline)
+            StoryFittingRow(stackedSpacing: 2) {
+                Text("叙事预设")
+                Text(activePresetName ?? "原生默认").fontWeight(.medium)
+            }
+            .font(.subheadline)
+            StoryFittingRow(spacing: 14, stackedSpacing: 4) {
+                Text("摘要  \(summaryModelName ?? "未配置")")
+                Text("绘图  \(imageModelName ?? "未配置")")
+            }
+            .font(.footnote)
+            .foregroundStyle(appearance.secondary)
             if textModelName == nil {
                 Button(action: configureModel) {
                     Label("配置主对话模型", systemImage: "exclamationmark.circle")
@@ -830,16 +715,19 @@ private struct StoryConfigReadinessHeroCard: View {
 }
 
 @MainActor
-private struct StoryConfigBookPickerSheet: View {
+struct StoryBookPickerSheet: View {
     let appearance: LibraryAppearance
-    let books: [LibraryBook]
-    let cardName: String
+    @ObservedObject var model: LibraryViewModel
+    let prompt: String
+    let selectedBookID: String?
     let onSelectBook: (LibraryBook) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
 
-    private var displayName: String {
-        let trimmed = cardName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "角色卡" : trimmed
+    private var matchingBooks: [LibraryBook] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return model.books }
+        return model.books.filter { $0.title.localizedStandardContains(query) }
     }
 
     var body: some View {
@@ -862,37 +750,53 @@ private struct StoryConfigBookPickerSheet: View {
                     }
                 }
         }
-        .accessibilityIdentifier("story.config.bookPickerSheet")
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索书名")
     }
 
     private var bookPickerScrollBody: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("选择一本书架书籍作为「\(displayName)」的世界基底：")
-                    .font(.caption)
+        let books = matchingBooks
+        let counts = Dictionary(grouping: model.books, by: \.title).mapValues(\.count)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(prompt)
+                    .font(.footnote)
                     .foregroundStyle(appearance.secondary)
-                    .padding(.horizontal, 4)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                VStack(spacing: 0) {
-                    ForEach(Array(books.enumerated()), id: \.element.id) { index, book in
-                        StoryConfigBookPickerRow(
-                            book: book,
-                            isRecommended: index == 0,
-                            appearance: appearance,
-                            onTap: { onSelectBook(book) }
-                        )
-                        if index + 1 < books.count {
-                            Divider()
-                                .overlay(appearance.edge.opacity(0.5))
-                                .padding(.leading, 48)
+                if books.isEmpty {
+                    Text(model.books.isEmpty ? "书架暂无可用书籍。" : "没有匹配的小说，请换个书名试试。")
+                        .font(.subheadline)
+                        .foregroundStyle(appearance.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 18)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(books) { book in
+                            Button {
+                                onSelectBook(book)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    StoryBookChoiceLabel(
+                                        book: book, appearance: appearance, coverLoader: model.coverLoader,
+                                        showsEditionDetails: (counts[book.title] ?? 0) > 1
+                                    )
+                                    Image(systemName: selectedBookID == book.id ? "checkmark.circle.fill" : "chevron.right")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(selectedBookID == book.id ? appearance.accent : appearance.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selectedBookID == book.id ? .isSelected : [])
+                            .accessibilityIdentifier("story.bookPicker.book.\(book.id)")
+                            if book.id != books.last?.id {
+                                Divider().padding(.leading, 64)
+                            }
                         }
                     }
-                }
-                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.32), lineWidth: 0.5)
-                        .allowsHitTesting(false)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16))
                 }
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -902,51 +806,46 @@ private struct StoryConfigBookPickerSheet: View {
     }
 }
 
-private struct StoryConfigBookPickerRow: View {
+@MainActor
+struct StoryBookChoiceLabel: View {
     let book: LibraryBook
-    let isRecommended: Bool
     let appearance: LibraryAppearance
-    let onTap: () -> Void
+    let coverLoader: (@Sendable (String) async -> Data?)?
+    let showsEditionDetails: Bool
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                Image(systemName: "book.closed")
-                    .font(.subheadline)
-                    .foregroundStyle(appearance.accent)
-                    .frame(width: 32, height: 32)
-                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(book.title)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                        .lineLimit(1)
-                    Text(book.format == .epub ? "EPUB 书籍" : "TXT 书籍")
-                        .font(.footnote)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                if isRecommended {
-                    Text("推荐")
+        HStack(spacing: 12) {
+            LibraryBookCoverView(
+                book: book, appearance: appearance,
+                size: CGSize(width: 40, height: 56), coverLoader: coverLoader
+            )
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(book.title)
+                    .font(LibraryAppearance.bookTitleFont)
+                    .foregroundStyle(appearance.foreground)
+                StoryFittingRow(spacing: 6, stackedSpacing: 3) {
+                    Text(book.format == .epub ? "EPUB" : "TXT")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(appearance.accentSoft, in: Capsule())
+                    if let volume = LibraryBookMetrics.volumeLabel(for: book) {
+                        Text(volume).font(.caption.monospacedDigit()).foregroundStyle(appearance.secondary)
+                    }
                 }
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.secondary.opacity(0.6))
-                    .accessibilityHidden(true)
+                if showsEditionDetails {
+                    Text("同名副本 · \(LibraryBookMetrics.editionSummary(for: book))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .contentShape(Rectangle())
+            .lineLimit(nil)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -967,26 +866,31 @@ struct StoryFateDiceSettingsRows: View {
     }
 
     private var activeSummaryText: String {
-        let timing = isSeparatePrecheck ? "独立裁判前置" : "单次合并(0额外请求)"
-        let mode = fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue ? "纯AI写实" : "胜算+暗骰"
+        let timing = isSeparatePrecheck ? "独立裁判" : "合并判定"
+        let mode = fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue ? "纯 AI 写实" : "胜算与骰子"
         let badge = diceDisplayRaw == "hidden" ? "关闭显示" : (diceDisplayRaw == "badgeOnly" ? "仅徽章" : "浮层动画")
         return "\(timing) · \(mode) · \(badge)"
     }
 
     var body: some View {
         Toggle(isOn: $fateDiceEnabled) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("命运骰子判定")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Text(fateDiceEnabled ? activeSummaryText : "默认关闭；开启后约束战果代价，减少无脑爽文感")
-                    .font(.caption2)
-                    .foregroundStyle(fateDiceEnabled ? appearance.accent : appearance.secondary)
+            HStack(spacing: 12) {
+                StorySettingIcon(name: "die.face.5", appearance: appearance)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("命运骰子判定")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Text(fateDiceEnabled ? activeSummaryText : "可选 · 让局势与代价影响行动结果")
+                        .font(.footnote)
+                        .foregroundStyle(fateDiceEnabled ? appearance.accent : appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .tint(appearance.accent)
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .frame(minHeight: 56)
         .accessibilityIdentifier("\(accessibilityPrefix).enabled")
 
         if fateDiceEnabled {
@@ -996,8 +900,8 @@ struct StoryFateDiceSettingsRows: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Text(showFineTuning ? "收起骰子细调" : "展开细调（判定时机 / 模式 / 战报）")
-                        .font(.caption2.weight(.medium))
+                    Text(showFineTuning ? "收起骰子细调" : "展开骰子细调")
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(appearance.secondary)
                     Spacer(minLength: 4)
                     Image(systemName: showFineTuning ? "chevron.up" : "chevron.down")
@@ -1005,9 +909,11 @@ struct StoryFateDiceSettingsRows: View {
                         .foregroundStyle(appearance.secondary.opacity(0.75))
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, showFineTuning ? 6 : 10)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityValue(showFineTuning ? "已展开" : "已收起")
 
             if showFineTuning {
                 StoryConfigRowDivider(appearance: appearance)
@@ -1016,15 +922,21 @@ struct StoryFateDiceSettingsRows: View {
                     Text("执行时机")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
-                    Picker("执行时机", selection: $fateDiceExecutionModeRaw) {
-                        Text("单次合并（0额外请求）").tag(StoryFateDiceExecutionMode.inlineSingleRequest.rawValue)
-                        Text("独立裁判前置").tag(StoryFateDiceExecutionMode.separatePrecheck.rawValue)
+                    StoryFittingRow(spacing: 6) {
+                        ForEach(StoryFateDiceExecutionMode.allCases, id: \.rawValue) { timing in
+                            StorySettingChoice(
+                                title: timing == .inlineSingleRequest ? "合并判定" : "独立裁判",
+                                selected: fateDiceExecutionModeRaw == timing.rawValue,
+                                appearance: appearance
+                            ) { fateDiceExecutionModeRaw = timing.rawValue }
+                        }
                     }
-                    .pickerStyle(.segmented)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("执行时机")
                     .accessibilityIdentifier("\(accessibilityPrefix).executionMode")
                     Text(isSeparatePrecheck
                          ? "发送前先请求快速裁判模型；适合高速小模型"
-                         : "推荐：由主对话 AI 单次完成写实判定并附暗骰")
+                         : "推荐：由主对话模型同时完成判定，不额外发送请求。")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1038,34 +950,47 @@ struct StoryFateDiceSettingsRows: View {
                     Text("判定方式")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(appearance.foreground)
-                    Picker("判定方式", selection: $fateDiceModeRaw) {
-                        Text("AI 胜算 + 骰子微调").tag(StoryFateDiceMode.hybrid.rawValue)
-                        Text("纯 AI 写实无骰").tag(StoryFateDiceMode.aiRealismOnly.rawValue)
+                    StoryFittingRow(spacing: 6) {
+                        ForEach(StoryFateDiceMode.allCases, id: \.rawValue) { mode in
+                            StorySettingChoice(
+                                title: mode == .hybrid ? "胜算与骰子" : "纯 AI 写实",
+                                selected: fateDiceModeRaw == mode.rawValue,
+                                appearance: appearance
+                            ) { fateDiceModeRaw = mode.rawValue }
+                        }
                     }
-                    .pickerStyle(.segmented)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("判定方式")
                     .accessibilityIdentifier("\(accessibilityPrefix).mode")
+                    Text(fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue
+                         ? "仅由 AI 判断局势，不加入随机骰点。" : "AI 评估胜算后，用随机骰点微调结果。")
+                        .font(.caption).foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
 
                 StoryConfigRowDivider(appearance: appearance)
 
-                Picker("掷骰显示方式", selection: Binding(
-                    get: { diceDisplayRaw },
-                    set: { raw in
-                        guard let mode = StoryFateDiceSettings.DisplayMode(rawValue: raw) else { return }
-                        StoryFateDiceSettings.setDisplayMode(mode)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("战报显示")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    StoryFittingRow(spacing: 6) {
+                        ForEach(StoryFateDiceSettings.DisplayMode.allCases, id: \.rawValue) { display in
+                            StorySettingChoice(
+                                title: display == .overlay ? "浮层动画" : (display == .badgeOnly ? "仅徽章" : "关闭显示"),
+                                selected: diceDisplayRaw == display.rawValue,
+                                appearance: appearance
+                            ) { StoryFateDiceSettings.setDisplayMode(display) }
+                        }
                     }
-                )) {
-                    Text("浮层动画").tag(StoryFateDiceSettings.DisplayMode.overlay.rawValue)
-                    Text("仅徽章").tag(StoryFateDiceSettings.DisplayMode.badgeOnly.rawValue)
-                    Text("关闭显示").tag(StoryFateDiceSettings.DisplayMode.hidden.rawValue)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("掷骰显示方式")
+                    .accessibilityIdentifier("\(accessibilityPrefix).showBadge")
                 }
-                .pickerStyle(.segmented)
-                .tint(appearance.accent)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .accessibilityIdentifier("\(accessibilityPrefix).showBadge")
             }
         }
     }

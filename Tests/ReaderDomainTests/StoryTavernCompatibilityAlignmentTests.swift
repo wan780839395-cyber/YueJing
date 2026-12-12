@@ -88,6 +88,12 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(stored.scheduledTasks == edited.scheduledTasks)
         #expect(stored.scheduledTasks.first?.assignedProfileID == profileID)
 
+        // Above we checked persistence of an arbitrary profile UUID. It is not
+        // a model in the test vault. Select the injected default and opt in locally.
+        var authorized = stored
+        authorized.scheduledTasks[0].assignedProfileID = nil
+        authorized.scheduledTasks[0].automaticModelCallsAllowed = true
+        _ = try await f.service.updateStoryPresetVersion(authorized)
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "Player", premise: "", presetID: stored.summary.id)
         try await f.service.importStoryVariables(.init(sessionID: session.id, values: ["keep": "yes", "EngineMain.summary": "seed"]))
         try await f.service.saveStoryWorldBookEntry(.init(sessionID: session.id, content: "Local setting"))
@@ -122,6 +128,8 @@ struct StoryTavernCompatibilityAlignmentTests {
             #expect(try Custom.importTaskJSON(Data(input.utf8)) == [custom])
         }
 
+        custom.assignedProfileID = nil
+        custom.automaticModelCallsAllowed = true
         let scope = StoryCustomTaskScope.character(session.id)
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -135,6 +143,16 @@ struct StoryTavernCompatibilityAlignmentTests {
 
         Custom.save([custom], scope: scope)
         defer { Custom.save([], scope: scope) }
+        var paused = custom
+        paused.disabled = true
+        do {
+            _ = try await f.service.runStoryCustomScheduledTask(sessionID: session.id, task: paused,
+                transport: StoryModelTransport(configuration: config) { _, _ in
+                    Issue.record("A disabled task must not contact a provider")
+                    return "[summary]Unexpected[/summary]"
+                })
+            Issue.record("A disabled task must not run from a stale panel")
+        } catch StoryGenerationError.unsupported {}
         let synced = try await f.service.runStoryCustomScheduledTask(sessionID: session.id, task: custom, transport: manual)
         #expect(synced == ["CharacterRecap.summary": "Updated"])
         let merged = try await f.service.exportStoryVariables(sessionID: session.id).values
@@ -280,6 +298,8 @@ struct StoryTavernCompatibilityAlignmentTests {
     @Test func macroExpanderSupportsStandardSillyTavernMacrosAndWorldBookExpansion() throws {
         let fencedDecision = "<thought>{wrong}</thought><think>{also wrong}</think>\n```json\n{\"needsCheck\":true,\"attribute\":\"悟性\",\"relativePower\":\"stronger\",\"reason\":\"含 } 符号\"}\n```\n{extra}"
         let decision = try StoryFateDiceJudge.decision(from: fencedDecision)
+        let longDecision = try StoryFateDiceJudge.decision(from: "<think>" + String(repeating: "推演", count: 1200) + "</think>" + fencedDecision)
+        #expect(longDecision.needsCheck && longDecision.attribute == .insight)
         #expect(decision.needsCheck && decision.attribute == .insight && decision.relativePower == .stronger)
         func outcome(_ roll: Int) -> String { StoryFateDiceRoller.result(roll: roll, attribute: .luck, opposition: .even, profile: nil).outcome }
         #expect([17, 18, 36, 54, 84].map(outcome) == ["凶险吃瘪", "小挫受阻", "险胜带耗", "顺遂得手", "大成功"])
@@ -744,6 +764,34 @@ struct StoryTavernCompatibilityAlignmentTests {
         let hydrated = StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir)
         #expect(hydrated.first(where: { $0.id == "big-plugin" })?.scriptSource == bigPayload)
         #expect(hydrated.first(where: { $0.id == "plain-plugin" })?.scriptSource == nil)
+
+        let invalidDirectory = tempDir.appendingPathComponent("occupied")
+        try Data().write(to: invalidDirectory)
+        let replacement = StoryDeclarativePluginSpec(id: "big-plugin", name: "Updated", enabled: true,
+                                                     tools: [], rules: [], scriptSource: "export default 1")
+        let bundle = StoryPluginBundleStorage.Bundle(pluginID: replacement.id, cssText: ".new {}",
+                                                     files: ["index.js": Data("export default 1".utf8)])
+        #expect(throws: StoryPluginRemoteFetchError.bundleWriteFailed) {
+            try StoryDeclarativePluginStorage.install(replacement, bundle: bundle, defaults: defaults,
+                                                       directory: tempDir, bundleDirectory: invalidDirectory)
+        }
+        #expect(StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir).map(\.name) == hydrated.map(\.name))
+        #expect(StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir).first?.scriptSource == bigPayload)
+        #expect(throws: (any Error).self) {
+            try StoryDeclarativePluginStorage.install(replacement, defaults: defaults,
+                                                       directory: invalidDirectory, bundleDirectory: tempDir)
+        }
+        #expect(StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir).map(\.name) == hydrated.map(\.name))
+        #expect(StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir).first?.scriptSource == bigPayload)
+        try StoryDeclarativePluginStorage.install(replacement, bundle: bundle, defaults: defaults,
+                                                   directory: tempDir, bundleDirectory: tempDir)
+        #expect(StoryPluginBundleStorage.load(forPluginID: replacement.id, directory: tempDir) == bundle)
+        try StoryDeclarativePluginStorage.install(replacement, defaults: defaults,
+                                                   directory: tempDir, bundleDirectory: tempDir)
+        #expect(StoryPluginBundleStorage.load(forPluginID: replacement.id, directory: tempDir) == nil)
+        let installed = StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: tempDir)
+        #expect(installed.map(\.name) == [replacement.name, plainSpec.name])
+        #expect(installed.first?.scriptSource == replacement.scriptSource)
 
         // Legacy inline defaults payload migrates to disk on first loadAll().
         let legacyEncoded = try JSONEncoder().encode([bigSpec])
@@ -1219,6 +1267,49 @@ struct StoryTavernCompatibilityAlignmentTests {
         #expect(StoryGlobalVariablesStore.get("realm") == "元婴")
     }
 
+    private func checkLargeManifestAndAtomicFailure(directory: URL) async throws {
+        let source = "https://example.invalid/p/manifest.json"
+        let imports = (1...35).map { "import './lib/m\($0).js';" }.joined(separator: "\n")
+        let entry = "// import './missing.js'\n" + imports + "\nimport{value}from'./extra';"
+        let mock: StoryTavernRemoteInstaller.Fetch = { url in
+            switch url.lastPathComponent {
+            case "manifest.json": return Data(#"{"name":"multi","js":"index.js"}"#.utf8)
+            case "index.js": return Data(entry.utf8)
+            case "extra.js": return Data("export const value=1".utf8)
+            case "m35.js": return Data("import '../index.js'; import('../../script.js');".utf8)
+            case "m1.js": return Data(repeating: 32, count: 8 * 1024 * 1024)
+            default:
+                if url.lastPathComponent.hasPrefix("m"), url.pathExtension == "js", url.lastPathComponent != "missing.js" {
+                    return Data("import './m35.js';".utf8)
+                }
+                throw URLError(.fileDoesNotExist)
+            }
+        }
+        let items = try await StoryTavernRemoteInstaller.installForOpenHost(from: source, bundleDirectory: directory, fetch: mock)
+        let id = try #require(items.first).spec.id
+        let old = try #require(StoryPluginBundleStorage.load(forPluginID: id, directory: directory))
+        #expect(old.files.count == 37 && old.files["lib/m35.js"] != nil)
+        let cyclic = try #require(old.files["lib/m35.js"])
+        #expect(String(decoding: cyclic, as: UTF8.self).contains("Promise.resolve(window.__stScriptModule)"))
+        let alias = StoryPluginBundleStorage.asset(pluginID: id, path: "extra", directory: directory)
+        #expect(alias?.data == Data("export const value=1".utf8))
+        await #expect(throws: StoryPluginRemoteFetchError.incompleteBundle) {
+            _ = try await StoryTavernRemoteInstaller.installForOpenHost(from: source, bundleDirectory: directory) { url in
+                if url.lastPathComponent == "m1.js" { throw URLError(.fileDoesNotExist) }
+                return try await mock(url)
+            }
+        }
+        #expect(StoryPluginBundleStorage.load(forPluginID: id, directory: directory) == old)
+        let blocked = directory.appendingPathComponent("ordinary-file")
+        try Data().write(to: blocked)
+        await #expect(throws: StoryPluginRemoteFetchError.bundleWriteFailed) {
+            _ = try await StoryTavernRemoteInstaller.installForOpenHost(from: source, bundleDirectory: blocked) { url in
+                if url.lastPathComponent == "m1.js" { return Data("export default 1".utf8) }
+                return try await mock(url)
+            }
+        }
+    }
+
     @Test func remoteBundleInstallerAndPipedSTscriptCommands() async throws {
         let suiteDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluginBundle-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: suiteDir) }
@@ -1247,6 +1338,7 @@ struct StoryTavernCompatibilityAlignmentTests {
         let loadedBundle = try #require(StoryPluginBundleStorage.load(forPluginID: installed.spec.id, directory: suiteDir))
         #expect(loadedBundle.cssText?.contains(".ext-box") == true)
         #expect(loadedBundle.files["lib/helper.js"] != nil)
+        try await checkLargeManifestAndAtomicFailure(directory: suiteDir)
 
         let piped = StorySTscriptCommandParser.splitCommands("/setvar mood \"Calm | Ready\" | /inject id=a position=chat depth=2 Note | /setlore 门 开 | /setpreset main off | /genraw 续写")
         #expect(piped == [
@@ -1275,6 +1367,26 @@ struct StoryTavernCompatibilityAlignmentTests {
         }
         #expect(completedRounds == ["<section>上半段"])
         #expect(combined == "<section>上半段下半段</section>")
+        let suite = "StoryToolBudget-\(UUID().uuidString)"
+        let settings = try #require(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        #expect(StoryModelTransport.toolRoundBudget(defaults: settings) == 4)
+        for configured in [8, 0] {
+            settings.set(configured, forKey: StoryModelTransport.toolRoundBudgetKey)
+            let budget = StoryModelTransport.toolRoundBudget(defaults: settings)
+            let expectedBudget: Int? = configured == 0 ? nil : configured
+            #expect(budget == expectedBudget)
+            var requests = 0
+            let final = try await StoryModelTransport.conversation(
+                body: basePayload, tools: [tool], completedRounds: 1, maxToolRounds: budget,
+                onRoundComplete: { _ in }
+            ) { _ in
+                requests += 1
+                if requests == 8 { return StoryModelReply(text: "完成", calls: []) }
+                return StoryModelReply(text: "续", calls: [.init(id: "id-\(requests)", name: "ping", arguments: "{}")])
+            }
+            #expect(requests == 8 && final == String(repeating: "续", count: 7) + "完成")
+        }
         var remaining = 0
         do {
             _ = try await StoryModelTransport.conversation(body: basePayload, tools: [tool], completedRounds: 1,

@@ -1,5 +1,28 @@
 import Foundation
 
+/// Keep the domain's legacy UserDefaults projection on the same serialized path
+/// as the SQLite transaction. Only this immutable reference crosses the actor:
+/// UserDefaults is thread safe, and both projection stores serialize their own writes.
+struct StoryAnalysisPublication: Sendable {
+    struct Destination: @unchecked Sendable {
+        let defaults: UserDefaults
+    }
+    let destination: Destination
+    let delta: StoryContinuityLedgerDelta?
+    let visuals: [StoryCharacterVisualStore.PreparedUpdate]
+
+    func publish(sessionID: UUID, sequence: Int) {
+        if let delta {
+            StoryContinuityLedgerStore.merge(sessionID: sessionID, delta: delta, effectiveTurnIndex: sequence,
+                                              defaults: destination.defaults)
+        }
+        if !visuals.isEmpty {
+            StoryCharacterVisualStore.mergePrepared(sessionID: sessionID, updates: visuals, effectiveTurnIndex: sequence,
+                                                    defaults: destination.defaults)
+        }
+    }
+}
+
 /// The model may suggest facts, never their branch or owning turn. An omitted id means insert;
 /// an update must refer to a record actually offered in this analysis request.
 struct StoryBranchAnalysis: Decodable, Sendable {
@@ -76,10 +99,10 @@ struct StoryBranchAnalysis: Decodable, Sendable {
                     defaults: UserDefaults = .standard,
                     completion: StoryCompletion) async throws -> StorySummaryDraft? {
         try await StoryRequestMeasure.run(sessionID: sessionID, role: .stageSummary) {
-            let turns = try await store.storyTurns(sessionID: sessionID)
-                .filter { $0.sequence <= turn.sequence }.suffix(max(1, interval))
-            guard turns.last?.id == turn.id else { throw StoryTurnError.staleCount }
-            let local = try await store.storyWorldBookEntries(sessionID: sessionID).filter { $0.sessionID == sessionID.uuidString }
+            let history = try await store.storyAnalysisHistory(sessionID: sessionID)
+            let turns = history.turns.filter { !$0.isSystem }.suffix(max(1, interval))
+            guard turns.last == turn else { throw StoryTurnError.staleCount }
+            let local = try await store.storyWorldBookEntries(sessionID: sessionID).filter { $0.sessionID == sessionID.uuidString && !$0.isIdentityBound }
             let prior = try await store.savedStorySummaries(sessionID: sessionID).last?.text ?? ""
             let existingLedger = StoryContinuityLedgerStore.load(sessionID: sessionID, defaults: defaults)
             let existingVisuals = StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults)
@@ -151,17 +174,14 @@ struct StoryBranchAnalysis: Decodable, Sendable {
             guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor else {
                 throw StoryGenerationError.incomplete
             }
-            if draft != nil || !(result.entries ?? []).isEmpty {
-                try await store.applyStoryAnalysis(result.entries ?? [], originals: local, sessionID: sessionID, summary: draft)
-            }
-            if !extractedFacts.isEmpty || hasAnchor {
-                let delta = StoryContinuityLedgerDelta(facts: extractedFacts, currentTime: anchor?.currentTime, currentLocation: anchor?.currentLocation,
-                                                       presentCharacters: anchor?.presentCharacters, keyItems: anchor?.keyItems)
-                StoryContinuityLedgerStore.merge(sessionID: sessionID, delta: delta, effectiveTurnIndex: turn.sequence, defaults: defaults)
-            }
-            if !extractedVisuals.isEmpty {
-                StoryCharacterVisualStore.merge(sessionID: sessionID, updates: extractedVisuals, effectiveTurnIndex: turn.sequence, defaults: defaults)
-            }
+            let delta = (!extractedFacts.isEmpty || hasAnchor)
+                ? StoryContinuityLedgerDelta(facts: extractedFacts, currentTime: anchor?.currentTime, currentLocation: anchor?.currentLocation,
+                                             presentCharacters: anchor?.presentCharacters, keyItems: anchor?.keyItems)
+                : nil
+            let publication = StoryAnalysisPublication(destination: .init(defaults: defaults), delta: delta,
+                visuals: extractedVisuals.map(StoryCharacterVisualStore.PreparedUpdate.init))
+            try await store.applyStoryAnalysis(result.entries ?? [], originals: local, sessionID: sessionID, summary: draft,
+                                               expectedTurn: turn, revision: history.revision, publication: publication)
             return draft
         }
     }
@@ -177,7 +197,7 @@ extension LibraryService {
         customPromptTemplate: String? = nil
     ) async throws -> StorySummaryDraft? {
         let turns = try await store.storyTurns(sessionID: sessionID)
-        guard let latest = turns.last else { return nil }
+        guard let latest = turns.last(where: { !$0.isSystem }) else { return nil }
         let resolvedConfig: StoryModelConfiguration
         if StoryFeatureModelRouting.profileID(for: .stageSummary) != nil {
             guard let selected = StoryModelVault.resolveFeatureConfiguration(for: .stageSummary) else { throw StoryModelVaultError.configurationChanged }; resolvedConfig = selected

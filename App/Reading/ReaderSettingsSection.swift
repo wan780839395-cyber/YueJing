@@ -22,18 +22,19 @@ struct ReaderSettingsSection<Content: View>: View {
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(appearance.accent)
-                        .frame(width: 3, height: 14)
+                        .frame(width: 3, height: 16)
                         .accessibilityHidden(true)
                     Text(title)
-                        .font(.system(.subheadline, design: .serif).weight(.semibold))
+                        .font(.system(.headline, design: .serif))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                 }
                 Text(detail)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 11)
             }
             content
         }

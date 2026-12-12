@@ -70,7 +70,7 @@ struct ReaderBookmarksView: View {
                         }
                         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ReaderPressedCardStyle(tint: appearance.sealAccent))
                     .disabled(!active || !model.canAdd)
                     .opacity((!active || !model.canAdd) ? 0.5 : 1)
                     .accessibilityIdentifier("reader.bookmarks.add")
@@ -246,11 +246,20 @@ struct ReaderBookmarksView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    if compatible {
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.top, 4)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(!active || model.isBusy || !compatible)
+            .buttonStyle(ReaderPressedCardStyle(tint: appearance.sealAccent, radius: 12))
+            .disabled(!active || model.isBusy || !compatible)
             .accessibilityIdentifier("reader.bookmark.\(bookmark.id)")
             .accessibilityHint("跳转到此书签的文字位置")
 

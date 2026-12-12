@@ -26,9 +26,9 @@ public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
 
     public var badgeTitle: String {
         switch self {
-        case .nativeDeclarative: return "原生规则·全支持"
+        case .nativeDeclarative: return "原生规则"
         case .scriptHostCompatible: return "ST-Host 脚本"
-        case .partialWithBrowserNetworkHook: return "含浏览器 fetch 拦截"
+        case .partialWithBrowserNetworkHook: return "网页网络接口"
         case .browserHostOnly: return "浏览器宿主扩展"
         }
     }
@@ -38,9 +38,9 @@ public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
         case .nativeDeclarative:
             return "声明式规则与工具由原生引擎直接执行。"
         case .scriptHostCompatible:
-            return "事件钩子、变量、提示词注入与脚本面板可在 ST-Host 中运行。"
+            return "已识别脚本入口。请在本局核对事件钩子、依赖和面板加载情况。"
         case .partialWithBrowserNetworkHook:
-            return "面板按钮与事件钩子可载入，但改写 window.fetch / XHR 请求体与流式响应的模块无法拦截原生 Swift 请求。"
+            return "检测到网页网络接口。虚拟桥关闭时，脚本无法通过它处理原生模型请求。"
         case .browserHostOnly:
             return "未提取到可直接运行的原生规则、工具或脚本事件。"
         }
@@ -48,14 +48,14 @@ public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
 
     public func resolvedBadgeTitle(virtualBridgeActive: Bool = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()) -> String {
         if self == .partialWithBrowserNetworkHook && virtualBridgeActive {
-            return "含 fetch 拦截 · 虚拟桥接"
+            return "网页网络接口 · 虚拟桥已开"
         }
         return badgeTitle
     }
 
     public func resolvedDetailNote(virtualBridgeActive: Bool = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()) -> String {
         if self == .partialWithBrowserNetworkHook && virtualBridgeActive {
-            return "面板按钮、事件钩子与 window.fetch / XHR 请求拦截将由常驻 ST-Host 虚拟网络桥自动接管，无需跳过。"
+            return "虚拟桥已开启。请从本局运行记录核对脚本加载、依赖和请求修改结果。"
         }
         return detailNote
     }
@@ -65,13 +65,21 @@ public enum StoryPluginCompatibilityTier: String, Codable, Equatable, Sendable {
 public enum StoryTavernPluginMapper {
     static let scriptLimit = StoryBuffer.maxBytes
 
+    private static let fetchAssignment = try! NSRegularExpression(
+        pattern: #"\bfetch\b(?:["']\s*\])?\s*=(?![=>])"#
+    )
+
+    static func hasFetchAssignment(_ source: String) -> Bool {
+        fetchAssignment.firstMatch(in: source, range: NSRange(location: 0, length: source.utf16.count)) != nil
+    }
+
     public static func requiresBrowserNetworkHook(_ source: String?) -> Bool {
         guard let source, !source.isEmpty else { return false }
         let markers = [
             "window.fetch", "twintailPlugin", "__AR6__", "FETCH_MARKER",
             "CHAT_ENDPOINT", "XMLHttpRequest", "fetch("
         ]
-        return markers.contains { source.contains($0) }
+        return markers.contains { source.contains($0) } || hasFetchAssignment(source)
     }
 
     public static func compatibilityTier(
@@ -79,7 +87,7 @@ public enum StoryTavernPluginMapper {
         unmappedFeatures: [String],
         format: StoryTavernPluginFormat
     ) -> StoryPluginCompatibilityTier {
-        let hasScript = !(spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasScript = spec.scriptSource?.contains(where: { !$0.isWhitespace }) == true
         if format == .declarativeSpec || (!spec.rules.isEmpty && !hasScript) {
             return .nativeDeclarative
         }
@@ -95,11 +103,11 @@ public enum StoryTavernPluginMapper {
         return .browserHostOnly
     }
 
-    public static func unsupportedHighlights(for mapping: Mapping) -> [String] {
+    public static func unsupportedHighlights(for mapping: Mapping, tier resolved: StoryPluginCompatibilityTier? = nil) -> [String] {
         var notes: [String] = []
-        let tier = compatibilityTier(for: mapping.spec, unmappedFeatures: mapping.unmappedFeatures, format: mapping.format)
+        let tier = resolved ?? compatibilityTier(for: mapping.spec, unmappedFeatures: mapping.unmappedFeatures, format: mapping.format)
         if tier == .partialWithBrowserNetworkHook {
-            notes.append("浏览器 fetch/XHR 请求与流式拦截（原生模型连接不经过浏览器 fetch）")
+            notes.append("浏览器网络拦截依赖虚拟桥与可用的脚本入口。请以实际请求回执为准。")
         }
         let filtered = mapping.unmappedFeatures.filter {
             !["TavernHelper", "SillyTavern", "eventOn", "eventOnce", "tavern_events",
@@ -119,19 +127,29 @@ public enum StoryTavernPluginMapper {
         public let format: StoryTavernPluginFormat
         public let scriptButtons: [String]
         public let info: String?
+        public let helperScriptJSON: String?
+        public let helperSummary: StoryTavernHelperSummary?
+
+        public var helperBundle: StoryPluginBundleStorage.Bundle? {
+            helperScriptJSON.map { .init(pluginID: spec.id, helperScriptJSON: $0) }
+        }
 
         public init(
             spec: StoryDeclarativePluginSpec,
             unmappedFeatures: [String],
             format: StoryTavernPluginFormat = .rawScript,
             scriptButtons: [String] = [],
-            info: String? = nil
+            info: String? = nil,
+            helperScriptJSON: String? = nil,
+            helperSummary: StoryTavernHelperSummary? = nil
         ) {
             self.spec = spec
             self.unmappedFeatures = unmappedFeatures
             self.format = format
             self.scriptButtons = scriptButtons
             self.info = info
+            self.helperScriptJSON = helperScriptJSON
+            self.helperSummary = helperSummary
         }
     }
 
@@ -189,40 +207,35 @@ public enum StoryTavernPluginMapper {
         guard data.count <= scriptLimit else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "插件文件超过 64 MiB 安全兜底上限。"))
         }
-        let cleaned = strippingUTF8BOM(data)
-        if let direct = decodeDeclarativeSpec(cleaned) {
-            return [Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)]
-        }
-
-        let rawObject = try JSONSerialization.jsonObject(with: cleaned)
+        let rawObject = try JSONSerialization.jsonObject(with: strippingUTF8BOM(data))
         if let dict = rawObject as? [String: Any] {
-            if let wrappedScripts = dict["scripts"] as? [[String: Any]], !wrappedScripts.isEmpty {
+            if !Preview.isHelper(dict), let wrappedScripts = dict["scripts"] as? [[String: Any]], !wrappedScripts.isEmpty {
                 return try wrappedScripts.enumerated().map { idx, item in
                     try mapJSONObject(item, fallbackName: "\(fallbackName) #\(idx + 1)")
                 }
+            }
+            if !Preview.isHelper(dict), dict["prompts"] != nil, dict["prompt_order"] != nil {
+                throw StoryTavernJSONImport.Failure.preset
             }
             return [try mapJSONObject(dict, fallbackName: fallbackName)]
         }
         if let array = rawObject as? [[String: Any]], !array.isEmpty {
             return try array.enumerated().map { idx, item in
-                if let itemData = try? JSONSerialization.data(withJSONObject: item),
-                   let direct = decodeDeclarativeSpec(itemData) {
-                    return Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)
-                }
-                return try mapJSONObject(item, fallbackName: "\(fallbackName) #\(idx + 1)")
+                try mapJSONObject(item, fallbackName: "\(fallbackName) #\(idx + 1)")
             }
         }
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "JSON 顶层不是有效的插件对象或脚本数组。"))
     }
 
     private static func mapJSONObject(_ object: [String: Any], fallbackName: String) throws -> Mapping {
-        if let itemData = try? JSONSerialization.data(withJSONObject: object),
-           let direct = decodeDeclarativeSpec(itemData) {
+        try Task.checkCancellation()
+        let isScriptExport = Preview.isHelper(object)
+        if isScriptExport {
+            try StoryTavernHelperSummary.validateControls(object)
+        } else if let direct = decodeDeclarativeSpec(object) {
             return Mapping(spec: direct, unmappedFeatures: [], format: .declarativeSpec)
         }
 
-        let isScriptExport = (object["type"] as? String)?.lowercased() == "script"
-            || (object["content"] is String && (object["export_with"] != nil || object["button"] != nil || object["data"] != nil || object["id"] != nil))
         let isManifest = object["js"] is String
         let hasTools = object["tools"] != nil
 
@@ -239,14 +252,8 @@ public enum StoryTavernPluginMapper {
         return preview.finish()
     }
 
-    private static func decodeDeclarativeSpec(_ data: Data) -> StoryDeclarativePluginSpec? {
-        let decoder = JSONDecoder()
-        if let spec = try? decoder.decode(StoryDeclarativePluginSpec.self, from: data) {
-            return spec
-        }
-        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
-        }
+    private static func decodeDeclarativeSpec(_ input: [String: Any]) -> StoryDeclarativePluginSpec? {
+        var object = input
         // Only treat as declarative spec if it carries explicit declarative keys (`rules` or declarative `tools` without script `content`/`js`).
         guard object["content"] == nil, object["js"] == nil,
               (object["rules"] != nil || (object["id"] != nil && object["tools"] != nil)) else {
@@ -262,7 +269,7 @@ public enum StoryTavernPluginMapper {
         if object["tools"] == nil { object["tools"] = [] }
         if object["rules"] == nil { object["rules"] = [] }
         guard let patched = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-        return try? decoder.decode(StoryDeclarativePluginSpec.self, from: patched)
+        return try? JSONDecoder().decode(StoryDeclarativePluginSpec.self, from: patched)
     }
 
     private static func stripBOM(_ text: String) -> String {
@@ -295,6 +302,8 @@ private struct Preview {
     var name = "Tavern Plugin"
     var format: StoryTavernPluginFormat = .rawScript
     var capturedScriptSource: String?
+    var helperScriptJSON: String?
+    var helperSummary: StoryTavernHelperSummary?
     var info: String?
     var scriptButtons: [String] = []
     var tools: [Spec.Tool] = []
@@ -321,10 +330,13 @@ private struct Preview {
         return (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) as? [[String: Any]]
     }
 
-    mutating func loadJSONContainer(_ object: [String: Any], manifest: Bool) {
-        let isScriptExport = (object["type"] as? String)?.lowercased() == "script"
+    static func isHelper(_ object: [String: Any]) -> Bool {
+        (object["type"] as? String)?.lowercased() == "script"
             || (object["content"] is String && (object["export_with"] != nil || object["button"] != nil || object["data"] != nil || object["id"] != nil))
-        if isScriptExport {
+    }
+
+    mutating func loadJSONContainer(_ object: [String: Any], manifest: Bool) {
+        if Self.isHelper(object) {
             sourceEnabled = object["enabled"] as? Bool ?? true
             format = .tavernHelperScript
             if let rawID = (object["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
@@ -333,19 +345,27 @@ private struct Preview {
             if let rawName = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
                 name = rawName
             }
-            info = (object["info"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let buttonObj = object["button"] as? [String: Any],
-               let buttons = buttonObj["buttons"] as? [[String: Any]] {
-                scriptButtons = buttons.compactMap { row in
-                    guard row["visible"] as? Bool != false,
-                          let title = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !title.isEmpty else { return nil }
-                    return title
-                }
-            }
+            var normalized = object
+            // A blank id must not mask the installed identity used by the browser host.
+            if let explicitID { normalized["id"] = explicitID }
+            else { normalized.removeValue(forKey: "id") }
+            helperScriptJSON = StoryTavernHostData.helperJSON(normalized)
+            info = object["info"] as? String
+            let button = object["button"] as? [String: Any]
+            let rows = button?["buttons"] as? [[String: Any]] ?? []
+            let buttonEnabled = button?["enabled"] as? Bool
+            scriptButtons = StoryTavernHelperSummary.visibleButtons(rows, enabled: buttonEnabled)
             loadObject(object, manifest: false)
             if let content = object["content"] as? String {
                 analyzeScript(content)
+                let assignsFetch = StoryTavernPluginMapper.hasFetchAssignment(content)
+                if assignsFetch { issues.insert("fetch") }
+                helperSummary = StoryTavernHelperSummary(
+                    enabled: object["enabled"] as? Bool, buttonEnabled: buttonEnabled,
+                    buttonCount: rows.count, visibleButtonCount: scriptButtons.count,
+                    sourceBytes: content.utf8.count, derivedID: explicitID == nil,
+                    assignsFetch: assignsFetch, features: issues
+                )
             }
             return
         }
@@ -385,13 +405,16 @@ private struct Preview {
         }
     }
     mutating func analyzeScript(_ source: String) {
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if trimmed.contains("twintailPlugin") || explicitID == "twintailPlugin" || name == "twintailPlugin" {
-            info = "检测到浏览器流式与 fetch 拦截补丁：面板按钮与事件钩子可载入，但原生模型连接不经过浏览器 fetch。"
+        guard source.contains(where: { !$0.isWhitespace }) else { return }
+        if capturedScriptSource == nil { capturedScriptSource = source }
+        if !Script.mayStartCommand(source, format: format) {
+            // A browser bundle that starts outside the literal grammar cannot be a native
+            // command. Do not allocate a Swift String for every JS token just to reject it.
+            issues.formUnion(Script.browserMarkers(in: source))
+            issues.insert("unsupported script syntax")
+            return
         }
-        if capturedScriptSource == nil { capturedScriptSource = trimmed }
-        var script = Script(trimmed)
+        var script = Script(source)
         issues.formUnion(script.hostFeatures())
         do {
             var candidate = self
@@ -418,7 +441,14 @@ private struct Preview {
             let result = body.readKey.map { [$0: "{{var.\($0)}}"] } ?? [:]
             rules.append(.onToolCall(toolName: tool.name, actions: body.actions, result: result))
         }
-        let resolvedID = explicitID ?? "tavern:\(name)"
+        let resolvedID: String
+        if let explicitID {
+            resolvedID = explicitID
+        } else if format == .tavernHelperScript, let capturedScriptSource, let helperScriptJSON {
+            resolvedID = StoryTavernHelperSummary.identity(source: capturedScriptSource, fields: helperScriptJSON, tools: tools)
+        } else {
+            resolvedID = "tavern:\(name)"
+        }
         let hasRuntimeScript = (format == .tavernHelperScript) && (capturedScriptSource?.isEmpty == false)
         let enabled = sourceEnabled && (!tools.isEmpty || !rules.isEmpty || hasRuntimeScript)
         let spec = Spec(id: resolvedID, name: name, enabled: enabled, tools: tools, rules: rules, scriptSource: capturedScriptSource)
@@ -427,7 +457,9 @@ private struct Preview {
             unmappedFeatures: issues.sorted(),
             format: format,
             scriptButtons: scriptButtons,
-            info: info
+            info: info,
+            helperScriptJSON: helperScriptJSON,
+            helperSummary: helperSummary
         )
     }
 }
@@ -450,8 +482,59 @@ private struct Script {
         "getPreset", "setPreset", "getWorldbook", "createWorldbookEntries", "updateWorldbookWith",
         "getVariables", "insertOrAssignVariables", "replaceVariables", "updateVariablesWith",
         "triggerSlash", "registerMacroLike", "getButtonEvent", "appendInexistentScriptButtons",
-        "localStorage", "indexedDB", "jQuery", "Vue", "React"
+        "localStorage", "sessionStorage", "indexedDB", "jQuery", "Vue", "React"
     ]
+
+    static func mayStartCommand(_ source: String, format: StoryTavernPluginFormat) -> Bool {
+        let text = source as NSString
+        var eligible = true
+        lexer.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, stop in
+            guard let match else { return }
+            let token = text.substring(with: match.range)
+            if token == ";" || token.hasPrefix("//") || (token.hasPrefix("/*") && token.hasSuffix("*/")) { return }
+            // Module entries cannot be literal native commands, including modules
+            // supplied by a manifest. Keep the precise token-based dependency
+            // report for non-module .js imports (quoted examples and comments).
+            if token == "import" || token == "export" {
+                eligible = false
+            } else if format == .tavernHelperScript {
+                eligible = ["registerFunctionTool", "/", "executeSlashCommandsWithOptions", "setVar", "getVar", "return"].contains(token)
+            }
+            stop.pointee = true
+        }
+        return eligible
+    }
+
+    /// Static hints only. This path never emits callable rules. Keep only fixed API
+    /// names; browser bundles may have many identifiers or embedded source strings.
+    private static let browserPattern: NSRegularExpression = {
+        let symbols = tavernHostIdentifiers.union([
+            "eventMakeFirst", "eventMakeLast", "generate_interceptor", "fetch", "XMLHttpRequest",
+            "WebSocket", "axios", "ajax", "querySelector", "querySelectorAll", "createElement",
+            "appendChild", "addEventListener", "getElementById", "alert", "iframe", "document"
+        ]).sorted().joined(separator: "|")
+        return try! NSRegularExpression(
+            pattern: #"\b(?:(window|document)\s*\.\s*)?("# + symbols + #")\b|/xbgen\b|\$(?=\s*\()"#
+        )
+    }()
+
+    static func browserMarkers(in source: String) -> Set<String> {
+        let text = source as NSString
+        var found = Set<String>()
+        browserPattern.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, _ in
+            guard let match else { return }
+            if match.range(at: 2).location == NSNotFound {
+                found.insert(match.range.length == 1 ? "jQuery($)" : "/xbgen")
+                return
+            }
+            let symbol = text.substring(with: match.range(at: 2))
+            found.insert(symbol)
+            if match.range(at: 1).location != NSNotFound {
+                found.insert(text.substring(with: match.range(at: 1)) + "." + symbol)
+            }
+        }
+        return found
+    }
 
     let tokens: [String]
     var index = 0

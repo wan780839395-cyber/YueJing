@@ -6,6 +6,7 @@ import SwiftUI
 final class StoryModelRoleDraftStore: ObservableObject {
     struct AuxiliaryDraft {
         var isHydrated = false
+        var runtime = StoryModelRuntimeSettings.default
         var endpointText = ""
         var modelText = ""
         var apiKeyText = ""
@@ -62,10 +63,12 @@ struct StoryModelConfigSheet: View {
     @State private var apiKeyText: String = ""
     @State private var directStorySendEnabled = false
     @State private var streamEnabled = StoryModelRuntimeSettings.default.streamEnabled
+    @State private var protocolSettings = StoryModelProtocolSettings()
     @State private var mergeAdjacentSystemMessages = StoryModelRuntimeSettings.default.mergeAdjacentSystemMessages
     @State private var firstTokenTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.firstTokenTimeoutSeconds)
     @State private var totalTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.totalTimeoutSeconds)
     @State private var contextTurnLimitText: String = ""
+    @State private var contextWindowText: String = ""
     @State private var showAdvancedSampling = false
     @State private var temperatureText: String = ""
     @State private var topPText: String = ""
@@ -93,6 +96,7 @@ struct StoryModelConfigSheet: View {
     @FocusState private var focusedField: Field?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private enum Field: Hashable {
         case endpoint
@@ -102,6 +106,7 @@ struct StoryModelConfigSheet: View {
         case firstTokenTimeout
         case totalTimeout
         case contextTurnLimit
+        case contextWindow
         case temperature
         case topP
         case maxTokens
@@ -130,6 +135,7 @@ struct StoryModelConfigSheet: View {
         let firstTokenInvalid: Bool
         let totalTimeoutInvalid: Bool
         let contextLimitInvalid: Bool
+        let contextWindowInvalid: Bool
         let temperatureInvalid: Bool
         let topPInvalid: Bool
         let maxTokensInvalid: Bool
@@ -160,7 +166,32 @@ struct StoryModelConfigSheet: View {
 
     private var normalizedEndpoint: String? {
         guard !trimmedEndpoint.isEmpty else { return nil }
-        return StoryModelVault.normalizedEndpoint(trimmedEndpoint)
+        return StoryModelVault.normalizedEndpoint(trimmedEndpoint, kind: protocolSettings.kind, model: trimmedModel,
+                                                 streamEnabled: streamEnabled)
+    }
+
+    private var catalogEndpoint: String? {
+        if trimmedModel.isEmpty && protocolSettings.kind == .gemini {
+            return StoryModelVault.normalizedEndpoint(trimmedEndpoint, kind: .gemini, model: "catalog", streamEnabled: streamEnabled)
+        }
+        return normalizedEndpoint
+    }
+
+    private var protocolBinding: Binding<StoryModelProtocolSettings> {
+        Binding(get: { protocolSettings }, set: { value in
+            if value.kind != protocolSettings.kind {
+                let address = StoryModelVault.baseForSwitch(trimmedEndpoint, from: protocolSettings.kind)
+                if address != trimmedEndpoint { endpointText = address }
+                approvedHTTPEndpoint = nil
+                apiKeyText = ""
+                preserveKeyAcrossOriginChange = false
+                directStorySendEnabled = false
+                cancelModelFetch(clearResults: true)
+                cancelChatHealthCheck(clearReport: true)
+                catalogFeedback = nil
+            }
+            protocolSettings = value
+        })
     }
 
     private var isEndpointPlaintextHTTP: Bool {
@@ -198,29 +229,27 @@ struct StoryModelConfigSheet: View {
               let normalized = normalizedEndpoint else {
             return false
         }
-        return normalized == saved
+        return normalized == saved && protocolSettings.kind == existingConfig?.runtime.protocolSettings.kind
     }
 
-    private var isSameOriginAsSavedChat: Bool {
+    private var matchesSavedChatTarget: Bool {
         guard hasSavedChatKey, let saved = existingConfig, let normalized = normalizedEndpoint else { return false }
-        return StoryImageModelVault.sameOrigin(saved.endpoint.absoluteString, normalized)
+        return saved.endpoint.absoluteString == normalized && saved.runtime.protocolSettings.kind == protocolSettings.kind
     }
 
     private var needsOriginKeyDecision: Bool {
-        trimmedKey.isEmpty && hasSavedChatKey && !isSameOriginAsSavedChat && existingConfig != nil
+        trimmedKey.isEmpty && hasSavedChatKey && !matchesSavedChatTarget && existingConfig != nil
     }
 
     private var canKeepSavedKey: Bool {
-        trimmedKey.isEmpty && hasSavedChatKey && (isSameOriginAsSavedChat || preserveKeyAcrossOriginChange)
+        trimmedKey.isEmpty && hasSavedChatKey && (matchesSavedChatTarget || preserveKeyAcrossOriginChange)
     }
 
     private var resolvedCatalogURL: URL? {
-        guard let normalized = normalizedEndpoint else { return nil }
-        if isEndpointPlaintextHTTP {
-            guard let approved = currentApprovedHTTPEndpoint else { return nil }
-            return try? StoryModelCatalog.url(endpoint: normalized, approvedLANEndpoint: approved)
-        }
-        return try? StoryModelCatalog.url(endpoint: normalized, approvedLANEndpoint: nil)
+        guard let normalized = catalogEndpoint else { return nil }
+        let runtime = StoryModelRuntimeSettings(streamEnabled: streamEnabled, protocolSettings: protocolSettings)
+        return try? StoryModelCatalog.url(endpoint: normalized, approvedLANEndpoint: currentApprovedHTTPEndpoint,
+                                          runtime: runtime, model: trimmedModel)
     }
 
     private var isFetchReady: Bool {
@@ -277,6 +306,7 @@ struct StoryModelConfigSheet: View {
         }
 
         let contextParsed = Self.parseOptionalPositiveInt(contextTurnLimitText)
+        let windowParsed = Self.parseOptionalPositiveInt(contextWindowText)
         let tempParsed = Self.parseOptionalNonNegativeDouble(temperatureText)
         let topPParsed = Self.parseOptionalNonNegativeDouble(topPText)
         let maxTokensParsed = Self.parseOptionalPositiveInt(maxTokensText)
@@ -284,12 +314,16 @@ struct StoryModelConfigSheet: View {
         let presParsed = Self.parseOptionalDouble(presencePenaltyText)
 
         let errorMessage: String?
-        if firstTokenInvalid {
+        if let issue = protocolSettings.issue {
+            errorMessage = issue
+        } else if firstTokenInvalid {
             errorMessage = "首字 / 请求超时需为不小于 5 的数字（秒），留空默认 120 秒。"
         } else if totalInvalid {
             errorMessage = "总响应超时需为不小于 10 的数字（秒），留空默认 300 秒。"
         } else if contextParsed.isInvalid {
             errorMessage = "上下文历史幕数留空表示全部，填写时需为正整数。"
+        } else if windowParsed.isInvalid {
+            errorMessage = "上下文窗口需填正整数，或留空沿用预设。"
         } else if tempParsed.isInvalid {
             errorMessage = "Temperature 需为非负数字，或留空跟随默认。"
         } else if topPParsed.isInvalid {
@@ -311,12 +345,14 @@ struct StoryModelConfigSheet: View {
                 firstTokenTimeoutSeconds: firstTokenVal,
                 totalTimeoutSeconds: totalVal,
                 contextTurnLimit: contextParsed.value,
+                contextWindow: windowParsed.value,
                 defaultTemperature: tempParsed.value,
                 defaultTopP: topPParsed.value,
                 defaultMaxTokens: maxTokensParsed.value,
                 defaultFrequencyPenalty: freqParsed.value,
                 defaultPresencePenalty: presParsed.value,
-                mergeAdjacentSystemMessages: mergeAdjacentSystemMessages
+                mergeAdjacentSystemMessages: mergeAdjacentSystemMessages,
+                protocolSettings: protocolSettings
             )
         } else {
             settings = nil
@@ -327,6 +363,7 @@ struct StoryModelConfigSheet: View {
             firstTokenInvalid: firstTokenInvalid,
             totalTimeoutInvalid: totalInvalid,
             contextLimitInvalid: contextParsed.isInvalid,
+            contextWindowInvalid: windowParsed.isInvalid,
             temperatureInvalid: tempParsed.isInvalid,
             topPInvalid: topPParsed.isInvalid,
             maxTokensInvalid: maxTokensParsed.isInvalid,
@@ -378,7 +415,10 @@ struct StoryModelConfigSheet: View {
                 .padding(.bottom, 32)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(appearance.page.ignoresSafeArea())
+            .background {
+                appearance.page.ignoresSafeArea()
+                StoryPaperSurface(dark: appearance.isDarkSurface, tint: appearance.accent).ignoresSafeArea()
+            }
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
             .navigationTitle("模型配置")
@@ -431,6 +471,7 @@ struct StoryModelConfigSheet: View {
             }
             programmaticEndpointSnapshot = nil
             approvedHTTPEndpoint = nil
+            apiKeyText = ""
             preserveKeyAcrossOriginChange = false
             if directStorySendEnabled {
                 directStorySendEnabled = false
@@ -440,6 +481,10 @@ struct StoryModelConfigSheet: View {
             catalogFeedback = nil
         }
         .onChange(of: modelNameText) { newValue in
+            if protocolSettings.kind == .gemini {
+                preserveKeyAcrossOriginChange = false
+                cancelModelFetch(clearResults: false)
+            }
             if suppressHealthResetForModel == newValue {
                 suppressHealthResetForModel = nil
                 if directStorySendEnabled {
@@ -463,97 +508,95 @@ struct StoryModelConfigSheet: View {
             cancelChatHealthCheck(clearReport: true)
             catalogFeedback = nil
         }
+        .onChange(of: streamEnabled) { value in
+            guard protocolSettings.kind == .gemini, value != existingConfig?.runtime.streamEnabled || !matchesSavedEndpointExactly else { return }
+            preserveKeyAcrossOriginChange = false
+            directStorySendEnabled = false
+            cancelModelFetch(clearResults: false)
+            cancelChatHealthCheck(clearReport: true)
+        }
         .accessibilityIdentifier("story.model.sheet")
     }
 
     private var roleSwitcherSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Picker("模型角色", selection: $selectedTab) {
-                ForEach(RoleTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("story.model.rolePicker")
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    roleStatusPill(
-                        title: "主对话",
-                        detail: existingConfig?.model ?? "未配置",
-                        isConfigured: existingConfig != nil,
-                        isSelected: selectedTab == .chat
-                    ) { selectedTab = .chat }
-                    roleStatusPill(
-                        title: "摘要/任务",
-                        detail: summaryModelName ?? "跟主对话",
-                        isConfigured: summaryModelName != nil,
-                        isSelected: selectedTab == .summary
-                    ) { selectedTab = .summary }
-                    roleStatusPill(
-                        title: "生图",
-                        detail: imageModelName ?? "未配置",
-                        isConfigured: imageModelName != nil,
-                        isSelected: selectedTab == .image
-                    ) { selectedTab = .image }
-                }
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        return layout {
+            ForEach(RoleTab.allCases) { tab in
+                roleButton(tab)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.75)) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("模型角色")
+        .accessibilityIdentifier("story.model.rolePicker")
     }
 
-    private func roleStatusPill(
-        title: String,
-        detail: String,
-        isConfigured: Bool,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isConfigured ? appearance.accent : appearance.secondary.opacity(0.45))
-                    .frame(width: 6, height: 6)
-                Text("\(title)：\(detail)")
-                    .font(.caption2.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? appearance.foreground : appearance.secondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                (isSelected ? appearance.accentSoft : appearance.subtleSurface.opacity(0.65)),
-                in: Capsule()
-            )
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        isSelected ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.55),
-                        lineWidth: 0.75
-                    )
-            }
+    private func roleButton(_ tab: RoleTab) -> some View {
+        let selected = tab == selectedTab
+        let summary: String
+        let icon: String
+        switch tab {
+        case .chat:
+            icon = "bubble.left.and.bubble.right"
+            summary = existingConfig?.model ?? "未配置"
+        case .summary:
+            icon = "doc.text"
+            summary = summaryModelName ?? "跟随主对话"
+        case .image:
+            icon = "photo"
+            summary = imageModelName ?? "未配置"
         }
-        .buttonStyle(.plain)
+        return Button {
+            guard !selected else { return }
+            focusedField = nil
+            StoryHaptics.selection()
+            selectedTab = tab
+        } label: {
+            VStack(spacing: 6) {
+                YueSeal(systemImage: icon, appearance: appearance, selected: selected, size: 32)
+                Text(tab.rawValue)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(selected ? appearance.accent : appearance.foreground)
+                Text(verbatim: summary)
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .truncationMode(.middle)
+            }
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .yuePaper(appearance, selected: selected, radius: 16)
+        }
+        .buttonStyle(YuePressStyle())
+        .accessibilityLabel(tab.rawValue)
+        .accessibilityValue(summary)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
     private var chatRoleTabContent: some View {
         if let existingConfig {
             activeConfigCard(existingConfig)
+            if StoryModelVault.usesLegacyLiteralEndpoint(existingConfig),
+               protocolSettings.kind == .chat, trimmedKey.isEmpty, trimmedModel == existingConfig.model,
+               trimmedEndpoint == existingConfig.endpoint.absoluteString {
+                legacyRuntimeCard(existingConfig)
+            }
         }
+        StoryModelProtocolEditor(appearance: appearance, settings: protocolBinding)
         formCard
         runtimeSettingsCard
         directStorySendCard
         StoryModelProfileSwitcherCard(
             appearance: appearance,
-            currentEndpoint: trimmedEndpoint,
+            currentEndpoint: normalizedEndpoint ?? "",
             currentModel: trimmedModel,
             currentAPIKey: trimmedKey,
             approvedHTTPEndpoint: approvedHTTPEndpoint,
             currentRuntime: parsedRuntimeInput.settings,
+            canCopyChatKey: matchesSavedChatTarget,
             onActivated: { activatedRole in
                 if activatedRole == .chat, let reloaded = try? StoryModelVault.load() {
                     cancelChatHealthCheck(clearReport: true)
@@ -562,7 +605,7 @@ struct StoryModelConfigSheet: View {
                     setEndpointProgrammatically(savedURL)
                     setModelProgrammatically(reloaded.model)
                     approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
-                    directStorySendEnabled = reloaded.directStorySend
+                    directStorySendEnabled = reloaded.directStorySend && !StoryModelVault.usesLegacyLiteralEndpoint(reloaded)
                     applyRuntimeSettings(reloaded.runtime)
                     apiKeyText = ""
                     hasSavedChatKey = StoryModelVault.hasSavedKey()
@@ -578,6 +621,9 @@ struct StoryModelConfigSheet: View {
             }
         )
         StoryFeatureModelRoutingCard(appearance: appearance)
+        StoryEmbeddingModelCard(appearance: appearance)
+            .padding(14)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         if let feedbackMessage {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: feedbackMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -620,19 +666,21 @@ struct StoryModelConfigSheet: View {
 
     private func activeConfigCard(_ config: StoryModelConfiguration) -> some View {
         let isSavedHTTP = config.endpoint.scheme?.lowercased() == "http"
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(isSavedHTTP ? "当前配置 · 明文 HTTP" : "当前配置")
-                .font(.caption.weight(.semibold))
+        return VStack(alignment: .leading, spacing: 7) {
+            Label(isSavedHTTP ? "当前配置 · 明文 HTTP" : "当前配置", systemImage: isSavedHTTP ? "lock.open" : "checkmark.circle")
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isSavedHTTP ? appearance.sealAccent : appearance.accent)
-            Text(config.endpoint.absoluteString)
-                .font(.caption.monospaced())
+            Text(verbatim: config.model)
+                .font(LibraryAppearance.bookTitleFont)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("模型 · \(config.model)")
+            Text(verbatim: StoryModelVault.displayEndpoint(config.endpoint.absoluteString))
                 .font(.caption.monospaced())
                 .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Text(Self.runtimeSummaryText(config.runtime))
-                .font(.caption2.monospacedDigit())
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
@@ -640,17 +688,17 @@ struct StoryModelConfigSheet: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
                     .accessibilityHidden(true)
-                Text(config.directStorySend ? "普通续写：直接发送" : "普通续写：发送前确认")
-                    .font(.caption2.weight(.medium))
+                Text(config.directStorySend ? "普通续写直接发送" : "普通续写前确认")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(config.directStorySend ? appearance.accent : appearance.secondary)
             }
             .padding(.top, 2)
         }
-        .padding(12)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             (isSavedHTTP ? appearance.sealSoft : appearance.accentSoft).opacity(0.72),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
         .accessibilityIdentifier("story.model.savedSummary")
     }
@@ -707,10 +755,13 @@ struct StoryModelConfigSheet: View {
                         .accessibilityIdentifier("story.model.lanHint")
                 }
 
-                if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
+                if protocolSettings.kind == .gemini && trimmedModel.isEmpty && catalogEndpoint != nil {
+                    Text("可先获取模型列表，选择模型后显示实际请求地址。")
+                        .font(.caption).foregroundStyle(appearance.secondary)
+                } else if !trimmedEndpoint.isEmpty && normalizedEndpoint == nil {
                     Text(isLoopbackInput
                          ? "请填写目标服务地址，而非手机本机地址。"
-                         : "地址格式无效，请输入有效域名或 IP。")
+                         : "请核对协议、地址和模型名称。Gemini 原生需使用 HTTPS 基址。")
                         .font(.caption)
                         .foregroundStyle(appearance.sealAccent)
                         .fixedSize(horizontal: false, vertical: true)
@@ -723,7 +774,7 @@ struct StoryModelConfigSheet: View {
                             Text("实际请求地址")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(appearance.secondary)
-                            Text(normalized)
+                            Text(verbatim: StoryModelVault.displayEndpoint(normalized))
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(appearance.foreground)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -869,7 +920,7 @@ struct StoryModelConfigSheet: View {
                         Text(
                             preserveKeyAcrossOriginChange
                                 ? "保存时会将已存密钥迁移至新地址，请确认新地址可信。"
-                                : "检测到接口域名/端口已变更：留空保存前请开启此开关，或填写新密钥，不会静默清空已存密钥。"
+                                : "协议或请求地址已变更。请填写新密钥，或确认仍将原密钥发送给新目标。"
                         )
                         .font(.caption2)
                         .foregroundStyle(preserveKeyAcrossOriginChange ? appearance.accent : appearance.sealAccent)
@@ -942,7 +993,7 @@ struct StoryModelConfigSheet: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(normalizedURL)
+                    Text(verbatim: StoryModelVault.displayEndpoint(normalizedURL))
                         .font(.caption2.monospaced())
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1029,7 +1080,8 @@ struct StoryModelConfigSheet: View {
         .accessibilityIdentifier("story.model.lanApprovalCard")
     }
 
-    private func setEndpointProgrammatically(_ newValue: String) {
+    private func setEndpointProgrammatically(_ raw: String) {
+        let newValue = raw.isEmpty ? "" : StoryModelVault.displayEndpoint(raw)
         if endpointText != newValue {
             programmaticEndpointSnapshot = newValue
             endpointText = newValue
@@ -1054,7 +1106,7 @@ struct StoryModelConfigSheet: View {
                 setEndpointProgrammatically(savedURL)
                 setModelProgrammatically(loaded.model)
                 approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
-                directStorySendEnabled = loaded.directStorySend
+                directStorySendEnabled = loaded.directStorySend && !StoryModelVault.usesLegacyLiteralEndpoint(loaded)
                 applyRuntimeSettings(loaded.runtime)
             } else {
                 approvedHTTPEndpoint = nil
@@ -1069,12 +1121,38 @@ struct StoryModelConfigSheet: View {
             feedbackMessage = (true, "读取本地模型配置失败：\(error.localizedDescription)")
         }
     }
+    private func legacyRuntimeCard(_ saved: StoryModelConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("原配置按上方路径发送。重新保存连接会按下方地址补全聊天路径，原直发授权不会转移到新路径。")
+                .font(.caption).foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("仅更新运行参数，保留原地址与授权") {
+                guard let runtime = parsedRuntimeInput.settings else { return }
+                do {
+                    let active = try StoryModelVault.updateRuntime(runtime, directStorySend: saved.directStorySend, expected: saved)
+                    existingConfig = active
+                    onSaved(active)
+                    feedbackMessage = (false, "已更新运行参数。原地址、密钥和直发授权保持不变。")
+                } catch {
+                    feedbackMessage = (true, error.localizedDescription)
+                }
+            }
+            .disabled(parsedRuntimeInput.settings == nil)
+            .font(.footnote.weight(.medium))
+            .accessibilityIdentifier("story.model.legacyRuntimeOnly")
+        }
+        .padding(12)
+        .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private func applyRuntimeSettings(_ runtime: StoryModelRuntimeSettings) {
+        protocolSettings = runtime.protocolSettings
         streamEnabled = runtime.streamEnabled
         mergeAdjacentSystemMessages = runtime.mergeAdjacentSystemMessages
         firstTokenTimeoutText = Self.formatDecimal(runtime.firstTokenTimeoutSeconds)
         totalTimeoutText = Self.formatDecimal(runtime.totalTimeoutSeconds)
         contextTurnLimitText = runtime.contextTurnLimit.map(String.init) ?? ""
+        contextWindowText = runtime.contextWindow.map(String.init) ?? ""
         temperatureText = runtime.defaultTemperature.map(Self.formatDecimal) ?? ""
         topPText = runtime.defaultTopP.map(Self.formatDecimal) ?? ""
         maxTokensText = runtime.defaultMaxTokens.map(String.init) ?? ""
@@ -1100,9 +1178,10 @@ struct StoryModelConfigSheet: View {
     private static func runtimeSummaryText(_ runtime: StoryModelRuntimeSettings) -> String {
         let streamLabel = runtime.streamEnabled ? "流式输出" : "非流式"
         let timeoutLabel = "超时 \(formatDecimal(runtime.firstTokenTimeoutSeconds))/\(formatDecimal(runtime.totalTimeoutSeconds))s"
-        let turnLabel = runtime.contextTurnLimit.map { "上下文最近 \($0) 幕" } ?? "上下文全部"
+        let turnLabel = runtime.contextTurnLimit.map { "最近 \($0) 幕" } ?? "不限幕数"
+        let windowLabel = runtime.contextWindow.map { "窗口 \($0) tokens" } ?? "窗口随预设"
         let mergeLabel = runtime.mergeAdjacentSystemMessages ? " · 合并系统消息" : ""
-        return "\(streamLabel) · \(timeoutLabel) · \(turnLabel)\(mergeLabel)"
+        return "\(runtime.protocolSettings.kind.title) · \(streamLabel) · \(timeoutLabel) · \(turnLabel) · \(windowLabel)\(mergeLabel)"
     }
 
     private static func parseOptionalDouble(_ raw: String) -> OptionalParseResult<Double> {
@@ -1263,7 +1342,20 @@ struct StoryModelConfigSheet: View {
                 isInvalid: parsed.contextLimitInvalid,
                 accessibilityID: "story.model.runtime.contextTurnLimit"
             )
-            Text("留空表示发送全部历史幕；填写正整数则仅携带最近 N 幕，不影响本地记录。")
+            Text("留空不限幕数。填写后只从最近几幕选取历史，仍会按上下文窗口裁剪。本地记录保持不变。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            runtimeNumberField(
+                title: "上下文窗口（tokens）",
+                placeholder: "留空沿用预设",
+                text: $contextWindowText,
+                field: .contextWindow,
+                keyboard: .numberPad,
+                isInvalid: parsed.contextWindowInvalid,
+                accessibilityID: "story.model.runtime.contextWindow"
+            )
+            Text("按模型能力填正整数，自定义值会覆盖预设窗口。留空且预设未指定时，阅境不额外限制窗口。实际用量由模型服务计算。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1423,7 +1515,7 @@ struct StoryModelConfigSheet: View {
     }
 
     private var directStorySendCard: some View {
-        let targetURL = normalizedEndpoint ?? "请先填写有效接口地址"
+        let targetURL = normalizedEndpoint.map(StoryModelVault.displayEndpoint) ?? "请先填写有效接口地址"
         let targetModel = trimmedModel.isEmpty ? "请先填写模型名" : trimmedModel
         let isTargetReady = hasValidTarget
         return VStack(alignment: .leading, spacing: 10) {
@@ -1464,15 +1556,7 @@ struct StoryModelConfigSheet: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    directStorySendEnabled ? appearance.accent.opacity(0.55) : appearance.edge.opacity(0.8),
-                    lineWidth: directStorySendEnabled ? 1.1 : 0.75
-                )
-                .allowsHitTesting(false)
-        }
+        .yuePaper(appearance, selected: directStorySendEnabled, radius: 16)
         .accessibilityIdentifier("story.model.directSendCard")
     }
 
@@ -1665,6 +1749,7 @@ struct StoryModelConfigSheet: View {
         let requestedModel = (modelOverride ?? trimmedModel).trimmingCharacters(in: .whitespacesAndNewlines)
         let requestedKey = trimmedKey
         let requestedApproved = approvedOverride ?? currentApprovedHTTPEndpoint
+        let requestedRuntime = StoryModelRuntimeSettings(streamEnabled: streamEnabled, protocolSettings: protocolSettings)
         let requestID = UUID()
 
         healthCheckTask?.cancel()
@@ -1688,7 +1773,8 @@ struct StoryModelConfigSheet: View {
                     endpoint: requestedEndpoint,
                     model: requestedModel,
                     apiKey: requestedKey,
-                    approvedLANEndpoint: requestedApproved
+                    approvedLANEndpoint: requestedApproved,
+                    runtime: requestedRuntime
                 )
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
@@ -1768,7 +1854,7 @@ struct StoryModelConfigSheet: View {
             catalogFeedback = (true, "请先填写接口地址。")
             return
         }
-        guard let requestedEndpoint = normalizedEndpoint else {
+        guard let requestedEndpoint = catalogEndpoint else {
             catalogFeedback = (
                 true,
                 isLoopbackInput
@@ -1789,6 +1875,8 @@ struct StoryModelConfigSheet: View {
         }
 
         let requestedKey = trimmedKey
+        let requestedRuntime = StoryModelRuntimeSettings(streamEnabled: streamEnabled, protocolSettings: protocolSettings)
+        let requestedModel = trimmedModel
         let requestID = UUID()
 
         activeFetchID = requestID
@@ -1813,14 +1901,16 @@ struct StoryModelConfigSheet: View {
                 let models = try await StoryModelCatalog.fetch(
                     endpoint: requestedEndpoint,
                     apiKey: requestedKey,
-                    approvedLANEndpoint: requestedApprovedHTTP
+                    approvedLANEndpoint: requestedApprovedHTTP,
+                    runtime: requestedRuntime,
+                    model: requestedModel
                 )
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
-                      normalizedEndpoint == requestedEndpoint,
+                      catalogEndpoint == requestedEndpoint,
                       trimmedKey == requestedKey,
                       currentApprovedHTTPEndpoint == requestedApprovedHTTP else {
                     return
@@ -1841,7 +1931,7 @@ struct StoryModelConfigSheet: View {
                 guard !Task.isCancelled,
                       activeFetchID == requestID,
                       isViewActive,
-                      normalizedEndpoint == requestedEndpoint,
+                      catalogEndpoint == requestedEndpoint,
                       trimmedKey == requestedKey,
                       currentApprovedHTTPEndpoint == requestedApprovedHTTP else {
                     return
@@ -1882,7 +1972,12 @@ struct StoryModelConfigSheet: View {
         let approvedHTTP = currentApprovedHTTPEndpoint
         let allowDirectSend = directStorySendEnabled
         do {
-            if canKeepSavedKey {
+            if canKeepSavedKey && matchesSavedEndpointExactly {
+                try StoryModelVault.saveKeepingKey(
+                    endpoint: targetEndpoint, model: trimmedModel, approvedLANEndpoint: approvedHTTP,
+                    directStorySend: allowDirectSend, runtime: runtimeSettings
+                )
+            } else if canKeepSavedKey {
                 try StoryModelVault.savePreservingKey(
                     endpoint: targetEndpoint,
                     model: trimmedModel,
@@ -1907,7 +2002,7 @@ struct StoryModelConfigSheet: View {
                 setEndpointProgrammatically(savedURL)
                 setModelProgrammatically(reloaded.model)
                 approvedHTTPEndpoint = Self.isPlaintextHTTPURL(savedURL) ? savedURL : nil
-                directStorySendEnabled = reloaded.directStorySend
+                directStorySendEnabled = reloaded.directStorySend && !StoryModelVault.usesLegacyLiteralEndpoint(reloaded)
                 applyRuntimeSettings(reloaded.runtime)
             } else {
                 approvedHTTPEndpoint = nil
@@ -1968,7 +2063,6 @@ struct StoryGenerationConfirmSheet: View {
     let onConfirm: (StoryGenerationDraft) -> Void
     let onCancel: () -> Void
 
-    @State private var expandedMessageIndices: Set<Int> = []
     @State private var showParameters = false
 
     private var primaryButtonForeground: Color {
@@ -1982,12 +2076,24 @@ struct StoryGenerationConfirmSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     targetSummaryCard
                     if isPlaintextHTTP {
                         plaintextHTTPNoticeCard
                     }
+                    if !draft.requiresBrowserProcessing, let notice = draft.browserNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .accessibilityIdentifier("story.genConfirm.browserSkipped")
+                    }
                     billingNoticeCard
+                    StoryModelWirePreview(draft: draft, appearance: appearance)
+                    StoryGenerationDetailsView(draft: draft, appearance: appearance)
                     messagesPreviewSection
                     if !draft.parameters.isEmpty {
                         parametersSection
@@ -2021,30 +2127,42 @@ struct StoryGenerationConfirmSheet: View {
     }
 
     private var targetSummaryCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(isPlaintextHTTP ? "明文 HTTP 请求确认" : "请求目标")
-                .font(.subheadline.weight(.semibold))
-            infoRow(label: "完整端点", value: draft.endpoint.absoluteString, monospaced: true)
-            infoRow(label: "目标模型", value: draft.model, monospaced: true)
-            infoRow(label: "应用预设", value: draft.presetName ?? "未使用预设", monospaced: false)
-            infoRow(label: "发送消息", value: "仅本局上下文（共 \(draft.messages.count) 条）", monospaced: false)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                YueSeal(systemImage: isPlaintextHTTP ? "lock.open" : "paperplane", appearance: appearance, selected: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isPlaintextHTTP ? "明文 HTTP 请求确认" : "目标模型")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isPlaintextHTTP ? appearance.sealAccent : appearance.secondary)
+                    Text(verbatim: draft.model)
+                        .font(LibraryAppearance.sectionTitleFont)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            Divider()
+            infoRow(label: "请求地址", value: StoryModelVault.displayEndpoint(draft.endpoint.absoluteString), monospaced: true)
+            StoryFittingRow(spacing: 18, stackedSpacing: 8) {
+                infoRow(label: "应用预设", value: draft.presetName ?? "未使用预设", monospaced: false)
+                infoRow(label: "发送内容", value: "\(draft.messages.count) 条消息 · \(draft.modelRequestBytes) 字节", monospaced: false)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.8)) }
+        .yuePaper(appearance, selected: true)
         .accessibilityIdentifier("story.genConfirm.summary")
     }
 
     private func infoRow(label: String, value: String, monospaced: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(appearance.secondary)
-            Text(value)
+            Text(verbatim: value)
                 .font(monospaced ? .caption.monospaced() : .footnote.weight(.medium))
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         }
     }
 
@@ -2054,7 +2172,7 @@ struct StoryGenerationConfirmSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
-            Text("未加密 HTTP 传输：将向 \(draft.endpoint.absoluteString) 发送本局上下文，路径可能读取内容与密钥。")
+            Text("未加密 HTTP 传输：将向 \(StoryModelVault.displayEndpoint(draft.endpoint.absoluteString)) 发送本局上下文，路径可能读取内容与密钥。")
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2076,10 +2194,8 @@ struct StoryGenerationConfirmSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(appearance.sealAccent)
                 .accessibilityHidden(true)
-            Text(isPlaintextHTTP
-                 ? "将发起真实网络请求；中途取消不会保存半回合。"
-                 : "将发起真实网络请求，可能产生服务商计费；中途取消不会保存半回合。")
-                .font(.caption)
+            Text("确认后会向服务商发送请求，可能产生费用。中途取消不会保存半回合。")
+                .font(.footnote)
                 .foregroundStyle(appearance.foreground)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2089,65 +2205,15 @@ struct StoryGenerationConfirmSheet: View {
         .accessibilityIdentifier("story.genConfirm.billingNotice")
     }
 
+    @ViewBuilder
     private var messagesPreviewSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("按序发送的消息（仅本局）")
-                .font(LibraryAppearance.sectionTitleFont)
-                .accessibilityAddTraits(.isHeader)
-
-            ForEach(Array(draft.messages.enumerated()), id: \.offset) { idx, msg in
-                let expanded = expandedMessageIndices.contains(idx)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text("#\(idx + 1)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
-                        Text(msg.role)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(appearance.accentSoft, in: Capsule())
-                        Spacer(minLength: 0)
-                        Text("\(msg.content.count) 字")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
-                    }
-
-                    Button {
-                        if expanded {
-                            expandedMessageIndices.remove(idx)
-                        } else {
-                            expandedMessageIndices.insert(idx)
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(msg.content)
-                                .font(.footnote)
-                                .lineSpacing(4)
-                                .foregroundStyle(appearance.foreground)
-                                .lineLimit(expanded ? nil : 3)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if msg.content.count > 90 {
-                                Text(expanded ? "收起" : "展开查看全文")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(12)
-                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-                .accessibilityIdentifier("story.genConfirm.message.\(idx)")
-            }
+        YueSectionTitle(title: "按序发送的消息", detail: "展开查看完整内容与来源。", appearance: appearance)
+        let costs = draft.contextReport.messageTokens
+        ForEach(draft.messages.indices, id: \.self) { index in
+            StoryRequestMessagePreview(
+                appearance: appearance, index: index, message: draft.messages[index],
+                estimatedTokens: costs.indices.contains(index) ? costs[index] : nil
+            )
         }
     }
 
@@ -2155,10 +2221,12 @@ struct StoryGenerationConfirmSheet: View {
         DisclosureGroup(isExpanded: $showParameters) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(draft.parameters.keys.sorted(), id: \.self) { key in
-                    HStack {
+                    StoryFittingRow {
                         Text(key).font(.caption.monospaced()).foregroundStyle(appearance.secondary)
-                        Spacer(minLength: 8)
-                        Text(draft.parameters[key] ?? "").font(.caption.monospaced()).foregroundStyle(appearance.foreground)
+                        Text(verbatim: draft.parameters[key] ?? "")
+                            .font(.caption.monospaced()).foregroundStyle(appearance.foreground)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -2168,8 +2236,7 @@ struct StoryGenerationConfirmSheet: View {
                 .font(.subheadline.weight(.semibold))
         }
         .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(0.75)) }
+        .yuePaper(appearance, selected: showParameters, radius: 16)
         .accessibilityIdentifier("story.genConfirm.parameters")
     }
 
@@ -2225,11 +2292,6 @@ struct StoryGenerationConfirmSheet: View {
         .accessibilityIdentifier("story.genConfirm.send")
     }
 
-    private func cardBorder(_ color: Color) -> some View {
-        RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-            .strokeBorder(color, lineWidth: 0.75)
-            .allowsHitTesting(false)
-    }
 }
 
 // MARK: - 生图模型独立配置卡（可选）
@@ -2580,7 +2642,7 @@ struct StoryImageModelConfigCard: View {
                     Text("实际请求地址")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(appearance.secondary)
-                    Text(normalized)
+                    Text(verbatim: StoryModelVault.displayEndpoint(normalized))
                         .font(.caption2.monospaced())
                         .foregroundStyle(appearance.foreground)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3594,7 +3656,7 @@ private struct StoryFeatureModelRoutingCard: View {
                         let isApproved = directSendBySlot[slot] ?? false
                         HStack(alignment: .center, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(boundProfile.model) · \(boundProfile.endpoint)")
+                                Text("\(boundProfile.model) · \(StoryModelVault.displayEndpoint(boundProfile.endpoint))")
                                     .font(.caption2)
                                     .foregroundStyle(appearance.secondary)
                                     .lineLimit(1)
@@ -3660,12 +3722,15 @@ private struct StoryModelProfileSwitcherCard: View {
     let currentAPIKey: String
     let approvedHTTPEndpoint: String?
     let currentRuntime: StoryModelRuntimeSettings?
+    let canCopyChatKey: Bool
     let onActivated: (StoryModelProfileRole) -> Void
     @State private var profiles: [StoryModelProfile] = []
     @State private var activeSummaryModel: String?
     @State private var newProfileName: String = ""
     @State private var selectedSaveRole: StoryModelProfileRole = .chat
     @State private var saveProfileDirectSend = false
+    @State private var pendingReplacement: StoryModelProfile?
+    @State private var pendingDeletion: StoryModelProfile?
     @State private var isShowingSaveRow = false
     @State private var statusMessage: String?
 
@@ -3677,18 +3742,21 @@ private struct StoryModelProfileSwitcherCard: View {
                     .foregroundStyle(appearance.accent)
                     .accessibilityHidden(true)
                 Text("多模型预设档")
-                    .font(.subheadline.weight(.semibold))
+                    .font(LibraryAppearance.bookTitleFont)
                     .foregroundStyle(appearance.foreground)
                 Spacer(minLength: 4)
-                Button(isShowingSaveRow ? "收起" : "存为新档") {
+                Button {
                     isShowingSaveRow.toggle()
                     if isShowingSaveRow && newProfileName.isEmpty && !currentModel.isEmpty {
                         newProfileName = currentModel
                     }
+                } label: {
+                    Label(isShowingSaveRow ? "收起" : "存为新档", systemImage: isShowingSaveRow ? "chevron.up" : "plus")
+                        .frame(minHeight: 44)
                 }
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(appearance.accent)
-                .buttonStyle(.plain)
+                .buttonStyle(YuePressStyle())
                 .accessibilityIdentifier("story.model.profiles.toggleSave")
             }
 
@@ -3703,29 +3771,45 @@ private struct StoryModelProfileSwitcherCard: View {
                     Text("配置档名称")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(appearance.secondary)
-                    TextField("", text: $newProfileName)
-                        .font(.caption)
+                    TextField("默认使用模型名", text: $newProfileName)
+                        .font(.callout)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
+                        .frame(minHeight: 44)
                         .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                    HStack(spacing: 8) {
+                    StoryFittingRow {
                         Picker("用途", selection: $selectedSaveRole) {
                             Text("对话主模型").tag(StoryModelProfileRole.chat)
                             Text("摘要/任务模型").tag(StoryModelProfileRole.summary)
                         }
                         .pickerStyle(.segmented)
 
-                        Button("保存") {
+                        Button {
                             saveCurrentAsProfile()
+                        } label: {
+                            Text("保存")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minWidth: 54, minHeight: 44)
+                                .background(appearance.accentSoft, in: Capsule())
+                        }
+                        .foregroundStyle(appearance.accent)
+                        .buttonStyle(YuePressStyle())
+                        .disabled(currentEndpoint.isEmpty || currentModel.isEmpty || currentRuntime == nil)
+                    }
+
+                    Text(credentialDescription)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if profiles.contains(where: { $0.role == selectedSaveRole }) {
+                        Menu("用当前表单更新已有配置档") {
+                            ForEach(profiles.filter { $0.role == selectedSaveRole }) { profile in
+                                Button("\(profile.name) · \(profile.model)") { pendingReplacement = profile }
+                            }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(appearance.accentSoft, in: Capsule())
-                        .buttonStyle(.plain)
-                        .disabled(currentEndpoint.isEmpty || currentModel.isEmpty)
+                        .disabled(currentEndpoint.isEmpty || currentModel.isEmpty || currentRuntime == nil)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -3737,7 +3821,7 @@ private struct StoryModelProfileSwitcherCard: View {
                         .tint(appearance.accent)
                         .accessibilityIdentifier("story.model.profiles.saveDirectSend")
 
-                        Text("目标：\(currentEndpoint.isEmpty ? "当前地址" : currentEndpoint)（\(currentModel.isEmpty ? "当前模型" : currentModel)）。开启后若将该档用于后台摘要、周期任务或功能分流，可无需逐次确认直接发送，可能产生费用。")
+                        Text("目标：\(currentEndpoint.isEmpty ? "当前地址" : StoryModelVault.displayEndpoint(currentEndpoint))（\(currentModel.isEmpty ? "当前模型" : currentModel)）。开启后若将该档用于后台摘要、周期任务或功能分流，可无需逐次确认直接发送，可能产生费用。")
                             .font(.caption2)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3747,20 +3831,32 @@ private struct StoryModelProfileSwitcherCard: View {
                 }
                 .padding(10)
                 .background(appearance.page.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .yueRevealTransition()
             }
 
             if profiles.isEmpty {
-                Text("尚未保存多模型预设档。填写下方接口后可点击「存为新档」，快速切换对话主模型与摘要/任务模型。")
+                Text("填写上方接口和模型后，轻点「存为新档」。之后可切换主对话、摘要或任务模型。")
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyHStack(spacing: 8) {
                         ForEach(profiles) { profile in
                             profileChip(profile)
                         }
                     }
+                    .padding(.bottom, 6)
+                }
+                .confirmationDialog(
+                    "删除「\(pendingDeletion?.name ?? "")」？",
+                    isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                    titleVisibility: .visible, presenting: pendingDeletion
+                ) { profile in
+                    Button("删除配置档", role: .destructive) { delete(profile) }
+                    Button("取消", role: .cancel) {}
+                } message: { profile in
+                    Text("使用 \(profile.model) 的这份配置档将从本机移除。请核对使用它的角色和任务。")
                 }
             }
 
@@ -3772,12 +3868,7 @@ private struct StoryModelProfileSwitcherCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .yuePaper(appearance, selected: isShowingSaveRow, radius: 16)
         .onChange(of: currentEndpoint) { _ in
             if saveProfileDirectSend {
                 saveProfileDirectSend = false
@@ -3787,6 +3878,21 @@ private struct StoryModelProfileSwitcherCard: View {
             if saveProfileDirectSend {
                 saveProfileDirectSend = false
             }
+        }
+        .onChange(of: currentRuntime?.protocolSettings.kind) { _ in
+            saveProfileDirectSend = false
+            pendingReplacement = nil
+        }
+        .confirmationDialog(
+            "更新「\(pendingReplacement?.name ?? "")」？",
+            isPresented: Binding(get: { pendingReplacement != nil }, set: { if !$0 { pendingReplacement = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingReplacement
+        ) { profile in
+            Button("确认更新", role: .destructive) { saveCurrentAsProfile(replacing: profile) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("绑定该配置档的角色和任务下次会使用 \(StoryModelVault.displayEndpoint(currentEndpoint))（\(currentModel)）。\(credentialDescription)")
         }
         .task {
             let (saved, summary) = await Task.detached(priority: .userInitiated) {
@@ -3809,28 +3915,34 @@ private struct StoryModelProfileSwitcherCard: View {
                             .foregroundStyle(appearance.foreground)
                             .lineLimit(1)
                         Text(roleBadge(profile.role))
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(appearance.accent)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(appearance.accentSoft, in: Capsule())
                     }
-                    Text(profile.model)
-                        .font(.caption2)
+                    Text(profile.role == .image ? profile.model : "\((profile.protocolKind ?? .chat).title) · \(profile.model)")
+                        .font(.caption)
                         .foregroundStyle(appearance.secondary)
                         .lineLimit(1)
+                    Text(verbatim: StoryModelVault.displayEndpoint(profile.endpoint))
+                        .font(.caption2.monospaced()).foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
                 }
+                .frame(minHeight: 44)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YuePressStyle())
+            .accessibilityHint("切换到这份配置档")
 
             Button {
-                delete(profile)
+                pendingDeletion = profile
             } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary.opacity(0.7))
+                Image(systemName: "trash")
+                    .font(.subheadline)
+                    .foregroundStyle(appearance.sealAccent)
+                    .frame(width: 44, height: 44)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YuePressStyle())
             .accessibilityLabel("删除配置档 \(profile.name)")
         }
         .padding(.horizontal, 10)
@@ -3856,23 +3968,32 @@ private struct StoryModelProfileSwitcherCard: View {
         activeSummaryModel = (try? StoryModelVault.loadSummaryConfiguration())?.model
     }
 
-    private func saveCurrentAsProfile() {
+    private var credentialDescription: String {
+        if !currentAPIKey.isEmpty { return "配置档将保存上方新输入的密钥。可在群聊成员里为每个角色指定配置档。" }
+        if canCopyChatKey { return "配置档将复制此地址已保存的主模型密钥。可在群聊成员里为每个角色指定配置档。" }
+        return "此地址没有可自动沿用的主模型密钥。留空将保存无密钥配置。"
+    }
+
+    private func saveCurrentAsProfile(replacing previous: StoryModelProfile? = nil) {
+        guard let currentRuntime else { return }
         let trimmedName = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmedName.isEmpty ? currentModel : trimmedName
         do {
             _ = try StoryModelVault.saveProfile(
-                name: finalName,
+                id: previous?.id ?? UUID(),
+                name: previous?.name ?? finalName,
                 role: selectedSaveRole,
                 endpoint: currentEndpoint,
                 model: currentModel,
                 apiKey: currentAPIKey,
                 approvedLANEndpoint: approvedHTTPEndpoint,
-                preserveSavedKeyIfEmpty: true,
-                runtime: selectedSaveRole == .chat ? currentRuntime : nil,
-                directStorySend: saveProfileDirectSend
+                runtime: currentRuntime,
+                directStorySend: saveProfileDirectSend,
+                copyCurrentChatKey: canCopyChatKey && currentAPIKey.isEmpty
             )
             saveProfileDirectSend = false
-            statusMessage = nil
+            statusMessage = previous == nil ? "配置档已保存。" : "已保留档案编号，后续发言会使用更新后的模型。"
+            StoryHaptics.commitSuccess()
             reloadProfiles()
         } catch {
             statusMessage = "保存配置档失败：\(error.localizedDescription)"
@@ -3882,6 +4003,7 @@ private struct StoryModelProfileSwitcherCard: View {
     private func activate(_ profile: StoryModelProfile) {
         do {
             try StoryModelVault.activateProfile(id: profile.id)
+            StoryHaptics.selection()
             statusMessage = nil
             reloadProfiles()
             onActivated(profile.role)
@@ -4174,6 +4296,49 @@ private struct StoryAuxiliaryRoleModelTab: View {
             set: { draft[keyPath: keyPath] = $0 }
         )
     }
+    private var auxiliaryProtocol: Binding<StoryModelProtocolSettings> {
+        Binding(get: { draft.runtime.protocolSettings }, set: { value in
+            if value.kind != draft.runtime.protocolSettings.kind {
+                let base = StoryModelVault.baseForSwitch(trimmedEndpoint, from: draft.runtime.protocolSettings.kind)
+                invalidateTarget()
+                if base != trimmedEndpoint { endpointText = base }
+            }
+            draft.runtime.protocolSettings = value
+        })
+    }
+
+    private var auxiliaryStream: Binding<Bool> {
+        Binding(get: { draft.runtime.streamEnabled }, set: { value in
+            if draft.runtime.protocolSettings.kind == .gemini && value != draft.runtime.streamEnabled {
+                invalidateTarget()
+            }
+            draft.runtime.streamEnabled = value
+        })
+    }
+
+    private func cancelAuxiliaryRequests() {
+        currentFetchID = nil
+        currentCheckID = nil
+        fetchTask?.cancel()
+        healthTask?.cancel()
+        isFetchingModels = false
+        isCheckingHealth = false
+    }
+
+    private func invalidateTarget() {
+        cancelAuxiliaryRequests()
+        approvedHTTPEndpoint = nil
+        apiKeyText = ""
+        preserveKeyAcrossOriginChange = false
+        reuseChatKey = false
+        reuseSummaryKey = false
+        draft.directStorySend = false
+        fetchedModels = []
+        catalogFeedback = nil
+        healthReport = nil
+    }
+    @State private var currentFetchID: UUID?
+    @State private var currentCheckID: UUID?
     @State private var isFetchingModels = false
     @State private var catalogFeedback: (isError: Bool, text: String)?
     @State private var fetchTask: Task<Void, Never>?
@@ -4201,7 +4366,15 @@ private struct StoryAuxiliaryRoleModelTab: View {
 
     private var normalizedEndpoint: String? {
         guard !trimmedEndpoint.isEmpty else { return nil }
-        return StoryModelVault.normalizedEndpoint(trimmedEndpoint)
+        return StoryModelVault.normalizedEndpoint(trimmedEndpoint, kind: draft.runtime.protocolSettings.kind, model: trimmedModel,
+                                                 streamEnabled: draft.runtime.streamEnabled)
+    }
+
+    private var catalogEndpoint: String? {
+        if trimmedModel.isEmpty && draft.runtime.protocolSettings.kind == .gemini {
+            return StoryModelVault.normalizedEndpoint(trimmedEndpoint, kind: .gemini, model: "catalog", streamEnabled: draft.runtime.streamEnabled)
+        }
+        return normalizedEndpoint
     }
 
     private var isPlaintextHTTP: Bool {
@@ -4216,17 +4389,17 @@ private struct StoryAuxiliaryRoleModelTab: View {
         return normalized
     }
 
-    private var isSameOriginAsSavedOwn: Bool {
+    private var matchesSavedSummaryTarget: Bool {
         guard hasSavedOwnKey, let saved = existingConfig, let normalized = normalizedEndpoint else { return false }
-        return StoryImageModelVault.sameOrigin(saved.endpoint.absoluteString, normalized)
+        return saved.endpoint.absoluteString == normalized && saved.runtime.protocolSettings.kind == draft.runtime.protocolSettings.kind
     }
 
     private var needsOriginKeyDecision: Bool {
-        trimmedKey.isEmpty && hasSavedOwnKey && !isSameOriginAsSavedOwn && !reuseSummaryKey && !reuseChatKey && existingConfig != nil
+        trimmedKey.isEmpty && hasSavedOwnKey && !matchesSavedSummaryTarget && !reuseSummaryKey && !reuseChatKey && existingConfig != nil
     }
 
     private var canSave: Bool {
-        guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty else { return false }
+        guard let normalized = normalizedEndpoint, !trimmedModel.isEmpty, draft.runtime.protocolSettings.issue == nil else { return false }
         if URL(string: normalized)?.scheme?.lowercased() == "http" {
             return currentApprovedHTTP == normalized
         }
@@ -4239,6 +4412,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
             if let existingConfig {
                 activeStatusCard(existingConfig)
             }
+            StoryModelProtocolEditor(appearance: appearance, settings: auxiliaryProtocol)
             formCard
             .onChange(of: modelText) { _ in
                 showAllFetchedModels = false
@@ -4298,8 +4472,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
             await loadCurrent()
         }
         .onDisappear {
-            fetchTask?.cancel()
-            healthTask?.cancel()
+            cancelAuxiliaryRequests()
         }
         .onChange(of: endpointText) { newValue in
             if programmaticEndpointSnapshot == newValue {
@@ -4307,14 +4480,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 return
             }
             programmaticEndpointSnapshot = nil
-            approvedHTTPEndpoint = nil
-            preserveKeyAcrossOriginChange = false
-            reuseChatKey = false
-            reuseSummaryKey = false
-            draftBinding(\.directStorySend).wrappedValue = false
-            fetchedModels = []
-            catalogFeedback = nil
-            healthReport = nil
+            invalidateTarget()
         }
         .onChange(of: modelText) { newValue in
             if programmaticModelSnapshot == newValue {
@@ -4322,7 +4488,26 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 return
             }
             programmaticModelSnapshot = nil
+            healthTask?.cancel()
+            healthReport = nil
+            if draft.runtime.protocolSettings.kind == .gemini {
+                fetchTask?.cancel()
+                preserveKeyAcrossOriginChange = false
+                reuseChatKey = false
+            }
             draftBinding(\.directStorySend).wrappedValue = false
+        }
+        .onChange(of: apiKeyText) { _ in
+            cancelAuxiliaryRequests()
+            healthReport = nil
+            fetchedModels = []
+            catalogFeedback = nil
+        }
+        .onChange(of: reuseChatKey) { _ in
+            cancelAuxiliaryRequests()
+            healthReport = nil
+            fetchedModels = []
+            catalogFeedback = nil
         }
         .confirmationDialog(
             "\(role.resetButtonTitle)？",
@@ -4365,11 +4550,11 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 Circle()
                     .fill(appearance.accent)
                     .frame(width: 7, height: 7)
-                Text("当前已单独配置 · \(config.model)")
+                Text("\(config.runtime.protocolSettings.kind.title) · \(config.model)")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
             }
-            Text(config.endpoint.absoluteString)
+            Text(verbatim: StoryModelVault.displayEndpoint(config.endpoint.absoluteString))
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .lineLimit(2)
@@ -4387,8 +4572,12 @@ private struct StoryAuxiliaryRoleModelTab: View {
                     Spacer(minLength: 4)
                     Button("立即开启") {
                         do {
-                            try StoryModelVault.updateSummaryDirectSend(true)
-                            draftBinding(\.directStorySend).wrappedValue = true
+                            try StoryModelVault.updateSummaryDirectSend(true, expected: config)
+                            if normalizedEndpoint == config.endpoint.absoluteString, trimmedModel == config.model,
+                               draft.runtime.protocolSettings.kind == config.runtime.protocolSettings.kind,
+                               trimmedKey.isEmpty, !reuseChatKey {
+                                draftBinding(\.directStorySend).wrappedValue = true
+                            }
                             existingConfig = try StoryModelVault.loadSummaryConfiguration()
                             feedbackMessage = (false, "已开启摘要与周期任务直接发送授权。")
                             onChanged()
@@ -4429,7 +4618,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
             .tint(appearance.accent)
             .accessibilityIdentifier("story.summaryModel.directSend")
 
-            Text("开启后，每当本幕结束自动生成阶段摘要、防吃书事实与周期任务时，将向 \(trimmedEndpoint.isEmpty ? "当前地址" : trimmedEndpoint)（\(trimmedModel.isEmpty ? "当前模型" : trimmedModel)）发送近期剧情与设定摘要，无需逐次确认，可能产生费用。")
+            Text("开启后，每当本幕结束自动生成阶段摘要、防吃书事实与周期任务时，将向 \(normalizedEndpoint.map(StoryModelVault.displayEndpoint) ?? "当前地址")（\(trimmedModel.isEmpty ? "当前模型" : trimmedModel)）发送近期剧情与设定摘要，无需逐次确认，可能产生费用。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4442,6 +4631,9 @@ private struct StoryAuxiliaryRoleModelTab: View {
     private var formCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             quickSyncRow
+            Toggle("流式输出", isOn: auxiliaryStream)
+                .font(.subheadline)
+                .tint(appearance.accent)
             endpointSection
             modelSection
             apiKeySection
@@ -4482,12 +4674,14 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 }
                 if hasChat, let chatEndpoint {
                     Button {
-                        endpointText = chatEndpoint
-                        if URL(string: chatEndpoint)?.scheme?.lowercased() == "http" {
-                            approvedHTTPEndpoint = chatEndpoint
+                        if let active = try? StoryModelVault.load(), active.endpoint.absoluteString == chatEndpoint {
+                            invalidateTarget()
+                            draft.runtime.protocolSettings = active.runtime.protocolSettings
+                            draft.runtime.streamEnabled = active.runtime.streamEnabled
+                            endpointText = StoryModelVault.displayEndpoint(chatEndpoint)
                         }
                     } label: {
-                        Label("同步主模型地址", systemImage: "arrow.down.doc")
+                        Label("同步主模型协议与地址", systemImage: "arrow.down.doc")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
@@ -4519,6 +4713,16 @@ private struct StoryAuxiliaryRoleModelTab: View {
                 }
                 .accessibilityIdentifier("\(role.accessibilityPrefix).endpoint")
 
+            if let normalized = normalizedEndpoint, normalized != trimmedEndpoint || isPlaintextHTTP {
+                Text(verbatim: StoryModelVault.displayEndpoint(normalized))
+                    .textSelection(.enabled)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(appearance.secondary)
+            } else if !trimmedEndpoint.isEmpty && catalogEndpoint == nil {
+                Text("请核对协议、地址和模型名称。Gemini 原生需使用 HTTPS 基址。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.sealAccent)
+            }
             if isPlaintextHTTP, let normalized = normalizedEndpoint {
                 HStack(spacing: 8) {
                     Toggle(isOn: Binding(
@@ -4556,7 +4760,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
                     .foregroundStyle(appearance.accent)
                 }
                 .buttonStyle(.plain)
-                .disabled(normalizedEndpoint == nil || (isPlaintextHTTP && currentApprovedHTTP == nil) || isFetchingModels)
+                .disabled(catalogEndpoint == nil || (isPlaintextHTTP && currentApprovedHTTP == nil) || isFetchingModels)
             }
 
             TextField("例如：gpt-4o-mini / deepseek-chat", text: draftBinding(\.modelText))
@@ -4766,7 +4970,8 @@ private struct StoryAuxiliaryRoleModelTab: View {
         }
     }
 
-    private func setEndpointProgrammatically(_ value: String) {
+    private func setEndpointProgrammatically(_ raw: String) {
+        let value = raw.isEmpty ? "" : StoryModelVault.displayEndpoint(raw)
         if endpointText != value {
             programmaticEndpointSnapshot = value
             endpointText = value
@@ -4781,20 +4986,23 @@ private struct StoryAuxiliaryRoleModelTab: View {
     }
 
     private func loadCurrent() async {
-        let (loaded, hasKey) = await Task.detached(priority: .userInitiated) {
-            ((try? StoryModelVault.loadSummaryConfiguration()), StoryModelVault.hasSavedSummaryKey())
+        let (loaded, hasKey, runtime) = await Task.detached(priority: .userInitiated) {
+            let saved = try? StoryModelVault.loadSummaryConfiguration()
+            let runtime = saved?.runtime ?? (try? StoryModelVault.load())?.runtime ?? .default
+            return (saved, StoryModelVault.hasSavedSummaryKey(), runtime)
         }.value
         guard !Task.isCancelled else { return }
         hasSavedOwnKey = hasKey
         existingConfig = loaded
         guard !draft.isHydrated else { return }
         draft.isHydrated = true
+        draft.runtime = runtime
         if let loaded {
             let url = loaded.endpoint.absoluteString
             setEndpointProgrammatically(url)
             setModelProgrammatically(loaded.model)
             approvedHTTPEndpoint = URL(string: url)?.scheme?.lowercased() == "http" ? url : nil
-            draftBinding(\.directStorySend).wrappedValue = loaded.directStorySend
+            draftBinding(\.directStorySend).wrappedValue = loaded.directStorySend && !StoryModelVault.usesLegacyLiteralEndpoint(loaded)
         } else {
             approvedHTTPEndpoint = nil
             draftBinding(\.directStorySend).wrappedValue = false
@@ -4804,18 +5012,27 @@ private struct StoryAuxiliaryRoleModelTab: View {
     }
 
     private func fetchModels() {
-        guard let target = normalizedEndpoint else { return }
+        guard let target = catalogEndpoint else { return }
+        let runtime = draft.runtime
+        let requestedModel = trimmedModel
         let key = trimmedKey
         let approved = currentApprovedHTTP
         let reuseChat = reuseChatKey
         fetchTask?.cancel()
+        let requestID = UUID()
+        currentFetchID = requestID
         isFetchingModels = true
         catalogFeedback = nil
         fetchTask = Task { @MainActor in
             let lease = StoryActiveRequestLifecycle.shared.begin(reason: "查询模型列表")
             let startedAt = ProcessInfo.processInfo.systemUptime
             defer { StoryActiveRequestLifecycle.shared.end(lease) }
-            defer { isFetchingModels = false }
+            defer {
+                if currentFetchID == requestID {
+                    currentFetchID = nil
+                    isFetchingModels = false
+                }
+            }
             do {
                 let models = try await StoryModelCatalog.fetch(
                     endpoint: target,
@@ -4824,11 +5041,14 @@ private struct StoryAuxiliaryRoleModelTab: View {
                     preferSummaryVaultKey: true,
                     preferOnboardingVaultKey: false,
                     reuseSummaryKey: false,
-                    reuseChatKey: reuseChat
+                    reuseChatKey: reuseChat,
+                    runtime: runtime,
+                    model: requestedModel
                 )
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, currentFetchID == requestID, target == catalogEndpoint, key == trimmedKey, approved == currentApprovedHTTP,
+                      reuseChat == reuseChatKey, runtime.protocolSettings.kind == draft.runtime.protocolSettings.kind else { return }
                 fetchedModels = models
                 catalogFeedback = (false, models.isEmpty ? "接口返回空模型列表。" : "已获取 \(models.count) 个模型，点选后请保存。")
             } catch is CancellationError {
@@ -4838,6 +5058,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
             } catch {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
+                guard !Task.isCancelled, currentFetchID == requestID else { return }
                 catalogFeedback = (true, "获取模型列表失败：\(error.localizedDescription)")
             }
         }
@@ -4845,30 +5066,41 @@ private struct StoryAuxiliaryRoleModelTab: View {
 
     private func runHealthCheck() {
         guard !trimmedEndpoint.isEmpty else { return }
+        let runtime = draft.runtime
         let target = trimmedEndpoint
         let model = trimmedModel
         let key = trimmedKey
         let approved = currentApprovedHTTP
         let reuseChat = reuseChatKey
         healthTask?.cancel()
+        let requestID = UUID()
+        currentCheckID = requestID
         isCheckingHealth = true
         healthReport = nil
         healthTask = Task { @MainActor in
             let lease = StoryActiveRequestLifecycle.shared.begin(reason: "模型自检")
             let startedAt = ProcessInfo.processInfo.systemUptime
             defer { StoryActiveRequestLifecycle.shared.end(lease) }
-            defer { isCheckingHealth = false }
+            defer {
+                if currentCheckID == requestID {
+                    currentCheckID = nil
+                    isCheckingHealth = false
+                }
+            }
             do {
                 let report = try await StoryModelHealthChecker.checkSummary(
                     endpoint: target,
                     model: model,
                     apiKey: key,
                     approvedLANEndpoint: approved,
-                    reuseChatKey: reuseChat
+                    reuseChatKey: reuseChat,
+                    runtime: runtime
                 )
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: nil, role: .catalog, durationMs: durationMs)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, currentCheckID == requestID, target == trimmedEndpoint, model == trimmedModel, key == trimmedKey,
+                      approved == currentApprovedHTTP, reuseChat == reuseChatKey,
+                      runtime.protocolSettings.kind == draft.runtime.protocolSettings.kind else { return }
                 healthReport = report
             } catch is CancellationError {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
@@ -4877,6 +5109,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
             } catch {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordFailure(sessionID: nil, role: .catalog, error: error, durationMs: durationMs)
+                guard !Task.isCancelled, currentCheckID == requestID else { return }
                 feedbackMessage = (true, "接口自检失败：\(error.localizedDescription)")
             }
         }
@@ -4889,10 +5122,10 @@ private struct StoryAuxiliaryRoleModelTab: View {
             return
         }
         let wantsReuseOtherRoleKey = trimmedKey.isEmpty && reuseChatKey
-        let canKeepSavedKey = trimmedKey.isEmpty && hasSavedOwnKey && (isSameOriginAsSavedOwn || preserveKeyAcrossOriginChange)
+        let canKeepSavedKey = trimmedKey.isEmpty && hasSavedOwnKey && (matchesSavedSummaryTarget || preserveKeyAcrossOriginChange)
         let keepExisting = !wantsReuseOtherRoleKey && canKeepSavedKey
         do {
-            let runtime = try StoryModelVault.load()?.runtime ?? .default
+            let runtime = draft.runtime
             let saved = try StoryModelVault.saveSummaryConfiguration(
                 endpoint: target,
                 model: trimmedModel,
@@ -4921,6 +5154,7 @@ private struct StoryAuxiliaryRoleModelTab: View {
     private func clearConfiguration() {
         do {
             try StoryModelVault.clearSummaryConfiguration()
+            draft.runtime = .default
             existingConfig = nil
             setEndpointProgrammatically("")
             setModelProgrammatically("")

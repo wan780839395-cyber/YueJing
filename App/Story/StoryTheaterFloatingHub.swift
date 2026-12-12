@@ -212,7 +212,7 @@ struct StoryTheaterFloatingQuickOrb: View {
                         .overlay { Circle().strokeBorder(style.edge.opacity(0.48), lineWidth: 0.5) }
                         .frame(width: orbSize, height: orbSize)
                 }
-                Image(systemName: isExpanded ? "xmark" : "sparkles.rectangle.stack")
+                Image(systemName: isExpanded ? "xmark" : StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "rectangle.stack"))
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(orbAccent)
             }
@@ -317,7 +317,7 @@ struct StoryTheaterFloatingQuickOrb: View {
             action()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: icon)
+                Image(systemName: StorySafeSymbol.resolved(icon, fallback: "rectangle.stack"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isHighlighted ? orbAccent : style.accent)
                     .frame(width: 24, height: 24)
@@ -446,7 +446,9 @@ struct StoryFateDiceRollOverlay: View {
                 .frame(maxWidth: 244)
                 .padding(14)
                 .background(style.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
-                .overlay { StoryWorldCornerOrnament(motif: style.worldMotif, tint: style.accent).padding(9) }
+                .overlay(alignment: .topLeading) {
+                    StoryWorldSeal(motif: style.worldMotif, tint: style.accent, size: 26).padding(10)
+                }
                 .shadow(color: .black.opacity(0.13), radius: 12, y: 5)
                 .contentShape(Rectangle())
             }
@@ -536,6 +538,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
     @ObservedObject private var autoPortraitCoordinator = StoryCharacterAutoPortraitCoordinator.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.accessibilityReduceTransparency) private var solidBackdrop
     @State private var visualSheets: [StoryCharacterVisualSheet] = []
     @State private var focusedIndex: Int = 0
     @State private var latestMention: [String: Int] = [:]
@@ -585,18 +588,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
+        GeometryReader { _ in
             ZStack {
-                // Translucent backdrop scrim so the underlying AI story theater stays softly visible.
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(style.isDark ? 0.62 : 0.48),
-                        Color.black.opacity(style.isDark ? 0.48 : 0.36),
-                        Color.black.opacity(style.isDark ? 0.72 : 0.56)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                ZStack {
+                    if !solidBackdrop { Rectangle().fill(.ultraThinMaterial) }
+                    Color.black.opacity(solidBackdrop ? 0.88 : 0.68)
+                }
                 .ignoresSafeArea()
                 .onTapGesture {
                     handleScrimTap()
@@ -617,17 +614,19 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             .padding(.top, 8)
                     }
 
-                    if let activeDrawn = drawnCard {
-                        Spacer(minLength: 10)
-                        drawnCardStage(activeDrawn, availableSize: geo.size)
-                            .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
-                        Spacer(minLength: 10)
-                    } else {
-                        Spacer(minLength: 10)
-                        handFanStage(availableSize: geo.size)
-                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        Spacer(minLength: 10)
+                    GeometryReader { space in
+                        ZStack {
+                            if let activeDrawn = drawnCard {
+                                drawnCardStage(activeDrawn, availableSize: space.size)
+                                    .transition(.opacity)
+                            } else {
+                                handFanStage(availableSize: space.size)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .padding(.vertical, 10)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -666,41 +665,84 @@ struct StoryHandFanCharacterDeckOverlay: View {
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Image(systemName: "person.crop.rectangle.stack")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(goldAccent)
-                        .accessibilityHidden(true)
-                    Text("角色手牌")
-                        .font(.system(.subheadline, design: .serif).weight(.bold))
-                        .foregroundStyle(Color.white)
-                    Text("\(deckCards.count) 张")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.16), in: Capsule())
-                }
-                Text(drawnCard == nil ? "轻扫选牌 · 上抽细看" : "双击翻面 · 从顶部下滑归位")
-                    .font(.caption2)
-                    .foregroundStyle(Color.white.opacity(0.75))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                deckHeading
+                Spacer(minLength: 4)
+                deckTopActions
             }
+            HStack(spacing: 4) {
+                deckHeading
+                Spacer(minLength: 0)
+                deckTopActions.labelStyle(.iconOnly)
+            }
+        }
+    }
 
-            Spacer(minLength: 8)
+    @ViewBuilder
+    private var deckHeading: some View {
+        if drawnCard != nil && deckCards.count > 1 {
+            HStack(spacing: 0) {
+                cardStepButton(-1)
+                Text("\(safeFocusedIndex + 1)/\(deckCards.count)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                cardStepButton(1)
+            }
+        } else {
+            handTitle
+        }
+    }
 
+    private func cardStepButton(_ delta: Int) -> some View {
+        Button { stepDrawnCard(by: delta) } label: {
+            Image(systemName: delta < 0 ? "chevron.left" : "chevron.right")
+                .foregroundStyle(.white).frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(delta < 0 ? "上一张角色卡" : "下一张角色卡")
+        .accessibilityIdentifier(delta < 0 ? "story.handDeck.previous" : "story.handDeck.next")
+    }
+
+    private var handTitle: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: StorySafeSymbol.resolved("person.crop.rectangle.stack", fallback: "person"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(goldAccent)
+                    .accessibilityHidden(true)
+                Text("角色手牌")
+                    .font(.system(.subheadline, design: .serif).weight(.bold))
+                    .foregroundStyle(Color.white)
+                Text("\(deckCards.count) 张")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.88))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.16), in: Capsule())
+            }
+            Text(drawnCard == nil ? "轻扫选牌 · 上抽细看" : (isDrawnCardFlipped ? "从顶部下滑归位" : "下滑归位"))
+                .font(.caption2)
+                .foregroundStyle(Color.white.opacity(0.75))
+        }
+    }
+
+    private var deckTopActions: some View {
+        HStack(spacing: 8) {
             Button {
                 StoryHaptics.selection()
                 onDismiss()
                 onOpenVisualManager()
             } label: {
-                Label("形象库", systemImage: "photo.badge.plus")
+                Label("形象库", systemImage: StorySafeSymbol.resolved("photo.on.rectangle.angled", fallback: "photo"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(Color.white.opacity(0.16), in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(StoryDeckButtonStyle())
             .accessibilityIdentifier("story.handDeck.openVisuals")
@@ -709,21 +751,19 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 StoryHaptics.selection()
                 onDismiss()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                    Text("收起")
-                        .font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.55), in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
-                        .allowsHitTesting(false)
-                }
+                Label("收起", systemImage: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(StoryDeckButtonStyle())
             .accessibilityLabel("收起角色手牌")
@@ -748,7 +788,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
         let cards = deckCards
         let activeIdx = safeFocusedIndex
         let window = max(0, activeIdx - 2)..<min(cards.count, activeIdx + 3)
-        let maxFanWidthByHeight = max(168, (availableSize.height * 0.50) * (3.0 / 4.0))
+        let maxFanWidthByHeight = max(60, min((availableSize.height - 190) * 0.75, availableSize.height * 0.42))
         let miniWidth = min(maxFanWidthByHeight, min(250, max(168, availableSize.width * 0.56)))
         let miniHeight = miniWidth * (4.0 / 3.0)
         let spreadStep = min(84, max(54, (availableSize.width - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
@@ -773,7 +813,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     Button {
                         drawCard(focusedCard)
                     } label: {
-                        Label("抽牌细看", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("抽牌细看", systemImage: StorySafeSymbol.resolved("rectangle.portrait.and.arrow.right", fallback: "arrow.up"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.black.opacity(0.92))
                             .padding(.horizontal, 13)
@@ -866,7 +906,6 @@ struct StoryHandFanCharacterDeckOverlay: View {
             portraitImageOrMonogram(name: card.displayName, imagePath: card.imagePath, tint: tint, maxPixelSize: Int(height * UIScreen.main.scale), onTapImage: nil)
             if isFocused {
                 StoryPortraitTitle(name: card.displayName, badge: cardBadgeTitle(for: card), identity: "")
-                StoryWorldCornerOrnament(motif: style.worldMotif, tint: tint).padding(10)
             } else {
                 Color.black.opacity(0.26)
                 Text(card.displayName.prefix(5).map { String($0) }.joined(separator: "\n"))
@@ -898,8 +937,9 @@ struct StoryHandFanCharacterDeckOverlay: View {
     // MARK: - Centered Drawn 3:4 Card Stage
 
     private func drawnCardStage(_ card: DeckCard, availableSize: CGSize) -> some View {
-        let maxWidthByHeight = max(240, (availableSize.height - 184) * (3.0 / 4.0))
-        let cardWidth = min(availableSize.width - 28, min(420, maxWidthByHeight))
+        let maxWidthByHeight = max(1, (availableSize.height - 58 - 14) * 0.75)
+        let cardWidth = min(max(1, availableSize.width - 28), min(420, maxWidthByHeight))
+        let barWidth = min(420, max(1, availableSize.width - 28))
         let tint = cardAccent(for: card)
 
         return VStack(spacing: 14) {
@@ -915,47 +955,69 @@ struct StoryHandFanCharacterDeckOverlay: View {
             .frame(width: cardWidth)
             .matchedGeometryEffect(id: card.id, in: cardMotion, properties: reduceMotion ? [] : .frame)
             .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
-                // On the back, leave the scrollable dossier alone except for the header.
+                // Reserve vertical drags on the back for the scrollable dossier.
+                if deckCards.count > 1,
+                   abs(value.translation.width) > 64,
+                   abs(value.translation.width) > abs(value.translation.height) * 1.5 {
+                    stepDrawnCard(by: value.translation.width < 0 ? 1 : -1)
+                    return
+                }
                 guard !isDrawnCardFlipped || value.startLocation.y < 64,
                       value.translation.height > 64, value.translation.height > abs(value.translation.width) * 1.4 else { return }
                 returnDrawnCardToHand()
             })
             .accessibilityIdentifier("story.handDeck.drawnCard")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if deckCards.count > 1 {
-                        Button { stepDrawnCard(by: -1) } label: { Image(systemName: "chevron.left") }
-                            .accessibilityLabel("上一张角色卡")
-                    }
-                    Button { onDismiss(); onCallCharacter(card.displayName) } label: { Label("调用", systemImage: "at") }
-                        .accessibilityIdentifier("story.handDeck.callCharacter")
-                    Button { StoryHaptics.cardTick(); isDrawnCardFlipped.toggle() } label: {
-                        Label(isDrawnCardFlipped ? "正面" : "翻面", systemImage: "rectangle.2.swap")
-                    }
-                    .accessibilityIdentifier("story.handDeck.flipDrawn")
-                    Button { triggerPortraitGeneration(for: card) } label: {
-                        Label(generatingPortraitID != nil ? "绘制中" : (card.imagePath == nil ? "绘制" : "重画"), systemImage: "paintbrush")
-                    }
-                    .disabled(generatingPortraitID != nil)
-                    .accessibilityIdentifier("story.handDeck.regeneratePortrait")
-                    if isProtagonistCard(card) {
-                        Button { onDismiss(); onOpenProfileEditor() } label: { Label("编辑", systemImage: "pencil") }
-                            .accessibilityIdentifier("story.handDeck.editProfile")
-                    }
-                    Button { returnDrawnCardToHand() } label: { Label("归位", systemImage: "rectangle.stack") }
-                        .accessibilityIdentifier("story.handDeck.returnToHand")
-                    if deckCards.count > 1 {
-                        Button { stepDrawnCard(by: 1) } label: { Image(systemName: "chevron.right") }
-                            .accessibilityLabel("下一张角色卡")
-                    }
+            HStack(spacing: 0) {
+                deckAction("调用", icon: "at") { onDismiss(); onCallCharacter(card.displayName) }
+                    .accessibilityIdentifier("story.handDeck.callCharacter")
+                deckAction(isDrawnCardFlipped ? "正面" : "翻面", icon: "rectangle.2.swap") {
+                    StoryHaptics.cardTick()
+                    isDrawnCardFlipped.toggle()
                 }
-                .buttonStyle(StoryPortraitActionStyle())
-                .foregroundStyle(.white)
+                .accessibilityIdentifier("story.handDeck.flipDrawn")
+                deckAction(generatingPortraitID != nil ? "绘制中" : (card.imagePath == nil ? "绘制" : "重画"), icon: "paintbrush") {
+                    triggerPortraitGeneration(for: card)
+                }
+                .disabled(generatingPortraitID != nil)
+                .accessibilityIdentifier("story.handDeck.regeneratePortrait")
+                if isProtagonistCard(card) {
+                    deckAction("编辑", icon: "pencil") { onDismiss(); onOpenProfileEditor() }
+                        .accessibilityIdentifier("story.handDeck.editProfile")
+                } else {
+                    deckAction("形象", icon: "person") { onDismiss(); onOpenVisualManager() }
+                }
+                deckAction("归位", icon: "rectangle.stack") { returnDrawnCardToHand() }
+                    .accessibilityIdentifier("story.handDeck.returnToHand")
             }
-            .frame(width: cardWidth, height: 48)
-            .background(Color.black.opacity(0.46), in: Capsule())
+            .padding(.horizontal, 6)
+            .frame(width: barWidth, height: 58)
+            .background {
+                ZStack {
+                    if !solidBackdrop { Rectangle().fill(.ultraThinMaterial) }
+                    Color.black.opacity(solidBackdrop ? 0.94 : 0.76)
+                }
+                .clipShape(Capsule())
+            }
+            .overlay { Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6).allowsHitTesting(false) }
         }
+        .accessibilityAction(named: Text("上一张角色卡")) { if deckCards.count > 1 { stepDrawnCard(by: -1) } }
+        .accessibilityAction(named: Text("下一张角色卡")) { if deckCards.count > 1 { stepDrawnCard(by: 1) } }
+    }
+
+    private func deckAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: StorySafeSymbol.resolved(icon, fallback: "circle"))
+                    .font(.system(size: 15, weight: .medium)).frame(height: 18).accessibilityHidden(true)
+                Text(title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     @ViewBuilder
@@ -995,16 +1057,15 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         }
                         let traits = (s.profile?.pickedTraits ?? []) + (s.profile?.rolledTraits ?? [])
                         if !traits.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(traits.prefix(3)) { trait in
-                                        Text("\(trait.tier.title)·\(trait.name)")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(goldAccent)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3.5)
-                                            .background(goldAccent.opacity(0.15), in: Capsule())
-                                    }
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 6)], alignment: .leading, spacing: 6) {
+                                ForEach(traits) { trait in
+                                    Text("\(trait.tier.title)·\(trait.name)")
+                                        .font(.caption2.weight(.semibold))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .foregroundStyle(goldAccent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(goldAccent.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
                                 }
                             }
                         }
@@ -1079,8 +1140,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                StoryWorldCornerOrnament(motif: style.worldMotif, tint: tint.opacity(0.65))
-                    .frame(width: 76, height: 96)
+                StoryWorldSeal(motif: style.worldMotif, tint: tint, size: 22).offset(y: 40)
                 Text(monogram.isEmpty ? "角" : monogram)
                     .font(.system(size: 32, weight: .bold, design: .serif))
                     .foregroundStyle(tint)

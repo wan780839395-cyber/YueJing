@@ -25,9 +25,11 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
             case .network, .truncated: return "连接失败或回复中断。"
             case .length: return "回复达到长度限制。"
             case .refusal: return "模型拒绝了请求。"
+            case .toolCallingUnsupported, .unsupportedTools, .toolRoundLimit: return transport.localizedDescription
             default: return "未收到可用的模型回复。"
             }
         }
+        if let wire = error as? StoryModelWireError { return wire.localizedDescription }
         if let vault = error as? StoryModelVaultError {
             if case .directSendNotApproved = vault { return "后台摘要/任务直接发送尚未开启，请在模型设置「摘要/任务」或指定档案中确认开启。" }
             return vault.localizedDescription

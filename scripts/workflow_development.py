@@ -13,6 +13,7 @@ import sys
 import time
 
 import task3_test_inventory as inventory
+import workflow_native_groups as groups
 
 ROOT = Path(__file__).resolve().parents[1]
 SCOPE = 'development-targeted'
@@ -23,6 +24,8 @@ SCHEMES = {'ReaderDomainTests': 'ReaderDomain', 'YueJingHostTests': 'YueJingHost
 PACKAGE_TARGETS = {'GRDB', 'GRDB_GRDB', 'CSQLite', 'ZIPFoundation', 'ZIPFoundation_ZIPFoundation'}
 DEPENDENCIES = {'ReaderDomain': {'TXTCore', 'ReaderDomain', 'ReaderDomainTests'} | PACKAGE_TARGETS,
                 'YueJingHost': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingHostTests'} | PACKAGE_TARGETS,
+                'YueJingUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingHostTests',
+                               'YueJingUITests', 'YueJingEPUBUITests'} | PACKAGE_TARGETS,
                 'YueJingReadingUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingUITests'} | PACKAGE_TARGETS,
                 'YueJingEPUBUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingEPUBUITests'} | PACKAGE_TARGETS}
 
@@ -49,9 +52,13 @@ def git(root, *args):
 
 
 def select(plan):
-    require(set(plan) == {'schema', 'scope', 'branch', 'cases', 'build_timeout_seconds',
-                         'test_timeout_seconds', 'case_timeout_seconds', 'total_timeout_seconds'}, 'Plan fields differ')
-    require(plan['schema'] == 1 and plan['scope'] == SCOPE, 'Unknown development scope/schema')
+    require(type(plan.get('schema')) is int and plan['schema'] in (1, 2)
+            and plan.get('scope') == SCOPE, 'Unknown development scope/schema')
+    fields = {'schema', 'scope', 'branch', 'cases', 'build_timeout_seconds',
+              'test_timeout_seconds', 'case_timeout_seconds', 'total_timeout_seconds'}
+    if plan['schema'] == 2:
+        fields.update(('swift_groups', 'expanded_sha256'))
+    require(set(plan) == fields, 'Plan fields differ')
     require(re.fullmatch(r'dev/[A-Za-z0-9][A-Za-z0-9_/-]{0,79}', plan['branch']) is not None
             and '..' not in plan['branch'] and '//' not in plan['branch'], 'Unapproved development branch')
     for key, upper in [('build_timeout_seconds', 900), ('test_timeout_seconds', 480),
@@ -59,6 +66,8 @@ def select(plan):
         require(type(plan[key]) is int and 0 < plan[key] <= upper, 'Invalid budget: ' + key)
     require(plan['case_timeout_seconds'] <= plan['test_timeout_seconds'] <= plan['total_timeout_seconds']
             and plan['build_timeout_seconds'] <= plan['total_timeout_seconds'], 'Inconsistent budgets')
+    if plan['schema'] == 2:
+        return groups.select(plan)
     require(isinstance(plan['cases'], list) and 0 < len(plan['cases']) <= 24, 'Select 1..24 exact declarations')
     specs, seen = [], set()
     for row in plan['cases']:
@@ -76,10 +85,11 @@ def select(plan):
 
 def selection_summary(plan):
     specs = select(plan)
-    return dict(qualification='DEVELOPMENT_ONLY', release_qualified=False, selected_declarations=len(specs),
-                planned_executions=sum(len(inventory.PARAMETERIZED.get(s['cases'][0], {}).get('values', [None])) for s in specs),
-                native_executions=None, selected=plan['cases'],
-                not_selected_declarations=inventory.TOTAL-len(specs))
+    selected = [dict(file=rel, name=name) for spec in specs for rel, name in spec['pairs']]
+    return dict(qualification='DEVELOPMENT_ONLY', release_qualified=False, selected_declarations=len(selected),
+                planned_executions=sum(groups.executions(case['name']) for case in selected),
+                planned_invocations=len(specs), native_executions=None, selected=selected,
+                not_selected_declarations=inventory.TOTAL-len(selected))
 
 
 def check_identity(plan, env, head, clean, digest):
@@ -213,14 +223,12 @@ def build_command(scheme, destination, derived, bundle):
 
 
 def test_command(spec, destination, derived, bundle, case_timeout):
-    rel, name = spec['pairs'][0]
-    selector = rel.removesuffix('.swift') + '/' + name
-    if spec['kind'] != 'ui':
-        selector += inventory.PARAMETERIZED.get(name, {}).get('signature', '()')
+    selectors = ['-only-testing:' + rel.removesuffix('.swift') + '/' +
+                 (name if spec['kind'] == 'ui' else groups.signature(name)) for rel, name in spec['pairs']]
     return ['xcodebuild', 'test-without-building', '-project', 'YueJing.xcodeproj', '-scheme', spec['scheme'],
             '-configuration', 'Debug', '-destination', destination, '-derivedDataPath', str(derived),
             '-clonedSourcePackagesDirPath', 'build/SourcePackages', '-disableAutomaticPackageResolution',
-            '-skipPackageUpdates', '-onlyUsePackageVersionsFromResolvedFile', '-only-testing:' + selector,
+            '-skipPackageUpdates', '-onlyUsePackageVersionsFromResolvedFile', *selectors,
             '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(bundle), '-test-timeouts-enabled', 'YES',
             '-default-test-execution-time-allowance', str(case_timeout),
             '-maximum-test-execution-time-allowance', str(case_timeout), 'CODE_SIGNING_ALLOWED=NO', 'ARCHS=arm64']
@@ -282,6 +290,13 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
     runner = runner or run_logged
     exporter = exporter or export_results
     specs = select(plan)
+    grouped = plan['schema'] == 2
+    prefix = 'group' if grouped else 'case'
+
+    def label(index):
+        spec = specs[index]
+        return f"{spec['target']}-{index + 1:02d}" if len(spec['cases']) > 1 else spec['cases'][0]
+
     output.mkdir(parents=True, exist_ok=False)
     result = dict(**selection_summary(plan), builds=[], cases=[], timing={'queue_seconds': None,
                   'runner_startup_seconds': None, 'upload_seconds': None}, platform=os.name,
@@ -371,7 +386,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
 
         active_record = None
         for index, spec in enumerate(specs):
-            row = dict(index=index, name=spec['cases'][0], target=spec['target'], status='not_run')
+            row = dict(index=index, name=label(index), target=spec['target'], status='not_run')
             if spec['scheme'] in blockers:
                 row.update(status='blocked', blocked_by=blockers[spec['scheme']])
             result['cases'].append(row)
@@ -389,7 +404,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
             scheme = spec['scheme']
             derived = root/'build/development'/scheme
             products = derived/'Build/Products'
-            folder = output/f'case-{index+1:02d}'
+            folder = output/f'{prefix}-{index+1:02d}'
             folder.mkdir()
             try:
                 active_record = current
@@ -416,7 +431,10 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                     args = (str(index), spec, raw, current['exit_code'], current['timed_out'])
                     counts = parser(*args) if parser else freeze.parse_log_for_spec(*args, action=command[1])
                     require((folder/'test.xcresult').is_dir(), 'Missing native xcresult')
-                    if spec['cases'][0] in inventory.PARAMETERIZED:
+                    if grouped:
+                        groups.check_result(spec, counts, json.loads((folder/'xcresult-tests.json').read_bytes()),
+                                            json.loads((folder/'xcresult-summary.json').read_bytes()))
+                    elif spec['cases'][0] in inventory.PARAMETERIZED:
                         freeze.parameter_result(json.loads((folder/'xcresult-tests.json').read_text(encoding='utf-8')))
                     current['executions'] = counts['executions']
                     write_json(folder/'counts.json', counts)
@@ -452,7 +470,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
         raise
     finally:
         for index in range(len(result['cases']), len(specs)):
-            result['cases'].append(dict(index=index, name=specs[index]['cases'][0], status='not_run',
+            result['cases'].append(dict(index=index, name=label(index), target=specs[index]['target'], status='not_run',
                                         reason=result.get('stopped_reason', 'execution_stopped')))
         # Interrupted/blocked selections still get immutable per-item receipts.
         for row in result['builds']:
@@ -468,14 +486,19 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                     row.update(status='blocked', blocked_by=['simulator_setup'])
             if row['status'] == 'running':
                 row.update(status='failed', error='execution aborted without a terminal result')
-            folder = output/f'case-{row["index"]+1:02d}'
+            folder = output/f'{prefix}-{row["index"]+1:02d}'
             folder.mkdir(exist_ok=True)
             if not (folder/'execution.json').exists():
                 write_json(folder/'execution.json', row)
+        if grouped:
+            groups.publish_declarations(result, specs, output, write_json)
         result['timing']['execution_total_seconds'] = time.monotonic()-start
-        result['native_executions'] = sum(r.get('executions', 0) for r in result['cases']) if all(r['status']=='passed' for r in result['cases']) else None
-        result['observed_passed_executions'] = sum(r.get('executions', 0) for r in result['cases'] if r['status']=='passed')
-        result['status'] = 'passed' if all(r['status']=='passed' for r in result['cases']) else 'failed'
+        observed = sum(r.get('executions', 0) for r in result['cases'] if r['status'] == 'passed')
+        complete = (len(result['cases']) == result['selected_declarations'] and
+                    not result.get('stopped_reason') and all(r['status'] == 'passed' for r in result['cases'])
+                    and observed == result['planned_executions'])
+        result.update(native_executions=observed if complete else None, observed_passed_executions=observed,
+                      status='passed' if complete else 'failed')
         write_json(output/'development-summary.json', result)
     return result
 
@@ -591,7 +614,9 @@ def main():
         return
     plan = preflight()
     if args.action == 'preflight':
-        print(json.dumps(selection_summary(plan), indent=2))
+        summary = selection_summary(plan)
+        summary.pop('selected')
+        print(json.dumps(summary, indent=2))
         return
     prepare_runtime(ROOT, phase='resolve')
     plan = preflight()  # Recheck actual source, selection and clean checkout after resolution.

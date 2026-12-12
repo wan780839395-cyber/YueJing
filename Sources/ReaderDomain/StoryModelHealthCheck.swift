@@ -18,25 +18,29 @@ public struct StoryEndpointHealthReport: Equatable, Sendable {
 }
 
 public enum StoryModelHealthChecker: Sendable {
-    public static func checkChat(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?) async throws -> StoryEndpointHealthReport {
-        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint) { target in
-            try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint)
+    public static func checkChat(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
+                                 runtime: StoryModelRuntimeSettings = .default) async throws -> StoryEndpointHealthReport {
+        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint, runtime: runtime) { target in
+            try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
+                                              runtime: runtime, model: model)
         }
     }
 
     public static func checkSummary(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
-                                    reuseChatKey: Bool = false) async throws -> StoryEndpointHealthReport {
-        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint) { target in
+                                    reuseChatKey: Bool = false, runtime: StoryModelRuntimeSettings = .default) async throws -> StoryEndpointHealthReport {
+        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint, runtime: runtime) { target in
             try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
-                                              preferSummaryVaultKey: true, reuseChatKey: reuseChatKey)
+                                              preferSummaryVaultKey: true, reuseChatKey: reuseChatKey, runtime: runtime, model: model)
         }
     }
 
     public static func checkOnboarding(endpoint: String, model: String, apiKey: String, approvedLANEndpoint: String?,
-                                       reuseSummaryKey: Bool = false, reuseChatKey: Bool = false) async throws -> StoryEndpointHealthReport {
-        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint) { target in
+                                       reuseSummaryKey: Bool = false, reuseChatKey: Bool = false,
+                                       runtime: StoryModelRuntimeSettings = .default) async throws -> StoryEndpointHealthReport {
+        try await check(.chat, endpoint: endpoint, model: model, approvedLANEndpoint: approvedLANEndpoint, runtime: runtime) { target in
             try await StoryModelCatalog.fetch(endpoint: target, apiKey: apiKey, approvedLANEndpoint: approvedLANEndpoint,
-                                              preferOnboardingVaultKey: true, reuseSummaryKey: reuseSummaryKey, reuseChatKey: reuseChatKey)
+                                              preferOnboardingVaultKey: true, reuseSummaryKey: reuseSummaryKey, reuseChatKey: reuseChatKey,
+                                              runtime: runtime, model: model)
         }
     }
 
@@ -57,6 +61,7 @@ public enum StoryModelHealthChecker: Sendable {
 
     // Inject operations rather than sessions: a test transport never receives a key or request body.
     static func check(_ kind: Report.Kind, endpoint: String, model: String, approvedLANEndpoint: String?,
+                      runtime: StoryModelRuntimeSettings = .default,
                       probeFetch: Probe? = nil, canReuseChatKey: (String) -> Bool = {
                           !StoryImageModelVault.hasSavedKey() && StoryModelVault.hasSavedKey(sameOriginAs: $0)
                       }, catalogFetch: (String) async throws -> [String]) async throws -> Report {
@@ -70,7 +75,9 @@ public enum StoryModelHealthChecker: Sendable {
             return .init(kind: kind, status: status, latencyMs: latency, headline: headline, detail: detail,
                          matchedModelInCatalog: matched, suggestedModelName: suggestion, suggestedAction: action)
         }
-        let normalized = kind == .image ? StoryImageModelVault.normalizedEndpoint(endpoint) : StoryModelVault.normalizedEndpoint(endpoint)
+        let normalized = kind == .image ? StoryImageModelVault.normalizedEndpoint(endpoint)
+            : StoryModelVault.normalizedEndpoint(endpoint, kind: runtime.protocolSettings.kind,
+                                                 model: model.isEmpty ? "catalog" : model, streamEnabled: runtime.streamEnabled)
         guard let target = normalized, let url = URL(string: target) else {
             return report(.failed, "地址无效", "请检查服务商的接口地址。")
         }
@@ -99,7 +106,8 @@ public enum StoryModelHealthChecker: Sendable {
             start = DispatchTime.now().uptimeNanoseconds
             let models = try await catalogFetch(target)
             try Task.checkCancellation()
-            guard !model.isEmpty else { return report(.ok, "连通成功", "模型列表包含 \(models.count) 项。") }
+            let scope = kind == .chat ? "本次只查询模型目录，尚未验证生成、流式或工具调用。" : ""
+            guard !model.isEmpty else { return report(.ok, "连通成功", "模型列表包含 \(models.count) 项。" + scope) }
             let exact = models.contains(model)
             if !exact, let best = suggestion(for: model, in: models) {
                 return report(.warning, "发现相近的模型名", "输入的名称不在列表中，可采用建议的注册名称。", .useModelSuggestion(best), matched: false)
@@ -116,8 +124,8 @@ public enum StoryModelHealthChecker: Sendable {
                     return report(.ok, "连通成功", "模型列表中有此模型；本次未生图。如需验证网关是否转发 /v1/images/generations，请点「试画测试」。", matched: true)
                 }
             }
-            return exact ? report(.ok, "连通成功", "在模型列表中找到完全匹配的名称。", matched: true)
-                         : report(.warning, "未找到此模型名", "模型列表可访问，请核对填写的模型名。", matched: false)
+            return exact ? report(.ok, "连通成功", "在模型列表中找到完全匹配的名称。" + scope, matched: true)
+                         : report(.warning, "未找到此模型名", "模型列表可访问，请核对填写的模型名。" + scope, matched: false)
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             switch error {

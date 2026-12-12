@@ -291,7 +291,7 @@ public enum StoryImageGenerator {
         add("Visible prop", sheet.weaponAndPropsTokens); add("Setting", stylePrompt)
         if let stylePreset { add("Rendering", stylePreset.promptTokens) }
         if sheet.isProtagonist, let profile {
-            add("Secondary visual context", String((profile.polishedDossier ?? "").prefix(300)))
+            add("Secondary visual context", profile.polishedDossier ?? "")
             add("Subject", [profile.gender, profile.age].filter { !$0.isEmpty }.joined(separator: ", "))
             add("Profile role context", ([profile.identity, profile.personality] + profile.traits.sorted { $0.key < $1.key }.map(\.value)).filter { !$0.isEmpty }.joined(separator: "; "))
         } else { add("Profile role context", [sheet.roleTag, sheet.notes, sheet.favorabilityImpression].filter { !$0.isEmpty }.joined(separator: "; ")) }

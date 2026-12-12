@@ -243,7 +243,7 @@ struct StoryTavernCoreTests {
         #expect(hit.guarded == ["secret"] && hit[.afterHistory]?.map(\.content) == ["ordinary"])
     }
 
-    @Test func recursiveWorldInfoUsesOnlyThreeRoundsAndNeverRepeatsEntries() {
+    @Test func recursiveWorldInfoStopsAtFixedPointAndNeverRepeatsEntries() {
         let book = StoryWorldBook(entries: [
             .init("第四轮", keywords: ["终点"]),
             .init("终点", keywords: ["路标"]),
@@ -253,7 +253,14 @@ struct StoryTavernCoreTests {
             .init("禁用", enabled: false, keywords: ["地图"])
         ])
         let hits = book.references(turns: [], action: "起点")
-        #expect(hits[.beforeHistory]?.map(\.content) == ["终点", "路标和起点", "地图"])
+        #expect(hits[.beforeHistory]?.map(\.content) == ["第四轮", "终点", "路标和起点", "地图"])
+        // A cycle stops when no new row is admitted. An unrelated long chain is not cut
+        // short merely because an earlier build used a fixed number of scan passes.
+        let chain: [StoryWorldBookEntry] = (0..<8).map { index in
+            .init("point-\((index + 1) % 8)", keywords: ["point-\(index)"])
+        }
+        let cycle = StoryWorldBook(entries: chain).references(turns: [], action: "point-0")
+        #expect(cycle[.beforeHistory]?.map(\.content) == chain.map(\.content))
         #expect(book.references(turns: [], action: "地图")[.beforeHistory]?.contains { $0.content == "不可递归" } == true)
     }
 

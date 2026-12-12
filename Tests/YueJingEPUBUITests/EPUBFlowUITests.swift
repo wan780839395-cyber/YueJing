@@ -383,9 +383,13 @@ final class EPUBFlowUITests: XCTestCase {
         let tab = app.buttons[tabID]
         waitHittable(tab, expectedID: tabID); tab.tap()
         let field = app.textFields["book.search.query"]
-        waitHittable(field, expectedID: "book.search.query"); field.tap(); field.typeText(query + "\n")
+        waitHittable(field, expectedID: "book.search.query")
+        XCTAssertTrue(tab.isSelected)
+        XCTAssertEqual(tab.value as? String, "已选择")
+        field.tap(); field.typeText(query + "\n")
         let hit = app.buttons["book.search.hit.0"].firstMatch
         waitHittable(hit, expectedID: "book.search.hit.0")
+        XCTAssertEqual(field.value as? String, query)
         XCTAssertTrue(hit.label.contains(query), "Result must contain the searched text")
         return hit
     }
@@ -494,8 +498,11 @@ final class EPUBFlowUITests: XCTestCase {
             XCTAssertEqual(field.value as? String, "test")
             XCTAssertEqual(txt.value as? String, "已选择")
             XCTAssertFalse(row.exists)
-            app.buttons["library.shelf.filter.all"].tap()
-            XCTAssertTrue(shelfRow(titled: "EPUBTest-NoCover-B", app).exists)
+            let all = app.buttons["library.shelf.filter.all"]
+            waitHittable(all, expectedID: "library.shelf.filter.all"); all.tap()
+            let remaining = shelfRow(titled: "EPUBTest-NoCover-B", app)
+            XCTAssertTrue(remaining.waitForExistence(timeout: 10))
+            XCTAssertTrue(remaining.exists)
             XCTAssertEqual(field.value as? String, "test")
         }
     }

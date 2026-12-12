@@ -346,10 +346,11 @@ struct BookSearchView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
-                    (isQueryTooLong ? appearance.sealAccent : appearance.edge).opacity(0.8),
-                    lineWidth: 0.7
+                    isQueryTooLong ? appearance.sealAccent : queryFocused ? appearance.accent : appearance.edge,
+                    lineWidth: queryFocused || isQueryTooLong ? 1.3 : 0.7
                 )
                 .allowsHitTesting(false)
+                .yueMotion(value: queryFocused)
         }
     }
 
@@ -426,9 +427,10 @@ struct BookSearchView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    Text(hit.snippet)
+                    Text(BookSearchExcerpt.highlighted(hit.snippet, query: trimmedQuery, color: appearance.accentSoft))
                         .font(.system(.subheadline, design: .serif))
                         .foregroundStyle(appearance.foreground)
+                        .lineSpacing(3)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -449,7 +451,7 @@ struct BookSearchView: View {
             }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReaderPressedCardStyle(tint: appearance.accent))
         .disabled(!canInteract || isRunning)
         .opacity((!canInteract || isRunning) ? 0.5 : 1)
         .accessibilityLabel("\(chapterTitle)，第 \(ordinal) 条匹配，\(hit.snippet)")

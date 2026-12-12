@@ -6,6 +6,19 @@ public struct StoryQuickAction: Codable, Identifiable, Sendable, Equatable {
     public var title: String
     public var draftText: String?
     public var variableUpdates: [String: String]
+    public var quickReply: StoryQuickReplyDefinition?
+    /// Set only by a local choice, never decoded from the imported set's trigger flags.
+    public var offersEventPreviews: Bool?
+    public var autoApplyLocalVariables: Bool?
+    public var showInComposer: Bool?
+    /// Only the runtime projection has scopes. A saved button carries no linkage or authority.
+    var activeSetScopes: [StoryQuickReplyScope]?
+    public var isActive: Bool { activeSetScopes?.isEmpty != true }
+    public var isVisible: Bool { isActive && (showInComposer ?? !(quickReply?.hidden ?? false)) }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, draftText, variableUpdates, quickReply, offersEventPreviews, autoApplyLocalVariables, showInComposer
+    }
 
     public init(id: UUID = UUID(), title: String, draftText: String? = nil, variableUpdates: [String: String] = [:]) {
         self.id = id
@@ -14,32 +27,58 @@ public struct StoryQuickAction: Codable, Identifiable, Sendable, Equatable {
         self.variableUpdates = variableUpdates
     }
 
-    /// Imports data only. Literal /setvar assignments may be separated by newlines or pipes;
-    /// other commands remain editable text, never executable hooks.
+    /// Keep the original reply and flags, plus a literal fallback for old draft-only callers.
     public static func importSillyTavernQuickRepliesJSON(_ data: Data) throws -> [Self] {
-        struct Reply: Decodable { let label: String; let message: String }
-        struct Export: Decodable { let qrList: [Reply] }
-        return try JSONDecoder().decode(Export.self, from: data).qrList.map { reply in
-            var updates: [String: String] = [:]
-            var draft: [String] = []
-            for line in reply.message.components(separatedBy: "\n") {
-                var text: [String] = []
-                for part in line.components(separatedBy: "|") {
-                    let words = part.split(maxSplits: 2, whereSeparator: \.isWhitespace)
-                    if words.count == 3, words[0] == "/setvar" {
-                        let key = words[1].hasPrefix("key=") ? words[1].dropFirst(4) : words[1]
-                        if !key.isEmpty {
-                            updates[String(key)] = words[2].trimmingCharacters(in: .whitespacesAndNewlines)
-                            continue
-                        }
-                    }
-                    text.append(part)
-                }
-                if !text.isEmpty { draft.append(text.joined(separator: "|")) }
+        typealias Object = [String: Any]
+        let raw = try JSONSerialization.jsonObject(with: data)
+        let wrapped = (raw as? Object)?["quickReplyPresets"] as? [Object]
+        let exports = wrapped ?? (raw as? [Object]) ?? (raw as? Object).map { [$0] } ?? []
+        guard !exports.isEmpty else { throw StoryGenerationError.unsupported }
+        return try exports.flatMap { rawSet -> [Self] in
+            let set = try normalizedReplySet(rawSet)
+            guard let list = set["qrList"] as? [Object] else { throw StoryGenerationError.unsupported }
+            let attributes = StoryTavernHostData.sanitized(set.filter {
+                !["qrList", "quickReplySlots", "name", "version", "disableSend", "placeBeforeInput", "injectInput"].contains($0.key)
+            })
+            let stored = attributes.isEmpty ? nil : try JSONSerialization.data(withJSONObject: attributes, options: [.sortedKeys])
+            return try list.enumerated().map { index, row in
+                guard let message = row["message"] as? String else { throw StoryGenerationError.unsupported }
+                let title = [row["label"], row["title"], row["icon"]].compactMap { $0 as? String }
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? "快捷回复 \(index + 1)"
+                var definition = StoryQuickReplyDefinition(
+                    setName: set["name"] as? String ?? "", message: message,
+                    hidden: row["isHidden"] as? Bool == true, disableSend: set["disableSend"] as? Bool == true,
+                    injectInput: set["injectInput"] as? Bool == true, placeBeforeInput: set["placeBeforeInput"] as? Bool == true,
+                    events: StoryQuickReplyEvent.allCases.filter { row[$0.rawValue] as? Bool == true },
+                    source: try JSONSerialization.data(withJSONObject: StoryTavernHostData.sanitized(row), options: [.sortedKeys]))
+                definition.setAttributes = stored
+                var result = literalFallback(message, title: title)
+                result.quickReply = definition
+                return result
             }
-            let message = updates.isEmpty ? reply.message : draft.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            return Self(title: reply.label, draftText: message.isEmpty ? nil : message, variableUpdates: updates)
         }
+    }
+
+    private static func literalFallback(_ message: String, title: String) -> Self {
+        var updates: [String: String] = [:]
+        var draft: [String] = []
+        for line in message.components(separatedBy: "\n") {
+            var text: [String] = []
+            for part in line.components(separatedBy: "|") {
+                let words = part.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+                if words.count == 3, words[0] == "/setvar" {
+                    let key = words[1].hasPrefix("key=") ? words[1].dropFirst(4) : words[1]
+                    if !key.isEmpty {
+                        updates[String(key)] = words[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                        continue
+                    }
+                }
+                text.append(part)
+            }
+            if !text.isEmpty { draft.append(text.joined(separator: "|")) }
+        }
+        let output = updates.isEmpty ? message : draft.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self(title: title, draftText: output.isEmpty ? nil : output, variableUpdates: updates)
     }
 }
 
@@ -178,6 +217,11 @@ struct StoryPluginHost: Sendable {
     private var branches: [UUID: [String: String]] = [:]
     fileprivate var analyses: [UUID: [Task<StorySummaryDraft?, Never>]] = [:]
 
+    mutating func invalidateAnalyses(sessionID: UUID) {
+        for task in analyses.removeValue(forKey: sessionID) ?? [] { task.cancel() }
+        branches.removeValue(forKey: sessionID)
+    }
+
     static let xbDeclarations: [StoryDeclarativePluginSpec.Tool] = [
         .init(name: "xb_get_var", description: "读取分支变量（点号路径）。", arguments: ["key": "变量路径"]),
         .init(name: "xb_set_var", description: "设置分支变量（点号路径）。", arguments: ["key": "变量路径", "value": "新值"]),
@@ -229,7 +273,9 @@ struct StoryPluginHost: Sendable {
     static func branchTools() -> [StoryModelTool] {
         let empty = #"{"type":"object","properties":{},"additionalProperties":false}"#
         func tool(_ name: String, _ description: String, _ schema: String, _ handler: @escaping StoryToolHandler) -> StoryModelTool {
-            StoryModelTool(name: name, description: description, parameters: Data(schema.utf8), handler: handler)
+            var builtIn = StoryModelTool(name: name, description: description, parameters: Data(schema.utf8), handler: handler)
+            builtIn.supportsLocalPreview = true
+            return builtIn
         }
         @Sendable func object(_ args: Data, allowing keys: Set<String>) throws -> [String: Any] {
             guard let fields = try JSONSerialization.jsonObject(with: args) as? [String: Any], Set(fields.keys).isSubset(of: keys)
@@ -278,10 +324,10 @@ struct StoryPluginHost: Sendable {
     }
 
     func beforePromptBuild(sessionID: UUID, action: String, plugins: [any StoryNativePlugin],
-                           variables: [String: String],
+                           variables: [String: String], storedValues: [String: String]? = nil,
                            chatMessages: [StoryPluginContext.ChatMessageSnapshot] = [],
                            worldBookEntries: [StoryPluginContext.WorldBookSnapshot] = []) -> StoryPluginAttempt {
-        let values = plugins.isEmpty ? [:] : (branches[sessionID] ?? [:])
+        let values = plugins.isEmpty ? [:] : (storedValues ?? branches[sessionID] ?? [:])
         var context = StoryPluginContext(sessionID: sessionID, action: action, values: values)
         context.macroVariables = variables
         context.chatMessages = chatMessages

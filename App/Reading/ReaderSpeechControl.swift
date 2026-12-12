@@ -5,21 +5,30 @@ struct ReaderSpeechControl: View {
     @ObservedObject var session: ReaderSpeechSession
     let available: Bool
     let start: @MainActor () -> Void
+    let appearance: ReaderToolAppearance
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             if session.isActive {
-                AdaptiveSpeechTransportLayout(horizontalSpacing: 14, verticalSpacing: 0) {
+                AdaptiveSpeechTransportLayout(horizontalSpacing: 10, verticalSpacing: 4) {
                     transport
                 }
             } else {
-                Button(action: start) { Label("听书", systemImage: "headphones").frame(minHeight: 44) }
-                    .disabled(!available)
-                    .accessibilityHint("用系统语音从当前位置开始朗读")
-                    .accessibilityIdentifier("reader.speech.start")
+                Button(action: start) {
+                    Label("听书", systemImage: "headphones")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent, role: .primary))
+                .disabled(!available)
+                .accessibilityHint("用系统语音从当前位置开始朗读")
+                .accessibilityIdentifier("reader.speech.start")
             }
             if let notice = session.notice {
-                Text(notice).font(.footnote).foregroundStyle(.secondary)
+                Text(notice).font(.footnote).foregroundStyle(appearance.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("reader.speech.notice")
             }
         }
         .font(.subheadline)
@@ -29,8 +38,11 @@ struct ReaderSpeechControl: View {
     @ViewBuilder private var transport: some View {
         let paused = session.phase == .paused
         Button { paused ? session.resume() : session.pause() } label: {
-            Label(paused ? "继续" : "暂停", systemImage: paused ? "play.fill" : "pause.fill").frame(minHeight: 44)
+            Label(paused ? "继续" : "暂停", systemImage: paused ? "play.fill" : "pause.fill")
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
         }
+        .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent, role: .primary))
         .accessibilityLabel(paused ? "继续听书" : "暂停听书")
         .accessibilityIdentifier("reader.speech.toggle")
         Menu {
@@ -49,11 +61,13 @@ struct ReaderSpeechControl: View {
         .accessibilityHint("从下一句开始使用所选语速")
         .accessibilityIdentifier("reader.speech.rate")
         Button { session.stop() } label: { Text("结束听书").frame(minHeight: 44) }
+            .buttonStyle(ReaderCompactButtonStyle(tint: appearance.sealAccent))
             .accessibilityIdentifier("reader.speech.stop")
         if session.isActive && !session.isFollowing {
             Button { session.returnToSpeech() } label: {
                 Text("回到朗读处").frame(minHeight: 44)
             }
+            .buttonStyle(ReaderCompactButtonStyle(tint: appearance.accent))
             .accessibilityLabel("回到朗读处")
             .accessibilityHint("回到当前朗读位置并继续跟随")
             .accessibilityIdentifier("reader.speech.return")
@@ -61,7 +75,9 @@ struct ReaderSpeechControl: View {
     }
 }
 
-private struct AdaptiveSpeechTransportLayout: Layout {
+/// Measure a single set of controls. Narrow sheets and large type stack the
+/// very same buttons without mounting a second transport or observer.
+struct AdaptiveSpeechTransportLayout: Layout {
     let horizontalSpacing: CGFloat
     let verticalSpacing: CGFloat
 

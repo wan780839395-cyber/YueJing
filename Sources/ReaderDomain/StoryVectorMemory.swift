@@ -7,12 +7,30 @@ public struct StoryVectorMemoryConfig: Sendable {
         case currentEndpoint(model: String)
         /// An explicit HTTPS destination uses only its own request-local credential.
         case custom(endpoint: URL, model: String, apiKey: String = "")
+        /// App selection. Contains only the reviewed destination and a revocable authorization ID.
+        case approved(StoryEmbeddingApproval)
     }
     public var enabled: Bool
     public var topK: Int
     public var remote: Remote?
-    public init(enabled: Bool = false, topK: Int = 3, remote: Remote? = nil) {
+    public var localWindow: Int
+    public init(enabled: Bool = false, topK: Int = 3, remote: Remote? = nil, localWindow: Int = 240) {
+        self.localWindow = localWindow
         self.enabled = enabled; self.topK = topK; self.remote = remote
+    }
+
+    public var retrievalSummary: String {
+        guard enabled, topK > 0 else { return "向量记忆已关闭" }
+        guard let remote else { return "本机整幕检索 · 每段最多 \(localWindow) 字 · Top-\(topK)" }
+        switch remote {
+        case .approved(let choice):
+            let kind = choice.profile == nil ? "同源嵌入" : "独立嵌入"
+            return "\(kind) · \(choice.model) · \(StoryModelVault.displayEndpoint(choice.endpoint)) · Top-\(topK)"
+        case .currentEndpoint(let model):
+            return "同源嵌入 · \(model) · Top-\(topK)"
+        case .custom(let endpoint, let model, _):
+            return "独立嵌入 · \(model) · \(StoryModelVault.displayEndpoint(endpoint.absoluteString)) · Top-\(topK)"
+        }
     }
 }
 
@@ -22,9 +40,15 @@ public protocol StoryEmbeddingProvider: Sendable {
     func embeddings(for texts: [String]) async throws -> [[Double]]
 }
 
+/// Remote history is deliberately narrower than on-device retrieval.
+protocol StoryRemoteEmbeddingProvider: StoryEmbeddingProvider {}
+
 /// Stable hashed character frequencies work on unsegmented Chinese and survive process restarts.
 struct LocalStoryEmbedding: StoryEmbeddingProvider {
     let spaceID = "character-frequency-512-v1"
+    // The existing table has one slot per branch/turn. A preview must not evict a reviewed
+    // remote index and cause a fresh upload of the entire chat on the next direct send.
+    var preserveRemoteIndex = StoryEmbeddingModelVault.hasSelection()
     func embeddings(for texts: [String]) async throws -> [[Double]] {
         texts.map { text in
             var bins = Array(repeating: 0.0, count: 512)
@@ -47,28 +71,31 @@ enum StoryEmbeddingError: LocalizedError {
     }
 }
 
-struct RemoteStoryEmbedding: StoryEmbeddingProvider {
+struct RemoteStoryEmbedding: StoryRemoteEmbeddingProvider {
     let target: URL, model: String
     private let chat: StoryModelConfiguration
     private let customKey: String?
+    private let approval: StoryEmbeddingApproval?
     var spaceID: String {
-        "remote:" + Data(SHA256.hash(data: Data((target.absoluteString + "\n" + model).utf8))).base64EncodedString()
+        let revision = approval?.profile?.revision ?? chat.embeddingBindingID
+        let space = [target.absoluteString, model, revision?.uuidString ?? ""].joined(separator: "\n")
+        return "remote-prose-v2:" + Data(SHA256.hash(data: Data(space.utf8))).base64EncodedString()
     }
 
     init(_ remote: StoryVectorMemoryConfig.Remote, chat: StoryModelConfiguration) throws {
         self.chat = chat
         switch remote {
         case .currentEndpoint(let model):
-            let suffix = "/chat/completions"
-            var path = chat.endpoint.absoluteString
-            if path.hasSuffix("/") { path.removeLast() }
-            guard path.hasSuffix(suffix), let url = URL(string: String(path.dropLast(suffix.count)) + "/embeddings")
+            guard let url = URL(string: try StoryEmbeddingApproval.sibling(of: chat))
             else { throw StoryModelVaultError.invalidEndpoint }
-            target = url; self.model = model; customKey = nil
+            target = url; self.model = model; customKey = nil; approval = nil
         case .custom(let url, let model, let key):
             guard url.baseURL == nil else { throw StoryModelVaultError.invalidEndpoint }
             if !key.isEmpty { try StoryModelVault.validateKey(key) }
-            target = url; self.model = model; customKey = key
+            target = url; self.model = model; customKey = key; approval = nil
+        case .approved(let frozen):
+            target = try frozen.validatedTarget(for: chat)
+            model = frozen.model; customKey = nil; approval = frozen
         }
         // A chat-specific cleartext approval never authorizes uploading text to another path.
         guard target.scheme?.lowercased() == "https", target.path.hasSuffix("/embeddings")
@@ -77,26 +104,47 @@ struct RemoteStoryEmbedding: StoryEmbeddingProvider {
         guard checked.endpoint.absoluteString == target.absoluteString else { throw StoryModelVaultError.invalidEndpoint }
     }
 
-    func request(for texts: [String], record: StoryModelVault.Record?) throws -> URLRequest {
-        // This happens before the chat preview. Recheck live direct-send consent on every batch.
-        let chatKey = try StoryModelVault.credential(for: chat, record: record, requireDirectApproval: true)
-        var request = StoryModelSessionPolicy.request(to: target, key: customKey ?? chatKey)
+    func request(for texts: [String], record: StoryModelVault.Record?,
+                 store: StoryEmbeddingModelVault.Store = .live) throws -> URLRequest {
+        try Task.checkCancellation()
+        let body = try JSONSerialization.data(withJSONObject: ["model": model, "input": texts])
+        // Each batch uses the exact live record and consent, even after a cached or delayed preview.
+        let key: String
+        if let approval { key = try store.credential(for: approval, chat: chat) }
+        else {
+            let chatKey = try StoryModelVault.credential(for: chat, record: record, requireDirectApproval: true)
+            key = customKey ?? chatKey
+        }
+        var request = StoryModelSessionPolicy.request(to: target, key: key)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "input": texts])
+        request.httpBody = body
         return request
+    }
+
+    static func decode(_ data: Data, count: Int) throws -> [[Double]] {
+        struct Item: Decodable { let index: Int; let embedding: [Double] }
+        struct Reply: Decodable { let data: [Item] }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else { throw StoryEmbeddingError.invalidResponse }
+        let items = reply.data.sorted { $0.index < $1.index }
+        guard items.count == count, let width = items.first?.embedding.count, width > 0,
+              items.enumerated().allSatisfy({ $0.offset == $0.element.index && $0.element.embedding.count == width })
+        else { throw StoryEmbeddingError.invalidResponse }
+        return items.map(\.embedding)
     }
 
     func embeddings(for texts: [String]) async throws -> [[Double]] {
         try Task.checkCancellation()
-        let request = try self.request(for: texts, record: StoryModelVault.read())
+        let record: StoryModelVault.Record?
+        if approval == nil { record = try StoryModelVault.readRecord(matching: chat) }
+        else { record = nil }
+        let request = try self.request(for: texts, record: record)
         let settings = StoryModelSessionPolicy.settings(for: target)
         settings.timeoutIntervalForResource = 30
         let session = URLSession(configuration: settings, delegate: StoryModelSessionPolicy(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        struct Item: Decodable { let index: Int; let embedding: [Double] }
-        struct Reply: Decodable { let data: [Item] }
         do {
+            try Task.checkCancellation()
             let (bytes, response) = try await session.bytes(for: request)
             let task = bytes.task
             return try await withTaskCancellationHandler {
@@ -106,12 +154,14 @@ struct RemoteStoryEmbedding: StoryEmbeddingProvider {
                     guard data.count < StoryBuffer.maxBytes else { throw StoryEmbeddingError.invalidResponse }
                     data.append(byte)
                 }
-                let items = try JSONDecoder().decode(Reply.self, from: data).data.sorted { $0.index < $1.index }
-                guard items.map(\.index) == Array(texts.indices) else { throw StoryEmbeddingError.invalidResponse }
-                return items.map(\.embedding)
+                try Task.checkCancellation()
+                let result = try Self.decode(data, count: texts.count)
+                if let approval { _ = try StoryEmbeddingModelVault.Store.live.credential(for: approval, chat: chat) }
+                return result
             } onCancel: { task.cancel() }
         } catch {
             try Task.checkCancellation()
+            if error is StoryEmbeddingConsentError || error is StoryModelVaultError { throw error }
             throw (error as? StoryEmbeddingError) ?? .requestFailed
         }
     }
@@ -122,9 +172,16 @@ struct StoryVectorRow: Sendable {
 }
 
 enum StoryVectorMemory {
+    /// Historical input to a separate provider is derived from the active, non-hidden reply
+    /// alone. Do not run prompt replacements here, as those can expand private variables.
+    static func remoteProse(_ turn: StoryTurn) -> String {
+        guard !turn.isHearingProjection, turn.canContinueReply, let raw = turn.assistantText else { return "" }
+        return StoryFrontendBlockParser.narrativeProse(in: raw)
+    }
+
     /// Scale before squaring to keep finite, nonzero embeddings comparable regardless of magnitude.
     static func unit(_ vector: [Double]) -> [Double]? {
-        guard (1...8192).contains(vector.count), vector.allSatisfy(\.isFinite),
+        guard !vector.isEmpty, vector.allSatisfy(\.isFinite),
               let scale = vector.map({ abs($0) }).max(), scale > 0 else { return nil }
         let scaled = vector.map { $0 / scale }
         let norm = sqrt(scaled.reduce(0) { $0 + $1 * $1 })
@@ -134,26 +191,80 @@ enum StoryVectorMemory {
     static func references(sessionID: UUID, turns: [StoryTurn], action: String, topK: Int,
                            store: LibraryStore, provider: any StoryEmbeddingProvider,
                            regex: StoryRegexPipeline) async throws -> [String] {
-        let summaries = try await store.savedStorySummaries(sessionID: sessionID)
-        let latest = Dictionary(summaries.map { ($0.turnID, $0.text) }, uniquingKeysWith: { _, new in new })
+        try await recall(sessionID: sessionID, turns: turns, action: action, topK: topK,
+                         store: store, provider: provider, regex: regex).map(\.formatted)
+    }
+
+    static func recall(sessionID: UUID, turns: [StoryTurn], action: String, topK: Int,
+                       store: LibraryStore, provider: any StoryEmbeddingProvider,
+                       regex: StoryRegexPipeline, localWindow: Int = 240,
+                       revision: Int? = nil) async throws -> [StoryHistoryReference] {
+        guard topK > 0 else { return [] }
+        let remote = provider is any StoryRemoteEmbeddingProvider
+        let local = provider as? LocalStoryEmbedding
+        let queryText = local == nil ? action : StoryDataBankText.query(action: action, turns: turns)
+        let search = StoryHistoryPassageSearch(query: queryText, size: localWindow)
+        let depths = StoryRegexPipeline.visibleMessageDepths(in: turns, includingInput: !action.isEmpty)
+        var latest: [UUID: String] = [:]
+        if !remote {
+            let summaries = try await store.savedStorySummaries(sessionID: sessionID)
+            let safe = Set(turns.prefix { !$0.isHearingProjection }.map(\.id))
+            for summary in summaries where safe.contains(summary.turnID) { latest[summary.turnID] = summary.text }
+        }
         let cached = try await store.storyVectorRows(sessionID: sessionID, space: provider.spaceID)
         var rows: [StoryVectorRow] = [], missing: [(Int, String)] = []
-        for turn in turns {
-            let text = regex.apply(.promptHistory, to: latest[turn.id] ?? turn.narration, placement: .narration)
-            let snippet = String(text.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !snippet.isEmpty, snippet.utf8.count <= 4096 else { continue }
-            if let hit = cached[turn.sequence], hit.snippet == snippet { rows.append(hit) }
-            else { missing.append((turn.sequence, snippet)) }
+        var candidates: [Int: StoryHistoryReference] = [:]
+        var lexical: [Int: Double] = [:]
+        for (offset, turn) in turns.enumerated() where !turn.isSystem && turn.messageKind != .ooc {
+            try Task.checkCancellation()
+            let regex = regex.forHistory(turn)
+            let reference: StoryHistoryReference
+            if local != nil {
+                var pieces: [(StoryHistoryReference.Origin, String)] = []
+                if let summary = latest[turn.id] {
+                    pieces.append((.summary, StoryFrontendBlockParser.narrativeProse(in: summary)))
+                }
+                let depth = turns.count - offset - 1
+                if let reply = turn.assistantText {
+                    let text = regex.apply(.promptHistory, to: reply, placement: .narration, depth: depth,
+                                           visibleMessageDepth: depths[turn.sequence].narration)
+                    pieces.append((.narration, StoryFrontendBlockParser.narrativeProse(in: text)))
+                }
+                if let user = turn.userText {
+                    let text = regex.apply(.promptHistory, to: user, placement: .action, depth: depth,
+                                           visibleMessageDepth: depths[turn.sequence].action)
+                    pieces.append((.player, StoryFrontendBlockParser.narrativeProse(in: text)))
+                }
+                guard let (selected, score) = try search.best(sequence: turn.sequence, sources: pieces) else { continue }
+                reference = selected
+                lexical[turn.sequence] = score
+            } else {
+                // Do not expand the reviewed upload boundary when the user
+                // changes the size of an on-device retrieval passage.
+                let text = remote ? remoteProse(turn)
+                    : regex.apply(.promptHistory, to: latest[turn.id] ?? turn.narration, placement: .narration)
+                let snippet = String(text.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !snippet.isEmpty else { continue }
+                reference = .init(sequence: turn.sequence, origin: !remote && latest[turn.id] != nil ? .summary : .narration,
+                                  excerpt: snippet)
+            }
+            candidates[turn.sequence] = reference
+            if let hit = cached[turn.sequence], hit.snippet.utf8.elementsEqual(reference.excerpt.utf8) {
+                rows.append(hit)
+            } else {
+                missing.append((turn.sequence, reference.excerpt))
+            }
         }
         guard !rows.isEmpty || !missing.isEmpty else { return [] }
         // Batch cache misses with the query. Only the derived index, never the action, is persisted.
-        let texts = [action] + missing.map { $0.1 }
+        let texts = [queryText] + missing.map { $0.1 }
         var vectors: [[Double]] = []
         for start in stride(from: 0, to: texts.count, by: 8) {
             try Task.checkCancellation()
+            if remote, let revision { try await store.checkStoryVectorSource(sessionID: sessionID, revision: revision) }
             let batch = Array(texts[start..<min(start + 8, texts.count)])
             let result = try await provider.embeddings(for: batch)
-            guard result.count == batch.count, result.allSatisfy({ (1...8192).contains($0.count) && $0.allSatisfy(\.isFinite) })
+            guard result.count == batch.count, result.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isFinite) })
             else { throw StoryEmbeddingError.invalidResponse }
             vectors += result
         }
@@ -163,12 +274,16 @@ enum StoryVectorMemory {
         }
         rows += newRows
         guard rows.allSatisfy({ $0.vector.count == vectors[0].count }) else { throw StoryEmbeddingError.invalidResponse }
-        if !newRows.isEmpty { try await store.saveStoryVectors(newRows, sessionID: sessionID, space: provider.spaceID) }
+        if !newRows.isEmpty, local?.preserveRemoteIndex != true {
+            try await store.saveStoryVectors(newRows, sessionID: sessionID, space: provider.spaceID, revision: revision)
+        }
         guard let query = unit(vectors[0]) else { return [] }
         let ranked = rows.compactMap { row -> (StoryVectorRow, Double)? in
             guard let candidate = unit(row.vector) else { return nil }
-            return (row, zip(query, candidate).reduce(0) { $0 + $1.0 * $1.1 })
+            let score = zip(query, candidate).reduce(0.0) { $0 + $1.0 * $1.1 }
+            if local != nil && score <= 0 && (lexical[row.sequence] ?? 0) <= 0 { return nil }
+            return (row, score + (lexical[row.sequence] ?? 0))
         }.sorted { $0.1 == $1.1 ? $0.0.sequence > $1.0.sequence : $0.1 > $1.1 }
-        return ranked.prefix(topK).map { "第\($0.0.sequence)幕：\($0.0.snippet)" }
+        return ranked.prefix(topK).compactMap { candidates[$0.0.sequence] }
     }
 }

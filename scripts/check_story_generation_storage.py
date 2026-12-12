@@ -4,7 +4,19 @@ from pathlib import Path
 from check_story_preset_storage import V10,V11,V12,SOURCE as _,DOMAIN,SCHEMA,SESSION
 
 V13=re.search(r'registerMigration\("v13-story-model-turns"\).*?"""(.*?)"""',SCHEMA,re.S)[1]
-ORIGINS,CHECK,TURN,ORIGIN=re.findall(r'sql: """(.*?)"""',(DOMAIN/'StoryGenerationRows.swift').read_text('utf8'),re.S)
+_statements = re.findall(r'sql: """(.*?)"""', (DOMAIN/'StoryGenerationRows.swift').read_text('utf8'), re.S)
+
+def _statement(prefix):
+    # Match by purpose so adding a lookup (e.g. reroll's latest-turn check) cannot shift the bindings.
+    matches = [s for s in _statements if s.lstrip().startswith(prefix)]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one {prefix} statement, found {len(matches)}")
+    return matches[0]
+
+ORIGINS = _statement("SELECT o.turnID, o.modelName FROM storyModelOrigins")
+CHECK = _statement("SELECT 1 FROM storySessions")
+TURN = _statement("INSERT INTO storyTurns(id,sessionID,sequence,action,narration,consequence)")
+ORIGIN = _statement("INSERT INTO storyModelOrigins(")
 
 class ModelStorage(unittest.TestCase):
     def setUp(self):

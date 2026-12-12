@@ -35,7 +35,6 @@ struct ReaderFloatingToolsView: View {
     // Unified chapter panel for TXT and EPUB; nil or blank falls back to neutral unconfirmed text.
     var chapterContext: String? = nil
     var returnFromSearch: (@MainActor () -> Void)? = nil
-    var onStartAIStory: (@MainActor () -> Void)? = nil
     @ObservedObject var autoRead: AutoReadSession
     let speech: ReaderSpeechSession
     let autoReadMode: AutoReadMode
@@ -61,7 +60,7 @@ struct ReaderFloatingToolsView: View {
         ZStack(alignment: .bottomTrailing) {
             if autoRead.isRunning, state.canInteract, state.panel == nil, state.exitRequest == nil {
                 dockSurface(cornerRadius: 18) {
-                    HStack(spacing: 4) {
+                    AdaptiveSpeechTransportLayout(horizontalSpacing: 4, verticalSpacing: 4) {
                         AutoReadControl(
                             session: autoRead,
                             mode: autoReadMode,
@@ -69,6 +68,8 @@ struct ReaderFloatingToolsView: View {
                             appearance: appearance,
                             start: startAutoRead
                         )
+                        ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech,
+                                            appearance: appearance)
                     }
                 }
                 .frame(maxWidth: ReaderVisualStyle.toolPanelMaximumWidth)
@@ -77,24 +78,6 @@ struct ReaderFloatingToolsView: View {
                     if canReturnFromSearch, let returnFromSearch {
                         dockSurface(cornerRadius: 26) {
                             returnFromSearchButton(action: returnFromSearch)
-                        }
-                        .transition(.opacity)
-                    }
-                    if let onStartAIStory, visible, state.canInteract, state.exitRequest == nil, !exitSaveFailed {
-                        dockSurface(cornerRadius: 26) {
-                            Button {
-                                onStartAIStory()
-                            } label: {
-                                Label("从此书开启 AI 故事", systemImage: "sparkles")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .frame(minHeight: 36)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("reader.tools.startAIStory")
                         }
                         .transition(.opacity)
                     }
@@ -362,13 +345,39 @@ private struct ReaderToolsPlaybackSection: View {
     let startSpeech: @MainActor () -> Void
 
     var body: some View {
-        AutoReadControl(
-            session: autoRead,
-            mode: autoReadMode,
-            available: autoReadAvailable,
-            appearance: appearance,
-            start: startAutoRead
-        )
+        if speech.isActive {
+            VStack(spacing: 2) {
+                speechControl
+                if autoReadAvailable {
+                    Button(action: startAutoRead) {
+                        Label("切换为自动阅读", systemImage: "play.circle")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: ReaderVisualStyle.minimumControlHeight)
+                    }
+                    .buttonStyle(ReaderCompactButtonStyle(tint: appearance.secondary))
+                    .accessibilityHint("结束听书并启动自动阅读")
+                    .accessibilityIdentifier("reader.speech.switchToAutoRead")
+                }
+            }
+            .padding(.vertical, 6)
+        } else {
+            AdaptiveSpeechTransportLayout(horizontalSpacing: 2, verticalSpacing: 4) {
+                AutoReadControl(
+                    session: autoRead,
+                    mode: autoReadMode,
+                    available: autoReadAvailable,
+                    appearance: appearance,
+                    start: startAutoRead
+                )
+                speechControl
+            }
+        }
+    }
+
+    private var speechControl: some View {
+        ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech,
+                            appearance: appearance)
     }
 }
 

@@ -14,7 +14,6 @@ struct ContentView: View {
     @State private var informationRoute: LibraryInformationRoute?
     @State private var displayedInformation: LibraryInformationPage = .diagnostics
     @Environment(\.colorScheme) private var colorScheme
-    @AccessibilityFocusState private var focusedLibraryControl: String?
 
     private var appAppearance: AppAppearance { AppAppearance.restored(from: appAppearanceRawValue) }
     private var appearance: LibraryAppearance {
@@ -97,10 +96,8 @@ struct ContentView: View {
         NavigationStack {
             LibraryNavigationShell(
                 section: sectionSelection,
-                drawerPresented: .constant(false),
                 canNavigate: canNavigateManagement,
                 appearance: appearance,
-                focusedControl: $focusedLibraryControl,
                 shelf: shelfContent,
                 explore: LibraryExploreContent(
                     appearance: appearance,
@@ -124,7 +121,7 @@ struct ContentView: View {
                         model: model,
                         appearance: appearance,
                         isRouteActive: plannedNavigation.activeRoute?.feature == .aiStory,
-                        preselectedBookID: nil
+                        preselectedBookID: plannedNavigation.activeRoute?.bookID
                     )
                 default:
                     LibraryPlannedFeatureView(feature: plannedNavigation.displayedFeature, appearance: appearance)
@@ -192,6 +189,13 @@ struct ContentView: View {
             },
             onOpenBook: { book in
                 openBookFromShelf(book)
+            },
+            onStartStory: { book in
+                guard selectedSection == .shelf, canChangeManagement,
+                      model.books.contains(where: { current in
+                          current.id == book.id && current.versionID == book.versionID && current.addedAt == book.addedAt
+                      }) else { return }
+                _ = plannedNavigation.begin(.aiStory, allowed: canOpenPlannedFeatures, bookID: book.id)
             },
             onDismissNotice: { model.notice = nil },
             onCancelImport: { Task { await model.cancelImport() } },

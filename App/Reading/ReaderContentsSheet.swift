@@ -20,6 +20,7 @@ struct ReaderContentsSheet: View {
         case search
     }
     @State private var activeTab: ContentsTab = .directory
+    @Namespace private var tabMark
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -40,6 +41,7 @@ struct ReaderContentsSheet: View {
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, ReaderVisualStyle.panelHorizontalInset)
+            .animation(reduceMotion ? nil : ReaderMotion.selectionFeedback, value: activeTab)
 
             if activeTab == .bookmarks {
                 ReaderBookmarksView(model: bookmarks, presentationID: presentationID, isActive: isActive,
@@ -103,8 +105,7 @@ struct ReaderContentsSheet: View {
         return Button {
             if isActive() && !bookmarks.isBusy && activeTab != tab {
                 beforeSelect?()
-                if reduceMotion { activeTab = tab }
-                else { withAnimation(ReaderMotion.selectionFeedback) { activeTab = tab } }
+                activeTab = tab
             }
         } label: {
             Label(title, systemImage: symbol)
@@ -112,18 +113,14 @@ struct ReaderContentsSheet: View {
                 .foregroundStyle(selected ? selectedTint : appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(appearance.elevatedSurface)
-                            .shadow(color: appearance.subtleShadow, radius: 4, x: 0, y: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .accessibilityValue(selected ? "已选择" : "")
+        .buttonStyle(ReaderCompactButtonStyle(tint: selected ? selectedTint : appearance.secondary, cornerRadius: 12))
+        .background {
+            ReaderPanelSelection(selected: selected, appearance: appearance, tint: selectedTint, namespace: tabMark)
+        }
+        .accessibilityValue(selected ? "已选择" : "未选择")
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
         .disabled(!isActive() || bookmarks.isBusy)
     }

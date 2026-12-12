@@ -37,6 +37,21 @@ struct StoryConfigGroupCard<Content: View>: View {
 }
 
 @MainActor
+struct StorySettingIcon: View {
+    let name: String
+    let appearance: LibraryAppearance
+    var body: some View {
+        Image(systemName: StorySafeSymbol.resolved(name, fallback: "slider.horizontal.3"))
+            .font(.system(size: 16, weight: .medium))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(appearance.accent)
+            .frame(width: 32, height: 32)
+            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+@MainActor
 struct StoryConfigActionRow: View {
     let appearance: LibraryAppearance
     let icon: String
@@ -46,50 +61,80 @@ struct StoryConfigActionRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let isHighlighted: Bool
 
-    var body: some View {
-        let large = typeSize.isAccessibilitySize
-        return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.medium))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(appearance.accent)
-                .frame(width: 32, height: 32)
-                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityHidden(true)
+    private var copy: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.callout.weight(.medium)).foregroundStyle(appearance.foreground)
+            Text(subtitle).font(.footnote).foregroundStyle(appearance.secondary)
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(appearance.foreground)
-                    .lineLimit(large ? nil : 2)
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(appearance.secondary)
-                    .lineLimit(large ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if large && !badgeText.isEmpty {
-                    Text(badgeText).font(.footnote).foregroundStyle(appearance.accent)
+    private var value: some View {
+        Text(badgeText).font(.footnote.monospacedDigit())
+            .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
+            .accessibilityLabel(badgeText)
+    }
+
+    private var stackedCopy: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            copy
+            value.fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            StorySettingIcon(name: icon, appearance: appearance)
+            if badgeText.isEmpty {
+                copy
+            } else if typeSize > .large || badgeText.count > 5 {
+                stackedCopy
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        copy.frame(minWidth: 136, idealWidth: 136, maxWidth: .infinity, alignment: .leading)
+                        value.fixedSize(horizontal: true, vertical: false)
+                    }
+                    stackedCopy
                 }
             }
-            .layoutPriority(1)
-            Spacer(minLength: 4)
-            if !large && !badgeText.isEmpty {
-                Text(badgeText)
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(2)
-            }
-
             Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(appearance.secondary.opacity(0.6))
-                .accessibilityHidden(true)
+                .font(.caption2.weight(.semibold)).foregroundStyle(appearance.secondary.opacity(0.6))
+                .fixedSize().accessibilityHidden(true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         .contentShape(Rectangle())
+    }
+}
+
+/// Shared option styling for the launch and in-session settings pages.
+@MainActor
+struct StorySettingChoice: View {
+    let title: String
+    let selected: Bool
+    let appearance: LibraryAppearance
+    let action: () -> Void
+
+    var body: some View {
+        let selectedInk = appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(selected ? selectedInk : appearance.foreground)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                .background(selected ? appearance.accent : appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -147,16 +192,16 @@ struct StoryConfigCardQuickStartBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        StoryFittingRow(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("直接用「\(displayName)」开局")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
-                Text(hasFirstMessage ? "将带入角色卡首条开场白（first_mes）" : "将按角色卡设定创建新故事")
+                Text(hasFirstMessage ? "将带入角色卡首条开场白" : "将按角色卡设定创建新故事")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: onStart) {
                 HStack(spacing: 5) {
                     if isStarting {
@@ -168,13 +213,14 @@ struct StoryConfigCardQuickStartBar: View {
                             .font(.caption2.weight(.semibold))
                             .accessibilityHidden(true)
                     }
-                    Text(isStarting ? "建局中…" : "用此角色卡直接开局")
+                    Text(isStarting ? "建局中…" : "用此卡开局")
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(primaryButtonForeground)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(appearance.accent, in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .background(appearance.accent, in: RoundedRectangle(cornerRadius: 14))
             }
             .buttonStyle(.plain)
             .disabled(isStarting)
@@ -227,10 +273,6 @@ struct StoryIllustrationSettingsSubpage: View {
         }
     }
 
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
-    }
-
     var body: some View {
         let activeStyle = imageStyleStore.selectedPreset
         return ScrollView {
@@ -256,7 +298,7 @@ struct StoryIllustrationSettingsSubpage: View {
                         }
                         .font(.caption2).foregroundStyle(appearance.secondary)
                         Toggle(isOn: $autoGenerateImages) {
-                            Label("② 自动绘制画面", systemImage: "photo.artframe")
+                            Label("② 自动绘制画面", systemImage: StorySafeSymbol.resolved("photo.artframe", fallback: "photo"))
                                 .font(.subheadline.weight(.semibold))
                         }
                         .accessibilityIdentifier("story.settings.autoGenerateImages")
@@ -291,33 +333,22 @@ struct StoryIllustrationSettingsSubpage: View {
 
 
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
+                            StoryFittingRow(spacing: 6) {
                                 Text("同时绘制上限")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(appearance.foreground)
-                                Spacer(minLength: 4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 Text("最多 \(maxConcurrentImages) 张并发")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(appearance.secondary)
                             }
-                            HStack(spacing: 6) {
+                            StoryFittingRow(spacing: 6) {
                                 ForEach(1...4, id: \.self) { count in
-                                    let selected = maxConcurrentImages == count
-                                    Button {
+                                    StorySettingChoice(title: "\(count) 张", selected: maxConcurrentImages == count, appearance: appearance) {
                                         StoryHaptics.selection()
                                         maxConcurrentImages = count
                                         StoryImageRuntimeSettings.setMaxConcurrent(count)
-                                    } label: {
-                                        Text("\(count) 张")
-                                            .font(.caption.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                            .frame(maxWidth: .infinity, minHeight: 32)
-                                            .background(
-                                                selected ? appearance.accent : appearance.subtleSurface,
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            )
                                     }
-                                    .buttonStyle(.plain)
                                     .accessibilityIdentifier("story.settings.maxConcurrent.\(count)")
                                 }
                             }
@@ -370,8 +401,13 @@ struct StoryHapticSettingsRow: View {
     let appearance: LibraryAppearance
     @AppStorage(StoryHaptics.enabledKey) private var enabled = true
     var body: some View {
-        Toggle("触觉反馈", isOn: $enabled)
-            .font(.callout).tint(appearance.accent).padding(.horizontal, 14).frame(minHeight: 60)
+        Toggle(isOn: $enabled) {
+            HStack(spacing: 12) {
+                StorySettingIcon(name: "hand.tap", appearance: appearance)
+                Text("触觉反馈").font(.callout.weight(.medium))
+            }
+        }
+            .tint(appearance.accent).padding(.horizontal, 14).frame(minHeight: 56)
             .accessibilityIdentifier("story.settings.haptics")
     }
 }
@@ -389,16 +425,9 @@ struct StoryReadingDisplaySubpage: View {
     @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
 
-    private var primaryButtonForeground: Color {
-        appearance.isDarkSurface ? Color.black.opacity(0.92) : Color.white
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                StoryConfigGroupCard(title: "操作手感", appearance: appearance) {
-                    StoryHapticSettingsRow(appearance: appearance)
-                }
                 if onOpenVisualStyle != nil || (isImmersiveReading != nil && onToggleImmersive != nil) {
                     StoryConfigGroupCard(title: "画面主题与阅读模式", appearance: appearance) {
                         VStack(spacing: 0) {
@@ -443,13 +472,7 @@ struct StoryReadingDisplaySubpage: View {
                     VStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 10) {
-                                Image(systemName: "text.alignleft")
-                                    .font(.footnote.weight(.semibold))
-                                    .symbolRenderingMode(.hierarchical)
-                                    .foregroundStyle(appearance.accent)
-                                    .frame(width: 32, height: 32)
-                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .accessibilityHidden(true)
+                                StorySettingIcon(name: "text.alignleft", appearance: appearance)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("阅读留白与行距")
                                         .font(.subheadline.weight(.semibold))
@@ -460,24 +483,13 @@ struct StoryReadingDisplaySubpage: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
-                            HStack(spacing: 6) {
+                            StoryFittingRow(spacing: 6) {
                                 ForEach(StoryReadingDensity.allCases, id: \.rawValue) { density in
                                     let selected = StoryReadingDensity.resolved(from: readingDensityRaw) == density
-                                    Button {
+                                    StorySettingChoice(title: density.displayName, selected: selected, appearance: appearance) {
                                         StoryHaptics.selection()
                                         readingDensityRaw = density.rawValue
-                                    } label: {
-                                        Text(density == .comfortable ? "\(density.displayName)（默认）" : density.displayName)
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(selected ? primaryButtonForeground : appearance.foreground)
-                                            .frame(maxWidth: .infinity, minHeight: 32)
-                                            .background(
-                                                selected ? appearance.accent : appearance.subtleSurface,
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            )
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
                                     .accessibilityIdentifier("story.settings.readingDensity.\(density.rawValue)")
                                 }
                             }
@@ -488,24 +500,26 @@ struct StoryReadingDisplaySubpage: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("自动折叠旧幕正文与前端").font(.subheadline.weight(.semibold))
-                            Picker("保留最近几幕展开", selection: Binding(get: { StoryTurnFoldPolicy.normalizedLimit(foldRecentTurns) }, set: { foldRecentTurns = $0 })) {
+                            let current = StoryTurnFoldPolicy.normalizedLimit(foldRecentTurns)
+                            StoryFittingRow(spacing: 6) {
                                 ForEach(StoryTurnFoldPolicy.options, id: \.self) { limit in
-                                    Text(limit == 0 ? "不折叠" : (limit == 5 ? "5 幕（默认）" : "\(limit) 幕")).tag(limit)
+                                    StorySettingChoice(title: limit == 0 ? "不折叠" : "\(limit) 幕", selected: current == limit, appearance: appearance) {
+                                        foldRecentTurns = limit
+                                    }
                                 }
                             }
-                            .pickerStyle(.segmented)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel("保留最近几幕展开")
                             .accessibilityIdentifier("story.settings.foldRecentTurns")
+                            Text(current == 0 ? "所有幕保持展开。" : "最近 \(current) 幕保持展开，更早的内容自动折叠。默认保留 \(StoryTurnFoldPolicy.defaultLimit) 幕。")
+                                .font(.caption).foregroundStyle(appearance.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(14)
                         StoryConfigRowDivider(appearance: appearance)
 
                         HStack(spacing: 12) {
-                            Image(systemName: "quote.bubble")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 32, height: 32)
-                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .accessibilityHidden(true)
+                            StorySettingIcon(name: "quote.bubble", appearance: appearance)
                             Toggle(isOn: $dialogueLayeringEnabled) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("台词与旁白视觉分层")
@@ -526,12 +540,7 @@ struct StoryReadingDisplaySubpage: View {
                         StoryConfigRowDivider(appearance: appearance)
 
                         HStack(spacing: 12) {
-                            Image(systemName: "brain.head.profile")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 32, height: 32)
-                                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .accessibilityHidden(true)
+                            StorySettingIcon(name: "brain.head.profile", appearance: appearance)
                             Toggle(isOn: $showThinkingChain) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("显示思维链（CoT）")

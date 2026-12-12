@@ -1607,16 +1607,25 @@ jobs:
           if path.is_file():
               data = json.loads(path.read_text())
           else:
+              from sys import path as search_path
+              search_path.insert(0, 'scripts')
+              from workflow_development import selection_summary
               plan = json.loads(Path('scripts/development_scope.json').read_text())
-              data = {'qualification':'DEVELOPMENT_ONLY', 'release_qualified':False, 'status':'blocked',
-                      'native_executions':None, 'reason':'preparation or execution receipt incomplete',
-                      'cases':[dict(row, status='blocked', reason='no verified execution receipt') for row in plan['cases']]}
+              data = selection_summary(plan)
+              data.update(status='blocked', reason='preparation or execution receipt incomplete',
+                          cases=[dict(row, status='blocked', reason='no verified execution receipt') for row in data['selected']])
               path.parent.mkdir(parents=True, exist_ok=True)
               with path.open('x') as receipt:
                   json.dump(data, receipt, indent=2)
+          # Keep raw logs, failed assertions and paths in the sealed bundle.
+          from collections import Counter
+          summary = {k: data.get(k) for k in ('qualification', 'release_qualified', 'status',
+                     'selected_declarations', 'planned_executions', 'planned_invocations',
+                     'native_executions', 'observed_passed_executions', 'not_selected_declarations')}
+          summary['declarations'] = Counter(row['status'] for row in data['cases'])
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-              out.write('\n## Development only — no IPA or release qualification\n```json\n'+json.dumps(data, indent=2)+'\n```\n')
-          print(json.dumps(data, indent=2))
+              out.write('\n## Development only — no IPA or release qualification\n```json\n'+json.dumps(summary, indent=2)+'\n```\n')
+          print(json.dumps(summary, indent=2))
           PY
       - name: Preserve development raw evidence and preparation failures
         if: ${{ always() && needs.admission.outputs.delivery_mode == 'legacy' }}

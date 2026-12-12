@@ -3,6 +3,34 @@ import Foundation
 /// An affordance projected from the *current settled scene*, not an extraction of world facts.
 /// Never receives memory rows, saved drafts, unconfirmed text or an entire book.
 public enum StoryActionSuggestions {
+    public enum Presentation: String, Sendable {
+        case automatic, alongside, hidden
+
+        public static let key = "story.actions.presentation"
+
+        public func showsNative(in rendered: String, rendersWeb: Bool, allowsInteractions: Bool) -> Bool {
+            switch self {
+            case .hidden: return false
+            case .alongside: return true
+            case .automatic:
+                return !(rendersWeb && allowsInteractions && StoryFrontendBlockParser.containsInteractiveOptions(rendered))
+            }
+        }
+    }
+
+    public enum Source: Equatable, Sendable {
+        case opening
+        case reply(StoryTurn)
+        case waiting
+    }
+
+    /// A hidden note does not advance the scene. A new player line consumes
+    /// the preceding options, even before an answer has been generated.
+    public static func source(in turns: [StoryTurn]) -> Source {
+        guard let tip = turns.last(where: { !$0.isSystem }) else { return .opening }
+        return tip.canContinueReply ? .reply(tip) : .waiting
+    }
+
     private static let report = try? NSRegularExpression(pattern: #"\A([\p{Han}]{1,12})听(阿[\p{Han}]|[甲乙丙丁])(?:说|转述)，([\p{Han}《》、，]{1,120})。\z"#)
     // Only clearly non-agentive closing beats may leave a social action available. Any other
     // later event consumes the cue; don't guess whether a speaker is still there or a lead obsolete.
@@ -37,7 +65,9 @@ public enum StoryActionSuggestions {
                     let text = String(line[prefix.upperBound...]); if !text.isEmpty { tips.append(text) }
                     continue
                 }
-                if format == .small { continue }
+                if format == .small, numberPrefix?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) == nil {
+                    continue
+                }
             } else if line == "【选项】" { choices.removeAll(); seen.removeAll(); format = .heading; continue }
             if format == .heading && line == "【/选项】" { break }
             if line.isEmpty {
@@ -52,7 +82,11 @@ public enum StoryActionSuggestions {
             } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
                 line = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
             }
-            guard !line.isEmpty, !line.contains("<"), !line.contains(">"), seen.insert(line).inserted else { continue }
+            if format == .tagged, let prefix = line.range(of: #"^(?:[A-Za-z][.．、)）]|[（(][A-Za-z][)）])\s*"#, options: .regularExpression) {
+                line.removeSubrange(prefix)
+            }
+            let plain = line.replacingOccurrences(of: #"(?i)<(?:user|char)>"#, with: "", options: .regularExpression)
+            guard !plain.isEmpty, !plain.contains("<"), !plain.contains(">"), seen.insert(line).inserted else { continue }
             choices.append(line)
         }
         return (choices, tips)
@@ -60,16 +94,47 @@ public enum StoryActionSuggestions {
 
     private static let choiceBlock = try! NSRegularExpression(pattern: #"(?is)<(small|options|choices)(?:\s+[^>]*)?>(.*?)</\1\s*>"#)
 
+    // Examples, private markup and JSON values may contain well-formed option
+    // tags. Only a literal top-level block can offer an action to the player.
+    private static let ignored = try! NSRegularExpression(
+        pattern: #"(?is)<!--.*?(?:-->|\z)|<(code|pre|UpdateVariable|JSONPatch|json_patch|think(?:ing|_nya~?)?|report_nya~?|thought_process)\b[^>]*>.*?(?:</\1\s*>|\z)|\x60[^\r\n\x60]+\x60"#)
+
+    private static func actionRanges(in text: String) -> [NSRange] {
+        let literal = StoryFrontendBlockParser.literalRanges(in: text)
+        var result = [NSRange]()
+        for range in literal {
+            var cursor = range.location
+            for hidden in ignored.matches(in: text, range: range) {
+                if hidden.range.location > cursor {
+                    result.append(NSRange(location: cursor, length: hidden.range.location - cursor))
+                }
+                cursor = NSMaxRange(hidden.range)
+            }
+            if cursor < NSMaxRange(range) { result.append(NSRange(location: cursor, length: NSMaxRange(range) - cursor)) }
+        }
+        return result
+    }
+
+    public static func personalized(_ options: [String], player: String, character: String) -> [String] {
+        options.map { value in
+            let tokens = placeholder.matches(in: value, range: NSRange(value.startIndex..., in: value))
+            guard !tokens.isEmpty else { return value }
+            let result = NSMutableString(string: value)
+            for token in tokens.reversed() {
+                let key = (value as NSString).substring(with: token.range).lowercased()
+                result.replaceCharacters(in: token.range, with: key.contains("user") ? player : character)
+            }
+            return result as String
+        }
+    }
+
+    private static let placeholder = try! NSRegularExpression(pattern: #"(?i)<(?:user|char)>|\{\{(?:user|char)\}\}"#)
+
     public static func extractSmallBlock(from narration: String) -> (prose: String, choices: [String], tips: String?) {
-        let range = NSRange(narration.startIndex..., in: narration)
+        guard narration.contains("<") else { return (narration, [], nil) }
         let source = narration as NSString
         var choices: [String] = [], tips: [String] = []
-        var matches: [NSTextCheckingResult] = [], cursor = 0
-        for block in StoryFrontendBlockParser.opaqueBlocks(in: narration) {
-            matches += choiceBlock.matches(in: narration, range: NSRange(location: cursor, length: block.range.location-cursor))
-            cursor = NSMaxRange(block.range)
-        }
-        matches += choiceBlock.matches(in: narration, range: NSRange(location: cursor, length: NSMaxRange(range)-cursor))
+        let matches = actionRanges(in: narration).flatMap { choiceBlock.matches(in: narration, range: $0) }
         guard !matches.isEmpty else { return (narration, [], nil) }
         var prose = "", start = 0
         for match in matches {
@@ -80,7 +145,7 @@ public enum StoryActionSuggestions {
                 .replacingOccurrences(of: #"(?i)</?(?:option|li|p)\b[^>]*>|<br\s*/?>"#, with: "\n", options: .regularExpression)
                 .replacingOccurrences(of: #"(?i)</?(?:b|strong|i|em|span|ul|ol)\b[^>]*>"#, with: "", options: .regularExpression)
             let parsed = replyOptions(block, format: tag == "small" ? .small : .tagged)
-            if tag != "small", parsed.choices.isEmpty {
+            if parsed.choices.isEmpty {
                 prose += source.substring(with: match.range)
                 continue
             }
@@ -97,7 +162,8 @@ public enum StoryActionSuggestions {
         if !block.choices.isEmpty { return block.choices }
         // An unfinished explicit block is not a trailing list of choices.
         guard block.prose.range(of: #"(?i)<(?:options|choices)(?:\s+[^>]*)?>"#, options: .regularExpression) == nil else { return [] }
-        let options = replyOptions(block.prose, format: .numbered).choices
+        guard let tail = actionRanges(in: block.prose).last, NSMaxRange(tail) == (block.prose as NSString).length else { return [] }
+        let options = replyOptions((block.prose as NSString).substring(with: tail), format: .numbered).choices
         if !options.isEmpty { return options }
         let text = block.prose.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasSuffix("。"),

@@ -5,10 +5,10 @@ import GRDB
 /// at write time. Branch membership and quoted bytes are non-negotiable at retrieval time.
 enum StoryReunionRecall {
     static let selectionSQL = """
-        WITH scope(branch,cut,action) AS (VALUES(?,?,?)),
+        WITH scope(branch,cut,action,lastTurn) AS (VALUES(?,?,?,?)),
         scene(tail) AS (
             SELECT substr(t.narration,-1600) FROM storyTurns t,scope s
-            WHERE t.sessionID=s.branch ORDER BY t.sequence DESC LIMIT 1
+            WHERE t.sessionID=s.branch AND t.sequence<=s.lastTurn ORDER BY t.sequence DESC LIMIT 1
         ), hits AS (
             SELECT t.id AS turnID,t.sequence,c.entity,c.quote,c.byteStart,
                 CASE WHEN instr(s.action,c.entity)>0 THEN 2 ELSE 1 END AS priority
@@ -25,9 +25,9 @@ enum StoryReunionRecall {
           ORDER BY priority DESC,perEntity,sequence DESC,byteStart,entity,quote LIMIT 4
         """
 
-    static func entries(branch: String, recentStart: Int, action: String, in db: Database) throws -> [StoryBriefEntry] {
+    static func entries(branch: String, recentStart: Int, action: String, through sequence: Int, in db: Database) throws -> [StoryBriefEntry] {
         guard recentStart > 1 else { return [] }
-        let rows = try Row.fetchAll(db, sql: selectionSQL, arguments: [branch, recentStart, action])
+        let rows = try Row.fetchAll(db, sql: selectionSQL, arguments: [branch, recentStart, action, sequence])
         return try rows.map { row in
             try Task.checkCancellation()
             let sequence: Int = row["sequence"], entity: String = row["entity"], quote: String = row["quote"]

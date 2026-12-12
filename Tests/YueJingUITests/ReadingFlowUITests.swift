@@ -69,12 +69,16 @@ final class ReadingFlowUITests: XCTestCase {
             }
             let choice = shelfScheme.hasPrefix("light") ? "dark" : "light"
             open("UITest-Long-A", app); openSettings(app)
-            app.buttons["reader.theme.\(choice)"].tap()
+            let swatch = app.buttons["reader.theme.\(choice)"]
+            revealSetting(swatch, app); swatch.tap()
+            XCTAssertTrue(swatch.isSelected)
             XCTAssertEqual(app.buttons["reader.theme.\(choice)"].value as? String, "已选择")
             closePanel(app); exitReader(app)
             XCTAssertTrue(probe.waitForExistence(timeout: 10))
             XCTAssertEqual(probe.value as? String, shelfScheme)
             open("UITest-Short-B", app); openSettings(app)
+            revealSetting(swatch, app)
+            XCTAssertTrue(swatch.isSelected)
             XCTAssertEqual(app.buttons["reader.theme.\(choice)"].value as? String, "已选择")
             closePanel(app)
         }
@@ -130,8 +134,11 @@ final class ReadingFlowUITests: XCTestCase {
             self.revealSetting(proseOpen, app, in: proseScroll); proseOpen.tap(); self.waitHittable(close); close.tap()
             let settings = app.buttons["story.session.settings"]
             self.waitHittable(settings); settings.tap()
-            let entry = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "生图画廊")).firstMatch
-            self.revealSetting(entry, app, in: scroll); entry.tap()
+            let entry = app.buttons["story.settings.imageGallery"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 10))
+            let settingsScroll = app.scrollViews.containing(.button, identifier: "story.settings.imageGallery").firstMatch
+            self.revealSetting(entry, app, in: settingsScroll)
+            XCTAssertTrue(entry.label.contains("生图画廊")); entry.tap()
             let items = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.imageGallery.item."))
             self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1); items.firstMatch.tap()
             let detailOpen = app.buttons["story.imageGallery.detail.open"]
@@ -160,7 +167,7 @@ final class ReadingFlowUITests: XCTestCase {
             let enterRole: (String) -> Void = { role in
                 let scroll = app.scrollViews.firstMatch
                 let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
-                    "story.session.item.", "继续故事，UITest-Short-B，原创角色，\(role)")).element
+                    "story.session.item.", "继续故事，UITest-Short-B，原创角色 · \(role)")).element
                 XCTAssertTrue(row.waitForExistence(timeout: 10))
                 self.revealSetting(row, app, in: scroll)
                 for _ in 0..<4 where scroll.exists && row.frame.maxY > scroll.frame.maxY - 24 {
@@ -182,10 +189,15 @@ final class ReadingFlowUITests: XCTestCase {
                 self.revealSetting(preset, app, in: app.scrollViews.firstMatch)
                 XCTAssertTrue(preset.label.contains(title)); preset.tap(); done.tap()
             }
+            let automatic = "随世界 · 素纸"
             let celestial = "暗夜黄铜 · 斜雨微雾", orbit = "深空冷蓝 · 深空星轨"
             enterHub()
-            enterRole("合成甲"); assertStyle(celestial); back.tap()
-            enterRole("合成乙"); assertStyle(celestial)
+            // The neutral short text starts in its automatic style. Choosing a
+            // preset in one session must not change the other session's default.
+            enterRole("合成甲"); assertStyle(automatic)
+            choose(0, "浑仪暗夜"); assertStyle(celestial); back.tap()
+            enterRole("合成乙"); assertStyle(automatic)
+            choose(0, "浑仪暗夜"); assertStyle(celestial)
             XCTAssertNotEqual(rowIDs["合成甲"], rowIDs["合成乙"])
             choose(3, "深空科幻"); assertStyle(orbit); back.tap()
             enterRole("合成甲"); assertStyle(celestial)
@@ -217,15 +229,88 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             revealSetting(row, app, in: app.scrollViews.firstMatch); row.tap()
             let expected = "问阿宁：你是亲眼看见的，还是听别人说的？"
-            let draft = app.textFields.element // Unique composer; placeholder is absent once nonempty.
+            let draft = app.descendants(matching: .any)["story.action.input"]
             XCTAssertTrue(draft.waitForExistence(timeout: 5))
+            waitHittable(draft)
             XCTAssertEqual(draft.placeholderValue, "写下你的行动或台词…")
             XCTAssertNotEqual(draft.value as? String, expected)
             let choice = app.buttons.matching(NSPredicate(format: "label == %@", "行动建议 1：" + expected)).element
-            revealSetting(choice, app, in: app.scrollViews.firstMatch); choice.tap()
+            XCTAssertTrue(choice.waitForExistence(timeout: 10))
+            let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            revealSetting(choice, app, in: prose); choice.tap()
             XCTAssertEqual(draft.value as? String, expected)
             XCTAssertFalse(app.descendants(matching: .any)["story.turn.narration.1"].exists)
             XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
+        }
+    }
+
+    @MainActor func testStoryDraftEditorPreservesUnsentChangesOnReopen() {
+        withFixture(v1Fixture: "folioDraft") { app in
+            let explore = app.buttons["library.tab.explore"]
+            waitHittable(explore); explore.tap()
+            let hub = app.buttons["library.planned.entry.aiStory"]
+            revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
+                "story.session.item.", "继续故事，UITest-Folio，原著角色 · 青禾")).element
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealSetting(row, app, in: app.scrollViews.firstMatch)
+            let originalID = row.identifier
+            XCTAssertEqual(row.value as? String, "序幕")
+            row.tap()
+
+            let choice = app.buttons["story.suggestions.choice.0"]
+            XCTAssertTrue(choice.waitForExistence(timeout: 10))
+            let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            revealSetting(choice, app, in: prose)
+            let suggestion = "问阿宁：你是亲眼看见的，还是听别人说的？"
+            XCTAssertEqual(choice.label, "行动建议 1：" + suggestion)
+            choice.tap()
+
+            let composer = app.descendants(matching: .any)["story.action.input"]
+            let expand = app.buttons["story.action.expandDraft"]
+            let editor = app.textViews["story.action.longText"]
+            let close = app.navigationBars["本幕草稿"].buttons["收起"]
+            waitHittable(expand)
+            XCTAssertEqual(composer.value as? String, suggestion)
+            expand.tap()
+            waitHittable(editor)
+            XCTAssertEqual(editor.label, "本幕草稿")
+            XCTAssertEqual(editor.value as? String, suggestion)
+            // The insertion control uses the real UITextView selection. This
+            // exercises write-back without relying on a simulator Chinese IME.
+            let dialogue = app.buttons["“ 对白 ”"]
+            waitHittable(dialogue); dialogue.tap()
+            let edited = suggestion + "“”"
+            XCTAssertEqual(editor.value as? String, edited)
+            waitHittable(close); close.tap()
+            waitHittable(composer)
+            XCTAssertFalse(editor.exists)
+            XCTAssertEqual(composer.value as? String, edited)
+            XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
+
+            let back = app.buttons["story.nav.back"]
+            waitHittable(back); back.tap()
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealSetting(row, app, in: app.scrollViews.firstMatch)
+            XCTAssertEqual(row.identifier, originalID)
+            XCTAssertEqual(row.value as? String, "序幕")
+            row.tap()
+            // Wait for the opening choices to return before checking for no
+            // saved turn. An empty, still-loading transcript is not evidence.
+            XCTAssertTrue(choice.waitForExistence(timeout: 10))
+            waitHittable(composer)
+            XCTAssertEqual(composer.value as? String, edited)
+            composer.tap()
+            waitHittable(expand); expand.tap()
+            waitHittable(editor)
+            XCTAssertEqual(editor.value as? String, edited)
+            waitHittable(close); close.tap()
+            waitHittable(composer)
+            XCTAssertEqual(composer.value as? String, edited)
+            for id in ["story.turns.loading", "story.turns.error", "story.turns.list",
+                       "story.turn.narration.1", "story.streaming.card"] {
+                XCTAssertFalse(app.descendants(matching: .any)[id].exists, id)
+            }
         }
     }
 

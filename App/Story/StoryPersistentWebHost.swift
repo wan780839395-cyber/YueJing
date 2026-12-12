@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import ReaderDomain
@@ -6,8 +7,8 @@ import UIKit
 import WebKit
 
 struct StoryHostPopupRequest: Identifiable {
-    enum Kind { case text, confirm, input }
-    let id = UUID()
+    enum Kind { case text, confirm, input, service, regex, model, worldbook, imageCopy, transcript, persona, speakerBook }
+    var id = UUID()
     let sessionID: UUID
     let presentWhenInteractive: Bool
     let title: String
@@ -16,7 +17,65 @@ struct StoryHostPopupRequest: Identifiable {
     let defaultInput: String
     let okTitle: String
     let cancelTitle: String
+    var imagePreview: UIImage? = nil
     let onResolve: @MainActor (_ accepted: Bool, _ input: String?) -> Void
+}
+
+/// A task ID from the page selects a local configuration only. It is not proof that
+/// the native scheduler initiated this request. Authorize the immutable payload here.
+@MainActor
+enum StoryHostModelApproval {
+    static func transport(configuration: StoryModelConfiguration, sessionID: UUID,
+                          interactive: Bool,
+                          progress: (@Sendable (String, Bool) async -> Void)? = nil) -> StoryModelTransport {
+        StoryModelTransport(configuration: configuration) { selected, body in
+            guard configuration == selected else { throw StoryTavernBrowserRuntime.ConfigurationError.unavailable }
+            try await confirm(.script, configuration: selected, body: body,
+                              sessionID: sessionID, interactive: interactive)
+            try Task.checkCancellation()
+            // The user approved exactly this body. The vault still revalidates the
+            // profile, endpoint and credential binding as it constructs the native request.
+            let streaming = selected.runtime.streamEnabled
+            await progress?("", streaming)
+            try Task.checkCancellation()
+            let reply = try await StoryModelTransport.complete(configuration: selected, body: body) { partial in
+                if streaming && !Task.isCancelled { await progress?(partial, true) }
+            }
+            try Task.checkCancellation()
+            await progress?(reply, false)
+            return reply
+        }
+    }
+
+    static func confirm(_ reason: StoryToolCoordinationGuard.ModelApproval,
+                        configuration: StoryModelConfiguration, body: Data,
+                        sessionID: UUID, interactive: Bool) async throws {
+        try Task.checkCancellation()
+        guard let payload = String(data: body, encoding: .utf8),
+              let host = configuration.endpoint.host else { throw StoryTavernBrowserRuntime.ConfigurationError.unavailable }
+        let description = switch reason {
+        case .script: "脚本单独申请一次模型调用"
+        case .additional: "脚本在同一轮追加请求，之前的请求可能已经计费"
+        case .changedModel: "脚本更改了这次请求的模型"
+        case .multipleCandidates: "脚本增加了本次候选回复数量"
+        }
+        let destination = host + (configuration.endpoint.port.map { ":\($0)" } ?? "")
+        let message = "\(description)\n本机配置 \(configuration.model) · \(destination)\n\n申请发送的请求体\n\(payload)"
+        let requestID = UUID()
+        let accepted: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: false); return }
+                StoryHostPopupCenter.shared.enqueue(.init(
+                    id: requestID, sessionID: sessionID, presentWhenInteractive: interactive,
+                    title: "允许这次模型请求？", message: message, kind: .model,
+                    defaultInput: "", okTitle: "仅这一次", cancelTitle: "拒绝"
+                ) { allowed, _ in continuation.resume(returning: allowed) })
+            }
+        } onCancel: {
+            Task { @MainActor in StoryHostPopupCenter.shared.cancelRequest(requestID) }
+        }
+        guard accepted, !Task.isCancelled else { throw CancellationError() }
+    }
 }
 
 @MainActor
@@ -62,13 +121,81 @@ final class StoryHostPopupCenter: ObservableObject {
             activePopup = queue.removeFirst()
         }
     }
+
+    func cancelRequest(_ id: UUID) {
+        if activePopup?.id == id {
+            finishCurrent(accepted: false, input: nil)
+        } else if let index = queue.firstIndex(where: { $0.id == id }) {
+            queue.remove(at: index).onResolve(false, nil)
+        }
+    }
 }
 
 @MainActor
 final class StoryHostLiveBridgeState: ObservableObject {
     static let shared = StoryHostLiveBridgeState()
+    struct Edit: Equatable, Sendable {
+        let sessionID: UUID
+        let original: StoryTurn
+        let updated: StoryTurn
+
+        var pageScript: String {
+            var changes: [[String: Any]] = []
+            for isUser in [true, false] {
+                guard let text = isUser ? updated.userText : updated.assistantText else { continue }
+                var row: [String: Any] = ["turn_id": updated.id.uuidString, "is_user": isUser]
+                if text != (isUser ? original.userText : original.assistantText) { row["message"] = text }
+                if updated.messageVariablesJSON(isUser: isUser) != original.messageVariablesJSON(isUser: isUser) {
+                    row["data"] = updated.messageVariables(isUser: isUser)
+                }
+                if row["message"] != nil || row["data"] != nil { changes.append(row) }
+            }
+            return "window.__yjApplyMessageEdits?.(\(StoryTavernBrowserRuntime.payload(changes))); void 0;"
+        }
+    }
+    @Published private(set) var editedTurn: Edit?
+    private var consumers: [ObjectIdentifier: @MainActor (Edit) -> Bool] = [:]
+    private var manualPages: [ObjectIdentifier: @MainActor (UUID?) -> Void] = [:]
+
+    func observe(_ consumer: any StoryHostTurnConsumer, onInvalidation: (@MainActor (UUID?) -> Void)? = nil) {
+        manualPages[ObjectIdentifier(consumer)] = onInvalidation
+        consumers[ObjectIdentifier(consumer)] = { [weak consumer] edit in
+            guard let consumer else { return false }
+            consumer.receiveHostEdit(edit)
+            return true
+        }
+    }
+
+    func stopObserving(_ consumer: any StoryHostTurnConsumer) {
+        consumers.removeValue(forKey: ObjectIdentifier(consumer))
+        manualPages.removeValue(forKey: ObjectIdentifier(consumer))
+    }
+
+    func retireManualPages(sessionID: UUID? = nil) {
+        for retire in Array(manualPages.values) { retire(sessionID) }
+    }
+
+    func publish(sessionID: UUID, original: StoryTurn, updated: StoryTurn) {
+        guard original != updated, original.id == updated.id, !original.isSystem, !updated.isSystem,
+              !original.isHearingProjection, !updated.isHearingProjection else { return }
+        let edit = Edit(sessionID: sessionID, original: original, updated: updated)
+        for (key, receive) in consumers where !receive(edit) {
+            consumers.removeValue(forKey: key)
+            manualPages.removeValue(forKey: key)
+        }
+        editedTurn = edit
+    }
+
     @Published private(set) var scriptButtonsBySession: [UUID: [String]] = [:]
-    var inlineEventBroadcaster: ((UUID, String, String?) -> Void)?
+    @Published private(set) var draftBySession: [UUID: String] = [:]
+
+    func compose(_ value: String, for sessionID: UUID) {
+        draftBySession[sessionID] = value
+    }
+
+    func consumeDraft(for sessionID: UUID) -> String? {
+        draftBySession.removeValue(forKey: sessionID)
+    }
 
     private init() {}
 
@@ -79,6 +206,8 @@ final class StoryHostLiveBridgeState: ObservableObject {
     }
 
     func clearSession(_ sessionID: UUID) {
+        if editedTurn?.sessionID == sessionID { editedTurn = nil }
+        draftBySession.removeValue(forKey: sessionID)
         scriptButtonsBySession.removeValue(forKey: sessionID)
     }
 }
@@ -95,8 +224,52 @@ struct StoryHostPopupModalSheet: View {
         self._inputText = State(initialValue: request.defaultInput)
     }
 
+    private func complete(_ accepted: Bool) {
+        guard StoryHostPopupCenter.shared.activePopup?.id == request.id else { return }
+        StoryHostPopupCenter.shared.finishCurrent(
+            accepted: accepted, input: accepted && request.kind == .input ? inputText : nil
+        )
+        dismiss()
+    }
+
+    private var actions: some View {
+        StoryFittingRow(spacing: 10, stackedSpacing: 8) {
+            if request.kind != .text {
+                Button { complete(false) } label: {
+                    Text(verbatim: request.cancelTitle)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .yuePaper(appearance, radius: 14)
+                }
+                .accessibilityIdentifier("story.host.review.decline")
+            }
+            Button { complete(true) } label: {
+                Text(verbatim: request.okTitle)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(appearance.page)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(request.kind == .worldbook ? appearance.sealAccent : appearance.accent,
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .accessibilityIdentifier("story.host.review.accept")
+        }
+        .buttonStyle(YuePressStyle())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(appearance.page)
+    }
+
     private var renderedPlainText: String {
-        request.message
+        if request.kind == .service || request.kind == .regex || request.kind == .model ||
+            request.kind == .worldbook || request.kind == .transcript || request.kind == .persona || request.kind == .speakerBook {
+            return request.message
+        }
+        return request.message
             .replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: .regularExpression)
             .replacingOccurrences(of: "</p>", with: "\n", options: .caseInsensitive)
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
@@ -107,13 +280,76 @@ struct StoryHostPopupModalSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if request.kind == .imageCopy, let preview = request.imagePreview {
+                        Label("仅保存到本机", systemImage: "photo.on.rectangle")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("即使插件随后提示「已保存到服务器」，阅境也只会在本局图库保存副本。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                        Image(uiImage: preview)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel("插件请求保存的图片预览")
+                    } else if request.kind == .model {
+                        Label("额外模型费用", systemImage: "lock.shield.fill")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("本次调用可能产生费用，模型响应将交给脚本。请核对目标和下方内容。拒绝后不会发送这次请求。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    } else if request.kind == .regex {
+                        let cardOnly = request.title == StoryTavernRegexHost.cardReviewTitle
+                        Label(cardOnly ? "替换此角色规则" : "替换本局正则", systemImage: "checklist")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text(cardOnly
+                             ? "请核对角色和保存前后的完整列表。未保留的角色规则会从本局副本删除，其他角色和本局共享规则不变。"
+                             : "脚本申请修改本局正文和提示词处理规则。请核对完整列表，未列出的本局规则将被删除。全局、预设和角色卡规则保持不变。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    } else if request.kind == .persona {
+                        Label("保存到当前分支", systemImage: "person.crop.circle.badge.checkmark")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                    } else if request.kind == .transcript {
+                        Label("修改当前分支的正式聊天记录", systemImage: "text.bubble")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("插件申请保存下方变更。请核对人物、消息和附加数据。保存后，这些内容可能参与后续生成。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    } else if request.kind == .speakerBook {
+                        Label("仅更改本局讲者使用的世界书", systemImage: "person.crop.circle")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("请核对目标讲者、书名和全部条目。原始角色卡、全局世界书和酒馆服务器保持不变。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    } else if request.kind == .worldbook {
+                        Label("删除本局世界书条目", systemImage: "trash")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("请核对原文和版本。脚本随后保存这本书时才会删除该条目。此操作无法撤销，未绑定分组的最后一条被删除后，该分组也可能不再显示。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    } else if request.kind == .service {
+                        Label("阅境连接确认", systemImage: "lock.shield.fill")
+                            .font(.headline)
+                            .foregroundStyle(appearance.sealAccent)
+                        Text("这是本地插件发起的请求。请核对完整目标和发送内容。响应会交给脚本，拒绝不会影响本地阅读。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    }
                     if !renderedPlainText.isEmpty {
-                        Text(renderedPlainText)
+                        Text(verbatim: renderedPlainText)
                             .font(.subheadline)
+                            .textSelection(.enabled)
                             .foregroundStyle(appearance.foreground)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(14)
-                            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .yuePaper(appearance, radius: 16)
                     }
 
                     if request.kind == .input {
@@ -140,30 +376,10 @@ struct StoryHostPopupModalSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .navigationTitle(request.title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if request.kind != .text {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(request.cancelTitle) {
-                            StoryHostPopupCenter.shared.finishCurrent(accepted: false, input: nil)
-                            dismiss()
-                        }
-                        .foregroundStyle(appearance.secondary)
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(request.okTitle) {
-                        StoryHostPopupCenter.shared.finishCurrent(
-                            accepted: true,
-                            input: request.kind == .input ? inputText : nil
-                        )
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                }
-            }
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) { actions }
         }
-        .interactiveDismissDisabled(request.kind == .confirm || request.kind == .input)
+        .interactiveDismissDisabled(request.kind != .text)
         .onDisappear {
             if StoryHostPopupCenter.shared.activePopup?.id == request.id {
                 StoryHostPopupCenter.shared.finishCurrent(accepted: false, input: nil)
@@ -172,14 +388,69 @@ struct StoryHostPopupModalSheet: View {
     }
 }
 
+/// The message may describe a failure. Only use a progress indicator or a
+/// neutral status icon, and keep long notices out of the WebView's way.
 @MainActor
-private final class StoryPluginBundleSchemeHandler: NSObject, WKURLSchemeHandler {
-    static let scheme = "yuejing-st"
-    private var pluginIDsByDigest: [String: String] = [:]
+struct StoryHostPanelNotice: View {
+    let message: String
+    let appearance: LibraryAppearance
+    let working: Bool
+    @State private var expanded = false
+    @ScaledMetric(relativeTo: .body) private var expandedHeight: CGFloat = 136
 
-    func register(pluginID: String) {
-        pluginIDsByDigest[StoryPluginBundleStorage.pluginDigest(for: pluginID)] = pluginID
+    init(message: String, appearance: LibraryAppearance, working: Bool = false) {
+        self.message = message
+        self.appearance = appearance
+        self.working = working
     }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 9) {
+                    if working {
+                        ProgressView().tint(appearance.accent)
+                    } else {
+                        Image(systemName: "info.circle").foregroundStyle(appearance.accent)
+                    }
+                    Text(expanded ? "收起提示" : message)
+                        .font(.footnote)
+                        .foregroundStyle(appearance.foreground)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold)).foregroundStyle(appearance.secondary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(YuePressStyle())
+            .accessibilityHint(expanded ? "收起提示" : "展开完整提示")
+            if expanded {
+                ScrollView {
+                    Text(verbatim: message)
+                        .font(.subheadline).foregroundStyle(appearance.foreground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: expandedHeight)
+                .padding(.bottom, 10)
+                .yueRevealTransition()
+            }
+        }
+        .padding(.horizontal, 16)
+        .background(appearance.surface)
+        .yueMotion(value: expanded)
+        .onChange(of: message) { _ in expanded = false }
+    }
+}
+
+@MainActor
+final class StoryPluginBundleSchemeHandler: NSObject, WKURLSchemeHandler {
+    static let scheme = StoryTavernBundleMount.scheme
+    // All imports on a page share the same immutable files, including late dynamic imports.
+    var bundles: [String: StoryPluginBundleStorage.Bundle] = [:]
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url,
@@ -190,12 +461,12 @@ private final class StoryPluginBundleSchemeHandler: NSObject, WKURLSchemeHandler
         }
         let comps = url.pathComponents.filter { $0 != "/" }
         guard comps.count >= 2,
-              let pluginID = pluginIDsByDigest[comps[0]] else {
+              let bundle = bundles[comps[0]] else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        let relPath = comps.dropFirst().joined(separator: "/")
-        guard let asset = StoryPluginBundleStorage.asset(pluginID: pluginID, path: relPath),
+        guard let relPath = StoryTavernBundleMount(bundle).path(for: url),
+              let asset = StoryPluginBundleStorage.asset(in: bundle, path: relPath),
               let response = HTTPURLResponse(
                 url: url,
                 statusCode: 200,
@@ -233,8 +504,9 @@ final class StoryPersistentWebHostPool {
     func ensureBridgeRegistered() {
         guard !didRegisterBridge else { return }
         didRegisterBridge = true
-        StoryVirtualGenerationBridge.shared.registerTurnExecutor { sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial in
+        StoryVirtualGenerationBridge.shared.registerTurnExecutor { requestID, sessionID, configuration, body, generationType, nativeToolNames, requireDirectApproval, onPartial in
             try await StoryPersistentWebHostPool.shared.executeVirtualGeneration(
+                requestID: requestID,
                 sessionID: sessionID,
                 configuration: configuration,
                 body: body,
@@ -266,6 +538,7 @@ final class StoryPersistentWebHostPool {
     }
 
     func release(sessionID: UUID) {
+        StoryPresetSwitchCenter.shared.clear(sessionID: sessionID)
         StoryHostPopupCenter.shared.cancelSession(sessionID)
         StoryHostLiveBridgeState.shared.clearSession(sessionID)
         if let existing = hosts.removeValue(forKey: sessionID) {
@@ -273,12 +546,74 @@ final class StoryPersistentWebHostPool {
         }
     }
 
+    func presetDidChange(sessionID: UUID, selected: String?) {
+        let existing = hosts[sessionID]
+        if let existing, !existing.isBound(to: selected) { release(sessionID: sessionID) }
+        StoryHostLiveBridgeState.shared.retireManualPages(sessionID: sessionID)
+    }
+
+    /// Manual changes can arrive while an old page is prewarming. Cancel
+    /// the owning host too, so a suspended load cannot recreate that page.
+    func hearingDidChange(sessionID: UUID) {
+        release(sessionID: sessionID)
+        StoryHostLiveBridgeState.shared.retireManualPages(sessionID: sessionID)
+        StoryLiveWKWebViewPool.shared.retireChatPages(sessionID: sessionID)
+    }
+
+    /// Stop timers, pending approvals and callbacks immediately on revocation,
+    /// including when the theater is behind a settings sheet.
+    func quickRepliesDidChange() {
+        for id in Array(hosts.keys) where hosts[id]?.hasSharedQuickReplies == true {
+            release(sessionID: id)
+        }
+    }
+
+    func revokeLoadedScripts() {
+        for id in Array(hosts.keys) { release(sessionID: id) }
+    }
+
     func triggerScriptButton(sessionID: UUID, name: String) {
         existingHost(for: sessionID)?.triggerScriptButton(name: name)
     }
 
-    func broadcastHostEvent(sessionID: UUID, eventName: String, payloadJSON: String? = nil) {
-        existingHost(for: sessionID)?.emitCustomEvent(eventName: eventName, payloadJSON: payloadJSON)
+    func prepareGeneration(session: StorySession, requestID: UUID, usesHooks: Bool) {
+        guard !Task.isCancelled else { return }
+        let target = usesHooks ? host(for: session.id) : existingHost(for: session.id)
+        target?.prepareGeneration(session: session, requestID: requestID, usesHooks: usesHooks)
+    }
+
+    func finishGeneration(sessionID: UUID, requestID: UUID) {
+        existingHost(for: sessionID)?.finishGeneration(requestID: requestID)
+    }
+
+    func broadcastHostEvent(
+        sessionID: UUID, eventName: String, payloadJSON: String? = nil,
+        turns: [StoryTurn]? = nil, session: StorySession? = nil
+    ) {
+        var scope = existingHost(for: sessionID)?.projectedHearingScope
+        if let turns, let session, session.id == sessionID {
+            let messages = StoryTavernChatProjection.heardIncludingOpening(turns, session: session)
+            scope = StoryTavernChatProjection.scopeKey(session: session, turns: messages)
+            existingHost(for: sessionID)?.retireOtherSpeaker(session, turns: messages)
+            let chat = StoryTavernChatProjection.json(turns: messages, name1: session.playerName, name2: session.characterName)
+            existingHost(for: sessionID)?.synchronizeChat(turns: messages, chat: chat)
+            StoryLiveWKWebViewPool.shared.synchronizeChat(sessionID: sessionID, chat: chat, hearingScope: scope)
+        }
+        var arguments: [Any] = []
+        if let payloadJSON, let value = try? JSONSerialization.jsonObject(with: Data(payloadJSON.utf8), options: [.fragmentsAllowed]) {
+            arguments.append(value)
+        }
+        relayInlineEvent(sessionID: sessionID, eventName: eventName, arguments: arguments, sender: nil, hearingScope: scope)
+        if eventName == "message_sent" {
+            relayInlineEvent(sessionID: sessionID, eventName: "user_message_rendered", arguments: arguments, sender: nil, hearingScope: scope)
+        }
+    }
+
+    func relayInlineEvent(sessionID: UUID, eventName: String, arguments: [Any], sender: WKWebView?, hearingScope: String?) {
+        StoryLiveWKWebViewPool.shared.deliver(sessionID: sessionID, eventName: eventName, arguments: arguments,
+                                             hearingScope: hearingScope, excluding: sender)
+        guard let host = existingHost(for: sessionID), host.projectedHearingScope == hearingScope else { return }
+        host.emitCustomEvent(eventName: eventName, arguments: arguments)
     }
 
     func prewarmIfNeeded(session: StorySession, presetID: String?, service: LibraryService) async {
@@ -287,6 +622,7 @@ final class StoryPersistentWebHostPool {
     }
 
     private func executeVirtualGeneration(
+        requestID: UUID,
         sessionID: UUID,
         configuration: StoryModelConfiguration,
         body: Data,
@@ -297,6 +633,7 @@ final class StoryPersistentWebHostPool {
     ) async throws -> StoryVirtualGenerationResult? {
         guard let host = hosts[sessionID] else { return nil }
         return try await host.performVirtualGeneration(
+            requestID: requestID,
             configuration: configuration,
             body: body,
             generationType: generationType,
@@ -328,6 +665,32 @@ struct StoryPersistentWebHostMountView: UIViewRepresentable {
     }
 }
 
+/// A successful first presentation does not make a later blank document ready.
+/// Retired pages may resume after the existing post-reply hook has published
+/// a committed page. A user's failed initial load always requires a new attempt.
+struct StoryHostPanelState: Equatable, Sendable {
+    enum Phase: Equatable, Sendable { case loading, ready, unavailable, retired }
+    enum Event: Sendable { case loaded(Bool), retired, resumed }
+
+    private(set) var attempt = UUID()
+    private(set) var phase = Phase.loading
+
+    mutating func retry() {
+        attempt = UUID()
+        phase = .loading
+    }
+
+    mutating func receive(_ event: Event, attempt ticket: UUID) {
+        guard ticket == attempt else { return }
+        switch (phase, event) {
+        case (.loading, .loaded(let success)): phase = success ? .ready : .unavailable
+        case (.ready, .retired): phase = .retired
+        case (.retired, .resumed): phase = .ready
+        default: break
+        }
+    }
+}
+
 /// Interactive view used inside `StoryUniversalExtensionsHostSheet` to inspect and interact with
 /// the exact live persistent `WKWebView` running for the active story session.
 @MainActor
@@ -336,49 +699,71 @@ struct StoryPersistentWebHostInteractiveSheet: View {
     let service: LibraryService?
     let appearance: LibraryAppearance
     @Environment(\.dismiss) private var dismiss
-    @State private var isBooting = true
+    @State private var panel = StoryHostPanelState()
+    private var isBooting: Bool { panel.phase == .loading }
+    private var ready: Bool { panel.phase == .ready }
     @State private var statusText: String?
+    @StateObject private var files = StoryPluginFileExport()
+    @State private var personaOffer: StoryHostPersonaOffer?
     @ObservedObject private var popupCenter = StoryHostPopupCenter.shared
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if let statusText, !statusText.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(appearance.accent)
-                        Text(statusText)
-                            .font(.caption)
-                            .foregroundStyle(appearance.foreground)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(appearance.surface)
+                if ready, let statusText, !statusText.isEmpty {
+                    StoryHostPanelNotice(message: statusText, appearance: appearance)
+                        .yueRevealTransition()
                 }
 
+                if let service {
+                    StoryPresetSwitchBar(sessionID: sessionID, service: service) { dismiss() }
+                }
+                StoryPluginFileExportBar(files: files)
+                StoryPluginTurnBar(sessionID: sessionID, appearance: appearance)
                 StoryPersistentWebHostInteractiveRepresentable(
                     sessionID: sessionID,
                     service: service,
-                    onStatus: { msg in statusText = msg },
-                    onReady: { isBooting = false }
+                    files: files,
+                    onStatus: { [ticket = panel.attempt] msg in
+                        if ticket == panel.attempt { statusText = msg }
+                    },
+                    onDocument: { [ticket = panel.attempt] event in
+                        guard ticket == panel.attempt else { return }
+                        panel.receive(event, attempt: ticket)
+                        if panel.phase == .retired { statusText = nil }
+                    }
                 )
+                .id(panel.attempt)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay {
                     if isBooting {
-                        ProgressView("正在唤醒常驻宿主…")
+                        ProgressView("正在载入本局扩展…")
                             .tint(appearance.accent)
                             .padding()
-                            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12))
+                            .yuePaper(appearance)
+                    } else if !ready {
+                        unavailablePanel.background(appearance.page).yueRevealTransition()
                     }
                 }
-                .ignoresSafeArea(edges: .bottom)
+                if ready {
+                    StoryHelperEnvironmentView(sessionID: sessionID, appearance: appearance, booting: isBooting)
+                }
             }
             .background(appearance.page.ignoresSafeArea())
-            .navigationTitle("通用扩展宿主 (#extensions_settings)")
+            .navigationTitle("本局扩展面板")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("身份") {
+                        guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
+                              let offer = host.personaOffer(owner: files) else {
+                            statusText = "请先在本局保存身份，等待扩展面板就绪并结束其他操作。"
+                            return
+                        }
+                        personaOffer = offer
+                    }
+                    .disabled(!ready)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                         .font(AppVisualStyle.actionFont)
@@ -386,7 +771,29 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                 }
             }
             .onDisappear {
-                StoryPersistentWebHostPool.shared.existingHost(for: sessionID)?.reclaimToBackgroundIfNeeded()
+                files.cancel()
+                if let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID), host.interactiveFiles === files {
+                    host.reclaimToBackgroundIfNeeded()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { note in
+                guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
+                      host.interactiveFiles === files, let scene = note.object as? UIScene,
+                      host.webView.window?.windowScene === scene else { return }
+                host.cancelTranscript()
+                StoryPluginTurnCenter.shared.requests[sessionID]?.cancel()
+                host.cancelSpeakerBook()
+                host.revokeSharedPersonas()
+                personaOffer = nil
+            }
+            .sheet(item: $personaOffer) { offer in
+                StoryHostPersonaPicker(offer: offer) { selected in
+                    guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID) else {
+                        throw StoryPluginPersonaGrant.Failure.unavailable
+                    }
+                    try await host.sharePersonas(offer, selected: selected, owner: files)
+                }
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: Binding<StoryHostPopupRequest?>(
                 get: {
@@ -395,13 +802,37 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                           p.presentWhenInteractive else { return nil }
                     return p
                 },
-                set: { next in
-                    if next == nil { StoryHostPopupCenter.shared.finishCurrent(accepted: false, input: nil) }
-                }
+                // The sheet resolves dismissal by request ID. A delayed nil setter
+                // from the previous sheet must not reject the next queued request.
+                set: { _ in }
             )) { req in
                 StoryHostPopupModalSheet(request: req, appearance: appearance)
                     .presentationDetents([.medium, .large])
             }
+        }
+    }
+    private var unavailablePanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                YueSeal(systemImage: "puzzlepiece", appearance: appearance)
+                YueSectionTitle(title: panel.phase == .retired ? "原扩展页面已关闭" : "面板暂时无法打开",
+                                detail: statusText ?? "等本轮操作结束后，重新载入本局已启用的脚本。", appearance: appearance)
+                Button {
+                    statusText = nil
+                    panel.retry()
+                } label: {
+                    Label("重新载入", systemImage: "arrow.clockwise")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .yuePaper(appearance, selected: true, radius: 14)
+                }
+                .buttonStyle(YuePressStyle())
+                .accessibilityIdentifier("story.host.retry")
+            }
+            .padding(18)
+            .yuePaper(appearance)
+            .padding(16)
         }
     }
 }
@@ -410,42 +841,117 @@ struct StoryPersistentWebHostInteractiveSheet: View {
 private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentable {
     let sessionID: UUID
     let service: LibraryService?
+    let files: StoryPluginFileExport
     let onStatus: (String) -> Void
-    let onReady: () -> Void
+    let onDocument: (StoryHostPanelState.Event) -> Void
+
+    @MainActor
+    final class Coordinator {
+        var loading: Task<Void, Never>?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView(frame: .zero)
         container.backgroundColor = .clear
+        // Never flash the previous speaker's page or an isolated preview
+        // while the current chat and its visibility rules are being read.
+        container.isHidden = true
         let host = StoryPersistentWebHostPool.shared.host(for: sessionID)
+        if host.interactiveFiles !== files { host.revokeSharedPersonas() }
+        host.interactiveFiles = files
         host.isInteractivePresented = true
         host.interactiveNoticeHandler = onStatus
+        host.interactiveDocumentHandler = nil
         host.attach(to: container, interactive: true)
-        Task { @MainActor in
-            if let service {
-                await host.ensureBootstrappedForInteractiveSheet(service: service)
+        context.coordinator.loading = Task { @MainActor [weak container] in
+            guard let container, !Task.isCancelled, host.interactiveFiles === files,
+                  host.webView.superview === container else { return }
+            let canPresent = await host.ensureBootstrappedForInteractiveSheet(service: service, owner: container)
+            guard !Task.isCancelled, host.interactiveFiles === files, host.isInteractivePresented else { return }
+            if canPresent, host.webView.superview === container {
+                container.isHidden = false
+                // A SwiftUI overlay alone does not make a WKWebView invisible
+                // to the native foreground permission gate.
+                host.interactiveDocumentHandler = { [weak container] event in
+                    guard let container else { return }
+                    switch event {
+                    case .retired: container.isHidden = true
+                    case .resumed: container.isHidden = false
+                    case .loaded: return
+                    }
+                    onDocument(event)
+                }
             }
-            onReady()
+            onDocument(.loaded(canPresent && host.webView.superview === container))
         }
         return container
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {}
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
-        // Detach back to theater background container seamlessly on next layout.
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.loading?.cancel()
+        coordinator.loading = nil
     }
 }
 
-extension StoryPersistentWebHostInteractiveRepresentable {
-    func makeCoordinator() {}
+/// Saves accepted by one document. Operations use the store and may send a
+/// WebKit receipt, but never enter acquireHost() or wait for a host phase.
+/// The host can therefore drain the queue while it owns its presentation lock.
+@MainActor
+final class StoryTavernPageWrites {
+    private(set) var tail: Task<Void, Never>?
+    fileprivate var hasPendingWrites: Bool { !tasks.isEmpty }
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var lifetime = UUID()
+    private var revision = UUID()
+
+    func enqueue(_ operation: @escaping @MainActor () async -> Void) {
+        let preceding = tail
+        let id = UUID()
+        revision = id
+        let work = Task { @MainActor [weak self] in
+            defer { self?.tasks.removeValue(forKey: id) }
+            await preceding?.value
+            guard !Task.isCancelled, self?.tasks[id] != nil else { return }
+            await operation()
+        }
+        tasks[id] = work
+        tail = work
+    }
+
+    /// The snapshot must include writes accepted during a suspended store
+    /// read as well. Never retry the read against a replacement document.
+    func readSettled<Value>(_ read: @MainActor () async -> Value?) async -> Value? {
+        let source = lifetime
+        while !Task.isCancelled && lifetime == source {
+            let requested = revision
+            await tail?.value
+            guard !Task.isCancelled, lifetime == source else { return nil }
+            if requested != revision { continue }
+            let result = await read()
+            guard !Task.isCancelled, lifetime == source else { return nil }
+            if requested == revision { return result }
+        }
+        return nil
+    }
+
+    func cancelAll() {
+        lifetime = UUID()
+        for work in tasks.values { work.cancel() }
+        tasks.removeAll()
+        tail = nil
+    }
 }
 
 @MainActor
-final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, StoryHostTurnConsumer {
     enum HookPhase {
         case chatChanged
-        case preGeneration
-        case postReply(replyText: String)
+        case preGeneration(StoryGenerationType, requestID: UUID)
+        case postReply(replyText: String, sentUserMessage: Bool)
 
         var jsPhaseName: String {
             switch self {
@@ -464,30 +970,37 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
-    struct PluginInput {
+    struct PluginInput: Equatable {
         let id: String
         let name: String
         let source: String
         let usesBrowserNetworkHook: Bool
+        var installationID: UUID? = nil
+        var helperScriptJSON: String? = nil
+        // Provenance is assigned by the collector. IDs in a standalone
+        // extension or a helper export are author-controlled.
+        var isCardScript = false
+
+        static func cardID(_ original: String, occupied: inout Set<String>) -> String {
+            var key = "card-script::" + original
+            while !occupied.insert(key).inserted { key = "card-script::" + key }
+            return key
+        }
     }
 
     private struct ActiveVirtualTurn {
         let onPartial: @Sendable (String) async -> Void
         let allowsTools: Bool
+        let preprocessOutput: Bool
+        var stream = StoryVirtualOutputStream()
+        var previewTask: Task<Void, Never>?
+        var lastPreview = ""
+        var completing = false
         var parser: StoryModelSSEParser?
         var streamedContentType: String?
         var accumulatedRaw = ""
         let continuation: CheckedContinuation<StoryVirtualGenerationResult?, Error>
-    }
-
-    private struct RawHostMessage: Sendable {
-        let role: String
-        let content: String
-    }
-
-    private struct RawHostCustomAPI: Sendable {
-        let rawURL: String
-        let model: String?
+        var verifiedReply: StoryVirtualResponseParser.Outcome? = nil
     }
 
     private struct NetworkAttempt {
@@ -505,7 +1018,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         var attempts: [String: NetworkAttempt] = [:]
         let configuration: StoryModelConfiguration
         let originalBody: Data
+        let processingPreset: StoryPresetVersion?
         let nativeToolNames: Set<String>
+        let scriptToolNames: Set<String>
         let requireDirectApproval: Bool
         var disablesNativeToolLoop = false
         var conflictNotice: String?
@@ -517,20 +1032,130 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     let sessionID: UUID
-    let webView: WKWebView
+    private(set) var webView: WKWebView
     var isInteractivePresented = false
+    fileprivate weak var interactiveFiles: StoryPluginFileExport?
     var interactiveNoticeHandler: ((String) -> Void)?
+    fileprivate var interactiveDocumentHandler: ((StoryHostPanelState.Event) -> Void)?
 
     private weak var backgroundContainer: UIView?
     private var loadedFingerprint: String?
+    private var loadedScriptRevision: Data?
+    private let helperGzipPage = StoryHelperGzipPage()
+    private var scriptRevision: Data? {
+        // An absent historical snapshot means empty, never "load today's file".
+        let data: Data?
+        if let workspace { data = workspace.scriptData }
+        else { data = StoryTavernScriptState.snapshot(sessionID: sessionID) }
+        return data.map { Data(SHA256.hash(data: $0)) }
+    }
+    /// Retain the projection until the enclosing story transaction has actually
+    /// committed. The virtual bridge can finish its last round before that point.
+    @MainActor private final class HookProjection {
+        let workspace: StoryTavernHookWorkspace
+        private(set) var storageFailed = false
+        var globals: [String: String] {
+            get { workspace.globalVariables }
+            set { workspace.globalVariables = newValue }
+        }
+        var storage: [String: Any]?
+        var settings: [String: Any]?
+        var customTasks: [(task: StoryPresetScheduledTask, scope: StoryCustomTaskScope, original: StoryPresetScheduledTask)] = []
+        var proposedInput: String?
+        var buttonNames: [String]?
+        var inlineEvents: [(String, [Any])] = []
+        var running = true
+        var needsReload = false
+        var executionFailed = false
+
+        init(_ workspace: StoryTavernHookWorkspace) {
+            self.workspace = workspace
+        }
+
+        func publishSettings(hearingScope: String?, page: inout StoryPluginWebStorageStore.Page) {
+            guard workspace.committed, !executionFailed else { return }
+            if workspace.needsGlobalRefresh { needsReload = true }
+            guard !workspace.rewinding else { return }
+            if let storage, !StoryTaskJSWebViewRepresentable.Coordinator.persistWebStorageFromJS(storage, page: &page) {
+                storageFailed = true
+            }
+            if let settings, !StoryTaskJSWebViewRepresentable.Coordinator.persistExtensionSettingsFromJS(settings, page: &page) {
+                storageFailed = true
+            }
+            if storageFailed { needsReload = true }
+            for change in customTasks {
+                guard StoryCustomScheduledTaskStore.load(scope: change.scope).contains(change.original) else {
+                    needsReload = true
+                    continue
+                }
+                StoryCustomScheduledTaskStore.upsert(change.task, scope: change.scope)
+            }
+            if let proposedInput { StoryHostLiveBridgeState.shared.compose(proposedInput, for: workspace.sessionID) }
+            if let buttonNames { StoryHostLiveBridgeState.shared.updateButtons(buttonNames, for: workspace.sessionID) }
+            for (name, arguments) in inlineEvents {
+                StoryLiveWKWebViewPool.shared.deliver(sessionID: workspace.sessionID, eventName: name, arguments: arguments,
+                                                     hearingScope: hearingScope)
+            }
+        }
+    }
+    private var preferencePage = StoryPluginWebStorageStore.Page()
+    private var projection: HookProjection?
+
+    private func reportStorageFailure() {
+        let summary = StoryTavernBrowserRuntime.issue("storage")
+        StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID,
+            pluginID: "browser-preferences", pluginName: "插件设置",
+            phase: .scriptButton, engine: .wkWebViewHost, status: .failed, detailSummary: summary))
+        interactiveNoticeHandler?(summary)
+    }
+    private let metadataPage = StoryTavernMetadataPage()
+    private let transcript = StoryPluginTranscriptHost()
+    private var reviewingChatWrite = false
+    private var personaEpoch = UUID()
+    private var personaGrant: StoryPluginPersonaGrant?
+    private var personaCall: (id: String, job: Task<Void, Never>)?
+    private var personaReceiptPage: String?
+    private let worldbookApprovals = StoryWorldbookApprovals()
+    private var speakerBookCallID: String?
+    private var workspace: StoryTavernHookWorkspace? { projection?.workspace }
+    private var rewinding: Bool { workspace?.rewinding == true }
+    private func checkHookWrites() -> Bool {
+        guard let projection else { return true }
+        if projection.executionFailed && projection.workspace.hasChanges {
+            projection.workspace.cancel()
+            refuseHookEdit([:], reason: "部分脚本执行失败，未提交这轮的分支改动。请检查脚本后重试。")
+        }
+        return !projection.workspace.isSealed
+    }
+    private var workingGlobals: [String: String] { projection?.globals ?? StoryGlobalVariablesStore.load() }
+    private func upsertPrompts(_ items: [StoryHostPromptInjection]) {
+        if let workspace { workspace.upsertPrompts(items) }
+        else { StoryHostPromptInjectionStore.upsert(items, sessionID: sessionID) }
+    }
+    private func removePrompts(ids: [String]) {
+        if let workspace { workspace.removePrompts(ids: ids, scope: projectedCardScope) }
+        else if ids.isEmpty { StoryHostPromptInjectionStore.clear(sessionID: sessionID, scope: projectedCardScope) }
+        else { StoryHostPromptInjectionStore.remove(ids: ids, sessionID: sessionID, scope: projectedCardScope) }
+    }
+    private var eligibility = StoryVirtualGenerationEligibility()
     private var inFlightBootTask: Task<Void, Never>?
     private var bootContinuation: CheckedContinuation<Void, Never>?
     private var pendingHookContinuation: CheckedContinuation<Bool, Never>?
     private var pendingPhaseID: String?
     private var hostBusy = false
+    private struct CommandCall {
+        let id: UUID
+        let running: Bool
+        let reply: CheckedContinuation<String, Error>
+    }
+    private var commandCall: CommandCall?
+    // A history-only or scriptless request also locks the command sheet,
+    // even though it has no virtual-generation eligibility or workspace.
+    private var commandGenerationID: UUID?
+    private weak var helperEnvironment: StoryHelperEnvironmentProbe?
     private var hostWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     private var tornDown = false
-    private var hasCardScripts = false
+    private var hasApprovedCardScripts = false
 
     // Serializes snapshot mutation across actor suspension points without blocking WebKit callbacks.
     private func acquireHost() async -> Bool {
@@ -556,15 +1181,127 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var bootTimeout: Task<Void, Never>?
     private var hookTimeout: Task<Void, Never>?
     private var isPageLoaded = false
+    private var pageID = UUID().uuidString
+    private var bootNavigation: ObjectIdentifier?
+    private var pageOperations: [UUID: Task<Void, Never>] = [:]
+    private var serviceOperations: [String: UUID] = [:]
+    private var agentCallID: String?
+    private var agentContinuation: StoryHostAgentRequest.Continuation?
+    private let extensionPromptEdits = StoryExtensionPromptEdits()
+    private var pendingNativeRequests: Set<UUID> = []
+    private var startupErrors: [String: String] = [:]
+    private var loadedLibraryIDs = Set<String>()
+    private(set) var hasSharedQuickReplies = false
+    private var setupTickets: [String: UUID] = [:]
+    private var bootLifecycleTime: UInt64 = 0
+    private var deferredLifecycleTime: UInt64 = 0
+    private let pageWrites = StoryTavernPageWrites()
+    private var pendingSave: Task<Void, Never>? { pageWrites.tail }
+    var canSwitchPreset: Bool {
+        !tornDown && !hostBusy && commandCall == nil && commandGenerationID == nil && workspace == nil &&
+        eligibility.requestID == nil && activeVirtualRequestContext == nil && pendingNativeRequests.isEmpty &&
+        !pageWrites.hasPendingWrites
+    }
+    // Boot also uses a hook-drain ID. It only has a deferred commit when
+    // runHooks owns that drain, not during prewarm or panel initialization.
+    private var collectingHookWrites = false
+    private var commitImmediately: Bool { !collectingHookWrites || pendingPhaseID == nil }
+
+    private func startPageOperation(
+        nativeRequest: Bool = false, serviceCall: String? = nil,
+        _ operation: @escaping @MainActor (StoryPersistentWebHost) async -> Void
+    ) {
+        let id = UUID()
+        if let serviceCall {
+            guard serviceOperations[serviceCall] == nil else { return }
+            serviceOperations[serviceCall] = id
+        }
+        if nativeRequest { pendingNativeRequests.insert(id) }
+        let expectedPage = pageID
+        let expectedProjection = projection
+        pageOperations[id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.pageOperations.removeValue(forKey: id)
+                self.pendingNativeRequests.remove(id)
+                if let serviceCall, self.serviceOperations[serviceCall] == id {
+                    self.serviceOperations.removeValue(forKey: serviceCall)
+                    if self.agentCallID == serviceCall { self.agentCallID = nil }
+                }
+            }
+            guard !self.tornDown, self.pageID == expectedPage, self.projection === expectedProjection,
+                  !Task.isCancelled else { return }
+            await operation(self)
+        }
+    }
+
+    private func enqueueSave(_ operation: @escaping @MainActor () async -> Void) {
+        let expectedPage = pageID
+        let expectedProjection = projection
+        pageWrites.enqueue { [weak self] in
+            guard let self, !self.tornDown, self.pageID == expectedPage, self.projection === expectedProjection,
+                  !Task.isCancelled else { return }
+            await operation()
+        }
+    }
+
+    private func invalidatePage() {
+        if isInteractivePresented { interactiveDocumentHandler?(.retired) }
+        revokeSharedPersonas(invalidating: true)
+        personaReceiptPage = nil
+        helperGzipPage.reset()
+        transcript.cancel()
+        speakerBookCallID = nil
+        worldbookApprovals.discard()
+        extensionPromptEdits.reset()
+        interactiveFiles?.cancel()
+        helperEnvironment?.pageRetired()
+        helperEnvironment = nil
+        if let commandCall {
+            self.commandCall = nil
+            commandCall.reply.resume(throwing: StoryPluginCommandIssue.changed)
+        }
+        pageID = UUID().uuidString
+        bootNavigation = nil
+        for task in pageOperations.values { task.cancel() }
+        pageOperations.removeAll()
+        serviceOperations.removeAll()
+        agentCallID = nil
+        agentContinuation = nil
+        pendingNativeRequests.removeAll()
+        startupErrors.removeAll()
+        loadedLibraryIDs.removeAll()
+        setupTickets.removeAll()
+        bootLifecycleTime = 0
+        deferredLifecycleTime = 0
+        pageWrites.cancelAll()
+        for task in externalFetchTasks.values { task.cancel() }
+        externalFetchTasks.removeAll()
+        StoryHostPopupCenter.shared.cancelSession(sessionID)
+    }
+
     private var externalAllowedOnBoot = StoryPluginBridgeSettings.allowsExternalNetwork()
 
     // Active turn/hook state mutated from JS bridge callbacks
     private var activeService: LibraryService?
     private var activePreset: StoryPresetVersion?
+    private var projectedSpeaker: StorySession? {
+        didSet { projectedCardScope = projectedSpeaker?.cardPromptScope }
+    }
+    private var projectedCardScope: String?
+    fileprivate private(set) var projectedHearingScope: String?
     private var hasRealPreset = false
     private var allPresetsPayloadJSON = "[]"
-    private var activeVariables: [String: String] = [:]
+    private var committedVariables: [String: String] = [:]
+    private var activeVariables: [String: String] {
+        get { workspace?.variables ?? committedVariables }
+        set {
+            if let workspace { workspace.variables = newValue }
+            else { committedVariables = newValue }
+        }
+    }
     private var snapshotTurnsByID: [UUID: StoryTurn] = [:]
+    private var editsSinceProjection: Set<UUID> = []
     private var pendingTurnEdits: [UUID: (action: String?, narration: String?)] = [:]
     private var persistedUpdatedTurns: [StoryTurn] = []
     private var didMutatePreset = false
@@ -583,26 +1320,61 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     init(sessionID: UUID) {
         self.sessionID = sessionID
+        webView = Self.makeWebView(handler: schemeHandler, ephemeral: false)
+        super.init()
+        connectWebView()
+        StoryHostLiveBridgeState.shared.observe(self)
+        metadataPage.observe { [weak self] updated in
+            guard let self, !self.tornDown, self.sessionID == updated.sessionID, self.workspace == nil,
+                  self.metadataPage.replace(updated), self.isPageLoaded else { return }
+            self.runScriptIgnoringResult(self.metadataPage.script)
+        }
+    }
+
+    private static func makeWebView(handler: StoryPluginBundleSchemeHandler, ephemeral: Bool) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = ephemeral ? .nonPersistent() : .default()
         config.allowsInlineMediaPlayback = true
-        config.setURLSchemeHandler(schemeHandler, forURLScheme: StoryPluginBundleSchemeHandler.scheme)
+        config.setURLSchemeHandler(handler, forURLScheme: StoryPluginBundleSchemeHandler.scheme)
         let controller = WKUserContentController()
         config.userContentController = controller
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
         wv.isOpaque = false
         wv.backgroundColor = .clear
-        self.webView = wv
-        super.init()
-        controller.add(self, name: "xbTaskBridge")
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
+        return wv
+    }
+
+    private func connectWebView() {
+        webView.configuration.userContentController.add(self, name: "xbTaskBridge")
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+    }
+
+    /// A rewind has no access to the current page's cookies, IndexedDB,
+    /// sessionStorage, outstanding JS timers or retained event listeners.
+    private func replaceWebView(ephemeral: Bool) {
+        interactiveFiles?.cancel()
+        let container = webView.superview
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+        webView.loadHTMLString("<!doctype html><title></title>", baseURL: nil)
+        webView = Self.makeWebView(handler: schemeHandler, ephemeral: ephemeral)
+        connectWebView()
+        if let container { attach(to: container, interactive: isInteractivePresented) }
     }
 
     private func finishPageWaiters(error: Error) {
+        let discardIsolatedPage = workspace != nil
+        workspace?.cancel()
+        projection = nil
+        metadataPage.replace(nil)
+        schemeHandler.bundles.removeAll()
         loadedFingerprint = nil
-        for task in externalFetchTasks.values { task.cancel() }
-        externalFetchTasks.removeAll()
+        eligibility.invalidate()
+        invalidatePage()
         inFlightBootTask?.cancel()
         inFlightBootTask = nil
         if let ctx = activeVirtualRequestContext {
@@ -611,19 +1383,35 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         isPageLoaded = false
         let turns = activeVirtualTurns
         activeVirtualTurns.removeAll()
-        for turn in turns.values { turn.continuation.resume(throwing: error) }
+        for turn in turns.values {
+            turn.previewTask?.cancel()
+            turn.continuation.resume(throwing: error)
+        }
         finishHook(timedOut: true)
         finishBoot()
+        if discardIsolatedPage, !tornDown { replaceWebView(ephemeral: false) }
+    }
+
+    fileprivate func isBound(to presetID: String?) -> Bool {
+        // An unfinished boot must never outlive an explicit selection.
+        isPageLoaded && (hasRealPreset ? activePreset?.summary.id : nil) == presetID
     }
 
     func teardown() {
+        guard !tornDown else { return }
         tornDown = true
+        StoryPluginTurnCenter.shared.requests[sessionID]?.cancel()
+        StoryHostLiveBridgeState.shared.stopObserving(self)
+        metadataPage.detach()
         for waiter in hostWaiters { waiter.continuation.resume(returning: false) }
         hostWaiters.removeAll()
         finishPageWaiters(error: CancellationError())
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        webView.stopLoading()
+        // A sheet may still retain the web view. Terminate the old document's timers.
+        webView.loadHTMLString("<!doctype html><title></title>", baseURL: nil)
         webView.removeFromSuperview()
     }
 
@@ -637,7 +1425,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             container.addSubview(webView)
         }
-        webView.isUserInteractionEnabled = interactive
+        webView.isUserInteractionEnabled = interactive && workspace == nil
     }
 
     func attachIfNotPresented(to bgContainer: UIView) {
@@ -653,16 +1441,31 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     func reclaimToBackgroundIfNeeded() {
+        StoryPluginTurnCenter.shared.requests[sessionID]?.cancel()
+        revokeSharedPersonas()
+        cancelTranscript()
+        cancelSpeakerBook()
+        cancelStandaloneAgent()
+        interactiveFiles?.cancel()
+        interactiveFiles = nil
+        helperEnvironment?.cancel()
         isInteractivePresented = false
         interactiveNoticeHandler = nil
-        runScriptIgnoringResult("window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();")
+        interactiveDocumentHandler = nil
+        // A refused or superseded panel never displayed this document.
+        // Dismissing it must not trigger a save inside another turn's preview.
+        if !tornDown, isPageLoaded, webView.superview?.isHidden == false, workspace == nil,
+           eligibility.requestID == nil, commandGenerationID == nil {
+            runScriptIgnoringResult("window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();")
+        }
         if let bg = backgroundContainer {
             attach(to: bg, interactive: false)
         }
     }
 
-    func triggerScriptButton(name: String) {
-        guard isPageLoaded else { return }
+    @discardableResult
+    func triggerScriptButton(name: String) -> Bool {
+        guard isPageLoaded, loadedFingerprint != nil, !tornDown, workspace == nil else { return false }
         let lit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(name)
         let js = """
         (function(title){
@@ -673,70 +1476,252 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         })(\(lit));
         """
         runScriptIgnoringResult(js)
+        return true
     }
 
-    func emitCustomEvent(eventName: String, payloadJSON: String? = nil) {
-        guard isPageLoaded else { return }
-        let nameLit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(eventName)
-        let argLiteral = payloadJSON ?? "null"
-        let js = "window.__stEventSource && window.__stEventSource.emit && window.__stEventSource.emit(\(nameLit), \(argLiteral));"
-        runScriptIgnoringResult(js)
+    func receiveHostEdit(_ edit: StoryHostLiveBridgeState.Edit) {
+        guard !tornDown, !rewinding, edit.sessionID == sessionID, let speaker = projectedSpeaker,
+              snapshotTurnsByID[edit.original.id] == edit.original else { return }
+        guard !speaker.heardTurn(edit.updated).isHearingProjection else {
+            retireProjection()
+            return
+        }
+        if workspace != nil { projection?.needsReload = true }
+        editsSinceProjection.insert(edit.original.id)
+        snapshotTurnsByID[edit.original.id] = edit.updated
+        if isPageLoaded { runScriptIgnoringResult(edit.pageScript) }
+    }
+
+    func synchronizeChat(turns: [StoryTurn], chat: String) {
+        guard isPageLoaded, !tornDown, workspace == nil, let speaker = projectedSpeaker else { return }
+        snapshotTurnsByID = StoryTavernChatProjection.editableOriginals(turns, session: speaker)
+        runScriptIgnoringResult("window.__yjReplaceChat && window.__yjReplaceChat(\(chat));")
+    }
+
+    func emitCustomEvent(eventName: String, arguments: [Any]) {
+        guard isPageLoaded, workspace == nil else { return }
+        let payload = StoryTavernBrowserRuntime.payload([eventName, arguments] as [Any])
+        runScriptIgnoringResult("window.__yjReceiveHostEvent && window.__yjReceiveHostEvent(...\(payload));")
     }
 
     // MARK: - Lifecycle Hook Entry Points
 
+    /// Invalidate the outgoing page before an await can let one of its timers
+    /// read or write the incoming speaker's projection, even for a scriptless turn.
+    fileprivate func retireOtherSpeaker(_ session: StorySession, turns: [StoryTurn]? = nil) {
+        guard let old = projectedSpeaker, !tornDown else { return }
+        let changed = turns.map { StoryTavernChatProjection.scopeKey(session: session, turns: $0) != projectedHearingScope } ?? false
+        guard changed || old.speakerID != session.speakerID ||
+              old.speakerCard?.sourceID != session.speakerCard?.sourceID ||
+              old.profile?.cast?.activePersona?.id != session.profile?.cast?.activePersona?.id ||
+              old.isNarratorGeneration != session.isNarratorGeneration ||
+              old.playerName != session.playerName || old.characterName != session.characterName ||
+              old.personaText != session.personaText ||
+              projectedCardScope != session.cardPromptScope else { return }
+        retireProjection()
+    }
+
+    private func retireProjection() {
+        let retired = webView
+        finishPageWaiters(error: CancellationError())
+        projectedSpeaker = nil
+        projectedHearingScope = nil
+        activePreset = nil
+        hasApprovedCardScripts = false
+        snapshotTurnsByID.removeAll()
+        pendingTurnEdits.removeAll()
+        editsSinceProjection.removeAll()
+        activeVariables.removeAll()
+        StoryHostLiveBridgeState.shared.updateButtons([], for: sessionID)
+        // Loading blank HTML in the old view would be rejected by our main
+        // frame navigation policy outside boot. Detach that page completely.
+        if webView === retired, !tornDown { replaceWebView(ephemeral: false) }
+    }
+
+    fileprivate func prepareGeneration(session: StorySession, requestID: UUID, usesHooks: Bool) {
+        guard !tornDown, session.id == sessionID else { return }
+        if personaReceiptPage == pageID { retireProjection() }
+        revokeSharedPersonas()
+        cancelTranscript()
+        cancelSpeakerBook()
+        cancelStandaloneAgent()
+        interactiveFiles?.cancel()
+        helperEnvironment?.pageRetired()
+        // A command belongs to the committed page only. Do not let a pending
+        // Promise or a late approval enter a preview, even for scriptless turns.
+        if let commandCall { cancelCommandCall(commandCall.id) }
+        if let previous = workspace?.requestID ?? eligibility.requestID, previous != requestID || !usesHooks {
+            finishGeneration(requestID: previous)
+        }
+        commandGenerationID = requestID
+        // A hooked request retires the previous speaker only after pending
+        // writes finish in runHooks. An unhooked request never enters it.
+        if !usesHooks { retireOtherSpeaker(session) }
+        if !usesHooks, projectedSpeaker != nil {
+            let selected = StoryPresetSelection.active(sessionPresetID: session.presetID)
+            let matchesPreset = selected == (hasRealPreset ? activePreset?.summary.id : nil)
+            if !matchesPreset || (Self.enabledPluginInputs(session: session).isEmpty &&
+                !StoryTavernHostPlan.hasWork(preset: activePreset, sessionID: sessionID)) {
+                retireProjection()
+            }
+        }
+        if usesHooks, eligibility.requestID != requestID { eligibility.begin(requestID) }
+    }
+
+    fileprivate func finishGeneration(requestID: UUID) {
+        if commandGenerationID == requestID { commandGenerationID = nil }
+        guard eligibility.requestID == requestID || workspace?.requestID == requestID else { return }
+        eligibility.invalidate(requestID)
+        if let context = activeVirtualRequestContext {
+            abortVirtualTurn(context.turnReqID, error: CancellationError())
+        }
+        guard let projection, projection.workspace.requestID == requestID else { return }
+        let completed = projection.workspace
+        if completed.committed {
+            projection.publishSettings(hearingScope: projectedHearingScope, page: &preferencePage)
+            if projection.storageFailed { reportStorageFailure() }
+            committedVariables = completed.variables
+            if let updated = completed.committedMetadata {
+                metadataPage.replace(updated)
+                metadataPage.publish(updated)
+            }
+        }
+        guard completed.committed, !completed.rewinding, !projection.needsReload, !projection.executionFailed,
+              pendingNativeRequests.isEmpty, externalFetchTasks.isEmpty, !projection.running else {
+            retireProjection()
+            return
+        }
+        self.projection = nil
+        runScriptIgnoringResult(metadataPage.script +
+            "window.__yjRuntime?.completeHostGeneration?.('\(requestID.uuidString)');" +
+            "window.__yjRuntime?.endGroupGeneration?.('\(requestID.uuidString)');")
+        webView.isUserInteractionEnabled = isInteractivePresented
+    }
+
     func runHooks(
         session: StorySession,
         preset: StoryPresetVersion?,
-        turns: [StoryTurn],
+        turns requestedTurns: [StoryTurn],
         modelName: String?,
         service: LibraryService,
-        phase: HookPhase
+        phase: HookPhase,
+        workspace requestedWorkspace: StoryTavernHookWorkspace? = nil
     ) async -> (preset: StoryPresetVersion?, updatedTurns: [StoryTurn]) {
-        guard await acquireHost() else { return (preset, []) }
+        guard await acquireHost() else { requestedWorkspace?.cancel(); return (preset, []) }
         defer { releaseHost() }
-        guard !tornDown, !Task.isCancelled else { return (preset, []) }
-        hasCardScripts = session.profile?.tavernCard?.helperScripts?.contains { $0.enabled && !$0.content.isEmpty } == true
+        let preparingID: UUID?
+        if case .preGeneration(_, let id) = phase {
+            guard eligibility.preparing(id), workspace == nil else { requestedWorkspace?.cancel(); return (preset, []) }
+            if let requestedWorkspace {
+                guard requestedWorkspace.sessionID == session.id, requestedWorkspace.requestID == id,
+                      !requestedWorkspace.isSealed else { requestedWorkspace.cancel(); return (preset, []) }
+            }
+            preparingID = id
+        } else {
+            preparingID = nil
+            guard requestedWorkspace == nil, workspace == nil, eligibility.requestID == nil else { return (preset, []) }
+        }
+        var didBind = false
+        defer {
+            if let requestedWorkspace, workspace === requestedWorkspace {
+                projection?.running = false
+                if !didBind {
+                    requestedWorkspace.cancel()
+                    retireProjection()
+                }
+            }
+            if let preparingID, eligibility.preparing(preparingID) { eligibility.invalidate(preparingID) }
+        }
+        @MainActor func current() -> Bool {
+            guard !Task.isCancelled, !tornDown, requestedWorkspace?.isSealed != true else { return false }
+            if let preparingID { return eligibility.preparing(preparingID) }
+            return eligibility.requestID == nil && workspace == nil
+        }
+        let outgoingPage = pageID
+        while let save = pendingSave {
+            await save.value
+            guard current(), pageID == outgoingPage else { requestedWorkspace?.cancel(); return (preset, []) }
+            if pendingSave == save { break }
+        }
+        guard current() else { requestedWorkspace?.cancel(); return (preset, []) }
+        retireOtherSpeaker(session, turns: requestedTurns)
+        if let preparingID, !eligibility.preparing(preparingID) { eligibility.begin(preparingID) }
+        // The theater may have captured its input before prewarm finished. Only
+        // reconcile edited IDs and never expand the requested history on reroll.
+        let edits = editsSinceProjection
+        editsSinceProjection.removeAll()
+        let turns: [StoryTurn]
+        if requestedWorkspace == nil,
+           requestedTurns.contains(where: { edits.contains($0.id) && snapshotTurnsByID[$0.id] != $0 }),
+           let latest = try? await service.store.storyTurns(sessionID: session.id) {
+            let live = Dictionary(uniqueKeysWithValues: latest.filter { edits.contains($0.id) }.map { ($0.id, $0) })
+            turns = session.heardTurns(requestedTurns.compactMap { edits.contains($0.id) ? live[$0.id] : $0 })
+        } else {
+            turns = session.heardTurns(requestedTurns)
+        }
+        guard current() else { return (preset, []) }
+        hasApprovedCardScripts = session.speakerCard?.enabledHelperScripts.contains { !$0.content.isEmpty } == true
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks: [StoryPresetScheduledTask] = masterEnabled ? (preset?.scheduledTasks ?? []).filter {
-            $0.autoEnabled && !$0.disabled && !$0.buttonActivated && $0.scaffold.isEmpty
-                && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
-        } : []
+        let hookTasks = masterEnabled ? StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
+            .filter(\.autoRuns).map(\.task) : []
         let plugins = Self.enabledPluginInputs(session: session)
-        if hookTasks.isEmpty && plugins.isEmpty {
+        if hookTasks.isEmpty && plugins.isEmpty && !(masterEnabled && preset?.hasBrowserProcessors == true) {
+            if projectedSpeaker != nil { retireProjection() }
             return (preset, [])
         }
-        for plugin in plugins { schemeHandler.register(pluginID: plugin.id) }
 
         let startedUptime = ProcessInfo.processInfo.systemUptime
         let basePreset = preset ?? Self.emptyPresetPlaceholder()
+        let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
+        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
+        let fingerprint = Self.makeFingerprint(
+            session: session, preset: preset, hookTasks: hookTasks, plugins: plugins, allowExternalNet: allowExt,
+            hearingScope: hearing
+        )
+        if let requestedWorkspace {
+            projection = HookProjection(requestedWorkspace)
+            webView.isUserInteractionEnabled = false
+        }
+        if rewinding || loadedFingerprint != fingerprint || loadedScriptRevision != scriptRevision ||
+            (workspace != nil && (!pageOperations.isEmpty || !externalFetchTasks.isEmpty)) {
+            // Do this before installing a different preset or task snapshot.
+            invalidatePage()
+            if rewinding { replaceWebView(ephemeral: true) }
+            loadedFingerprint = nil
+            isPageLoaded = false
+        }
         self.activeService = service
         self.activePreset = basePreset
+        self.projectedSpeaker = session
+        self.projectedHearingScope = hearing
         self.hasRealPreset = (preset != nil)
-        self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
+        self.snapshotTurnsByID = StoryTavernChatProjection.editableOriginals(turns, session: session)
         self.pendingTurnEdits = [:]
         self.persistedUpdatedTurns = []
         self.didMutatePreset = false
         self.didMutateVariables = false
-        self.pluginErrorsByID = [:]
+        self.pluginErrorsByID = startupErrors
         self.injectionCount = 0
         self.variableChangeCount = 0
         self.presetChangeCount = 0
         self.messageEditCount = 0
 
-        let vars = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        let vars: [String: String]
+        if let workspace { vars = workspace.variables }
+        else { vars = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:] }
+        guard current() else { return (preset, []) }
+        if isPageLoaded {
+            await metadataPage.refresh(service: service, sessionID: session.id, workspace: workspace)
+            guard current() else { return (preset, []) }
+        }
         self.activeVariables = vars
-        self.allPresetsPayloadJSON = await Self.serializeAllPresetsJSON(service: service)
+        collectingHookWrites = true
+        defer { collectingHookWrites = false }
+        if rewinding { self.allPresetsPayloadJSON = "[]" }
+        else { self.allPresetsPayloadJSON = await Self.serializeAllPresetsJSON(service: service) }
+        guard current() else { return (preset, []) }
 
-        let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
-        let fingerprint = Self.makeFingerprint(
-            presetID: preset?.summary.id,
-            hookTasks: hookTasks,
-            plugins: plugins,
-            allowExternalNet: allowExt
-        )
-
-        if loadedFingerprint != fingerprint || !isPageLoaded {
+        if loadedFingerprint != fingerprint || !isPageLoaded || loadedScriptRevision != scriptRevision {
             guard !Task.isCancelled, !tornDown else { return (preset, []) }
             await ensureBooted(
                 fingerprint: fingerprint,
@@ -751,33 +1736,56 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             )
         }
 
+        await pendingSave?.value
+        guard current(), isPageLoaded, loadedFingerprint == fingerprint else { return (preset, []) }
+        let dispatchPage = pageID
+        let phaseTurns = turns.map { snapshotTurnsByID[$0.id] ?? $0 }
         let timedOut = await dispatchPhaseEvent(
             phase: phase,
-            preset: basePreset,
-            turns: turns,
-            variables: vars,
+            preset: activePreset ?? basePreset,
+            turns: phaseTurns,
+            session: session,
+            variables: activeVariables,
             name1: Self.resolvedUserName(session: session),
             name2: Self.resolvedCharName(session: session),
             modelName: modelName
         )
 
-        guard !Task.isCancelled else { return (preset, []) }
+        collectingHookWrites = false
+        // A pending variable write changes the same optimistic snapshot as a
+        // narration edit. Finish it before committing the phase's text edits.
+        await pendingSave?.value
+        if timedOut, !Task.isCancelled, !tornDown, !current() {
+            StoryPluginExecutionLogCenter.shared.record(.init(
+                sessionID: sessionID, pluginID: "persistent-host", pluginName: "常驻宿主",
+                phase: phase.logPhase, engine: .wkWebViewHost, status: .timedOut,
+                detailSummary: "前置脚本未完成，本轮网页处理资格已取消。"
+            ))
+        }
+        guard current(), dispatchPage == pageID || timedOut, checkHookWrites() else { return (preset, []) }
 
-        if didMutateVariables {
+        if workspace == nil, didMutateVariables, dispatchPage == pageID {
             try? await service.importStoryVariables(
                 StoryVariableSnapshot(sessionID: session.id, values: activeVariables)
             )
         }
+        guard current() else { return (preset, []) }
         var finalPreset = activePreset
-        if didMutatePreset, hasRealPreset, let updated = finalPreset {
-            if let saved = try? await service.updateStoryPresetVersion(updated) {
+        if !rewinding, didMutatePreset, hasRealPreset, dispatchPage == pageID, let updated = finalPreset {
+            if let saved = try? await service.editStoryPreset(updated, replacing: basePreset) {
+                guard current(), dispatchPage == pageID else { return (preset, []) }
                 finalPreset = saved
                 activePreset = saved
+            } else {
+                finalPreset = try? await service.store.storyPreset(id: basePreset.summary.id)
+                guard current(), dispatchPage == pageID else { return (preset, []) }
+                activePreset = finalPreset
+                interactiveNoticeHandler?("预设已被其他页面修改，本轮脚本改动未写入。")
             }
         }
-        if !pendingTurnEdits.isEmpty {
+        if !rewinding, !pendingTurnEdits.isEmpty {
             for (turnID, edit) in pendingTurnEdits {
-                guard !Task.isCancelled, let snapshot = snapshotTurnsByID[turnID] else { continue }
+                guard current(), dispatchPage == pageID, let snapshot = snapshotTurnsByID[turnID] else { continue }
                 if let saved = try? await service.editStoryTurn(
                     sessionID: session.id,
                     turnID: turnID,
@@ -786,6 +1794,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     expected: snapshot
                 ) {
                     persistedUpdatedTurns.append(saved)
+                    StoryHostLiveBridgeState.shared.publish(sessionID: session.id, original: snapshot, updated: saved)
                 }
             }
         }
@@ -810,7 +1819,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 detail = err
             } else if timedOut {
                 status = .timedOut
-                detail = "常驻宿主事件等待超时（4.5s）"
+                detail = "常驻宿主等待脚本事件完成超时"
+            } else if StoryTavernLibrary.isLibrary(plugin.id) {
+                status = .noOp
+                detail = loadedLibraryIDs.contains(plugin.id) ? "共享库已提供指定导出。其他扩展是否调用它需另行核对。"
+                    : "未收到共享库的导出回执。"
             } else if hasEffects {
                 status = .effective
                 detail = "宿主事件已产生改动，网络请求另计。"
@@ -839,37 +1852,133 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             ))
         }
 
+        if case .preGeneration(let type, let id) = phase, current(), !timedOut,
+           isPageLoaded, loadedFingerprint == fingerprint, loadedScriptRevision == scriptRevision {
+            eligibility.bind(id, generation: type, page: pageID)
+            if let workspace = requestedWorkspace {
+                let document = pageID
+                workspace.setWorldInfoHandler { [weak self, weak workspace] json in
+                    guard let self, let workspace else { throw StoryGenerationError.browserUnavailable }
+                    try await self.activateWorldInfo(json, workspace: workspace, document: document)
+                }
+            }
+            didBind = true
+        }
+        if preparingID == nil, current(), !timedOut, isInteractivePresented, dispatchPage == pageID,
+           isPageLoaded, loadedFingerprint == fingerprint, loadedScriptRevision == scriptRevision {
+            interactiveDocumentHandler?(.resumed)
+        }
         return (hasRealPreset ? finalPreset : preset, persistedUpdatedTurns)
+    }
+
+    /// Called once after the native scan. Do not synthesize a second
+    /// generation-start event or expose an empty activation to listeners.
+    private func activateWorldInfo(_ json: String, workspace: StoryTavernHookWorkspace, document: String) async throws {
+        try Task.checkCancellation()
+        guard await acquireHost() else { throw CancellationError() }
+        defer { releaseHost() }
+        @MainActor func current() -> Bool {
+            !Task.isCancelled && !tornDown && isPageLoaded && pageID == document &&
+                eligibility.requestID == workspace.requestID && self.workspace === workspace &&
+                !workspace.isSealed && loadedScriptRevision == scriptRevision
+        }
+        guard current(), let bound = projection, !bound.running, !bound.needsReload else {
+            workspace.cancel()
+            throw StoryGenerationError.browserUnavailable
+        }
+        bound.running = true
+        defer { bound.running = false }
+        let timedOut = await waitForHookDrain(timeoutNanoseconds: 4_500_000_000) { phase in
+            let rows = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(json)
+            self.runScriptIgnoringResult("window.__yjActivateWorldInfo(\(rows), \(phase));")
+        }
+        if !timedOut, current() { await pendingSave?.value }
+        guard !timedOut, current(), checkHookWrites() else {
+            workspace.cancel()
+            try Task.checkCancellation()
+            throw StoryGenerationError.browserUnavailable
+        }
+    }
+
+    /// Never add the outgoing placeholder to stored history, turn snapshots
+    /// or task scheduling. JS receives just the projected user side.
+    private func pendingUserJSON() -> String {
+        guard let session = projectedSpeaker, let pending = workspace?.pendingUser else { return "[]" }
+        return StoryTavernChatProjection.json(turns: [session.heardTurn(pending)], name1: session.playerName, name2: session.characterName)
+    }
+
+    private struct CommittedPage {
+        let session: StorySession
+        let preset: StoryPresetVersion?
+        let turns: [StoryTurn]
+        let variables: [String: String]
+    }
+
+    /// Read from the old, still-valid page's settled state. Retiring it first
+    /// would cancel edits that had already passed its permission checks.
+    private func readCommittedPage(
+        service: LibraryService, supplied: StorySession? = nil, presetID: String? = nil
+    ) async -> CommittedPage? {
+        await pageWrites.readSettled {
+            guard !self.tornDown, self.workspace == nil, self.eligibility.requestID == nil else { return nil }
+            let session: StorySession
+            let selected: String?
+            if let supplied {
+                session = supplied
+                selected = presetID
+            } else {
+                guard let sessions = try? await service.store.storySessions(),
+                      let current = sessions.first(where: { $0.id == self.sessionID }) else { return nil }
+                session = current
+                selected = StoryPresetSelection.active(sessionPresetID: session.presetID)
+            }
+            var preset: StoryPresetVersion?
+            if let selected { preset = try? await service.store.storyPreset(id: selected) }
+            guard !Task.isCancelled, session.id == self.sessionID,
+                  let raw = try? await service.store.storyTurns(sessionID: session.id),
+                  let vars = try? await service.storyTavernVariables(sessionID: session.id) else { return nil }
+            return CommittedPage(session: session, preset: preset, turns: session.heardTurns(raw), variables: vars)
+        }
     }
 
     func prewarmIfNeeded(session: StorySession, presetID: String?, service: LibraryService) async {
         guard await acquireHost() else { return }
         defer { releaseHost() }
-        guard !tornDown, !Task.isCancelled else { return }
+        guard !tornDown, !Task.isCancelled, workspace == nil, eligibility.requestID == nil else { return }
+        guard let page = await readCommittedPage(service: service, supplied: session, presetID: presetID),
+              !tornDown, !Task.isCancelled, workspace == nil, eligibility.requestID == nil,
+              StoryPresetSelection.active(sessionPresetID: session.presetID) == presetID else { return }
+        let preset = page.preset
+        let turns = page.turns
+        retireOtherSpeaker(session, turns: turns)
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        var preset: StoryPresetVersion?
-        if let presetID {
-            preset = try? await service.store.storyPreset(id: presetID)
-        }
-        let hookTasks: [StoryPresetScheduledTask] = masterEnabled ? (preset?.scheduledTasks ?? []).filter {
-            $0.autoEnabled && !$0.disabled && !$0.buttonActivated && $0.scaffold.isEmpty
-                && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
-        } : []
+        let hookTasks = masterEnabled ? StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
+            .filter(\.autoRuns).map(\.task) : []
         let plugins = Self.enabledPluginInputs(session: session)
-        guard !hookTasks.isEmpty || !plugins.isEmpty else { return }
-        for plugin in plugins { schemeHandler.register(pluginID: plugin.id) }
+        guard !hookTasks.isEmpty || !plugins.isEmpty || (masterEnabled && preset?.hasBrowserProcessors == true) else {
+            if isPageLoaded, StoryPersistentWebHostPool.shared.existingHost(for: sessionID) === self {
+                StoryPersistentWebHostPool.shared.release(sessionID: sessionID)
+            }
+            return
+        }
         let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
-        let fp = Self.makeFingerprint(presetID: preset?.summary.id, hookTasks: hookTasks, plugins: plugins, allowExternalNet: allowExt)
-        guard loadedFingerprint != fp || !isPageLoaded else { return }
+        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
+        let fp = Self.makeFingerprint(session: session, preset: preset, hookTasks: hookTasks, plugins: plugins,
+                                      allowExternalNet: allowExt, hearingScope: hearing)
+        guard loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision else { return }
 
-        let turns = (try? await service.store.storyTurns(sessionID: session.id)) ?? []
-        let vars = (try? await service.storyTavernVariables(sessionID: session.id)) ?? [:]
+        let vars = page.variables
+        invalidatePage()
+        loadedFingerprint = nil
+        isPageLoaded = false
         self.activeService = service
         self.activeVariables = vars
         self.allPresetsPayloadJSON = await Self.serializeAllPresetsJSON(service: service)
+        guard !tornDown, !Task.isCancelled, eligibility.requestID == nil else { return }
         self.activePreset = preset ?? Self.emptyPresetPlaceholder()
         self.hasRealPreset = (preset != nil)
-        self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
+        self.projectedHearingScope = hearing
+        self.snapshotTurnsByID = StoryTavernChatProjection.editableOriginals(turns, session: session)
         await ensureBooted(
             fingerprint: fp,
             session: session,
@@ -878,39 +1987,59 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             plugins: plugins,
             turns: turns,
             variables: vars,
-            modelName: (try? StoryModelVault.load())?.model,
+            modelName: (try? Self.boundModel(for: session))?.model,
             allowExternalNet: allowExt
         )
     }
 
-    func ensureBootstrappedForInteractiveSheet(service: LibraryService) async {
-        guard await acquireHost() else { return }
-        defer { releaseHost() }
-        guard !tornDown, !Task.isCancelled else { return }
-        self.activeService = service
-        let sessions = (try? await service.store.storySessions()) ?? []
-        guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
-        var preset: StoryPresetVersion?
-        if let pid = session.presetID {
-            preset = try? await service.store.storyPreset(id: pid)
+    fileprivate func ensureBootstrappedForInteractiveSheet(service: LibraryService?, owner: UIView) async -> Bool {
+        @MainActor func current() -> Bool {
+            !tornDown && !Task.isCancelled && isInteractivePresented && webView.superview === owner
         }
-        let turns = (try? await service.store.storyTurns(sessionID: sessionID)) ?? []
+        @MainActor func available() -> Bool {
+            guard current() else { return false }
+            guard workspace == nil, eligibility.requestID == nil, commandGenerationID == nil else {
+                interactiveNoticeHandler?("生成或审阅期间暂不能打开扩展面板。请在本轮结束后重新载入。")
+                return false
+            }
+            return true
+        }
+        @MainActor func unavailable() -> Bool {
+            if current() { interactiveNoticeHandler?("未能载入当前对话的扩展面板，请重试。") }
+            return false
+        }
+        guard available() else { return false }
+        guard let service, await acquireHost() else { return unavailable() }
+        defer { releaseHost() }
+        guard available() else { return false }
+        let snapshot = await readCommittedPage(service: service)
+        guard available() else { return false }
+        guard let snapshot else { return unavailable() }
+        let session = snapshot.session
+        let preset = snapshot.preset
+        let turns = snapshot.turns
+        retireOtherSpeaker(session, turns: turns)
+        self.activeService = service
         let plugins = Self.enabledPluginInputs(session: session)
-        for plugin in plugins { schemeHandler.register(pluginID: plugin.id) }
         let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks: [StoryPresetScheduledTask] = masterEnabled ? (preset?.scheduledTasks ?? []).filter {
-            $0.autoEnabled && !$0.disabled && !$0.buttonActivated && $0.scaffold.isEmpty
-                && $0.commands.localizedCaseInsensitiveContains("<<taskjs>>")
-        } : []
+        let hookTasks = masterEnabled ? StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
+            .filter(\.autoRuns).map(\.task) : []
         let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
-        let fp = Self.makeFingerprint(presetID: preset?.summary.id, hookTasks: hookTasks, plugins: plugins, allowExternalNet: allowExt)
-        if loadedFingerprint != fp || !isPageLoaded {
-            let vars = (try? await service.storyTavernVariables(sessionID: sessionID)) ?? [:]
+        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
+        let fp = Self.makeFingerprint(session: session, preset: preset, hookTasks: hookTasks, plugins: plugins,
+                                      allowExternalNet: allowExt, hearingScope: hearing)
+        if loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision {
+            let vars = snapshot.variables
+            invalidatePage()
+            loadedFingerprint = nil
+            isPageLoaded = false
             self.activeVariables = vars
             self.allPresetsPayloadJSON = await Self.serializeAllPresetsJSON(service: service)
+            guard available() else { return false }
             self.activePreset = preset ?? Self.emptyPresetPlaceholder()
             self.hasRealPreset = (preset != nil)
-            self.snapshotTurnsByID = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0) })
+            self.projectedHearingScope = hearing
+            self.snapshotTurnsByID = StoryTavernChatProjection.editableOriginals(turns, session: session)
             await ensureBooted(
                 fingerprint: fp,
                 session: session,
@@ -919,15 +2048,40 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 plugins: plugins,
                 turns: turns,
                 variables: vars,
-                modelName: (try? StoryModelVault.load())?.model,
+                modelName: (try? Self.boundModel(for: session))?.model,
                 allowExternalNet: allowExt
             )
+        } else {
+            let document = pageID
+            // Publish the settled rows before suspending again. A newer
+            // edit received during the metadata read must not be overwritten.
+            let messages = StoryTavernChatProjection.heardIncludingOpening(turns, session: session)
+            synchronizeChat(turns: messages, chat: StoryTavernChatProjection.json(
+                turns: messages, name1: session.playerName, name2: session.characterName
+            ))
+            await metadataPage.refresh(service: service, sessionID: sessionID)
+            guard available() else { return false }
+            guard document == pageID else { return unavailable() }
+            runScriptIgnoringResult(metadataPage.script)
         }
+        guard available() else { return false }
+        guard isPageLoaded, loadedFingerprint == fp, projectedHearingScope == hearing,
+              Self.enabledPluginInputs(session: session) == plugins,
+              StoryPluginBridgeSettings.allowsExternalNetwork() == allowExt else { return unavailable() }
+        // Warm-up may have failed before a sheet was listening. Only repeat
+        // the app's fixed issue descriptions, never an exception or script.
+        if let issue = startupErrors.values.sorted().first {
+            interactiveNoticeHandler?("有 \(startupErrors.count) 个扩展启动异常。\(issue)")
+        } else if plugins.isEmpty && hookTasks.isEmpty {
+            interactiveNoticeHandler?("当前没有加载扩展脚本或自动任务。")
+        }
+        return true
     }
 
     // MARK: - Virtual Generation (/api/backends/...)
 
     func performVirtualGeneration(
+        requestID: UUID,
         configuration: StoryModelConfiguration,
         body: Data,
         generationType: StoryGenerationType,
@@ -939,34 +2093,86 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         defer { releaseHost() }
         try Task.checkCancellation()
         guard !tornDown else { throw CancellationError() }
+        // A prewarm or an old character's page must not intercept another speaker's turn.
+        guard eligibility.claim(requestID, generation: generationType, page: pageID) else { return nil }
+        let bound = projection
+        var awaitingTool = false
+        defer {
+            bound?.running = false
+            eligibility.finishRound(requestID, awaitingTool: awaitingTool)
+        }
+        if let bound {
+            guard bound.workspace.requestID == requestID, !bound.workspace.isSealed,
+                  !bound.running, !bound.needsReload else { throw StoryGenerationError.browserUnavailable }
+            bound.running = true
+        }
+        let document = pageID
+        let requiresProcessing = StoryCustomScheduledTaskStore.isMasterEnabled() &&
+            activePreset?.needsBrowserProcessing(allowTools: StoryTavernToolModeSettings.isEnabled()) == true
+        guard loadedScriptRevision == scriptRevision else {
+            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
+            throw CancellationError()
+        }
         guard StoryPluginBridgeSettings.isVirtualFetchBridgeActive(), isPageLoaded,
-              hasCardScripts || !Self.enabledPluginInputs().isEmpty else { return nil }
+              hasApprovedCardScripts || !Self.enabledPluginInputs().isEmpty ||
+                StoryTavernHostPlan.hasWork(preset: activePreset, sessionID: sessionID) else {
+            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
+            return nil
+        }
+
+        let output = StoryTavernHostData.object(activePreset?.spresetJSON)["OutputPreprocessing"] as? [String: Any]
+        let preprocess = StoryCustomScheduledTaskStore.isMasterEnabled() && output?["enabled"] as? Bool == true &&
+            (output?["script"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
 
         // Sample the live settings in the same WebKit round trip as the hook check.
         let hookedSource = try? await webView.evaluateJavaScript("""
             (() => {
-              if (typeof window.fetch !== 'function' || window.fetch === window.__stOrigFetch) return null;
+              if (typeof window.fetch !== 'function' || (window.fetch === window.__stOrigFetch && !window.__yjRuntime?.hasRequestWork())) return null;
               const source = window.oai_settings?.chat_completion_source;
-              return typeof source === 'string' ? source : 'custom';
+              return {source:typeof source === 'string' ? source : 'custom', tools:window.__yjRuntime.toolNames(),
+                      output:window.__yjRuntime.hasOutputProcessor()};
             })()
             """)
-        guard let source = hookedSource as? String else { return nil }
+        guard let hook = hookedSource as? [String: Any], let source = hook["source"] as? String else {
+            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
+            return nil
+        }
+        guard hook["output"] as? Bool == preprocess else { throw StoryGenerationError.browserUnavailable }
+        let scriptToolNames = Set(hook["tools"] as? [String] ?? []).subtracting(nativeToolNames)
         let pluginBody = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(
             body, generationType: generationType, chatCompletionSource: source
         )
         guard let bodyString = String(data: pluginBody, encoding: .utf8) else {
+            if requiresProcessing { throw StoryModelTransportError.malformed }
             return nil
         }
 
+        let refresh: String
+        if let bound, let speaker = projectedSpeaker {
+            let catalog = await StoryTavernBrowserRuntime.catalog(
+                activeService, sessionID: sessionID, character: speaker.characterName, preset: activePreset,
+                session: speaker, workspace: bound.workspace
+            )
+            guard projection === bound, !bound.workspace.isSealed else { throw CancellationError() }
+            metadataPage.replace(bound.workspace.metadata)
+            let globals = StoryTavernBrowserRuntime.payload(bound.workspace.globalVariables)
+            let metadata = StoryTavernBrowserRuntime.payload(metadataPage.projection)
+            refresh = "window.__yjUpdateProjection(\(StoryTavernBrowserRuntime.payload(bound.workspace.variables)), \(catalog), \(globals), \(metadata), \(pendingUserJSON()));"
+        } else {
+            refresh = ""
+        }
         try Task.checkCancellation()
-        guard isPageLoaded else { throw StoryModelTransportError.network }
+        guard !tornDown, isPageLoaded, pageID == document, eligibility.requestID == requestID,
+              projection === bound, workspace?.isSealed != true, loadedScriptRevision == scriptRevision else { throw CancellationError() }
         guard activeVirtualRequestContext == nil else { throw StoryGenerationError.busy }
         let turnReqID = "vturn_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.activeVirtualRequestContext = VirtualRequestContext(
             turnReqID: turnReqID,
             configuration: configuration,
             originalBody: body,
+            processingPreset: requiresProcessing ? activePreset : nil,
             nativeToolNames: nativeToolNames,
+            scriptToolNames: scriptToolNames,
             requireDirectApproval: requireDirectApproval
         )
         var completed = false
@@ -978,7 +2184,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<StoryVirtualGenerationResult?, Error>) in
                 self.activeVirtualTurns[turnReqID] = ActiveVirtualTurn(
                     onPartial: onPartial,
-                    allowsTools: !nativeToolNames.isEmpty,
+                    allowsTools: !nativeToolNames.isEmpty || !scriptToolNames.isEmpty,
+                    preprocessOutput: preprocess,
                     parser: nil,
                     streamedContentType: nil,
                     accumulatedRaw: "",
@@ -996,6 +2203,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 let js = """
                 (() => {
                   if (typeof window.__stExecuteTurnFetch !== 'function') return false;
+                  \(refresh)
                   void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral));
                   return true;
                 })()
@@ -1014,15 +2222,25 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 self?.abortVirtualTurn(turnReqID, error: CancellationError())
             }
         }
+        await pendingSave?.value
         try Task.checkCancellation()
+        guard eligibility.requestID == requestID, pageID == document, projection === bound,
+              checkHookWrites() else { throw CancellationError() }
         completed = result != nil
+        // The parent may send a tool continuation through this same host. A
+        // different phase or a page reload revokes this single-use handoff.
+        awaitingTool = result?.rawCalls.isEmpty == false && result?.disablesNativeToolLoop == false
         return result
     }
 
     private func fallbackIfNotStarted(_ turnReqID: String) {
         guard let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
         // Never replay a request that may already have reached the upstream service.
-        guard ctx.latestBackendRequestID == nil else {
+        guard ctx.processingPreset == nil else {
+            abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+            return
+        }
+        guard ctx.attemptCount == 0, activeVirtualTurns[turnReqID]?.preprocessOutput != true else {
             abortVirtualTurn(turnReqID, error: StoryModelTransportError.network)
             return
         }
@@ -1031,6 +2249,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func abortVirtualTurn(_ turnReqID: String, error: Error) {
         guard let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
+        entry.previewTask?.cancel()
         finishBackendStreams(turnReqID: turnReqID, abort: true)
         entry.continuation.resume(throwing: error)
     }
@@ -1077,22 +2296,62 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if isPageLoaded && (abort || !ctx.backendStreamTasks.isEmpty) {
             let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
             runScriptIgnoringResult("window.__stAbortAllVirtualFetches && window.__stAbortAllVirtualFetches(\(literal));")
+            if abort && ctx.attemptCount > 0 {
+                emitCustomEvent(eventName: "generation_stopped", arguments: [])
+            }
         }
     }
 
     // MARK: - WKNavigationDelegate & Boot / Phase Dispatch
 
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        if action.shouldPerformDownload {
+            guard let files = interactiveFiles, webView === self.webView else { return .cancel }
+            let document = pageID
+            return files.policy(for: action, in: webView) { [weak self, weak files, weak webView] in
+                guard let self, let files, let webView else { return false }
+                return !self.tornDown && self.isPageLoaded && self.pageID == document
+                    && self.webView === webView && self.isInteractivePresented && self.interactiveFiles === files
+                    && self.workspace == nil && self.commandGenerationID == nil && self.eligibility.requestID == nil
+                    && webView.superview?.isHidden == false && webView.isUserInteractionEnabled
+                    && webView.window?.windowScene?.activationState == .foregroundActive
+                    && StoryPersistentWebHostPool.shared.existingHost(for: self.sessionID) === self
+            }
+        }
+        guard let target = action.targetFrame, webView === self.webView, !tornDown else { return .cancel }
+        if !target.isMainFrame {
+            return StoryTavernBrowserRuntime.permitsChildNavigation(
+                to: action.request.url, externalOnBoot: externalAllowedOnBoot
+            ) ? .allow : .cancel
+        }
+        guard action.navigationType == .other, bootContinuation != nil,
+              let url = action.request.url, ["about:blank", "https://localhost/"].contains(url.absoluteString)
+        else { return .cancel }
+        return .allow
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        guard webView === self.webView, let files = interactiveFiles, !tornDown else {
+            download.cancel { _ in }
+            return
+        }
+        files.adopt(download, from: navigationAction, in: webView)
+    }
+
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let terminated = ObjectIdentifier(webView)
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, ObjectIdentifier(self.webView) == terminated else { return }
             self.isPageLoaded = false
             self.finishPageWaiters(error: StoryModelTransportError.network)
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let navigation else { return }
+        let fingerprint = ObjectIdentifier(navigation)
         Task { @MainActor [weak self] in
-            guard let self, self.bootContinuation != nil else { return }
+            guard let self, self.bootContinuation != nil, self.bootNavigation == fingerprint else { return }
             self.isPageLoaded = true
             self.finishBoot()
         }
@@ -1121,8 +2380,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             await running.value
         }
         guard !tornDown, !Task.isCancelled, activeVirtualRequestContext == nil,
-              loadedFingerprint != fingerprint || !isPageLoaded else { return }
-        hasCardScripts = plugins.contains { $0.id.hasPrefix("card-script::") }
+              loadedFingerprint != fingerprint || !isPageLoaded || loadedScriptRevision != scriptRevision else { return }
+        hasApprovedCardScripts = plugins.contains { $0.isCardScript }
         self.externalAllowedOnBoot = allowExternalNet
         let bootTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.activeVirtualRequestContext == nil else { return }
@@ -1156,8 +2415,26 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         modelName: String?,
         allowExternalNet: Bool
     ) async {
+        await pendingSave?.value
+        guard !Task.isCancelled, !tornDown else { return }
+        invalidatePage()
+        pluginErrorsByID.removeAll()
         isPageLoaded = false
+        eligibility.discardDocument()
+        loadedScriptRevision = scriptRevision
+        projectedSpeaker = session
+        let access = StoryCardExtensionAccess(session: session)
+        let catalogPayload = await StoryTavernBrowserRuntime.catalog(
+            activeService, sessionID: sessionID, character: session.characterName, preset: preset, session: session,
+            workspace: workspace, cardAccess: access
+        )
+        guard !Task.isCancelled, !tornDown else { return }
+        await metadataPage.refresh(service: activeService, sessionID: sessionID, workspace: workspace)
+        guard access == StoryCardExtensionAccess(session: session) else { return }
+        guard !Task.isCancelled, !tornDown, Self.enabledPluginInputs(session: session) == plugins,
+              StoryPluginBridgeSettings.allowsExternalNetwork() == allowExternalNet else { return }
         let html = makePersistentHostHTML(
+            catalogPayload: catalogPayload,
             session: session,
             preset: preset,
             hookTasks: hookTasks,
@@ -1170,51 +2447,103 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.finishBoot()
             self.bootContinuation = cont
-            self.webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
+            if let navigation = self.webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/")) {
+                self.bootNavigation = ObjectIdentifier(navigation)
+            } else {
+                self.finishBoot()
+                return
+            }
             self.bootTimeout = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self, self.bootContinuation != nil else { return }
-                self.isPageLoaded = true
+                self.isPageLoaded = false
                 self.finishBoot()
             }
         }
         guard !Task.isCancelled, isPageLoaded else { return }
         // Give initial synchronous/microtask plugin registrations a tick before resolving
-        await waitForHookDrain(timeoutNanoseconds: 1_500_000_000) { phaseLiteral in
-            let js = "window.__stBootPluginsOnce && window.__stBootPluginsOnce(\(phaseLiteral));"
+        await waitForHookDrain(timeoutNanoseconds: 1_500_000_000 + bootLifecycleTime) { phaseLiteral in
+            let js = self.metadataPage.script + "window.__stBootPluginsOnce && window.__stBootPluginsOnce(\(phaseLiteral));"
             self.runScriptIgnoringResult(js)
         }
+        if !collectingHookWrites { await pendingSave?.value }
     }
 
     private func dispatchPhaseEvent(
         phase: HookPhase,
         preset: StoryPresetVersion,
         turns: [StoryTurn],
+        session: StorySession,
         variables: [String: String],
         name1: String,
         name2: String,
         modelName: String?
     ) async -> Bool {
-        let statePayload: [String: Any] = [
-            "phase": phase.jsPhaseName,
+        let due = StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).compactMap { entry -> [String: String]? in
+            guard StoryCustomScheduledTaskStore.isMasterEnabled(), entry.autoRuns,
+                  entry.task.isDue(after: turns) else { return nil }
+            return ["id": entry.task.id, "scope": entry.scope]
+        }
+        var statePayload: [String: Any] = [
+            "phase": phase.jsPhaseName, "due": due, "turnID": turns.last?.id.uuidString ?? "", "chatID": sessionID.uuidString,
+            "generationType": {
+                if case .preGeneration(let type, _) = phase { return type.rawValue }
+                return StoryGenerationType.normal.rawValue
+            }(),
             "replyText": {
-                if case .postReply(let txt) = phase { return txt }
+                if case .postReply(let txt, _) = phase {
+                    if let last = turns.last, !last.isSystem {
+                        return last.isHearingProjection ? last.assistantText ?? "" : txt
+                    }
+                }
                 return ""
+            }(),
+            "sentUserMessage": {
+                if case .postReply(_, let sent) = phase { return sent }
+                return false
             }(),
             "presetName": preset.summary.name,
             "name1": name1,
             "name2": name2,
             "variables": variables,
-            "globalVariables": StoryGlobalVariablesStore.load(),
+            "globalVariables": workingGlobals,
+            "metadata": metadataPage.projection,
+            "personaDescription": session.personaText,
             "allPresetsJSON": allPresetsPayloadJSON,
-            "chatJSON": StoryTaskJSWebViewRepresentable.Coordinator.serializeChatForJS(turns: turns, name1: name1, name2: name2),
-            "oaiJSON": StoryTaskJSWebViewRepresentable.Coordinator.serializeOAISettingsForJS(preset.entries, modelName: modelName)
+            "chatJSON": StoryTaskJSWebViewRepresentable.Coordinator.serializeChatForJS(
+                turns: StoryTavernChatProjection.heardIncludingOpening(turns, session: session), name1: name1, name2: name2
+            ),
+            "oaiJSON": settingsForPage(preset, session: session, modelName: modelName)
         ]
+        // The page exposes a group only for a projected speaker with at
+        // least one other on-stage member. A solo task, quiet prompt and
+        // player impersonation do not start a group generation.
+        if let speaker = session.speakerID, (session.profile?.cast?.presentMembers.count ?? 0) > 1 {
+            if case .preGeneration(let type, let requestID) = phase, type != .impersonate, type != .quiet,
+               workspace?.requestID == requestID {
+                statePayload["groupGenerationID"] = requestID.uuidString
+            } else if case .postReply = phase, let last = turns.last, !last.isSystem, last.speakerID == speaker {
+                statePayload["groupReply"] = true
+            }
+        }
+        if let workspace {
+            statePayload["generationID"] = workspace.requestID.uuidString
+            statePayload["pendingUserJSON"] = pendingUserJSON()
+            statePayload["sendsUserEvent"] = workspace.sendsUserEvent
+            statePayload["catalogJSON"] = await StoryTavernBrowserRuntime.catalog(
+                activeService, sessionID: sessionID, character: session.characterName, preset: preset, session: session,
+                workspace: workspace
+            )
+            guard self.workspace === workspace, !workspace.isSealed else { return true }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: statePayload),
               let jsonStr = String(data: data, encoding: .utf8) else {
-            return false
+            workspace?.cancel()
+            return true
         }
-        return await waitForHookDrain(timeoutNanoseconds: 4_500_000_000) { phaseLiteral in
+        let setupTime = workspace == nil ? deferredLifecycleTime : 0
+        if workspace == nil { deferredLifecycleTime = 0 }
+        return await waitForHookDrain(timeoutNanoseconds: 4_500_000_000 + setupTime) { phaseLiteral in
             let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(jsonStr)
             let js = "window.__stDispatchHostPhase && window.__stDispatchHostPhase(\(literal), \(phaseLiteral));"
             self.runScriptIgnoringResult(js)
@@ -1225,15 +2554,28 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private func waitForHookDrain(timeoutNanoseconds: UInt64, trigger: (String) -> Void) async -> Bool {
         guard isPageLoaded, !Task.isCancelled, !tornDown else { return true }
         let phaseID = UUID().uuidString
-        return await withCheckedContinuation { cont in
-            self.pendingPhaseID = phaseID
-            self.pendingHookContinuation = cont
-            self.hookTimeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                guard !Task.isCancelled, self?.pendingPhaseID == phaseID else { return }
-                self?.finishHook(timedOut: true)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                self.pendingPhaseID = phaseID
+                self.pendingHookContinuation = cont
+                self.hookTimeout = Task { @MainActor [weak self] in
+                    // The WebKit watchdog covers a stalled listener. A user-authorized
+                    // model or service request has its own transport timeout and cancellation.
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        guard !Task.isCancelled, let self, self.pendingPhaseID == phaseID else { return }
+                        guard self.pendingNativeRequests.isEmpty else { continue }
+                        self.finishHook(timedOut: true)
+                        return
+                    }
+                }
+                trigger(StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(phaseID))
             }
-            trigger(StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(phaseID))
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingPhaseID == phaseID else { return }
+                self.finishHook(timedOut: true)
+            }
         }
     }
 
@@ -1243,40 +2585,376 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         hookTimeout = nil
         let pending = pendingHookContinuation
         pendingHookContinuation = nil
+        if timedOut, pending != nil, isPageLoaded {
+            invalidatePage()
+            isPageLoaded = false
+            eligibility.invalidate()
+            loadedFingerprint = nil
+        }
         pending?.resume(returning: timedOut)
     }
 
     // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, message.webView === webView, !tornDown else { return }
         handleBridgeMessage(message.body)
     }
 
+    private func refuseHookEdit(_ dict: [String: Any], reason: String) {
+        interactiveNoticeHandler?(reason)
+        StoryPluginExecutionLogCenter.shared.record(.init(
+            sessionID: sessionID, pluginID: "persistent-host", pluginName: "常驻宿主",
+            phase: .preGeneration, engine: .wkWebViewHost, status: .failed, detailSummary: reason
+        ))
+        if let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") {
+            startPageOperation { host in
+                await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: reason)
+            }
+        }
+    }
+
     private func handleBridgeMessage(_ rawBody: Any) {
-        guard let dict = rawBody as? [String: Any],
+        guard personaReceiptPage != pageID else { return }
+        guard let dict = rawBody as? [String: Any], dict["pageID"] as? String == pageID,
               let type = dict["type"] as? String else { return }
 
+        if let projection {
+            if !projection.running || projection.workspace.isSealed {
+                switch type {
+                case "hookDone", "abortServiceFetch", "virtualBackendAbort": break
+                case "syncWebStorage", "syncExtensionSettings", "syncPresetEntries", "eventReceipt",
+                     "runtimeIssue", "helperProbe", "libraryLoaded", "refreshIframeHeights", "syncScriptButtons", "notice": return
+                default:
+                    projection.needsReload = true
+                    refuseHookEdit(dict, reason: "本轮脚本已暂停，请在预览结束后重试。")
+                    return
+                }
+            }
+            if rewinding {
+                switch type {
+                case "setProps", "replaceTavernRegexes", "loadPreset", "savePreset":
+                    refuseHookEdit(dict, reason: StoryTavernBrowserRuntime.issue("rewind"))
+                    return
+                case "composeInput", "inlineEvent", "syncScriptButtons", "refreshIframeHeights": return
+                default: break
+                }
+            }
+            if type == "runTask" {
+                refuseHookEdit(dict, reason: "生成期间无法运行会直接改写存档的模板任务。请在本轮结束后单独运行。")
+                return
+            }
+        }
         switch type {
+        case "clearPrompts":
+            removePrompts(ids: [])
+            injectionCount += 1
+
+        case "eventReceipt":
+            if (dict["failed"] as? Int ?? 0) > 0 { projection?.executionFailed = true }
+            StoryTavernBrowserRuntime.recordEvent(dict, sessionID: sessionID)
+
+        case "switchSharedPersona":
+            requestPersonaChange(dict)
+
+        case "generatePluginTurn":
+            handlePluginTurn(dict)
+
+        case "savePluginTranscript", "readPluginTranscript":
+            handleTranscript(dict, saving: type == "savePluginTranscript")
+
+        case "bindCharacterWorldbook":
+            handleSpeakerBook(dict)
+
+        case "saveBase64AsFile":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            let originalPage = pageID
+            let target = projectedSpeaker
+            startPageOperation(nativeRequest: true) { host in
+                let result = await StoryPluginGalleryImageHost.save(
+                    dict, service: host.activeService, sessionID: host.sessionID,
+                    session: target, interactive: host.isInteractivePresented
+                ) {
+                    !Task.isCancelled && !host.tornDown && !host.rewinding && host.workspace == nil &&
+                    host.pageID == originalPage && host.projectedSpeaker == target &&
+                    host.loadedScriptRevision == host.scriptRevision && host.eligibility.requestID == nil &&
+                    host.commandGenerationID == nil
+                }
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
+            }
+
+        case "replaceTavernRegexes":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            let originalPage = pageID
+            let target = projectedSpeaker
+            startPageOperation(nativeRequest: true) { host in
+                let result = await StoryTavernRegexHost.replace(
+                    dict, service: host.activeService, sessionID: host.sessionID, interactive: host.isInteractivePresented,
+                    speaker: target, didSaveCard: { host.projectedSpeaker = $0 }
+                ) {
+                    !Task.isCancelled && !host.tornDown && !host.rewinding && host.workspace?.isSealed != true &&
+                    host.pageID == originalPage && host.loadedScriptRevision == host.scriptRevision &&
+                    (dict["scope"] as? String != "character" || (host.projectedSpeaker == target &&
+                        host.workspace == nil && host.eligibility.requestID == nil && host.commandGenerationID == nil))
+                }
+                if result.error == nil { host.projection?.needsReload = true }
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
+            }
+
+        case "refreshIframeHeights":
+            StoryLiveWKWebViewPool.shared.remeasure(sessionID: sessionID)
+
+        case "libraryLoaded":
+            guard let id = dict["pluginID"] as? String, StoryTavernLibrary.isLibrary(id),
+                  loadedScriptRevision == scriptRevision,
+                  StoryDeclarativePluginStorage.loadLight().contains(where: { $0.id == id && $0.enabled }) else { return }
+            loadedLibraryIDs.insert(id)
+
+        case "helperProbe":
+            let detail = StoryTavernBrowserRuntime.recordHelperProbe(dict, sessionID: sessionID)
+            if !detail.isEmpty { interactiveNoticeHandler?(detail) }
+
+        case "inflateHelper":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":"),
+                  let id = dict["taskID"] as? String, let scope = dict["scope"] as? String,
+                  let bytes = dict["payload"] as? String else { return }
+            let token = dict["gzipToken"] as? String
+            let document = pageID
+            startPageOperation(nativeRequest: true) { host in
+                @MainActor func mounted() -> Bool {
+                    !Task.isCancelled && !host.tornDown && host.pageID == document && host.workspace?.isSealed != true
+                }
+                @MainActor func current() -> Bool {
+                    mounted() && host.loadedScriptRevision == host.scriptRevision
+                }
+                if let token {
+                    guard current() else {
+                        await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: nil)
+                        return
+                    }
+                    let reply = await host.helperGzipPage.unpack(
+                        bytes, token: token, id: id, scope: scope, service: host.activeService,
+                        current: mounted, cardScope: { host.projectedCardScope }
+                    )
+                    guard host.pageID == document, !Task.isCancelled else { return }
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: current() ? reply : "null", error: nil)
+                    return
+                }
+                let task = StoryTavernBrowserRuntime.task(id, scope: scope, preset: host.activePreset, sessionID: host.sessionID)
+                var result = "null"
+                let preset = host.activePreset?.summary.id
+                if current(), StoryCustomScheduledTaskStore.isMasterEnabled(), task?.autoRunsInBrowser == true,
+                   let source = host.helperGzipPage.source(for: task, scope: scope, preset: preset) {
+                    result = await StoryTavernBrowserRuntime.unpackHelper(
+                        bytes, task: task, source: source, scope: scope, presetID: preset, sessionID: host.sessionID,
+                        service: host.activeService, automatic: true
+                    )
+                }
+                guard host.pageID == document, !Task.isCancelled else { return }
+                if !current() || !StoryCustomScheduledTaskStore.isMasterEnabled() ||
+                    host.activePreset?.summary.id != preset ||
+                    task != StoryTavernBrowserRuntime.task(id, scope: scope, preset: host.activePreset, sessionID: host.sessionID) {
+                    result = "null"
+                }
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
+            }
+
+        case "serviceFetch":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":"),
+                  let method = dict["method"] as? String, let path = dict["path"] as? String else { return }
+            let body = dict["body"] as? String
+            let extrasID = dict["extrasID"] as? String
+            startPageOperation(nativeRequest: true, serviceCall: callID) { host in
+                let response = await StoryTavernServiceConnection.request(
+                    sessionID: host.sessionID, method: method, path: path, body: body,
+                    interactive: host.isInteractivePresented, networkAllowedOnBoot: host.externalAllowedOnBoot, extrasID: extrasID
+                )
+                await host.resolveHostCallRaw(callId: callID, rawJSON: response, error: nil)
+            }
+
+        case "abortServiceFetch":
+            if let call = dict["callId"] as? String, call.hasPrefix(pageID + ":"),
+               let ticket = StoryPluginTurnCenter.shared.requests[sessionID], ticket.input.callID == call {
+                ticket.cancel()
+            }
+            if let call = dict["callId"] as? String, let id = serviceOperations[call] {
+                if call == agentCallID {
+                    agentCallID = nil
+                    agentContinuation = nil
+                }
+                pageOperations[id]?.cancel()
+            }
+
+        case "readPluginAsset":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":"),
+                  let digest = dict["digest"] as? String, let path = dict["path"] as? String else { return }
+            if let bundle = schemeHandler.bundles[digest], let asset = StoryPluginBundleStorage.asset(in: bundle, path: path) {
+                let result = StoryTavernBrowserRuntime.payload(["mime": asset.mimeType, "data": asset.data.base64EncodedString()])
+                startPageOperation { host in await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil) }
+            } else {
+                startPageOperation { host in await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: nil) }
+            }
+
+        case "inlineEvent":
+            guard let name = dict["event"] as? String, !name.isEmpty,
+                  let args = dict["args"] as? [Any], JSONSerialization.isValidJSONObject(args) else { return }
+            if let projection { projection.inlineEvents.append((name, args)) }
+            else { StoryLiveWKWebViewPool.shared.deliver(sessionID: sessionID, eventName: name, arguments: args,
+                                                        hearingScope: projectedHearingScope) }
+
         case "hookDone":
             guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID else { return }
             finishHook(timedOut: false)
+
+        case "claimLifecycle":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            startPageOperation { host in
+                var result = "null"
+                if host.workspace == nil, host.pendingPhaseID != nil, let id = dict["pluginID"] as? String,
+                   let raw = dict["revision"] as? String, let revision = UUID(uuidString: raw),
+                   host.setupTickets[id] == revision,
+                   let events = StoryDeclarativePluginStorage.claimLifecycle(forPluginID: id, revision: revision) {
+                    host.setupTickets.removeValue(forKey: id)
+                    result = StoryTavernBrowserRuntime.payload(events)
+                }
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
+            }
 
         case "scriptError":
             guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID,
                   let pluginID = dict["pluginID"] as? String else { return }
             let summary = dict["kind"] as? String == "load" ? "扩展脚本加载失败" : "扩展事件执行失败"
+            projection?.executionFailed = true
             pluginErrorsByID[pluginID] = summary
             interactiveNoticeHandler?(summary)
 
+        case "runtimeIssue":
+            let rawID = dict["pluginID"] as? String ?? ""
+            let known = StoryDeclarativePluginStorage.loadLight().first { $0.id == rawID }
+            let summary = StoryTavernBrowserRuntime.issue(
+                dict["reason"] as? String == "extras" ? "extras" : dict["kind"] as? String
+            )
+            if let kind = dict["kind"] as? String,
+               ["load", "library", "task", "event", "request", "output", "tool", "formatter", "interceptor", "state", "metadata"].contains(kind) {
+                projection?.executionFailed = true
+            }
+            if let known {
+                pluginErrorsByID[known.id] = summary
+                if let kind = dict["kind"] as? String,
+                   ["load","library","dependency","asset","lifecycle","lifecycleTimeout","lifecycleStale"].contains(kind) {
+                    startupErrors[known.id] = summary
+                }
+            }
+            StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID,
+                pluginID: known?.id ?? "preset-host", pluginName: known?.name ?? "预设与脚本",
+                phase: .scriptButton, engine: .wkWebViewHost, status: .failed, detailSummary: summary))
+            interactiveNoticeHandler?(summary)
+
+        case "composeInput":
+            if let text = dict["value"] as? String {
+                if let projection { projection.proposedInput = text }
+                else { StoryHostLiveBridgeState.shared.compose(text, for: sessionID) }
+            }
+
+        case "writeCardField":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            let answer: String
+            let failure: String?
+            do {
+                guard let session = projectedSpeaker, session.id == sessionID,
+                      let access = StoryCardExtensionAccess(session: session), loadedScriptRevision == scriptRevision else {
+                    throw StoryCardExtensionAccess.Failure.inaccessible
+                }
+                let state = workspace?.scriptState ?? StoryTavernScriptState.load(sessionID)
+                let change = try access.modification(dict, state: state)
+                if let workspace {
+                    try workspace.saveScriptData(change.record, key: change.key)
+                } else {
+                    try StoryTavernScriptState.save(change.record, key: change.key, sessionID: sessionID)
+                }
+                loadedScriptRevision = scriptRevision
+                variableChangeCount += 1
+                answer = StoryTavernBrowserRuntime.payload(change.record)
+                failure = nil
+            } catch {
+                answer = "null"
+                failure = "角色、字段权限或本局数据有变化，未写入。请核对后重新打开插件。"
+            }
+            startPageOperation(nativeRequest: true) { host in
+                await host.resolveHostCallRaw(callId: callID, rawJSON: answer, error: failure)
+            }
+
+        case "scriptVariables":
+            guard let preset = activePreset, loadedScriptRevision == scriptRevision else { return }
+            do {
+                try StoryTavernBrowserRuntime.saveScriptData(dict, sessionID: sessionID, preset: preset,
+                                                            cardScope: projectedCardScope, workspace: workspace)
+                loadedScriptRevision = scriptRevision
+                variableChangeCount += 1
+            } catch {
+                projection?.needsReload = true
+                workspace?.cancel()
+                interactiveNoticeHandler?(StoryTavernBrowserRuntime.issue("state"))
+            }
+
+        case "setProps":
+            guard StoryCustomScheduledTaskStore.isMasterEnabled(),
+                  let id = dict["name"] as? String, let props = dict["props"] as? [String: Any] else { return }
+            let scope = dict["scope"] as? String ?? "preset"
+            if scope == "character" || scope == "global" {
+                let target: StoryCustomTaskScope = scope == "global" ? .global : .character(sessionID)
+                let prior = projection?.customTasks.last(where: { $0.scope == target && $0.task.id == id })
+                guard var task = prior?.task ?? StoryTavernBrowserRuntime.task(id, scope: scope, preset: activePreset, sessionID: sessionID) else { return }
+                let original = prior?.original ?? task
+                StoryTaskJSWebViewRepresentable.Coordinator.mergeJSProps(props, into: &task)
+                if let projection {
+                    projection.customTasks.removeAll { $0.scope == target && $0.task.id == id }
+                    projection.customTasks.append((task, target, original))
+                } else {
+                    StoryCustomScheduledTaskStore.upsert(task, scope: target)
+                }
+            } else if var next = activePreset, hasRealPreset,
+                      let index = next.scheduledTasks.firstIndex(where: { $0.id == id }) {
+                let original = next
+                StoryTaskJSWebViewRepresentable.Coordinator.mergeJSProps(props, into: &next.scheduledTasks[index])
+                activePreset = next
+                didMutatePreset = true
+                presetChangeCount += 1
+                if commitImmediately, let service = activeService {
+                    let updated = next
+                    enqueueSave { _ = try? await service.editStoryPreset(updated, replacing: original) }
+                }
+            }
+
+        case "runTask":
+            guard let id = dict["name"] as? String, let callID = dict["callId"] as? String else { return }
+            let scope = dict["scope"] as? String ?? "preset"
+            startPageOperation(nativeRequest: true) { host in await host.runNativeTemplate(id: id, scope: scope, callID: callID) }
+
         case "syncWebStorage":
             if let items = dict["items"] as? [String: Any] {
-                StoryTaskJSWebViewRepresentable.Coordinator.persistWebStorageFromJS(items)
+                if let projection { projection.storage = items }
+                else if !StoryTaskJSWebViewRepresentable.Coordinator.persistWebStorageFromJS(items, page: &preferencePage) {
+                    reportStorageFailure()
+                }
             }
 
         case "syncExtensionSettings":
             if let raw = dict["data"] as? [String: Any] {
-                StoryTaskJSWebViewRepresentable.Coordinator.persistExtensionSettingsFromJS(raw)
+                if let projection { projection.settings = raw }
+                else if !StoryTaskJSWebViewRepresentable.Coordinator.persistExtensionSettingsFromJS(raw, page: &preferencePage) {
+                    reportStorageFailure()
+                }
             }
+
+        case "savePreset":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            guard hasRealPreset, activeService != nil, let version = activePreset,
+                  let edit = StoryTavernPresetWrite(dict, version: version) else {
+                refuseHookEdit(dict, reason: StoryTavernPresetWrite.failure)
+                return
+            }
+            applySyncPresetEntries(order: edit.order, prompts: edit.prompts, receipt: callID)
 
         case "syncPresetEntries":
             let orderArray = (dict["order"] as? [[String: Any]]) ?? []
@@ -1284,29 +2962,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             applySyncPresetEntries(order: orderArray, prompts: promptsArray)
 
         case "replaceVariables":
+            guard !reviewingChatWrite else {
+                interactiveNoticeHandler?("请等聊天记录审核完成后再更改本局变量。")
+                return
+            }
             if let rawVars = dict["variables"] as? [String: Any] {
                 applyReplaceVariables(rawVars)
-            }
-
-        case "setGlobalVar":
-            if let key = (dict["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
-                let rawVal = dict["value"]
-                let strVal: String?
-                if rawVal == nil || rawVal is NSNull {
-                    strVal = nil
-                } else if let s = rawVal as? String {
-                    strVal = s
-                } else if let n = rawVal as? NSNumber {
-                    strVal = n.stringValue
-                } else if let raw = rawVal, JSONSerialization.isValidJSONObject(raw),
-                          let data = try? JSONSerialization.data(withJSONObject: raw),
-                          let json = String(data: data, encoding: .utf8) {
-                    strVal = json
-                } else {
-                    strVal = nil
+                if workspace == nil, commitImmediately, didMutateVariables, let service = activeService {
+                    let pending = StoryVariableSnapshot(sessionID: sessionID, values: activeVariables)
+                    enqueueSave { try? await service.importStoryVariables(pending) }
                 }
-                StoryGlobalVariablesStore.set(strVal, forKey: key)
-                variableChangeCount += 1
             }
 
         case "replaceGlobalVariables":
@@ -1321,13 +2986,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                         nextGlobals[key] = json
                     }
                 }
-                StoryGlobalVariablesStore.save(nextGlobals)
+                if let projection { projection.globals = nextGlobals }
+                else { StoryGlobalVariablesStore.save(nextGlobals) }
                 variableChangeCount += 1
             }
 
         case "syncScriptButtons":
             if let names = dict["buttons"] as? [String] {
-                StoryHostLiveBridgeState.shared.updateButtons(names, for: sessionID)
+                if let projection { projection.buttonNames = names }
+                else { StoryHostLiveBridgeState.shared.updateButtons(names, for: sessionID) }
             }
 
         case "callGenericPopup":
@@ -1348,18 +3015,59 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 cancelTitle: cancelTitle
             )
 
-        case "triggerSlash":
-            let callId = (dict["callId"] as? String) ?? ""
-            let script = (dict["script"] as? String) ?? ""
-            Task { @MainActor [weak self] in
-                await self?.handleTriggerSlash(callId: callId, script: script)
+        case "loadPreset":
+            guard let callId = dict["callId"] as? String, callId.hasPrefix(pageID + ":") else { return }
+            // Decide before the next WebKit message. A fire-and-forget call
+            // can be followed immediately by hookDone or virtualBackendFetch.
+            let loaded = handleLoadPreset(name: dict["name"] as? String ?? "")
+            let received = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(callId)
+            runScriptIgnoringResult("window.__stResolveHostCall?.(\(received), \(loaded ? "true" : "false"), null);")
+
+        case "saveMetadata":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            enqueueSave { [weak self] in
+                guard let self else { return }
+                let result = await self.metadataPage.save(
+                    dict, sessionID: self.sessionID, service: self.activeService, workspace: self.workspace
+                )
+                guard !Task.isCancelled, !self.tornDown, callID.hasPrefix(self.pageID + ":") else { return }
+                if !result.saved { self.projection?.executionFailed = true }
+                await self.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: nil)
             }
 
-        case "loadPreset":
-            let callId = (dict["callId"] as? String) ?? ""
-            let name = (dict["name"] as? String) ?? ""
-            Task { @MainActor [weak self] in
-                await self?.handleLoadPreset(callId: callId, name: name)
+        case "replaceMessageVariables":
+            guard let write = StoryHostMessageWrite(dict), write.callID.hasPrefix(pageID + ":") else { return }
+            if let workspace, let pending = workspace.pendingUser, pending.id == write.turnID, write.isUser {
+                guard !pending.isHearingProjection, !pending.isSystem else {
+                    refuseHookEdit(dict, reason: StoryTavernBrowserRuntime.issue("hearing"))
+                    return
+                }
+                let saved = try? workspace.savePendingVariables(write.next, replacing: write.previous)
+                if saved != nil { variableChangeCount += 1 }
+                let reply = write.reply(current: workspace.pendingUser, saved: saved != nil)
+                startPageOperation { host in
+                    await host.resolveHostCallRaw(callId: write.callID, rawJSON: reply, error: nil)
+                }
+                return
+            }
+            guard !rewinding else {
+                refuseHookEdit(dict, reason: StoryTavernBrowserRuntime.issue("rewind"))
+                return
+            }
+            enqueueSave { [weak self] in
+                guard let self, !self.tornDown, !self.rewinding, self.workspace?.isSealed != true else { return }
+                var success = false
+                if let service = self.activeService, let original = self.snapshotTurnsByID[write.turnID],
+                   let reply = try? await write.save(expected: original, sessionID: self.sessionID, service: service),
+                   !Task.isCancelled, !self.tornDown, self.snapshotTurnsByID[write.turnID] == original {
+                    success = reply.saved
+                    if original != reply.turn {
+                        if success { self.variableChangeCount += 1 }
+                        StoryHostLiveBridgeState.shared.publish(sessionID: self.sessionID, original: original, updated: reply.turn)
+                    }
+                }
+                let json = write.reply(current: self.snapshotTurnsByID[write.turnID], saved: success)
+                await self.resolveHostCallRaw(callId: write.callID, rawJSON: json, error: nil)
             }
 
         case "setChatMessages":
@@ -1369,12 +3077,48 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                           let turnID = UUID(uuidString: turnIDStr),
                           let isUser = row["is_user"] as? Bool,
                           let text = row["message"] as? String else { continue }
+                    if let workspace, workspace.pendingUser?.id == turnID {
+                        do {
+                            guard isUser, workspace.pendingUser?.isHearingProjection == false, workspace.pendingUser?.isSystem == false,
+                                  eligibility.preparing(workspace.requestID), collectingHookWrites else {
+                                throw StoryTurnError.staleCount
+                            }
+                            try workspace.setPendingText(text)
+                            messageEditCount += 1
+                        } catch {
+                            refuseHookEdit(dict, reason: StoryTavernBrowserRuntime.issue("pendingText"))
+                        }
+                        continue
+                    }
+                    if rewinding {
+                        refuseHookEdit(dict, reason: StoryTavernBrowserRuntime.issue("rewind"))
+                        continue
+                    }
+                    guard let snapshot = snapshotTurnsByID[turnID], !snapshot.isSystem,
+                          (isUser ? snapshot.userText : snapshot.assistantText) != nil else { continue }
+                    if commitImmediately, let service = activeService {
+                        enqueueSave { [weak self] in
+                            guard let self, !self.rewinding, self.workspace?.isSealed != true,
+                                  let original = self.snapshotTurnsByID[turnID], !original.isSystem else { return }
+                            if let saved = try? await service.editStoryTurn(
+                                sessionID: self.sessionID, turnID: turnID,
+                                action: isUser ? text : nil, narration: isUser ? nil : text, expected: original
+                            ), !Task.isCancelled, self.snapshotTurnsByID[turnID] == original {
+                                StoryHostLiveBridgeState.shared.publish(sessionID: self.sessionID, original: original, updated: saved)
+                            }
+                        }
+                        continue
+                    }
                     var current = pendingTurnEdits[turnID] ?? (nil, nil)
                     if isUser { current.action = text } else { current.narration = text }
                     pendingTurnEdits[turnID] = current
                     messageEditCount += 1
                 }
             }
+
+        case "extensionPromptEdit":
+            if extensionPromptEdits.apply(dict, sessionID: sessionID, scope: projectedCardScope, workspace: workspace),
+               dict["action"] as? String == "set" { injectionCount += 1 }
 
         case "injectPrompts":
             if let items = dict["items"] as? [[String: Any]] {
@@ -1386,17 +3130,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     let position = (raw["position"] as? String) ?? "before_prompt"
                     let depth = (raw["depth"] as? Int) ?? (raw["depth"] as? NSNumber)?.intValue ?? 0
                     let order = (raw["order"] as? Int) ?? (raw["order"] as? NSNumber)?.intValue ?? 0
-                    return StoryHostPromptInjection(id: id, role: role, content: content, position: position, depth: depth, order: order)
+                    return StoryHostPromptInjection(id: id, role: role, content: content, position: position, depth: depth,
+                                                    order: order, scope: projectedCardScope)
                 }
                 if !parsed.isEmpty {
                     injectionCount += parsed.count
-                    StoryHostPromptInjectionStore.upsert(parsed, sessionID: sessionID)
+                    upsertPrompts(parsed)
                 }
             }
 
         case "uninjectPrompts":
             if let ids = dict["ids"] as? [String], !ids.isEmpty {
-                StoryHostPromptInjectionStore.remove(ids: ids, sessionID: sessionID)
+                removePrompts(ids: ids)
             }
 
         case "notice":
@@ -1404,72 +3149,72 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 interactiveNoticeHandler?(msg)
             }
 
+        case "agentToolRequest":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":"),
+                  serviceOperations[callID] == nil else { return }
+            guard acceptsAgentRequest, agentCallID == nil, let body = dict["body"] as? String,
+                  Set(dict.keys).isSubset(of: ["type", "pageID", "callId", "body"]) else {
+                startPageOperation { host in
+                    await host.resolveHostCallRaw(callId: callID, rawJSON: "null",
+                                                  error: "独立工具请求仅在当前插件面板空闲时可用。")
+                }
+                return
+            }
+            agentCallID = callID
+            startPageOperation(nativeRequest: true, serviceCall: callID) { host in
+                await host.handleAgentRequest(callID: callID, body: body)
+            }
+
         case "generateRaw":
-            let callId = (dict["callId"] as? String) ?? ""
-            let prompt = (dict["prompt"] as? String) ?? ""
-            let systemPrompt = dict["systemPrompt"] as? String
-            let orderedMessages: [RawHostMessage]? = (dict["messages"] as? [[String: Any]])?.compactMap { row in
-                guard let content = row["content"] as? String else { return nil }
-                let rawRole = (row["role"] as? String) ?? "user"
-                let role = ["system", "assistant", "user"].contains(rawRole) ? rawRole : "user"
-                return RawHostMessage(role: role, content: content)
+            guard let callId = dict["callId"] as? String, callId.hasPrefix(pageID + ":") else { return }
+            startPageOperation(nativeRequest: true, serviceCall: callId) { host in
+                await host.handleGenerateRaw(callId: callId, message: dict)
             }
-            let customAPI: RawHostCustomAPI? = {
-                guard let raw = dict["customAPI"] as? [String: Any],
-                      let rawURL = (raw["apiurl"] as? String) ?? (raw["url"] as? String) else { return nil }
-                let model = (raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return RawHostCustomAPI(rawURL: rawURL, model: model)
-            }()
-            Task { @MainActor [weak self] in
-                await self?.handleGenerateRaw(
-                    callId: callId,
-                    prompt: prompt,
-                    systemPrompt: systemPrompt,
-                    orderedMessages: orderedMessages,
-                    customAPI: customAPI
+
+        case "getWorldbook", "upsertWorldbookEntries", "bindChatWorldbook", "createLocalWorldbook",
+             "previewWorldbook", "reviewWorldbookDeletion":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            let binding = type == "bindChatWorldbook"
+            let stateChange = binding || type == "createLocalWorldbook"
+            let deleting = type == "reviewWorldbookDeletion" || dict["deleteApprovals"] != nil
+            let name = (dict["name"] as? String) ?? (stateChange || deleting ? "" : "default")
+            let writing = type == "upsertWorldbookEntries"
+            let entries = writing ? dict["entries"] as? [[String: Any]] : nil
+            guard !writing || entries != nil else {
+                refuseHookEdit(dict, reason: "世界书条目列表无效。")
+                return
+            }
+            startPageOperation(nativeRequest: deleting) { host in
+                let document = host.pageID
+                let projection = host.projection
+                let result = await StoryTavernBrowserRuntime.worldbook(
+                    host.activeService, sessionID: host.sessionID, name: name, entries: entries, session: host.projectedSpeaker,
+                    workspace: host.workspace, bindChatBook: binding, request: dict,
+                    approvals: host.worldbookApprovals, interactive: host.isInteractivePresented,
+                    isCurrent: {
+                        guard !Task.isCancelled, host.pageID == document, host.projection === projection,
+                              !(stateChange || deleting) || host.loadedScriptRevision == host.scriptRevision else { return false }
+                        if !deleting { return true }
+                        guard host.isPageLoaded, projection == nil, host.eligibility.requestID == nil,
+                              host.commandGenerationID == nil, host.pendingPhaseID == nil else { return false }
+                        return host.commandCall?.running == true || (host.isInteractivePresented &&
+                            host.webView.superview?.isHidden == false && host.webView.isUserInteractionEnabled)
+                    }
                 )
+                guard host.pageID == document, host.projection === projection else { return }
+                if stateChange && result.error == nil { host.loadedScriptRevision = host.scriptRevision }
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: result.error)
             }
-
-        case "getWorldbook":
-            let callId = (dict["callId"] as? String) ?? ""
-            let name = (dict["name"] as? String) ?? "default"
-            Task { @MainActor [weak self] in
-                await self?.handleGetWorldbook(callId: callId, name: name)
-            }
-
-        case "upsertWorldbookEntries":
-            let callId = (dict["callId"] as? String) ?? ""
-            let name = (dict["name"] as? String) ?? "default"
-            let entries: [StoryWorldBookRecord] = ((dict["entries"] as? [[String: Any]]) ?? []).compactMap { item in
-                let content = (item["content"] as? String) ?? ""
-                guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                let id = (item["uid"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString
-                let keywords: [String] = (item["key"] as? [String])
-                    ?? (item["keys"] as? [String])
-                    ?? (item["keywords"] as? [String])
-                    ?? []
-                let constant = (item["constant"] as? Bool) ?? false
-                let enabled = (item["enabled"] as? Bool) ?? true
-                let priority = (item["order"] as? Int) ?? (item["priority"] as? Int) ?? 0
-                let scanDepth = (item["depth"] as? Int) ?? 4
-                let groupName = (item["name"] as? String) ?? name
-                return StoryWorldBookRecord(
-                    id: id,
-                    sessionID: sessionID,
-                    keywords: keywords,
-                    content: content,
-                    constant: constant,
-                    priority: priority,
-                    scanDepth: max(0, scanDepth),
-                    position: .beforeHistory,
-                    enabled: enabled,
-                    groupName: groupName
+        case "worldbookCatalog":
+            let callID = (dict["callId"] as? String) ?? ""
+            let character = (dict["name"] as? String) ?? ""
+            startPageOperation { host in
+                let result = await StoryTavernBrowserRuntime.catalog(
+                    host.activeService, sessionID: host.sessionID, character: character, session: host.projectedSpeaker,
+                    workspace: host.workspace
                 )
+                await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
             }
-            Task { @MainActor [weak self] in
-                await self?.handleUpsertWorldbookEntries(callId: callId, entries: entries)
-            }
-
         case "virtualBackendFetch":
             handleVirtualBackendFetch(dict)
 
@@ -1495,6 +3240,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         case "virtualTurnDone":
             handleVirtualTurnDone(dict)
 
+        case "processedPartial":
+            handleProcessedPartial(dict)
+
+        case "processedReply":
+            finishProcessedReply(dict)
+
         case "virtualTurnError":
             handleVirtualTurnError(dict)
 
@@ -1513,34 +3264,52 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             sendJSStreamError(reqID: reqID, message: "No active story generation context.")
             return
         }
+        guard checkHookWrites() else {
+            sendJSStreamError(reqID: reqID, message: "Expired generation workspace.")
+            abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+            return
+        }
         let rawBodyText = (dict["body"] as? String) ?? "{}"
         let pluginData = Data(rawBodyText.utf8)
         let reconciled = StoryToolCoordinationGuard.reconcile(
             originalBody: ctx.originalBody,
             pluginBody: pluginData,
-            nativeToolNames: ctx.nativeToolNames
+            nativeToolNames: ctx.nativeToolNames,
+            registeredScriptTools: ctx.scriptToolNames
+        )
+        // Use the preset snapshot from the start of this request. A later script
+        // edit cannot turn off cleanup of a control tag it was asked to handle.
+        // Consent, transport and the native tool continuation see the same bytes.
+        let backendBody: Data
+        do {
+            if let preset = ctx.processingPreset {
+                backendBody = try preset.sanitizeBrowserWireBody(reconciled.mergedBody)
+            } else {
+                backendBody = reconciled.mergedBody
+            }
+        } catch {
+            sendJSStreamError(reqID: reqID, message: "Invalid request processing result.")
+            abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+            return
+        }
+        let modelApproval = StoryToolCoordinationGuard.approvalForBackendFetch(
+            previousAttempts: ctx.attemptCount, originalBody: ctx.originalBody,
+            mergedBody: backendBody, configuredModel: ctx.configuration.model
         )
         var updatedCtx = ctx
-        if reconciled.disablesNativeToolLoop {
-            updatedCtx.disablesNativeToolLoop = true
-        }
-        if let notice = reconciled.conflictNotice {
-            updatedCtx.conflictNotice = notice
-        }
-        updatedCtx.latestBackendRequestID = reqID
         updatedCtx.attemptCount += 1
-        updatedCtx.attempts[reqID] = NetworkAttempt(index: updatedCtx.attemptCount, comparison: reconciled.comparison)
-        updatedCtx.reconciledBody = reconciled.mergedBody
-        updatedCtx.lastUpstreamError = nil
+        let comparison = backendBody == reconciled.mergedBody ? reconciled.comparison :
+            StoryToolCoordinationGuard.compareRequestBodies(originalBody: ctx.originalBody, mergedBody: backendBody)
+        updatedCtx.attempts[reqID] = NetworkAttempt(index: updatedCtx.attemptCount, comparison: comparison)
         activeVirtualRequestContext = updatedCtx
 
         let config = ctx.configuration
         let approval = ctx.requireDirectApproval
-        let dispatchHeaders: @MainActor @Sendable (Int, String) -> Void = { [weak self] status, contentType in
+        let dispatchHeaders: @MainActor @Sendable (Int, String, String?) -> Void = { [weak self] status, contentType, retry in
             guard self?.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) == true else { return }
             self?.activeVirtualRequestContext?.attempts[reqID]?.received = true
             self?.activeVirtualRequestContext?.attempts[reqID]?.httpFailure = !(200..<300).contains(status)
-            self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType)
+            self?.sendJSStreamHeaders(reqID: reqID, status: status, contentType: contentType, retryAfter: retry)
         }
         let dispatchChunk: @MainActor @Sendable (String) -> Void = { [weak self] b64 in
             guard self?.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) == true else { return }
@@ -1548,18 +3317,32 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         let task = Task { @MainActor [weak self] in
             do {
+                guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
+                if let modelApproval {
+                    try await StoryHostModelApproval.confirm(modelApproval, configuration: config,
+                        body: backendBody, sessionID: self.sessionID, interactive: self.isInteractivePresented)
+                }
+                guard !Task.isCancelled, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
+                guard self.checkHookWrites() else { throw StoryGenerationError.browserUnavailable }
+                // Denied retries must not replace the previous tool context or mutate the body
+                // used by a native continuation.
+                if reconciled.disablesNativeToolLoop { self.activeVirtualRequestContext?.disablesNativeToolLoop = true }
+                if let notice = reconciled.conflictNotice { self.activeVirtualRequestContext?.conflictNotice = notice }
+                self.activeVirtualRequestContext?.latestBackendRequestID = reqID
+                self.activeVirtualRequestContext?.reconciledBody = backendBody
+                self.activeVirtualRequestContext?.lastUpstreamError = nil
                 try await StoryModelTransport.streamRawExchange(
                     configuration: config,
-                    body: reconciled.mergedBody,
+                    body: backendBody,
                     requireDirectApproval: approval,
-                    onHeaders: { status, contentType in
-                        await dispatchHeaders(status, contentType)
+                    onHTTPHeaders: { status, contentType, retry in
+                        await dispatchHeaders(status, contentType, retry)
                     },
                     onChunk: { chunkData in
                         await dispatchChunk(chunkData.base64EncodedString())
                     }
                 )
-                guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
+                guard !Task.isCancelled, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
                 self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
                 self.finishAttempt(turnReqID: turnReqID, reqID: reqID, failed: false)
                 self.sendJSStreamEnd(reqID: reqID)
@@ -1582,14 +3365,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private func handleVirtualExternalFetch(_ dict: [String: Any]) {
-        guard let reqID = dict["reqId"] as? String else { return }
-        guard StoryPluginBridgeSettings.allowsExternalNetwork() else {
+        guard let reqID = dict["reqId"] as? String, externalFetchTasks[reqID] == nil else { return }
+        guard externalAllowedOnBoot, StoryPluginBridgeSettings.allowsExternalNetwork() else {
             sendJSExternalResponse(reqID: reqID, status: 403, headers: [:], bodyBase64: Data("{\"error\":\"External network disabled in YueJing settings\"}".utf8).base64EncodedString())
             return
         }
         let rawURLString = (dict["url"] as? String) ?? ""
         let targetURL = Self.resolveExternalURL(rawURLString)
-        guard let url = targetURL,
+        guard let url = targetURL, url.user == nil, url.password == nil, url.host != nil,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             sendJSExternalError(reqID: reqID, message: "Unsupported external URL scheme")
@@ -1623,18 +3406,23 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             }
 
             do {
+                try Task.checkCancellation()
+                guard StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
                 let (data, response) = try await session.data(for: req)
+                try Task.checkCancellation()
+                guard StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
                 let http = response as? HTTPURLResponse
                 let status = http?.statusCode ?? 200
                 var respHeaders: [String: String] = [:]
                 if let fields = http?.allHeaderFields {
                     for (k, v) in fields {
-                        if let ks = k as? String, let vs = v as? String {
+                        if let ks = k as? String, let vs = v as? String,
+                           !["set-cookie", "set-cookie2", "authorization", "proxy-authorization"].contains(ks.lowercased()) {
                             respHeaders[ks] = vs
                         }
                     }
                 }
-                let b64 = data.prefix(8 * 1024 * 1024).base64EncodedString()
+                let b64 = data.base64EncodedString()
                 guard !Task.isCancelled else { return }
                 self?.externalFetchTasks.removeValue(forKey: reqID)
                 self?.sendJSExternalResponse(reqID: reqID, status: status, headers: respHeaders, bodyBase64: b64)
@@ -1649,7 +3437,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func handleVirtualTurnChunk(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
-              var entry = activeVirtualTurns[turnReqID] else { return }
+              var entry = activeVirtualTurns[turnReqID], !entry.completing, entry.verifiedReply == nil,
+              activeVirtualRequestContext?.turnReqID == turnReqID else { return }
         let status = (dict["status"] as? Int) ?? 200
         let contentType = (dict["contentType"] as? String) ?? "text/event-stream"
         let chunkText = (dict["textChunk"] as? String) ?? ""
@@ -1663,10 +3452,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if isStream {
             let input = entry.parser == nil ? entry.accumulatedRaw : chunkText
             var parser = entry.parser ?? StoryModelSSEParser(format: .stream, allowsTools: entry.allowsTools)
+            var cursor = entry.stream
+            var packets: [[String: Any]] = []
             var shouldEmitPartial = false
             do {
                 for byte in input.utf8 {
-                    if try parser.feed(byte) { shouldEmitPartial = true }
+                    guard try parser.feed(byte) else { continue }
+                    shouldEmitPartial = true
+                    if entry.preprocessOutput, let delta = cursor.append(parser) {
+                        packets.append(["id": turnReqID, "sequence": cursor.sequence, "delta": delta])
+                    }
                 }
             } catch {
                 // Preserve the preview only. Final validation replays the full transformed response.
@@ -1677,23 +3472,70 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             entry.parser = parser
             let currentText = parser.text
             if shouldEmitPartial, !currentText.isEmpty {
-                let partial = entry.onPartial
-                Task { await partial(currentText) }
+                if entry.preprocessOutput {
+                    // One transport read may contain several complete SSE
+                    // events. Batch the WebKit hop, never the processor calls.
+                    entry.stream = cursor
+                    let args = StoryTavernBrowserRuntime.payload(packets)
+                    runScriptIgnoringResult("for (const packet of \(args)) { window.__yjProcessPartial(packet); }")
+                } else {
+                    if dict["streamEvent"] as? Bool == true {
+                        // The public event entry intentionally ignores uncommitted
+                        // workspaces. Bind stream callbacks to the virtual turn instead.
+                        let payload = StoryTavernBrowserRuntime.payload([turnReqID, currentText])
+                        runScriptIgnoringResult("window.__yjProcessPreview?.(...\(payload));")
+                    }
+                    enqueuePreview(currentText, id: turnReqID, entry: &entry)
+                }
             }
         }
         activeVirtualTurns[turnReqID] = entry
     }
 
+    private func handleProcessedPartial(_ dict: [String: Any]) {
+        guard let id = dict["turnReqId"] as? String, activeVirtualRequestContext?.turnReqID == id,
+              var entry = activeVirtualTurns[id], entry.preprocessOutput, !entry.completing,
+              let text = dict["text"] as? String, let number = dict["sequence"] as? Int,
+              entry.stream.acceptsPreview(number) else { return }
+        enqueuePreview(text, id: id, entry: &entry)
+        activeVirtualTurns[id] = entry
+    }
+
+    private func enqueuePreview(_ text: String, id: String, entry: inout ActiveVirtualTurn) {
+        guard !entry.lastPreview.utf8.elementsEqual(text.utf8) else { return }
+        entry.lastPreview = text
+        let previous = entry.previewTask
+        let deliver = entry.onPartial
+        entry.previewTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, self?.activeVirtualTurns[id] != nil,
+                  self?.activeVirtualRequestContext?.turnReqID == id else { return }
+            await deliver(text)
+        }
+    }
+
+    private func completeAfterPreviews(_ result: Result<StoryVirtualGenerationResult?, Error>,
+                                       id: String, entry: ActiveVirtualTurn) {
+        var closing = entry
+        closing.completing = true
+        activeVirtualTurns[id] = closing
+        let last = closing.previewTask
+        Task { @MainActor [weak self] in
+            await last?.value
+            guard let live = self?.activeVirtualTurns.removeValue(forKey: id) else { return }
+            live.continuation.resume(with: result)
+        }
+    }
+
     private func handleVirtualTurnDone(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
-              let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
+              var entry = activeVirtualTurns[turnReqID], entry.verifiedReply == nil, !entry.completing,
+              let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
         let status = (dict["status"] as? Int) ?? 200
         let contentType = (dict["contentType"] as? String) ?? entry.streamedContentType ?? "text/event-stream"
         let fullText = (dict["fullText"] as? String) ?? entry.accumulatedRaw
-        let ctx = activeVirtualRequestContext
-
         guard (200..<300).contains(status) else {
-            entry.continuation.resume(throwing: StoryModelTransportError.http(status))
+            abortVirtualTurn(turnReqID, error: StoryModelTransportError.http(status))
             return
         }
 
@@ -1702,42 +3544,72 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             let parsed = try StoryVirtualResponseParser.validatedResponse(
                 rawBody: effectiveRaw,
                 contentType: contentType,
-                allowsTools: !(ctx?.disablesNativeToolLoop ?? false) && entry.allowsTools
+                allowsTools: !ctx.disablesNativeToolLoop && entry.allowsTools
             )
-            entry.continuation.resume(returning: StoryVirtualGenerationResult(
-                text: parsed.text,
-                rawCalls: parsed.toolCalls,
-                disablesNativeToolLoop: ctx?.disablesNativeToolLoop ?? false,
-                conflictNotice: ctx?.conflictNotice,
-                reconciledBody: ctx?.reconciledBody
-            ))
+            try StoryToolCoordinationGuard.validateCalls(parsed.toolCalls, in: ctx.reconciledBody, originalBody: ctx.originalBody)
+            activeVirtualTurns[turnReqID]?.verifiedReply = parsed
+            let wireCalls = parsed.toolCalls.map { ["id": $0.id, "name": $0.name, "arguments": $0.arguments] }
+            let arguments = StoryTavernBrowserRuntime.payload([
+                "id": turnReqID, "sequence": entry.stream.sequence, "text": parsed.text,
+                "calls": wireCalls, "native": Array(ctx.nativeToolNames)
+            ] as [String: Any])
+            runScriptIgnoringResult("window.__yjProcessReply(\(arguments));")
         } catch {
-            // An incomplete reply is recoverable preview text, never a committed turn.
-            if let preview = entry.parser?.text, !preview.isEmpty {
-                Task { @MainActor in
-                    await entry.onPartial(preview)
-                    entry.continuation.resume(throwing: error)
-                }
-            } else {
-                entry.continuation.resume(throwing: error)
+            // Never hand raw SSE text to a preview when an output filter is
+            // active. An incomplete stream cannot flush its withheld tail.
+            if !entry.preprocessOutput, let preview = entry.parser?.text, !preview.isEmpty {
+                enqueuePreview(preview, id: turnReqID, entry: &entry)
             }
+            completeAfterPreviews(.failure(error), id: turnReqID, entry: entry)
         }
+    }
+
+    private func finishProcessedReply(_ dict: [String: Any]) {
+        guard let id = dict["turnReqId"] as? String,
+              let ctx = activeVirtualRequestContext, ctx.turnReqID == id,
+              var entry = activeVirtualTurns[id], !entry.completing,
+              let parsed = entry.verifiedReply else { return }
+        let expected = parsed.toolCalls.filter { !ctx.nativeToolNames.contains($0.name) }
+        let native = parsed.toolCalls.filter { ctx.nativeToolNames.contains($0.name) }
+        guard dict["sequence"] as? Int == entry.stream.sequence,
+              expected.allSatisfy({ ctx.scriptToolNames.contains($0.name) }),
+              let handled = dict["handled"] as? [String], handled == expected.map(\.id),
+              let text = dict["text"] as? String, !native.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            abortVirtualTurn(id, error: StoryModelTransportError.unsupportedTools)
+            return
+        }
+        if !handled.isEmpty {
+            StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID, pluginID: "browser-tools",
+                pluginName: "扩展工具", phase: .toolCall, engine: .wkWebViewHost, status: .effective, toolCallsCount: handled.count))
+        }
+        if entry.stream.sequence > 0 { enqueuePreview(text, id: id, entry: &entry) }
+        let result = StoryVirtualGenerationResult(
+            text: text, rawCalls: native, disablesNativeToolLoop: ctx.disablesNativeToolLoop,
+            conflictNotice: ctx.conflictNotice,
+            reconciledBody: StoryToolCoordinationGuard.nativeFollowUpBody(ctx.reconciledBody, scriptTools: ctx.scriptToolNames)
+        )
+        completeAfterPreviews(.success(result), id: id, entry: entry)
     }
 
     private func handleVirtualTurnError(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
-              let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
+              activeVirtualTurns[turnReqID] != nil else { return }
+        if dict["aborted"] as? Bool == true {
+            abortVirtualTurn(turnReqID, error: CancellationError())
+            return
+        }
         // Plugin exceptions may contain endpoint details or raw response data.
         let upstreamError = activeVirtualRequestContext?.lastUpstreamError
-        entry.continuation.resume(throwing: upstreamError ?? StoryModelTransportError.network)
+        abortVirtualTurn(turnReqID, error: upstreamError ?? StoryModelTransportError.network)
     }
 
     // MARK: - JS Callback Helpers
 
-    private func sendJSStreamHeaders(reqID: String, status: Int, contentType: String) {
+    private func sendJSStreamHeaders(reqID: String, status: Int, contentType: String, retryAfter: String?) {
         let r = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reqID)
         let ct = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(contentType)
-        runScriptIgnoringResult("window.__stVirtualStreamHeaders && window.__stVirtualStreamHeaders(\(r), \(status), \(ct));")
+        let retry = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(retryAfter ?? "")
+        runScriptIgnoringResult("window.__stVirtualStreamHeaders && window.__stVirtualStreamHeaders(\(r), \(status), \(ct), \(retry));")
     }
 
     private func sendJSStreamChunk(reqID: String, base64Chunk: String) {
@@ -1772,64 +3644,148 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private func resolveHostCallRaw(callId: String, rawJSON: String, error: String?) async {
-        guard !callId.isEmpty else { return }
+        guard !tornDown, !Task.isCancelled, callId.hasPrefix(pageID + ":") else { return }
         let cLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(callId)
         let eLiteral = error.map { StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral($0) } ?? "null"
         _ = try? await webView.evaluateJavaScript("window.__stResolveHostCall && window.__stResolveHostCall(\(cLiteral), \(rawJSON), \(eLiteral)); void 0;")
     }
 
-    private func handleGenerateRaw(
-        callId: String,
-        prompt: String,
-        systemPrompt: String?,
-        orderedMessages: [RawHostMessage]? = nil,
-        customAPI: RawHostCustomAPI? = nil
-    ) async {
-        guard !callId.isEmpty else { return }
-        guard let service = activeService else {
-            await resolveHostCallRaw(callId: callId, rawJSON: "\"\"", error: "故事服务未就绪")
+    private func taskTransport(_ configuration: StoryModelConfiguration, callID: String) -> StoryModelTransport {
+        StoryHostModelApproval.transport(configuration: configuration, sessionID: sessionID,
+                                         interactive: isInteractivePresented) { [weak self] text, streaming in
+            await self?.taskProgress(callID, text: text, streaming: streaming)
+        }
+    }
+
+    private func taskProgress(_ callID: String, text: String, streaming: Bool) {
+        guard !Task.isCancelled, !tornDown, callID.hasPrefix(pageID + ":") else { return }
+        let args = StoryTavernBrowserRuntime.payload([callID, text, streaming] as [Any])
+        runScriptIgnoringResult("window.__yjTaskProgress?.(...\(args));")
+    }
+
+    private func runNativeTemplate(id: String, scope: String, callID: String) async {
+        guard workspace == nil, let service = activeService, StoryCustomScheduledTaskStore.isMasterEnabled(),
+              let task = StoryTavernBrowserRuntime.task(id, scope: scope, preset: activePreset, sessionID: sessionID),
+              !task.disabled, !task.usesBrowserHost, !task.scaffold.isEmpty,
+              !task.requiresModelBinding || (task.assignedProfileID != nil && task.automaticModelCallsAllowed) else {
+            await resolveHostCallRaw(callId: callID, rawJSON: "null", error: "任务不可用或未获模型授权")
             return
-        }
-        var targetConfig = try? StoryModelVault.load()
-        if let customAPI,
-           externalAllowedOnBoot,
-           let customURL = Self.resolveExternalURL(customAPI.rawURL) {
-            let customModel = customAPI.model
-            let fallbackModel = targetConfig?.model ?? "gpt-4o-mini"
-            targetConfig = StoryModelConfiguration(
-                endpoint: customURL,
-                model: (customModel?.isEmpty == false ? customModel! : fallbackModel),
-                runtime: targetConfig?.runtime ?? .default
-            )
-        }
-        guard let config = targetConfig else {
-            await resolveHostCallRaw(callId: callId, rawJSON: "\"\"", error: "模型未配置")
-            return
-        }
-        let transport = StoryModelTransport(configuration: config) { cfg, body in
-            try await StoryModelTransport.complete(configuration: cfg, body: body, requireDirectApproval: true) { _ in }
         }
         do {
-            let reply: String
-            if let orderedMessages, !orderedMessages.isEmpty {
-                let chatRows: [[String: String]] = orderedMessages.map { row in
-                    ["role": row.role, "content": row.content]
-                }
-                let reqPayload: [String: Any] = ["model": config.model, "stream": false, "messages": chatRows]
-                let reqBody = try JSONSerialization.data(withJSONObject: reqPayload)
-                reply = try await transport.fetch(config, reqBody)
+            let output: [String: String]
+            let config = try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: true)
+            let transport = taskTransport(config, callID: callID)
+            if scope == "preset" {
+                output = try await service.runStoryPresetScheduledTask(sessionID: sessionID, taskID: id,
+                                                                         presetID: activePreset?.summary.id, transport: transport)
             } else {
-                reply = try await service.runStoryHostRawGeneration(
-                    sessionID: sessionID,
-                    prompt: prompt,
-                    systemPrompt: systemPrompt,
-                    transport: transport
-                )
+                output = try await service.runStoryCustomScheduledTask(sessionID: sessionID, task: task, transport: transport)
             }
+            try Task.checkCancellation()
+            guard workspace == nil, callID.hasPrefix(pageID + ":") else { return }
+            let latestVariables = try await service.storyTavernVariables(sessionID: sessionID)
+            try Task.checkCancellation()
+            guard workspace == nil, callID.hasPrefix(pageID + ":") else { return }
+            activeVariables = latestVariables
+            let rows = StoryTavernBrowserRuntime.payload(output)
+            await resolveHostCallRaw(callId: callID, rawJSON: rows, error: nil)
+        } catch {
+            await resolveHostCallRaw(callId: callID, rawJSON: "null", error: StoryAuxiliaryModelFailure.safeMessage(for: error))
+        }
+    }
+
+    private static func boundModel(for session: StorySession?) throws -> StoryModelConfiguration? {
+        if let id = session?.speakerProfileID { return try StoryModelVault.loadConfiguration(forProfileID: id) }
+        return try StoryModelVault.load()
+    }
+
+    private var acceptsAgentRequest: Bool {
+        !tornDown && isPageLoaded && isInteractivePresented && activeService != nil && projectedSpeaker != nil &&
+        projection == nil && eligibility.requestID == nil && commandGenerationID == nil && commandCall == nil &&
+        activeVirtualRequestContext == nil && activeVirtualTurns.isEmpty && !collectingHookWrites &&
+        pendingPhaseID == nil && inFlightBootTask == nil && !rewinding
+    }
+
+    private func cancelStandaloneAgent() {
+        agentContinuation = nil
+        guard let call = agentCallID else { return }
+        agentCallID = nil
+        if let id = serviceOperations[call] { pageOperations[id]?.cancel() }
+        let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(call)
+        runScriptIgnoringResult("window.__stResolveHostCall?.(\(literal),null,'AbortError');")
+    }
+
+    private func handleAgentRequest(callID: String, body: String) async {
+        do {
+            guard acceptsAgentRequest, agentCallID == callID,
+                  let config = try Self.boundModel(for: projectedSpeaker) else { throw StoryHostGenerationRequest.Failure.target }
+            let allowEndpoint = externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
+            let request = try StoryHostAgentRequest(payload: Data(body.utf8), configuration: config,
+                                                    allowCustomEndpoint: allowEndpoint, previous: agentContinuation)
+            try await StoryHostModelApproval.confirm(.script, configuration: config, body: request.body,
+                                                     sessionID: sessionID, interactive: true)
+            try Task.checkCancellation()
+            guard acceptsAgentRequest, agentCallID == callID, try request.matches(Self.boundModel(for: projectedSpeaker)),
+                  !allowEndpoint || StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
+            let result = try await request.sendAfterReview()
+            try Task.checkCancellation()
+            guard acceptsAgentRequest, agentCallID == callID, try request.matches(Self.boundModel(for: projectedSpeaker)),
+                  !allowEndpoint || StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
+            agentContinuation = result.continuation
+            // Resolving the promise may immediately post a tool result for the
+            // next independently reviewed exchange.
+            agentCallID = nil
+            await resolveHostCallRaw(callId: callID, rawJSON: result.json, error: nil)
+        } catch {
+            guard !Task.isCancelled, agentCallID == callID else { return }
+            agentCallID = nil
+            let detail = error is CancellationError ? "AbortError"
+                : (error as? StoryHostGenerationRequest.Failure)?.errorDescription ??
+                  "独立工具请求失败，请检查当前聊天补全档案、工具声明和成对的工具结果。"
+            await resolveHostCallRaw(callId: callID, rawJSON: "null", error: detail)
+        }
+    }
+
+    private func settingsForPage(_ preset: StoryPresetVersion, session: StorySession, modelName: String?) -> String {
+        let selected = try? Self.boundModel(for: session)
+        let limits = workspace?.tokenLimits ?? (try? StoryTavernTokenLimits(runtime: selected?.runtime ?? .init(), preset: preset))
+        return StoryTaskJSWebViewRepresentable.Coordinator.serializeOAISettingsForJS(
+            preset, modelName: modelName ?? selected?.model, limits: limits, runtime: selected?.runtime
+        )
+    }
+
+    private func handleGenerateRaw(callId: String, message: [String: Any]) async {
+        guard let service = activeService else {
+            await resolveHostCallRaw(callId: callId, rawJSON: "null", error: "故事服务未就绪")
+            return
+        }
+        do {
+            let request = try StoryHostGenerationRequest(message)
+            let target: StoryModelConfiguration?
+            if !request.taskID.isEmpty {
+                guard StoryCustomScheduledTaskStore.isMasterEnabled(),
+                      let task = StoryTavernBrowserRuntime.task(request.taskID, scope: request.scope,
+                                                              preset: activePreset, sessionID: sessionID) else {
+                    throw StoryTavernBrowserRuntime.ConfigurationError.unavailable
+                }
+                target = try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: true)
+            } else {
+                target = try Self.boundModel(for: projectedSpeaker)
+            }
+            guard let config = target else { throw StoryTavernBrowserRuntime.ConfigurationError.unavailable }
+            let reply = try await request.perform(
+                service: service, sessionID: sessionID, transport: taskTransport(config, callID: callId),
+                allowCustomEndpoint: externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
+            )
+            try Task.checkCancellation()
             let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(reply)
             await resolveHostCallRaw(callId: callId, rawJSON: literal, error: nil)
         } catch {
-            await resolveHostCallRaw(callId: callId, rawJSON: "\"\"", error: error.localizedDescription)
+            guard !Task.isCancelled else { return }
+            let safe = error is StoryTavernBrowserRuntime.ConfigurationError
+                ? "当前模型不可用，请先检查本机模型绑定和任务授权。"
+                : (error as? StoryHostGenerationRequest.Failure)?.errorDescription ?? StoryAuxiliaryModelFailure.safeMessage(for: error)
+            await resolveHostCallRaw(callId: callId, rawJSON: "null", error: safe)
         }
     }
 
@@ -1873,147 +3829,27 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         })
     }
 
-    private func handleLoadPreset(callId: String, name: String) async {
-        guard !callId.isEmpty else { return }
-        guard let service = activeService else {
-            await resolveHostCallRaw(callId: callId, rawJSON: "false", error: "服务未就绪")
-            return
+    private func handleLoadPreset(name: String) -> Bool {
+        guard !rewinding, workspace?.isSealed != true, activeService != nil,
+              loadedScriptRevision == scriptRevision, let session = projectedSpeaker, session.id == sessionID,
+              let catalog = try? JSONDecoder().decode([StoryPresetSummary].self, from: Data(allPresetsPayloadJSON.utf8)),
+              let target = StoryPresetSwitchRequest.resolve(name, in: catalog) else { return false }
+        let source = hasRealPreset ? activePreset?.summary.id : nil
+        let request = StoryPresetSwitchRequest(sessionID: sessionID, sessionPresetID: session.presetID,
+                                               sourceID: source, target: target)
+        guard request.isCurrent() else { return false }
+        if source == target.id { return activePreset?.summary == target }
+        // An unhooked turn may still be using the committed page's state.
+        // Do not let an unrelated timer interrupt or switch that turn.
+        guard workspace != nil || (commandGenerationID == nil && eligibility.requestID == nil) else { return false }
+        guard StoryPresetSwitchCenter.shared.propose(
+            request, automatic: !isInteractivePresented && commandCall == nil, stopping: workspace != nil
+        ) else { return false }
+        workspace?.cancel()
+        if let context = activeVirtualRequestContext {
+            abortVirtualTurn(context.turnReqID, error: StoryGenerationError.browserUnavailable)
         }
-        let targetName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetName.isEmpty,
-              let allPresets = try? await service.store.storyPresets(),
-              let matchSummary = allPresets.first(where: { $0.name == targetName }),
-              let loaded = try? await service.store.storyPreset(id: matchSummary.id) else {
-            await resolveHostCallRaw(callId: callId, rawJSON: "false", error: nil)
-            return
-        }
-        activePreset = loaded
-        hasRealPreset = true
-        let oaiJSON = StoryTaskJSWebViewRepresentable.Coordinator.serializeOAISettingsForJS(
-            loaded.entries,
-            modelName: (try? StoryModelVault.load())?.model
-        )
-        let nameLit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(loaded.summary.name)
-        _ = try? await webView.evaluateJavaScript("""
-            if (window.__stApplyActivePresetPayload) {
-              void window.__stApplyActivePresetPayload(\(nameLit), \(oaiJSON));
-            }
-        """)
-        await resolveHostCallRaw(callId: callId, rawJSON: "true", error: nil)
-    }
-
-    private func handleTriggerSlash(callId: String, script: String) async {
-        let commands = StorySTscriptCommandParser.splitCommands(script)
-        var lastResult = ""
-        for command in commands {
-            switch command {
-            case .setVariable(let key, let value):
-                StoryBranchVariableAccessor.write(value, at: key, in: &activeVariables)
-                didMutateVariables = true
-                variableChangeCount += 1
-                lastResult = StoryBranchVariableAccessor.read(key, in: activeVariables) ?? value
-            case .getVariable(let key):
-                lastResult = StoryBranchVariableAccessor.read(key, in: activeVariables) ?? ""
-            case .getGlobalVariable(let key):
-                lastResult = StoryGlobalVariablesStore.get(key) ?? ""
-            case .setGlobalVariable(let key, let value):
-                StoryGlobalVariablesStore.set(value, forKey: key)
-                lastResult = value
-            case .addVariable(let key, let delta):
-                let existing = StoryBranchVariableAccessor.read(key, in: activeVariables) ?? "0"
-                let next: String = {
-                    if let l = Double(existing), let r = Double(delta) {
-                        let s = l + r
-                        return (s.rounded() == s && abs(s) < 1e15) ? String(Int64(s)) : String(s)
-                    }
-                    return existing + delta
-                }()
-                StoryBranchVariableAccessor.write(next, at: key, in: &activeVariables)
-                didMutateVariables = true
-                lastResult = next
-            case .incVariable(let key):
-                let cur = Double(StoryBranchVariableAccessor.read(key, in: activeVariables) ?? "0") ?? 0
-                let val = cur + 1
-                let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-                StoryBranchVariableAccessor.write(next, at: key, in: &activeVariables)
-                didMutateVariables = true
-                lastResult = next
-            case .decVariable(let key):
-                let cur = Double(StoryBranchVariableAccessor.read(key, in: activeVariables) ?? "0") ?? 0
-                let val = cur - 1
-                let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-                StoryBranchVariableAccessor.write(next, at: key, in: &activeVariables)
-                didMutateVariables = true
-                lastResult = next
-            case .addGlobalVariable(let key, let delta):
-                let cur = StoryGlobalVariablesStore.get(key) ?? "0"
-                let next: String = {
-                    if let l = Double(cur), let r = Double(delta) {
-                        let s = l + r
-                        return (s.rounded() == s && abs(s) < 1e15) ? String(Int64(s)) : String(s)
-                    }
-                    return cur + delta
-                }()
-                StoryGlobalVariablesStore.set(next, forKey: key)
-                lastResult = next
-            case .incGlobalVariable(let key):
-                let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
-                let val = cur + 1
-                let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-                StoryGlobalVariablesStore.set(next, forKey: key)
-                lastResult = next
-            case .decGlobalVariable(let key):
-                let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
-                let val = cur - 1
-                let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-                StoryGlobalVariablesStore.set(next, forKey: key)
-                lastResult = next
-            case .inject(let id, let content, let position, let depth):
-                let item = StoryHostPromptInjection(id: id, role: "system", content: content, position: position, depth: depth, order: 0)
-                StoryHostPromptInjectionStore.upsert([item], sessionID: sessionID)
-                injectionCount += 1
-                lastResult = content
-            case .flushInject(let id):
-                if let id, !id.isEmpty {
-                    StoryHostPromptInjectionStore.remove(ids: [id], sessionID: sessionID)
-                } else {
-                    StoryHostPromptInjectionStore.save([], sessionID: sessionID)
-                }
-                lastResult = ""
-            case .setLorebook(let title, let content):
-                if let service = activeService {
-                    let rec = StoryWorldBookRecord(id: UUID().uuidString, sessionID: sessionID, keywords: [title], content: content, groupName: "default")
-                    try? await service.saveStoryWorldBookEntry(rec)
-                    lastResult = content
-                }
-            case .setPresetEntryEnabled(let identifier, let enabled):
-                if var preset = activePreset,
-                   let idx = preset.entries.firstIndex(where: { $0.identifier == identifier || $0.name == identifier }) {
-                    preset.entries[idx].enabled = enabled
-                    activePreset = preset
-                    didMutatePreset = true
-                    presetChangeCount += 1
-                    lastResult = enabled ? "true" : "false"
-                }
-            case .echo(let text):
-                if !text.isEmpty { interactiveNoticeHandler?(text) }
-                lastResult = text
-            case .gen(let prompt), .genRaw(let prompt):
-                if let service = activeService, let cfg = try? StoryModelVault.load() {
-                    let transport = StoryModelTransport(configuration: cfg) { c, body in
-                        try await StoryModelTransport.complete(configuration: c, body: body, requireDirectApproval: true) { _ in }
-                    }
-                    lastResult = (try? await service.runStoryHostRawGeneration(sessionID: sessionID, prompt: prompt, systemPrompt: nil, transport: transport)) ?? ""
-                }
-            case .getChatMessages, .getLorebook, .getPreset, .setInput, .appendInput, .send, .sendAs, .trigger:
-                break
-            }
-        }
-        if didMutateVariables, let service = activeService {
-            try? await service.importStoryVariables(StoryVariableSnapshot(sessionID: sessionID, values: activeVariables))
-        }
-        let lit = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(lastResult)
-        await resolveHostCallRaw(callId: callId, rawJSON: lit, error: nil)
+        return false
     }
 
     // MARK: - WKUIDelegate (Interactive Popups / Alerts / Prompts)
@@ -2033,6 +3869,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable () -> Void
     ) {
+        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(); return }
         StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
             sessionID: sessionID,
             presentWhenInteractive: isInteractivePresented,
@@ -2053,6 +3890,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
+        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(false); return }
         StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
             sessionID: sessionID,
             presentWhenInteractive: isInteractivePresented,
@@ -2074,6 +3912,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable (String?) -> Void
     ) {
+        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(nil); return }
         StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
             sessionID: sessionID,
             presentWhenInteractive: isInteractivePresented,
@@ -2086,58 +3925,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         ) { accepted, input in
             completionHandler(accepted ? input : nil)
         })
-    }
-
-    private func handleGetWorldbook(callId: String, name: String) async {
-        guard !callId.isEmpty else { return }
-        guard let service = activeService else {
-            await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: nil)
-            return
-        }
-        do {
-            let records = try await service.storyWorldBookEntries(sessionID: sessionID)
-            let mapped: [[String: Any]] = records.map { rec in
-                [
-                    "uid": rec.id,
-                    "id": rec.id,
-                    "name": rec.groupName ?? name,
-                    "key": rec.keywords,
-                    "keys": rec.keywords,
-                    "content": rec.content,
-                    "constant": rec.constant,
-                    "enabled": rec.enabled,
-                    "order": rec.priority,
-                    "priority": rec.priority,
-                    "depth": rec.scanDepth
-                ]
-            }
-            let data = (try? JSONSerialization.data(withJSONObject: mapped, options: [])) ?? Data("[]".utf8)
-            let json = String(data: data, encoding: .utf8) ?? "[]"
-            await resolveHostCallRaw(callId: callId, rawJSON: json, error: nil)
-        } catch {
-            await resolveHostCallRaw(callId: callId, rawJSON: "[]", error: error.localizedDescription)
-        }
-    }
-
-    private func handleUpsertWorldbookEntries(callId: String, entries: [StoryWorldBookRecord]) async {
-        guard let service = activeService else {
-            if !callId.isEmpty {
-                await resolveHostCallRaw(callId: callId, rawJSON: "false", error: "服务不可用")
-            }
-            return
-        }
-        do {
-            for record in entries {
-                try await service.saveStoryWorldBookEntry(record)
-            }
-            if !callId.isEmpty {
-                await resolveHostCallRaw(callId: callId, rawJSON: "true", error: nil)
-            }
-        } catch {
-            if !callId.isEmpty {
-                await resolveHostCallRaw(callId: callId, rawJSON: "false", error: error.localizedDescription)
-            }
-        }
     }
 
     // MARK: - State Sync Helpers
@@ -2162,18 +3949,53 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
-    private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]]) {
+    private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]], receipt: String? = nil) {
         guard hasRealPreset, var version = activePreset else { return }
+        let original = version
         let (reconciled, changed) = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
             existing: version.entries,
             order: order,
             prompts: prompts
         )
         if changed {
+            if rewinding {
+                refuseHookEdit([:], reason: StoryTavernBrowserRuntime.issue("rewind"))
+                return
+            }
             version.entries = reconciled
             activePreset = version
             didMutatePreset = true
             presetChangeCount += 1
+        }
+        guard changed || receipt != nil else { return }
+        guard commitImmediately else {
+            // A hook must return before its changes can be committed.
+            if let receipt {
+                startPageOperation { host in
+                    await host.resolveHostCallRaw(callId: receipt, rawJSON: StoryTavernPresetWrite.deferred, error: nil)
+                }
+            }
+            return
+        }
+        guard let service = activeService else { return }
+        let edited = version
+        enqueueSave { [weak self] in
+            guard let self else { return }
+            do {
+                let saved = try await StoryTavernPresetWrite.persist(edited, replacing: original, service: service)
+                guard !Task.isCancelled, !self.tornDown else { return }
+                if self.activePreset == edited { self.activePreset = saved }
+                if let receipt {
+                    await self.resolveHostCallRaw(callId: receipt, rawJSON: StoryTavernPresetWrite.committed, error: nil)
+                }
+            } catch {
+                guard !Task.isCancelled, !self.tornDown else { return }
+                self.loadedFingerprint = nil
+                self.interactiveNoticeHandler?(StoryTavernPresetWrite.failure)
+                if let receipt {
+                    await self.resolveHostCallRaw(callId: receipt, rawJSON: "null", error: StoryTavernPresetWrite.failure)
+                }
+            }
         }
     }
 
@@ -2187,18 +4009,22 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 id: plugin.id,
                 name: plugin.name,
                 source: trimmed,
-                usesBrowserNetworkHook: StoryTavernPluginMapper.requiresBrowserNetworkHook(trimmed)
+                usesBrowserNetworkHook: StoryTavernPluginMapper.requiresBrowserNetworkHook(trimmed),
+                installationID: StoryDeclarativePluginSettings.installationIDs[plugin.id]
             )
         }
-        if let cardScripts = session?.profile?.tavernCard?.helperScripts {
+        if let cardScripts = session?.speakerCard?.enabledHelperScripts {
+            var occupied = Set(list.map(\.id))
             for script in cardScripts where script.enabled {
                 let trimmed = script.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
                 list.append(PluginInput(
-                    id: "card-script::\(script.id)",
+                    id: PluginInput.cardID(script.id, occupied: &occupied),
                     name: script.name,
                     source: trimmed,
-                    usesBrowserNetworkHook: StoryTavernPluginMapper.requiresBrowserNetworkHook(trimmed)
+                    usesBrowserNetworkHook: StoryTavernPluginMapper.requiresBrowserNetworkHook(trimmed),
+                    helperScriptJSON: script.helperScriptJSON,
+                    isCardScript: true
                 ))
             }
         }
@@ -2245,32 +4071,59 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private static func resolvedUserName(session: StorySession) -> String {
-        let trimmed = session.roleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = session.playerName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "User" : trimmed
     }
 
     private static func resolvedCharName(session: StorySession) -> String {
-        let trimmed = session.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = session.characterName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Character" : trimmed
     }
 
+    private static func sharedQuickReplies(_ session: StorySession) -> Data {
+        (try? StoryQuickReplySharing.catalog(for: session, library: StoryQuickActionSettings.loadAll())) ?? Data("[]".utf8)
+    }
+
     private static func makeFingerprint(
-        presetID: String?,
+        session: StorySession,
+        preset: StoryPresetVersion?,
         hookTasks: [StoryPresetScheduledTask],
         plugins: [PluginInput],
-        allowExternalNet: Bool
+        allowExternalNet: Bool,
+        hearingScope: String?
     ) -> String {
         func digest(_ text: String) -> String {
             Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
         }
-        let taskSig = hookTasks.map { "\($0.id):\(digest($0.commands))" }.joined(separator: ",")
-        let pluginSig = plugins.map { "\($0.id):\(digest($0.source))" }.joined(separator: ",")
-        return "\(presetID ?? "nil")|\(taskSig)|\(pluginSig)|ext:\(allowExternalNet)"
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        // A panel can invoke a manual task after another editor changes its template or profile.
+        let entries = StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
+        let taskSig = Data(SHA256.hash(data: (try? encoder.encode(entries)) ?? Data())).base64EncodedString()
+        let hostSig = [preset?.toolBindingsJSON, preset?.spresetJSON, preset?.helperVariablesJSON]
+            .compactMap { $0 }.map(digest).joined(separator: ",")
+        let pluginSig = plugins.map { plugin in
+            let revision = plugin.installationID?.uuidString ?? ""
+            return "\(plugin.isCardScript):\(plugin.id):\(digest(plugin.source)):\(digest(plugin.helperScriptJSON ?? "")):\(revision)"
+        }.joined(separator: ",")
+        let cast = session.profile?.cast
+        let activeCast = (cast?.presentMembers ?? []).map { [$0.id.uuidString, $0.card.promptName] }
+        let identity = digest(StoryTavernBrowserRuntime.payload([
+            session.playerName, session.characterName, session.speakerID?.uuidString ?? "", hearingScope ?? "",
+            StoryTavernExtrasConnection.shared.current?.id.uuidString ?? "",
+            Data(SHA256.hash(data: sharedQuickReplies(session))).base64EncodedString(),
+            StoryCardExtensionAccess(session: session)?.fingerprint ?? "",
+            cast?.activePersona?.id.uuidString ?? "", session.speakerCard?.sourceID ?? "", activeCast
+        ] as [Any]))
+        let regexes = [preset?.regexRules ?? [], session.speakerCard?.regexRules ?? []]
+        let regexSig = Data(SHA256.hash(data: (try? encoder.encode(regexes)) ?? Data())).base64EncodedString()
+        return "\(preset?.summary.id ?? "nil")|\(identity)|\(taskSig)|\(hostSig)|\(pluginSig)|regex:\(regexSig)|ext:\(allowExternalNet)|tasks:\(StoryCustomScheduledTaskStore.isMasterEnabled())|tools:\(StoryTavernToolModeSettings.isEnabled())"
     }
 
-    // MARK: - Persistent ST-Host HTML Builder (No CSP restriction; Live Virtual Fetch + External CORS Proxy)
+    // MARK: - Persistent ST-Host HTML Builder
 
     private func makePersistentHostHTML(
+        catalogPayload: String,
         session: StorySession,
         preset: StoryPresetVersion,
         hookTasks: [StoryPresetScheduledTask],
@@ -2283,14 +4136,23 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let masterTasksEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
         let name1 = Self.resolvedUserName(session: session)
         let name2 = Self.resolvedCharName(session: session)
-        let tasksPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeTasksForJS(preset.scheduledTasks)
-        let oaiSettingsPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeOAISettingsForJS(preset.entries, modelName: modelName)
+        let savedState = workspace?.scriptState ?? StoryTavernScriptState.load(sessionID)
+        let tasksPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeTasksForJS(
+            preset, sessionID: sessionID, allowTaskBodies: masterTasksEnabled, scriptState: savedState,
+            helperPage: helperGzipPage
+        )
+        let oaiSettingsPayload = settingsForPage(preset, session: session, modelName: modelName)
         let hiddenModelControls = StoryTaskJSWebViewRepresentable.Coordinator.hiddenModelControlsHTML(modelName: modelName)
-        let chatPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeChatForJS(turns: turns, name1: name1, name2: name2)
+        let chatPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeChatForJS(
+            turns: StoryTavernChatProjection.heardIncludingOpening(turns, session: session), name1: name1, name2: name2
+        )
         let variablesPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeVariablesForJS(variables)
         let savedProfilesPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeSavedProfilesForJS()
-        let persistedStoragePayload = StoryTaskJSWebViewRepresentable.Coordinator.serializePersistedWebStorageForJS()
-        let persistedExtSettingsPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializePersistedExtensionSettingsForJS()
+        preferencePage.load()
+        let persistedStoragePayload = rewinding ? "{}" : StoryTavernBrowserRuntime.payload(preferencePage.storage)
+        let persistedExtSettingsPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializePersistedExtensionSettingsForJS(
+            preferencePage.settings, rewindSessionID: rewinding ? sessionID : nil
+        )
         let initialButtonsPayload: String = {
             let btns = StoryDeclarativePluginSettings.enabledPlugins().flatMap { plugin in
                 StoryDeclarativePluginSettings.loadMetadataMap()[plugin.id]?.scriptButtons ?? []
@@ -2300,7 +4162,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             return str
         }()
         let globalVarsPayload: String = {
-            let g = StoryGlobalVariablesStore.load()
+            let g = workingGlobals
             guard let data = try? JSONSerialization.data(withJSONObject: g),
                   let str = String(data: data, encoding: .utf8) else { return "{}" }
             return str
@@ -2312,42 +4174,113 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let tasksEnabledLiteral = masterTasksEnabled ? "true" : "false"
         let allowExtLiteral = allowExternalNet ? "true" : "false"
 
+        schemeHandler.bundles.removeAll()
         var bundleCSSTags = ""
         var scriptItems: [[String: Any]] = []
-        for task in hookTasks {
-            let cleaned = StoryTaskJSWebViewRepresentable.Coordinator.stripTaskJSTag(from: task.commands)
-            let rewritten = StoryTaskJSWebViewRepresentable.Coordinator.rewriteRelativeImports(in: cleaned)
-            let b64 = Data(rewritten.utf8).base64EncodedString()
-            scriptItems.append(["id": task.id, "b64": b64])
-        }
         for plugin in plugins {
-            let bundle = StoryPluginBundleStorage.load(forPluginID: plugin.id)
-            if let cssText = bundle?.cssText, !cssText.isEmpty {
-                let safeCSS = cssText.replacingOccurrences(of: "</style>", with: "<\\/style>", options: .caseInsensitive)
-                bundleCSSTags += "\n<style data-plugin-id=\"\(plugin.id)\">\n\(safeCSS)\n</style>"
+            let card = plugin.isCardScript
+            let bundle = card ? nil : StoryPluginBundleStorage.load(forPluginID: plugin.id)
+            let scope = card ? "card" : "global"
+            let digest = StoryPluginBundleStorage.pluginDigest(for: plugin.id)
+            var item: [String: Any] = ["id": plugin.id, "name": plugin.name, "scope": scope]
+            if StoryTavernLibrary.isLibrary(plugin.id) {
+                guard let bundle, let library = bundle.library, library.id == plugin.id,
+                      bundle.pluginID == plugin.id, bundle.files[bundle.entryPath] != nil,
+                      let data = try? JSONEncoder().encode(library),
+                      let descriptor = try? JSONSerialization.jsonObject(with: data) else {
+                    // A missing bundle is never reinterpreted as a loose inline plugin.
+                    item["library"] = [String: String]()
+                    scriptItems.append(item)
+                    continue
+                }
+                item["library"] = descriptor
             }
-            if let bundle, bundle.files.count > 1 {
-                let digest = StoryPluginBundleStorage.pluginDigest(for: plugin.id)
-                let moduleURL = "\(StoryPluginBundleSchemeHandler.scheme)://bundle/\(digest)/\(bundle.entryPath)"
-                scriptItems.append(["id": plugin.id, "moduleURL": moduleURL])
+            if let metadata = plugin.helperScriptJSON ?? bundle?.helperScriptJSON {
+                let helper = StoryTavernHostData.object(metadata)
+                let scriptID = helper["id"] as? String ?? plugin.id
+                // enabledPluginInputs has already applied the user's local switch.
+                item["disabled"] = false
+                item["helper"] = helper
+                if card {
+                    if let key = StoryTavernScriptState.cardKey(scriptID: scriptID, scope: projectedCardScope) {
+                        item["savedData"] = savedState[key]
+                    }
+                } else {
+                    item["savedData"] = savedState[StoryTavernBrowserRuntime.variableKey(preset: preset, scope: scope, id: scriptID)]
+                }
+            }
+            if let manifest = bundle?.manifest, let encoded = try? JSONEncoder().encode(manifest) {
+                item["manifest"] = try? JSONSerialization.jsonObject(with: encoded)
+            }
+            let mount = bundle.map { StoryTavernBundleMount($0) }
+            if let path = bundle?.cssPath, let cssURL = mount?.address(path) {
+                bundleCSSTags += "\n<link rel=\"stylesheet\" href=\"\(cssURL)\">"
+            } else if let cssText = bundle?.cssText, !cssText.isEmpty {
+                let safeCSS = cssText.replacingOccurrences(of: "</style", with: "<\\/style", options: .caseInsensitive)
+                bundleCSSTags += "\n<style data-plugin-id=\"\(digest)\">\n\(safeCSS)\n</style>"
+            }
+            if let bundle, !bundle.files.isEmpty, let mount {
+                // Upstream allows each lifecycle hook its own five seconds.
+                // The native watchdog must not cut off that per-hook wait.
+                if bundle.manifest?.hooks?["activate"] != nil { bootLifecycleTime += 5_000_000_000 }
+                if !rewinding, let ticket = StoryDeclarativePluginStorage.lifecycleTicket(forPluginID: plugin.id) {
+                    item["lifecycleID"] = ticket.revision.uuidString
+                    setupTickets[plugin.id] = ticket.revision
+                    let allowance = UInt64(ticket.pending.count) * 5_000_000_000
+                    if workspace == nil { bootLifecycleTime += allowance }
+                    else { deferredLifecycleTime += allowance }
+                }
+                schemeHandler.bundles[digest] = bundle
+                item["moduleURL"] = mount.address(bundle.entryPath)
+                item["bundleRoot"] = mount.root
+                item["manifestRoot"] = bundle.manifestRoot ?? ""
+                item["folder"] = bundle.extensionFolder
+                item["digest"] = digest
+                item["missingAssets"] = bundle.missingAssetCount ?? 0
+                item["paths"] = Array(bundle.files.keys)
+                if let workers = bundle.workerPaths, !workers.isEmpty {
+                    item["workerPaths"] = workers
+                    item["workerAliases"] = bundle.workerAliases
+                    item["workerSources"] = bundle.workerSources
+                    if let links = bundle.workerImports, let encoded = try? JSONEncoder().encode(links) {
+                        item["workerImports"] = try? JSONSerialization.jsonObject(with: encoded)
+                    }
+                }
+                var templates: [String: String] = [:]
+                for (path, data) in bundle.files where ["html", "htm", "hbs", "handlebars"].contains((path as NSString).pathExtension.lowercased()) {
+                    templates[path] = String(data: data, encoding: .utf8)
+                }
+                item["templates"] = templates
             } else {
                 let cleaned = StoryTaskJSWebViewRepresentable.Coordinator.stripTaskJSTag(from: plugin.source)
                 let rewritten = StoryTaskJSWebViewRepresentable.Coordinator.rewriteRelativeImports(in: cleaned)
-                let b64 = Data(rewritten.utf8).base64EncodedString()
-                scriptItems.append(["id": plugin.id, "b64": b64])
+                item["source"] = rewritten
+                if let helper = item["helper"] as? [String: Any] {
+                    item["gzipToken"] = helperGzipPage.register(
+                        id: plugin.id, source: rewritten, original: plugin.source,
+                        helperID: helper["id"] as? String ?? plugin.id,
+                        metadata: bundle?.helperScriptJSON,
+                        card: card ? session : nil, cardScope: projectedCardScope, rewinding: rewinding
+                    )
+                }
             }
+            scriptItems.append(item)
         }
-        let scriptsArrayJSON: String = {
-            guard let data = try? JSONSerialization.data(withJSONObject: scriptItems),
-                  let str = String(data: data, encoding: .utf8) else { return "[]" }
-            return str
-        }()
-
+        let scriptsArrayJSON = StoryTavernBrowserRuntime.payload(scriptItems)
+        let shared = Self.sharedQuickReplies(session)
+        hasSharedQuickReplies = shared != Data("[]".utf8)
+        let runtimeConfig = StoryTavernBrowserRuntime.configuration(
+            preset: preset, sessionID: sessionID, automatic: true, scriptState: savedState, rewinding: rewinding,
+            deferSetup: workspace != nil, quickReplies: shared
+        )
+        let metadataPayload = StoryTavernBrowserRuntime.payload(metadataPage.projection)
+        let initialPendingPayload = rewinding ? pendingUserJSON() : "[]"
         return """
         <!doctype html>
         <html>
         <head>
           <meta charset="utf-8">
+          \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: allowExternalNet))
           <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">\(bundleCSSTags)
           <style>
             body {
@@ -2386,12 +4319,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
             const persistedStorage = Object.assign({}, \(persistedStoragePayload));
             let lsFlushTimer = null;
+            function flushPendingStorage() {
+              if (lsFlushTimer===null) return;
+              clearTimeout(lsFlushTimer);
+              lsFlushTimer=null;
+              postBridge({type:'syncWebStorage',items:persistedStorage});
+            }
             function flushLS() {
-              if (lsFlushTimer) return;
-              lsFlushTimer = setTimeout(function() {
-                lsFlushTimer = null;
-                postBridge({ type: 'syncWebStorage', items: persistedStorage });
-              }, 80);
+              if (lsFlushTimer===null) lsFlushTimer=setTimeout(flushPendingStorage,80);
             }
             const safeStorage = {
               getItem: function(k) { return Object.prototype.hasOwnProperty.call(persistedStorage, String(k)) ? persistedStorage[String(k)] : null; },
@@ -2405,14 +4340,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               Object.defineProperty(window, 'localStorage', { configurable: true, enumerable: true, get: function() { return safeStorage; } });
             } catch (_) {}
 
+            const hostPageID = "\(pageID)";
             function postBridge(payload) {
               if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
-                window.webkit.messageHandlers.xbTaskBridge.postMessage(payload);
+                window.webkit.messageHandlers.xbTaskBridge.postMessage({...payload, pageID:hostPageID});
               }
             }
 
             // Virtual Backend Stream & External Proxy Dispatchers
             const pendingStreams = {};
+            let streamSerial = 0;
             const pendingExt = {};
             const abortControllersByTurn = {};
             const turnBySignal = new WeakMap();
@@ -2444,13 +4381,43 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               return arr;
             }
 
-            window.__stVirtualStreamHeaders = function(reqId, status, contentType) {
+            // A cancelled reader owns one backend request, not every retry or
+            // sibling in this turn. Forget it before notifying the native task.
+            function releaseStream(reqId, entry) {
+              if (!entry || pendingStreams[reqId] !== entry) return false;
+              delete pendingStreams[reqId];
+              if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
+              entry.queuedChunks.length = 0;
+              return true;
+            }
+
+            function cancelStream(reqId, entry, fromReader) {
+              if (!releaseStream(reqId, entry)) return;
+              postBridge({type:'virtualBackendAbort', turnReqId:entry.turnReqId, reqId});
+              // ReadableStream.cancel has already closed the consumer side.
+              if (fromReader) return;
+              const error = new DOMException('Aborted', 'AbortError');
+              if (!entry.resolved) entry.reject(error);
+              else if (entry.controller) entry.controller.error(error);
+            }
+
+            const responseReasons = {
+              200:'OK',201:'Created',202:'Accepted',204:'No Content',205:'Reset Content',206:'Partial Content',
+              304:'Not Modified',400:'Bad Request',401:'Unauthorized',402:'Payment Required',403:'Forbidden',
+              404:'Not Found',405:'Method Not Allowed',408:'Request Timeout',409:'Conflict',413:'Payload Too Large',
+              415:'Unsupported Media Type',422:'Unprocessable Entity',429:'Too Many Requests',
+              500:'Internal Server Error',501:'Not Implemented',502:'Bad Gateway',503:'Service Unavailable',504:'Gateway Timeout'
+            };
+            window.__stVirtualStreamHeaders = function(reqId, status, contentType, retryAfter) {
               const entry = pendingStreams[reqId];
               if (!entry || entry.resolved) return;
+              runtime.recordHostStatus(entry.turnReqId,status);
               const headers = { 'Content-Type': contentType || 'application/json' };
+              if (retryAfter) headers['Retry-After'] = retryAfter;
+              const statusText = responseReasons[status] || '';
               if (status === 204 || status === 205 || status === 304) {
-                delete pendingStreams[reqId];
-                entry.resolve(new Response(null, { status, headers }));
+                releaseStream(reqId, entry);
+                entry.resolve(new Response(null, { status, statusText, headers }));
                 return;
               }
               if (status < 200 || status > 599) {
@@ -2467,14 +4434,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   }
                   if (entry.ended) {
                     try { controller.close(); } catch (_) {}
-                    delete pendingStreams[reqId];
-                  } else if (entry.errored !== null) {
-                    try { controller.error(new Error(entry.errored)); } catch (_) {}
-                    delete pendingStreams[reqId];
+                    releaseStream(reqId, entry);
                   }
-                }
+                },
+                cancel: function() { cancelStream(reqId, entry, true); }
               });
-              entry.resolve(new Response(stream, { status, headers }));
+              entry.resolve(new Response(stream, { status, statusText, headers }));
             };
 
             window.__stVirtualStreamChunk = function(reqId, b64) {
@@ -2494,24 +4459,17 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               entry.ended = true;
               if (entry.controller) {
                 try { entry.controller.close(); } catch (_) {}
-                delete pendingStreams[reqId];
+                releaseStream(reqId, entry);
               }
             };
 
             window.__stVirtualStreamError = function(reqId, message) {
               const entry = pendingStreams[reqId];
-              if (!entry) return;
-              if (!entry.resolved) {
-                entry.resolved = true;
-                entry.reject(new Error(message || 'Network error'));
-                delete pendingStreams[reqId];
-                return;
-              }
-              entry.errored = message || 'Stream error';
-              if (entry.controller) {
-                try { entry.controller.error(new Error(entry.errored)); } catch (_) {}
-                delete pendingStreams[reqId];
-              }
+              if (!releaseStream(reqId, entry)) return;
+              runtime.recordHostStatus(entry.turnReqId,0);
+              const error = new Error(message || 'Network error');
+              if (!entry.resolved) entry.reject(error);
+              else if (entry.controller) entry.controller.error(error);
             };
 
             window.__stVirtualExtResponse = function(reqId, status, headers, b64) {
@@ -2537,9 +4495,54 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 || u.indexOf('/api/backends/google') >= 0;
             }
 
+            let agentAbortController = null;
+            function canStartAgent(url,input,init,signal) {
+              const path='/api/backends/chat-completions/generate';
+              if ((url!==path && url!=='https://localhost'+path) || dispatchingTurn ||
+                  Object.keys(abortControllersByTurn).length || signal?.aborted || input?.signal?.aborted ||
+                  turnBySignal.has(signal) || turnBySignal.has(input?.signal) ||
+                  String(init?.method || input?.method || 'GET').toUpperCase()!=='POST') return false;
+              for(const raw of [init?.headers,input?.headers]) {
+                if(raw && [...new Headers(raw).keys()].some(key=>key!=='content-type' && key!=='accept'))return false;
+              }
+              return true;
+            }
+            async function fetchAgent(body,signal) {
+              const data=JSON.parse(body);
+              if(data?.stream!==false || data?.n!==1 || data?.tool_choice!=='auto' || !Array.isArray(data.tools))
+                throw new Error('Expected one non-streaming agent request with declared tools');
+              if(agentAbortController)throw new Error('A separate agent request is already active');
+              const controller=agentAbortController=new AbortController();
+              const cancel=()=>controller.abort();
+              signal?.addEventListener('abort',cancel,{once:true});
+              try {
+                if(signal?.aborted)cancel();
+                const reply=await nativePageCall({type:'agentToolRequest',body},undefined,controller.signal);
+                if(controller.signal.aborted || Object.keys(abortControllersByTurn).length)
+                  throw new DOMException('Aborted','AbortError');
+                const status=reply.status, headers={'Content-Type':'application/json'};
+                if(reply.retryAfter)headers['Retry-After']=reply.retryAfter;
+                return new Response([204,205,304].includes(status)?null:JSON.stringify(reply.body),{
+                  status,statusText:responseReasons[status] || '',headers
+                });
+              } finally {
+                signal?.removeEventListener('abort',cancel);
+                if(agentAbortController===controller)agentAbortController=null;
+              }
+            }
+
             window.__stOrigFetch = async function(input, init) {
-              const urlStr = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+              const service=window.__yjServiceFetch?.(input,init);
+              if (service) return service;
+              const urlStr = typeof input === 'string' ? input : String(input?.url || input?.href || '');
               const lower = urlStr.toLowerCase();
+              const local = window.__yjAssetResponse?.(urlStr,init?.method || input?.method || 'GET');
+              if (local) return local;
+              const localHead=lower.replace(/^(?:https:\\/\\/localhost(?::443)?|http:\\/\\/localhost(?::80)?)(?=\\/)/,'')
+                .replace(/^(?:\\.\\/)+/,'');
+              if (/^(?:yuejing-st:|\\/?scripts\\/extensions\\/|\\/[a-f0-9]{64}\\/)/.test(localHead)) {
+                return new Response('', {status:404});
+              }
               if (lower.indexOf('/csrf-token') >= 0) {
                 return new Response(JSON.stringify({ token: 'st-virtual-csrf' }), {
                   status: 200,
@@ -2547,26 +4550,28 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 });
               }
               if (lower.indexOf('/api/settings/save') >= 0) {
-                postBridge({ type: 'syncExtensionSettings', data: extSettings });
+                postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
                 return new Response(JSON.stringify({ result: 'ok' }), {
                   status: 200,
                   headers: { 'Content-Type': 'application/json' }
                 });
               }
               if (isMainBackendURL(urlStr)) {
-                const reqId = 'vreq_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                const reqId = 'vreq_' + Date.now() + '_' + (++streamSerial) + '_' + Math.random().toString(36).slice(2, 8);
                 const signal = (init && init.signal) || (input && input.signal);
                 const turnReqId = ownerOfBackendRequest(input, init, signal);
                 const turn = abortControllersByTurn[turnReqId];
+                const independent = !turnReqId && canStartAgent(urlStr,input,init,signal);
                 let bodyText = fetchBodyText(init && init.body);
                 if (bodyText == null && input && typeof input.clone === 'function') {
                   try { bodyText = await input.clone().text(); } catch (_) {}
                 }
+                if (independent && canStartAgent(urlStr,input,init,signal)) return fetchAgent(bodyText,signal);
                 if (!turn || abortControllersByTurn[turnReqId] !== turn || turn.signal.aborted || (signal && signal.aborted)) {
                   throw new DOMException('Aborted', 'AbortError');
                 }
                 return new Promise(function(resolve, reject) {
-                  pendingStreams[reqId] = {
+                  const entry = pendingStreams[reqId] = {
                     turnReqId: turnReqId,
                     resolve: resolve,
                     reject: reject,
@@ -2574,14 +4579,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     controller: null,
                     queuedChunks: [],
                     ended: false,
-                    errored: null
+                    signal: signal
                   };
                   if (signal) {
-                    signal.addEventListener('abort', function() {
-                      if (!pendingStreams[reqId]) return;
-                      postBridge({ type: 'virtualBackendAbort', turnReqId: turnReqId, reqId: reqId });
-                      window.__stVirtualStreamError(reqId, 'Aborted');
-                    }, { once: true });
+                    entry.onAbort = () => cancelStream(reqId, entry, false);
+                    signal.addEventListener('abort', entry.onAbort, { once: true });
                   }
                   postBridge({ type: 'virtualBackendFetch', turnReqId: turnReqId, reqId: reqId, body: bodyText ?? '{}' });
                 });
@@ -2615,56 +4617,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             };
             window.fetch = window.__stOrigFetch;
 
-            // Lightweight XHR shim routed through window.fetch so both fetch- and XHR-based plugins benefit
-            window.XMLHttpRequest = function() {
-              const xhr = this;
-              this.readyState = 0;
-              this.status = 0;
-              this.statusText = '';
-              this.responseText = '';
-              this.response = '';
-              this.responseType = '';
-              this._headers = {};
-              this._respHeaders = {};
-              this.onreadystatechange = null;
-              this.onload = null;
-              this.onerror = null;
-              this.open = function(method, url) {
-                xhr._method = String(method || 'GET').toUpperCase();
-                xhr._url = String(url || '');
-                xhr.readyState = 1;
-              };
-              this.setRequestHeader = function(k, v) { xhr._headers[String(k)] = String(v); };
-              this.getResponseHeader = function(k) { return xhr._respHeaders[String(k).toLowerCase()] || null; };
-              this.abort = function() { xhr._aborted = true; };
-              this.send = function(body) {
-                if (xhr._aborted) return;
-                window.fetch(xhr._url, {
-                  method: xhr._method || 'GET',
-                  headers: xhr._headers,
-                  body: (xhr._method === 'GET' || xhr._method === 'HEAD') ? undefined : body
-                }).then(async function(res) {
-                  if (xhr._aborted) return;
-                  xhr.status = res.status;
-                  xhr.statusText = res.statusText || '';
-                  if (res.headers && typeof res.headers.forEach === 'function') {
-                    res.headers.forEach(function(v, k) { xhr._respHeaders[String(k).toLowerCase()] = String(v); });
-                  }
-                  const txt = await res.text();
-                  xhr.responseText = txt;
-                  xhr.response = txt;
-                  xhr.readyState = 4;
-                  if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
-                  if (typeof xhr.onload === 'function') xhr.onload();
-                }).catch(function(err) {
-                  xhr.readyState = 4;
-                  if (typeof xhr.onerror === 'function') xhr.onerror(err);
-                });
-              };
-            };
 
             \(jqShim)
             let presetName = \(presetNameJSON);
+            const boundPresetName = presetName;
             const initialTasks = \(tasksPayload);
             let initialOAISettings = \(oaiSettingsPayload);
             let initialPresetsList = \(allPresetsPayloadJSON);
@@ -2673,7 +4629,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             let charName2 = \(name2JSON);
             let rawVariables = \(variablesPayload);
             let rawGlobalVariables = \(globalVarsPayload);
-            let messageVariables = {};
             function hydrateVal(v) {
               if (typeof v !== 'string') return v;
               const t = v.trim();
@@ -2705,7 +4660,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             presetTaskMap[presetName] = initialTasks;
             const persistedExtRaw = \(persistedExtSettingsPayload);
             const extSettings = Object.assign({}, persistedExtRaw, {
-              connectionManager: Object.assign({ enabled: true, profiles: \(savedProfilesPayload) }, persistedExtRaw.connectionManager || {}),
+              connectionManager: Object.assign({ enabled: true }, persistedExtRaw.connectionManager || {}, {profiles: \(savedProfilesPayload)}),
               LittleWhiteBox: Object.assign({}, persistedExtRaw.LittleWhiteBox || {}, { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap }),
               xiaobai_ext: Object.assign({}, persistedExtRaw.xiaobai_ext || {}, { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap, scheduledTasks: initialTasks })
             });
@@ -2716,11 +4671,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               const entry = pendingHostCalls[callId];
               if (!entry) return;
               delete pendingHostCalls[callId];
-              if (errorMsg) entry.reject(new Error(errorMsg));
+              entry.detach?.();
+              if (errorMsg==='AbortError') entry.reject(new DOMException('Aborted','AbortError'));
+              else if (errorMsg) entry.reject(new Error(errorMsg));
               else entry.resolve(resultValue);
             };
-            const eventListeners = {};
+            const eventListeners = Object.create(null);
             const stEventTypes = {
+              APP_INITIALIZED: 'app_initialized',
               APP_READY: 'app_ready',
               MESSAGE_SENT: 'message_sent',
               MESSAGE_RECEIVED: 'message_received',
@@ -2747,6 +4705,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               CHARACTER_EDITED: 'character_edited'
             };
             function syncPresetEntriesToHost() {
+              flushPendingStorage();
               const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
               if (oai) {
                 const orderGroup = Array.isArray(oai.prompt_order) && oai.prompt_order.length > 0 ? oai.prompt_order[0] : null;
@@ -2757,9 +4716,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   prompts: Array.isArray(oai.prompts) ? oai.prompts : []
                 });
               }
-              postBridge({ type: 'syncExtensionSettings', data: extSettings });
+              postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
             }
             window.syncPresetEntriesToHost = syncPresetEntriesToHost;
+            // Only the two host startup events replay to late subscribers.
+            // Inbound card events go through deliver(), without caching.
+            const startupEvents = new Map();
+            function replayStartup(key, fn) {
+              if (!startupEvents.has(key)) return;
+              const failed = () => postBridge({type:'eventReceipt', event:key, listeners:1, failed:1});
+              try { Promise.resolve(fn.apply(stEventSource, startupEvents.get(key))).catch(failed); }
+              catch (_) { failed(); }
+            }
             const stEventSource = {
               events: eventListeners,
               on: function(ev, fn) {
@@ -2767,13 +4735,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 if (!key || typeof fn !== 'function') return function() {};
                 if (!eventListeners[key]) eventListeners[key] = [];
                 eventListeners[key].push(fn);
+                replayStartup(key, fn);
                 return function() { stEventSource.off(key, fn); };
               },
               makeFirst: function(ev, fn) {
                 const key = String(ev || '');
                 if (!key || typeof fn !== 'function') return function() {};
+                stEventSource.off(key, fn);
                 if (!eventListeners[key]) eventListeners[key] = [];
                 eventListeners[key].unshift(fn);
+                replayStartup(key, fn);
                 return function() { stEventSource.off(key, fn); };
               },
               off: function(ev, fn) {
@@ -2787,29 +4758,56 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               },
               removeListener: function(ev, fn) { stEventSource.off(ev, fn); },
               once: function(ev, fn) {
-                let unsub = null;
-                unsub = stEventSource.on(ev, function() {
-                  if (unsub) unsub();
-                  return fn.apply(null, arguments);
-                });
-                return unsub;
-              },
-              emit: async function(ev) {
-                const key = String(ev || '');
-                const args = Array.prototype.slice.call(arguments, 1);
-                const list = eventListeners[key] ? eventListeners[key].slice() : [];
-                for (let i = 0; i < list.length; i++) {
-                  try { await list[i].apply(null, args); } catch (_) {}
+                function listener() {
+                  stEventSource.off(ev, listener);
+                  return fn.apply(stEventSource, arguments);
                 }
+                return stEventSource.on(ev, listener);
+              },
+              emit: async function(ev, ...args) {
+                await stEventSource.deliver(ev,args);
+                if (ev === stEventTypes.APP_INITIALIZED || ev === stEventTypes.APP_READY) startupEvents.set(ev,args);
+                // Never mirror wire request bodies, extension settings or raw prompts.
+                const visible = ['message_received','message_sent','message_swiped','message_deleted','message_edited','message_updated',
+                  'character_message_rendered','user_message_rendered','generation_started','generation_ended','chat_changed'];
+                if (visible.includes(ev)) {
+                  const arg=args[0];
+                  postBridge({type:'inlineEvent',event:ev,args:typeof arg==='number'||typeof arg==='string'?[arg]:[]});
+                } else if (ev && !Object.values(stEventTypes).includes(ev)) {
+                  try { postBridge({type:'inlineEvent',event:String(ev),args}); } catch (_) {}
+                }
+              },
+              deliver: async function(ev,args) {
+                const key = String(ev || '');
+                const list = eventListeners[key] ? eventListeners[key].slice() : [];
+                let failed=0;
+                for (let i = 0; i < list.length; i++) {
+                  try { await list[i].apply(null, args); }
+                  catch (_) { failed++; }
+                }
+                if (list.length && key!==stEventTypes.STREAM_TOKEN_RECEIVED) postBridge({type:'eventReceipt', event:Object.values(stEventTypes).includes(key)?key:'custom',
+                                             listeners:list.length, failed});
               }
             };
             window.__stEventSource = stEventSource;
+            window.__yjReceiveHostEvent = (name,args) => stEventSource.deliver(name,args);
+            function refreshModelSettings(nextOAI) {
+              // Static imports retain the original reference across page events.
+              if (nextOAI!==initialOAISettings) {
+                for (const key of Object.keys(initialOAISettings)) delete initialOAISettings[key];
+                Object.assign(initialOAISettings,nextOAI);
+              }
+              window.oai_settings = initialOAISettings;
+              const module=window.__stOpenAIModule;
+              if (module) {
+                module.oai_settings=initialOAISettings;
+                module.refreshActivePreset?.();
+              }
+            }
             window.__stApplyActivePresetPayload = function(nextName, nextOAI) {
               if (typeof nextName === 'string') presetName = nextName;
               if (nextOAI && typeof nextOAI === 'object') {
-                initialOAISettings = nextOAI;
-                window.oai_settings = initialOAISettings;
-                if (window.__stOpenAIModule) window.__stOpenAIModule.oai_settings = initialOAISettings;
+                refreshModelSettings(nextOAI);
               }
               stEventSource.emit(stEventTypes.PRESET_CHANGED, presetName);
               stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName);
@@ -2843,14 +4841,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               event_types: stEventTypes
             };
             window.__stOpenAIModule = {
-              oai_settings: initialOAISettings,
-              sendOpenAIRequest: async function() { return ''; }
+              oai_settings: initialOAISettings
             };
             window.__stWorldInfoModule = {
               world_info: {},
-              selected_world_info: [],
-              loadWorldInfo: async function() { return { entries: {} }; },
-              saveWorldInfo: async function() { return true; }
+              selected_world_info: []
             };
             window.oai_settings = initialOAISettings;
             window.toastr = {
@@ -2863,11 +4858,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               getVariables: function(opts) {
                 const type = typeof opts === 'string' ? opts : ((opts && opts.type) || 'chat');
                 if (type === 'global') return Object.assign({}, currentGlobalVariables);
-                if (type === 'message') {
-                  const mid = opts && (opts.message_id ?? opts.id);
-                  const idKey = mid === 'latest' || mid === undefined ? Math.max(0, initialChat.length - 1) : Number(mid);
-                  return Object.assign({}, messageVariables[idKey] || {});
-                }
+                if (type !== 'chat') return {};
                 return Object.assign({}, currentVariables);
               },
               getVar: function(key, opts) {
@@ -2891,16 +4882,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 patch[k] = val;
                 window.TavernHelper.insertOrAssignVariables(patch, opts);
               },
-              getGlobalVar: function(key) {
-                return window.TavernHelper.getVar(key, { type: 'global' });
-              },
-              setGlobalVar: function(key, val) {
-                const k = String(key || '').trim();
-                if (!k) return;
-                if (val === undefined || val === null) delete currentGlobalVariables[k];
-                else currentGlobalVariables[k] = hydrateVal(val);
-                postBridge({ type: 'setGlobalVar', key: k, value: val === undefined ? null : val });
-              },
               replaceVariables: function(nextVars, opts) {
                 const type = typeof opts === 'string' ? opts : ((opts && opts.type) || 'chat');
                 if (nextVars && typeof nextVars === 'object') {
@@ -2909,97 +4890,28 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     postBridge({ type: 'replaceGlobalVariables', variables: serializeDict(currentGlobalVariables) });
                     return Object.assign({}, currentGlobalVariables);
                   }
-                  if (type === 'message') {
-                    const mid = opts && (opts.message_id ?? opts.id);
-                    const idKey = mid === 'latest' || mid === undefined ? Math.max(0, initialChat.length - 1) : Number(mid);
-                    messageVariables[idKey] = hydrateDict(nextVars);
-                    return Object.assign({}, messageVariables[idKey]);
-                  }
+                  if (type !== 'chat') return {};
                   currentVariables = hydrateDict(nextVars);
                   postBridge({ type: 'replaceVariables', variables: serializeDict(currentVariables) });
                 }
                 return Object.assign({}, currentVariables);
-              },
-              insertOrAssignVariables: function(vars, opts) {
-                const type = typeof opts === 'string' ? opts : ((opts && opts.type) || 'chat');
-                if (vars && typeof vars === 'object') {
-                  if (type === 'global') {
-                    Object.keys(vars).forEach(function(k) { currentGlobalVariables[k] = hydrateVal(vars[k]); });
-                    postBridge({ type: 'replaceGlobalVariables', variables: serializeDict(currentGlobalVariables) });
-                    return Object.assign({}, currentGlobalVariables);
-                  }
-                  if (type === 'message') {
-                    const mid = opts && (opts.message_id ?? opts.id);
-                    const idKey = mid === 'latest' || mid === undefined ? Math.max(0, initialChat.length - 1) : Number(mid);
-                    messageVariables[idKey] = Object.assign({}, messageVariables[idKey] || {});
-                    Object.keys(vars).forEach(function(k) { messageVariables[idKey][k] = hydrateVal(vars[k]); });
-                    return Object.assign({}, messageVariables[idKey]);
-                  }
-                  Object.keys(vars).forEach(function(k) { currentVariables[k] = hydrateVal(vars[k]); });
-                  postBridge({ type: 'replaceVariables', variables: serializeDict(currentVariables) });
-                }
-                return Object.assign({}, currentVariables);
-              },
-              updateVariablesWith: function(fn, opts) {
-                const type = typeof opts === 'string' ? opts : ((opts && opts.type) || 'chat');
-                if (typeof fn === 'function') {
-                  const draft = window.TavernHelper.getVariables(opts);
-                  const res = fn(draft);
-                  return window.TavernHelper.replaceVariables(res && typeof res === 'object' ? res : draft, opts);
-                }
-                return window.TavernHelper.getVariables(type);
-              },
-              deleteVariable: function(key, opts) {
-                const k = String(key || '');
-                const type = typeof opts === 'string' ? opts : ((opts && opts.type) || 'chat');
-                if (type === 'global') {
-                  if (k) {
-                    delete currentGlobalVariables[k];
-                    postBridge({ type: 'setGlobalVar', key: k, value: null });
-                  }
-                  return Object.assign({}, currentGlobalVariables);
-                }
-                if (k && Object.prototype.hasOwnProperty.call(currentVariables, k)) {
-                  delete currentVariables[k];
-                  postBridge({ type: 'replaceVariables', variables: serializeDict(currentVariables) });
-                }
-                return Object.assign({}, currentVariables);
-              },
-              getChatMessages: function(range, opts) {
-                const list = Array.isArray(initialChat) ? initialChat.map(function(m, idx) {
-                  return Object.assign({ message_id: idx, message: m.mes || '', role: m.is_user ? 'user' : 'assistant' }, m);
-                }) : [];
-                let filtered = list;
-                if (opts && opts.role && opts.role !== 'all') {
-                  filtered = filtered.filter(function(m) { return m.role === opts.role; });
-                }
-                if (range === undefined || range === null) return filtered;
-                if (typeof range === 'number') {
-                  const idx = range < 0 ? filtered.length + range : range;
-                  return (idx >= 0 && idx < filtered.length) ? [filtered[idx]] : [];
-                }
-                if (typeof range === 'string') {
-                  const parts = range.split('-').map(function(s) { return parseInt(s.trim(), 10); });
-                  if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-                    const start = parts[0] < 0 ? Math.max(0, filtered.length + parts[0]) : parts[0];
-                    const end = parts[1] < 0 ? Math.max(0, filtered.length + parts[1]) : parts[1];
-                    return filtered.slice(start, end + 1);
-                  }
-                }
-                return filtered;
               },
               setChatMessages: function(messages) {
                 const updates = [];
                 if (Array.isArray(messages)) {
                   messages.forEach(function(item) {
                     if (!item || typeof item !== 'object') return;
-                    const id = typeof item.message_id === 'number' ? item.message_id : -1;
-                    if (id >= 0 && id < initialChat.length) {
+                    const index = item.message_id;
+                    if (!Number.isInteger(index)) return;
+                    const id = index < 0 ? initialChat.length + index : index;
+                    if (id >= 0 && id < initialChat.length && initialChat[id].sequence !== 0 && !initialChat[id].is_hearing_projection) {
                       const nextText = typeof item.message === 'string'
                         ? item.message
                         : (typeof item.mes === 'string' ? item.mes : null);
                       if (nextText !== null) {
                         initialChat[id].mes = nextText;
+                        initialChat[id].message = nextText;
+                        window.__yjSyncChatDOM?.(initialChat);
                         if (initialChat[id].turn_id) {
                           updates.push({
                             turn_id: String(initialChat[id].turn_id),
@@ -3016,31 +4928,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 if (updates.length > 0) postBridge({ type: 'setChatMessages', updates: updates });
                 return initialChat;
               },
-              createChatMessages: function(messages) {
-                const arr = Array.isArray(messages) ? messages : (messages ? [messages] : []);
-                arr.forEach(function(m) {
-                  if (!m) return;
-                  initialChat.push({
-                    name: m.name || (m.role === 'user' ? userName1 : charName2),
-                    is_user: m.role === 'user' || !!m.is_user,
-                    mes: m.message || m.mes || ''
-                  });
-                });
-                return window.TavernHelper.getChatMessages();
-              },
-              deleteChatMessages: function(ids) {
-                const idSet = new Set(Array.isArray(ids) ? ids : [ids]);
-                initialChat = initialChat.filter(function(_, idx) { return !idSet.has(idx); });
-                Array.from(idSet).forEach(function(id) { stEventSource.emit(stEventTypes.MESSAGE_DELETED, id); });
-                return true;
-              },
-              saveChat: async function() { syncPresetEntriesToHost(); return true; },
               stopGeneration: function() {
-                Object.keys(abortControllersByTurn).forEach(function(k) {
+                const active=Object.keys(abortControllersByTurn);
+                active.forEach(function(k) {
                   try { abortControllersByTurn[k].abort(); } catch (_) {}
                 });
-                stEventSource.emit(stEventTypes.GENERATION_STOPPED);
-                return true;
+                return active.length>0;
               },
               injectPrompts: function(list) {
                 const items = Array.isArray(list) ? list : (list && typeof list === 'object' ? [list] : []);
@@ -3052,59 +4945,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 postBridge({ type: 'uninjectPrompts', ids: idList });
                 return true;
               },
-              setExtensionPrompt: function(key, value, position, depth, scan, role) {
-                const id = String(key || '').trim();
-                if (!id) return false;
-                const text = value == null ? '' : String(value);
-                if (position === -1 || !text.trim()) {
-                  postBridge({ type: 'uninjectPrompts', ids: [id] });
-                } else {
-                  const posMap = { '0': 'after_prompt', '1': 'in_chat', '2': 'before_prompt' };
-                  const roleMap = ['system', 'user', 'assistant'];
-                  const pos = typeof position === 'number' ? (posMap[String(position)] || 'before_prompt') : String(position || 'before_prompt');
-                  const mappedRole = typeof role === 'number' ? (roleMap[role] || 'system') : String(role || 'system');
-                  postBridge({
-                    type: 'injectPrompts',
-                    items: [{ id: id, role: mappedRole, content: text, position: pos, depth: typeof depth === 'number' ? depth : 0, order: 0 }]
-                  });
-                }
-                return true;
-              },
-              getLastMessageId: function() { return Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 0) - 1); },
-              getWorldbookNames: function() { return ['default']; },
-              getCharWorldbookNames: function() { return { primary: 'default', additional: [] }; },
-              getWorldbook: function(name) {
-                const callId = 'call_' + (nextHostCallId++);
-                return new Promise(function(resolve, reject) {
-                  pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                  postBridge({ type: 'getWorldbook', callId: callId, name: String(name || 'default') });
-                });
-              },
-              getLorebookEntries: function(name) { return window.TavernHelper.getWorldbook(name); },
-              createWorldbookEntries: function(name, entries) {
-                const callId = 'call_' + (nextHostCallId++);
-                const list = Array.isArray(entries) ? entries : [];
-                return new Promise(function(resolve, reject) {
-                  pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                  postBridge({ type: 'upsertWorldbookEntries', callId: callId, name: String(name || 'default'), entries: list });
-                });
-              },
-              setLorebookEntries: function(name, entries) {
-                return window.TavernHelper.createWorldbookEntries(name, entries);
-              },
-              updateWorldbookWith: async function(name, updater) {
-                const current = await window.TavernHelper.getWorldbook(name);
-                if (typeof updater === 'function') {
-                  const updated = updater(current);
-                  if (Array.isArray(updated)) {
-                    await window.TavernHelper.createWorldbookEntries(name, updated);
-                  }
-                  return updated;
-                }
-                return current;
-              },
               generateRaw: function(opts) {
-                const callId = 'call_' + (nextHostCallId++);
+                const callId = hostPageID + ':' + (nextHostCallId++);
                 let promptText = '';
                 let systemPrompt = null;
                 let structuredMessages = null;
@@ -3156,15 +4998,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               generateQuietPrompt: function(opts) {
                 return window.TavernHelper.generateRaw(typeof opts === 'string' ? { prompt: opts } : (opts || {}));
               },
-              triggerSlash: function(scriptText) {
-                const callId = 'call_' + (nextHostCallId++);
-                return new Promise(function(resolve, reject) {
-                  pendingHostCalls[callId] = { resolve: resolve, reject: reject };
-                  postBridge({ type: 'triggerSlash', callId: callId, script: String(scriptText || '') });
-                });
-              },
               callGenericPopup: function(html, type, inputValue, opts) {
-                const callId = 'call_' + (nextHostCallId++);
+                const callId = hostPageID + ':' + (nextHostCallId++);
                 return new Promise(function(resolve, reject) {
                   pendingHostCalls[callId] = { resolve: resolve, reject: reject };
                   postBridge({
@@ -3197,28 +5032,21 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               getLoadedPresetName: function() { return presetName; },
               getPreset: function() { return initialOAISettings; },
               setPreset: function(name, data) {
+                if (name && name !== 'current' && name !== 'in_use' && name !== boundPresetName)
+                  throw new Error('Only the active preset can be edited');
                 if (data && typeof data === 'object') {
                   Object.assign(initialOAISettings, data);
                   syncPresetEntriesToHost();
                 }
                 return initialOAISettings;
               },
-              updatePresetWith: function(name, updater) {
-                if (typeof updater === 'function') {
-                  const res = updater(initialOAISettings);
-                  if (res && typeof res === 'object') initialOAISettings = res;
-                  syncPresetEntriesToHost();
-                }
-                return initialOAISettings;
-              },
               loadPreset: function(name) {
-                const callId = 'call_' + (nextHostCallId++);
+                const callId = hostPageID + ':' + (nextHostCallId++);
                 return new Promise(function(resolve, reject) {
                   pendingHostCalls[callId] = { resolve: resolve, reject: reject };
                   postBridge({ type: 'loadPreset', callId: callId, name: String(name || '') });
                 });
               },
-              getButtonEvent: function(name) { return 'button:' + String(name || ''); },
               getScriptButtons: function() {
                 return scriptButtonsList.map(function(b) { return { name: b.name, visible: b.visible !== false }; });
               },
@@ -3252,19 +5080,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             window.TavernHelper.substitudeMacros = window.TavernHelper.substituteParams;
             window.generateRaw = window.TavernHelper.generateRaw;
             window.generateQuietPrompt = window.TavernHelper.generateQuietPrompt;
-            window.triggerSlash = window.TavernHelper.triggerSlash;
-            window.STscript = window.TavernHelper.triggerSlash;
-            window.stscript = window.TavernHelper.triggerSlash;
             window.callGenericPopup = window.TavernHelper.callGenericPopup;
-            window.getVariables = window.TavernHelper.getVariables;
-            window.replaceVariables = window.TavernHelper.replaceVariables;
-            window.insertOrAssignVariables = window.TavernHelper.insertOrAssignVariables;
-            window.updateVariablesWith = window.TavernHelper.updateVariablesWith;
-            window.deleteVariable = window.TavernHelper.deleteVariable;
-            window.getChatMessages = window.TavernHelper.getChatMessages;
-            window.setChatMessages = window.TavernHelper.setChatMessages;
-            window.createChatMessages = window.TavernHelper.createChatMessages;
-            window.deleteChatMessages = window.TavernHelper.deleteChatMessages;
             window.injectPrompts = window.TavernHelper.injectPrompts;
             window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
             window.eventOn = window.TavernHelper.eventOn;
@@ -3275,15 +5091,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             window.getScriptButtons = window.TavernHelper.getScriptButtons;
             window.appendInexistentScriptButtons = window.TavernHelper.appendInexistentScriptButtons;
             window.replaceScriptButtons = window.TavernHelper.replaceScriptButtons;
-            window.getWorldbookNames = window.TavernHelper.getWorldbookNames;
-            window.getCharWorldbookNames = window.TavernHelper.getCharWorldbookNames;
-            window.getWorldbook = window.TavernHelper.getWorldbook;
-            window.createWorldbookEntries = window.TavernHelper.createWorldbookEntries;
-            window.updateWorldbookWith = window.TavernHelper.updateWorldbookWith;
             window.SillyTavern = {
               getContext: function() {
                 return {
                   extensionSettings: extSettings,
+                  maxContext: initialOAISettings.openai_max_context,
                   chatCompletionSettings: initialOAISettings,
                   oai_settings: initialOAISettings,
                   chat: initialChat,
@@ -3294,13 +5106,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   eventSource: stEventSource,
                   event_types: stEventTypes,
                   getPresetManager: function() {
-                    const pMap = {};
+                    const pMap = Object.create(null);
                     const pNames = window.TavernHelper.getPresetNames();
                     pNames.forEach(function(n, idx) { pMap[n] = idx; });
                     return {
                       getSelectedPresetName: function() { return presetName; },
+                      getCurrentPresetName: function() { return presetName; },
                       getPresetList: function() { return { presets: initialPresetsList || [], preset_names: pMap }; },
-                      getCompletionPresetByName: function() { return initialOAISettings; },
+                      getCompletionPresetByName: function(name) {
+                        return name==null || name===presetName ? initialOAISettings : undefined;
+                      },
                       selectPreset: function(idxOrName) {
                         const target = typeof idxOrName === 'number' ? pNames[idxOrName] : idxOrName;
                         if (target) return window.TavernHelper.loadPreset(target);
@@ -3313,8 +5128,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
                   injectPrompts: window.TavernHelper.injectPrompts,
                   uninjectPrompts: window.TavernHelper.uninjectPrompts,
-                  getChatMessages: window.TavernHelper.getChatMessages,
-                  saveChat: window.TavernHelper.saveChat,
                   stopGeneration: window.TavernHelper.stopGeneration,
                   saveSettings: syncPresetEntriesToHost,
                   saveSettingsDebounced: syncPresetEntriesToHost
@@ -3322,103 +5135,269 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               }
             };
 
-            let pluginsBooted = false;
-            window.__stBootPluginsOnce = async function(phaseID) {
-              if (pluginsBooted) { postBridge({ type: 'hookDone', phaseID }); return; }
-              pluginsBooted = true;
-              try { window.TavernHelper.appendInexistentScriptButtons(); } catch (_) {}
-              const items = \(scriptsArrayJSON);
-              const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-              for (let i = 0; i < items.length; i++) {
-                const entry = items[i] || {};
-                try {
-                  if (entry.moduleURL) {
-                    await import(entry.moduleURL);
-                  } else {
-                    const bytes = b64ToUint8(entry.b64 || '');
-                    const src = new TextDecoder('utf-8').decode(bytes);
-                    const fn = new AsyncFunction(src);
-                    await fn();
+            \(StoryTavernBrowserRuntime.javascript)
+            const nativePageCall =
+              (payload,progress,signal) => new Promise((resolve,reject)=>{
+                const callId = hostPageID + ':' + (nextHostCallId++);
+                pendingHostCalls[callId] = {resolve,reject,progress};
+                if (signal && (payload.type==='serviceFetch' || payload.type==='generateRaw' || payload.type==='agentToolRequest' || payload.type==='generatePluginTurn')) {
+                  if (signal.aborted) {
+                    delete pendingHostCalls[callId];
+                    reject(new DOMException('Aborted','AbortError'));
+                    return;
                   }
-                } catch (err) {
-                  postBridge({
-                    type: 'scriptError', phaseID, kind: 'load',
-                    pluginID: String(entry.id || '')
-                  });
+                  const cancel=()=>{
+                    const entry=pendingHostCalls[callId];
+                    if (!entry) return;
+                    delete pendingHostCalls[callId];
+                    entry.detach?.();
+                    postBridge({type:'abortServiceFetch',callId});
+                    reject(new DOMException('Aborted','AbortError'));
+                  };
+                  pendingHostCalls[callId].detach=()=>signal.removeEventListener('abort',cancel);
+                  signal.addEventListener('abort',cancel,{once:true});
+                  if (!pendingHostCalls[callId]) return;
                 }
-              }
-              await stEventSource.emit(stEventTypes.APP_READY);
-              await new Promise(function(r) { setTimeout(r, 30); });
-              postBridge({ type: 'hookDone', phaseID });
+                postBridge({...payload,callId});
+              });
+            const runtime = window.__yjInstall({...\(runtimeConfig),catalog:\(catalogPayload),metadata:\(metadataPayload),
+              acceptChatVariables:values=>{currentVariables=values;}
+            }, initialTasks, \(scriptsArrayJSON), postBridge, nativePageCall);
+            window.__yjTaskProgress=(id,text,streaming)=>pendingHostCalls[id]?.progress?.(text,streaming);
+            // Capture the registry before extensions start. A list refresh
+            // never calls a command. Arguments are WebKit values, not JS source.
+            (function bindReviewedCommands(list,run,drain){
+              const parse=JSON.parse, encode=JSON.stringify;
+              const row=item=>({
+                registrationID:item.registrationID,name:item.name,aliases:item.aliases,
+                source:item.source,help:item.help,arguments:item.arguments
+              });
+              Object.defineProperty(window,'__yjReviewedCommands',{value:async (command,rawArguments)=>{
+                if(typeof list!=='function' || typeof run!=='function' || typeof drain!=='function')
+                  return encode({unavailable:true});
+                const rows=list().map(row);
+                if(command==='')return encode({rows});
+                const selected=row(parse(command));
+                if(typeof selected.registrationID!=='string' || !selected.registrationID ||
+                   !rows.some(r=>encode(r)===encode(selected)))return encode({changed:true});
+                let result;
+                try {result=await run(selected.name,rawArguments,selected.registrationID);}
+                finally {await drain();flushPendingStorage();}
+                const {pipe,isError,isAborted,errorMessage}=result;
+                return encode({result:{pipe,isError,isAborted,errorMessage}});
+              }});
+            })(window.__yjPluginCommands,window.__yjRunPluginCommand,runtime.drainWrites);
+            runtime.stagePending(\(initialPendingPayload)[0],true);
+            window.__yjUpdateProjection=(variables,catalog,globals,metadata,pending)=>{
+              currentVariables=hydrateDict(variables||{});
+              if (globals) currentGlobalVariables=hydrateDict(globals);
+              runtime.refresh(catalog,metadata);
+              if (Array.isArray(pending)) runtime.stagePending(pending[0],false);
+            };
+            let bootPromise;
+            window.__stBootPluginsOnce = async function(phaseID) {
+              try {
+                if (!bootPromise) bootPromise = window.__yjHostDOMReady.then(()=>runtime.boot())
+                  .then(()=>window.__yjFlushDocumentReady?.())
+                  .then(()=>stEventSource.emit(stEventTypes.APP_INITIALIZED))
+                  .then(()=>stEventSource.emit(stEventTypes.APP_READY));
+                await bootPromise;
+                window.TavernHelper.appendInexistentScriptButtons();
+              } catch (_) {
+                postBridge({type:'runtimeIssue', kind:'load', pluginID:'host'});
+              } finally {await runtime.drainWrites();flushPendingStorage();postBridge({type:'hookDone',phaseID});}
             };
 
-            window.__stDispatchHostPhase = async function(stateJSON, phaseID) {
+            let announcedUser=null,projecting=false;
+            window.__yjActivateWorldInfo=async function(rowsJSON,phaseID) {
               try {
+                runtime.lockPending();
+                const rows=JSON.parse(rowsJSON);
+                if (Array.isArray(rows) && rows.length) await stEventSource.emit(stEventTypes.WORLD_INFO_ACTIVATED,rows);
+              } catch (_) {
+                postBridge({type:'scriptError',phaseID,kind:'event',pluginID:'persistent-host'});
+              } finally {await runtime.drainWrites(projecting);flushPendingStorage();postBridge({type:'hookDone',phaseID});}
+            };
+            window.__stDispatchHostPhase = async function(stateJSON, phaseID) {
+              let replyGroupID=null;
+              try {
+                await bootPromise;
                 const s = JSON.parse(stateJSON || '{}');
+                projecting=s.phase==='pre_generation' && typeof s.pendingUserJSON==='string';
+                if (s.phase==='chat_changed' && outputTurn) window.__stAbortAllVirtualFetches(outputTurn.id);
+                if (s.phase==='chat_changed') runtime.resetTaskOutputs(s.chatID);
                 if (typeof s.presetName === 'string') presetName = s.presetName;
                 if (typeof s.name1 === 'string') userName1 = s.name1;
                 if (typeof s.name2 === 'string') charName2 = s.name2;
                 if (s.variables && typeof s.variables === 'object') currentVariables = hydrateDict(s.variables);
                 if (s.globalVariables && typeof s.globalVariables === 'object') currentGlobalVariables = hydrateDict(s.globalVariables);
                 if (typeof s.allPresetsJSON === 'string') { try { initialPresetsList = JSON.parse(s.allPresetsJSON); } catch (_) {} }
-                if (typeof s.chatJSON === 'string') { try { initialChat = JSON.parse(s.chatJSON); } catch (_) {} }
+                if (typeof s.chatJSON === 'string') { try { window.__yjReplaceChat(JSON.parse(s.chatJSON)); } catch (_) {} }
                 if (typeof s.oaiJSON === 'string') {
                   try {
-                    initialOAISettings = JSON.parse(s.oaiJSON);
-                    window.oai_settings = initialOAISettings;
-                    window.__stOpenAIModule.oai_settings = initialOAISettings;
+                    refreshModelSettings(JSON.parse(s.oaiJSON));
                   } catch (_) {}
                 }
+                if (s.phase==='post_reply' && s.groupReply===true) replyGroupID='reply:'+phaseID;
+                runtime.beginGroupGeneration(projecting?s.groupGenerationID:replyGroupID);
+                runtime.refresh(s.catalogJSON ? JSON.parse(s.catalogJSON) : undefined,s.metadata,s.personaDescription);
+                const pending=s.pendingUserJSON ? JSON.parse(s.pendingUserJSON)[0] : null;
+                runtime.stagePending(!s.sendsUserEvent && pending,true);
+                if (s.phase==='post_reply' || s.phase==='chat_changed') await runtime.resumeSetup();
                 if (s.phase === 'post_reply') {
-                  const idx = Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 1) - 1);
-                  await stEventSource.emit(stEventTypes.MESSAGE_RECEIVED, idx);
-                  await stEventSource.emit(stEventTypes.CHARACTER_MESSAGE_RENDERED, idx);
-                  await stEventSource.emit(stEventTypes.GENERATION_ENDED, s.replyText || '');
+                  const idx=initialChat.length-1;
+                  const last=initialChat[idx];
+                  const visibleTip=last && (!s.turnID || last.turn_id === s.turnID);
+                  const user=last?.is_user?idx:idx-1;
+                  if (s.sentUserMessage && announcedUser!==s.turnID && initialChat[user]?.is_user && initialChat[user].turn_id===s.turnID) {
+                    await stEventSource.emit(stEventTypes.MESSAGE_SENT,user);
+                    await stEventSource.emit(stEventTypes.USER_MESSAGE_RENDERED,user);
+                  }
+                  if (visibleTip && !last.is_user && !last.is_system) {
+                    await stEventSource.emit(stEventTypes.MESSAGE_RECEIVED, idx);
+                    await stEventSource.emit(stEventTypes.CHARACTER_MESSAGE_RENDERED, idx);
+                  }
+                  await stEventSource.emit(stEventTypes.GENERATION_ENDED, visibleTip ? idx : -1);
+                  runtime.endGroupGeneration(replyGroupID);
+                  await runtime.runDue(s.due,s.turnID);
+                  announcedUser=null;
                 } else if (s.phase === 'chat_changed') {
-                  await stEventSource.emit(stEventTypes.CHAT_CHANGED, presetName);
+                  announcedUser=null;
+                  await stEventSource.emit(stEventTypes.CHAT_CHANGED, s.chatID);
                   await stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName);
                   await stEventSource.emit(stEventTypes.SETTINGS_UPDATED);
                 } else {
-                  await stEventSource.emit(stEventTypes.MESSAGE_SENT, Math.max(0, (Array.isArray(initialChat) ? initialChat.length : 1) - 1));
-                  await stEventSource.emit(stEventTypes.GENERATION_STARTED, 'normal', {}, false);
-                  await stEventSource.emit(stEventTypes.GENERATION_AFTER_COMMANDS, 'normal', {}, false);
-                  await stEventSource.emit(stEventTypes.WORLD_INFO_ACTIVATED, []);
-                  await stEventSource.emit(stEventTypes.CHAT_COMPLETION_SETTINGS_READY, initialOAISettings);
-                  const prompts = Array.isArray(initialOAISettings.prompts) ? initialOAISettings.prompts : [];
-                  await stEventSource.emit(stEventTypes.CHAT_COMPLETION_PROMPT_READY, {
-                    chat: prompts.filter(function(p) { return p && p.enabled && !p.marker; }),
-                    dryRun: false
-                  });
+                  announcedUser=null;
+                  const options=runtime.beginHostGeneration(s.generationID || phaseID);
+                  await stEventSource.emit(stEventTypes.GENERATION_STARTED, s.generationType || 'normal', options, false);
+                  await stEventSource.emit(stEventTypes.GENERATION_AFTER_COMMANDS, s.generationType || 'normal', options, false);
+                  if (s.sendsUserEvent && pending) {
+                    const index=runtime.stagePending(pending,true);
+                    if (index<0) throw new Error('Missing pending input');
+                    announcedUser=pending.turn_id;
+                    await stEventSource.emit(stEventTypes.MESSAGE_SENT,index);
+                    await stEventSource.emit(stEventTypes.USER_MESSAGE_RENDERED,index);
+                  }
+                  // Prompt-ready and settings-ready run against the actual wire draft below.
                 }
                 syncPresetEntriesToHost();
               } catch (e) {
                 postBridge({ type: 'scriptError', phaseID, kind: 'event', pluginID: 'persistent-host' });
+              } finally {
+                runtime.endGroupGeneration(replyGroupID);
               }
+              await runtime.drainWrites(projecting);
+              flushPendingStorage();
+              runtime.lockPending();
               postBridge({ type: 'hookDone', phaseID });
             };
 
+            let outputTurn=null;
+            window.addEventListener?.('pagehide',()=>{
+              if (outputTurn) window.__stAbortAllVirtualFetches(outputTurn.id);
+            },{once:true});
+            function stopOutput(id,success=false) {
+              if (outputTurn?.id!==id) return;
+              outputTurn.reply.active=false;
+              outputTurn=null;
+              runtime.endHostTransfer(id,success);
+            }
+            function enqueueOutput(args,final) {
+              const turn=outputTurn;
+              if (!turn || turn.id!==args.id || turn.closing) return;
+              turn.closing=final;
+              const current=()=>turn===outputTurn && turn.reply.active;
+              turn.tail=turn.tail.then(async()=>{
+                if (!current()) return;
+                if (!final) {
+                  if (args.sequence<=turn.sequence) return;
+                  if (!runtime.hasOutputProcessor() || args.sequence!==turn.sequence+1 || typeof args.delta!=='string')
+                    throw new Error('Missing output segment');
+                  turn.sequence=args.sequence;
+                } else if ((args.sequence ?? 0)!==turn.sequence) {
+                  throw new Error('Incomplete output stream');
+                }
+                const result=final?await runtime.processReply(args.text,args.calls,args.native,turn.reply):
+                  {text:await runtime.processPartial(turn.reply,args.delta,args.redraw)};
+                if (!current()) return;
+                if (turn.sequence && result.text!==turn.lastPreview) {
+                  turn.lastPreview=result.text;
+                  if (!final) postBridge({type:'processedPartial',turnReqId:turn.id,sequence:turn.sequence,text:result.text});
+                  if (eventListeners[stEventTypes.STREAM_TOKEN_RECEIVED]?.length)
+                    await stEventSource.emit(stEventTypes.STREAM_TOKEN_RECEIVED,result.text);
+                }
+                if (final && current()) await runtime.drainWrites(projecting);
+                if (final && current()) {
+                  flushPendingStorage();
+                  postBridge({type:'processedReply',turnReqId:turn.id,sequence:turn.sequence,text:result.text,handled:result.handled});
+                  stopOutput(turn.id,true);
+                }
+              }).catch(()=>{
+                if (!current()) return;
+                stopOutput(turn.id);
+                postBridge({type:'runtimeIssue',kind:'output',pluginID:'SPreset'});
+                postBridge({type:'virtualTurnError',turnReqId:turn.id});
+              });
+              return turn.tail;
+            }
+            // Plain SSE listeners see parser text, never wire bytes. Filtered
+            // output is delivered by enqueueOutput only after transformation.
+            window.__yjProcessPreview=(id,text)=>{
+              const turn=outputTurn;
+              if(!turn || turn.id!==id || turn.closing || typeof text!=='string')return;
+              turn.tail=turn.tail.then(async()=>{
+                if(turn!==outputTurn || !turn.reply.active || text===turn.lastPreview)return;
+                turn.lastPreview=text;
+                await stEventSource.deliver(stEventTypes.STREAM_TOKEN_RECEIVED,[text]);
+              });
+              return turn.tail;
+            };
+            window.__yjProcessPartial=args=>enqueueOutput(args,false);
+            window.__yjProcessReply=args=>enqueueOutput(args,true);
             window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON) {
+              let turn;
               try {
-                if (typeof window.fetch !== 'function' || window.fetch === window.__stOrigFetch) {
+                if (typeof window.fetch !== 'function' || (window.fetch === window.__stOrigFetch && !runtime.hasRequestWork())) {
                   postBridge({ type: 'virtualTurnNotHooked', turnReqId: turnReqId });
                   return;
                 }
+                if (outputTurn) window.__stAbortAllVirtualFetches(outputTurn.id);
+                turn=outputTurn={id:turnReqId,reply:runtime.newReply(),sequence:0,lastPreview:'',
+                                       closing:false,tail:Promise.resolve()};
                 const ac = new AbortController();
+                agentAbortController?.abort();
                 abortControllersByTurn[turnReqId] = ac;
                 turnBySignal.set(ac.signal, turnReqId);
+                const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply);
+                if(!ac.signal.aborted && outputTurn===turn) {
+                  runtime.beginHostTransfer(turnReqId,ac,prepared.stream===true);
+                  // A cancellation may land after fetch resolved, while output
+                  // hooks still own the turn. Never flush that stale tail.
+                  ac.signal.addEventListener('abort',()=>{
+                    if(outputTurn!==turn)return;
+                    turn.cancelled=true;
+                    stopOutput(turnReqId);
+                    postBridge({type:'virtualTurnError',turnReqId,aborted:true});
+                  },{once:true});
+                }
+                if (ac.signal.aborted || outputTurn!==turn) throw new DOMException('Aborted','AbortError');
+                await runtime.drainWrites(projecting);
+                if (ac.signal.aborted) throw new DOMException('Aborted','AbortError');
+                flushPendingStorage();
                 let pending;
                 dispatchingTurn = turnReqId;
                 try {
                   pending = window.fetch('/api/backends/chat-completions/generate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json', [turnHeader]: turnReqId },
-                    body: pluginBodyJSON,
+                    body: JSON.stringify(prepared),
                     signal: ac.signal
                   });
                 } finally {
                   dispatchingTurn = null;
                 }
                 const res = await pending;
+                if (turn!==outputTurn) return;
                 const status = res.status || 200;
                 const ct = (res.headers && res.headers.get ? res.headers.get('content-type') : '') || 'text/event-stream';
                 let fullText = '';
@@ -3427,32 +5406,38 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   const decoder = new TextDecoder('utf-8');
                   while (true) {
                     const step = await reader.read();
+                    if (turn!==outputTurn) return;
                     if (step.done) break;
                     const textChunk = decoder.decode(step.value, { stream: true });
                     if (textChunk) {
                       fullText += textChunk;
-                      postBridge({ type: 'virtualTurnChunk', turnReqId: turnReqId, status: status, contentType: ct, textChunk: textChunk });
+                      postBridge({ type: 'virtualTurnChunk', turnReqId: turnReqId, status: status, contentType: ct, textChunk,
+                                   streamEvent: !!eventListeners[stEventTypes.STREAM_TOKEN_RECEIVED]?.length });
                     }
                   }
                   const tail = decoder.decode();
                   if (tail) {
                     fullText += tail;
-                    postBridge({ type: 'virtualTurnChunk', turnReqId: turnReqId, status: status, contentType: ct, textChunk: tail });
+                    postBridge({ type: 'virtualTurnChunk', turnReqId: turnReqId, status: status, contentType: ct, textChunk: tail,
+                                 streamEvent: !!eventListeners[stEventTypes.STREAM_TOKEN_RECEIVED]?.length });
                   }
                 } else {
                   fullText = await res.text();
                 }
-                postBridge({ type: 'syncWebStorage', items: persistedStorage });
+                if (turn!==outputTurn) return;
                 syncPresetEntriesToHost();
                 postBridge({ type: 'virtualTurnDone', turnReqId: turnReqId, status: status, contentType: ct, fullText: fullText });
-              } catch {
-                postBridge({ type: 'virtualTurnError', turnReqId: turnReqId });
+              } catch (error) {
+                if (turn?.cancelled || (outputTurn && outputTurn.id!==turnReqId)) return;
+                stopOutput(turnReqId);
+                postBridge({ type: 'virtualTurnError', turnReqId: turnReqId, aborted:error?.name==='AbortError' });
               } finally {
                 delete abortControllersByTurn[turnReqId];
               }
             };
 
             window.__stAbortAllVirtualFetches = function(turnReqId) {
+              stopOutput(turnReqId);
               const ac = abortControllersByTurn[turnReqId];
               if (ac) {
                 try { ac.abort(); } catch (_) {}
@@ -3461,7 +5446,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               // A plugin may have omitted the original AbortSignal when rebuilding the request.
               Object.keys(pendingStreams).forEach(function(reqId) {
                 if (pendingStreams[reqId]?.turnReqId === turnReqId) {
-                  window.__stVirtualStreamError(reqId, 'Aborted');
+                  cancelStream(reqId, pendingStreams[reqId], false);
                 }
               });
             };
@@ -3470,6 +5455,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         </head>
         <body>
           <div id="xb-script-buttons-bar"></div>
+          <div id="top-settings-holder"></div>
+          <div id="rm_extensions_block"></div>
+          <div id="qr--bar"><div class="qr--buttons"></div></div>
+          <div id="yj-current-settings" hidden></div>
+          <div id="user_avatar_block" hidden><div class="avatar-con selected"><div class="avatar"><img alt=""></div></div></div>
+          <div id="yj-message-tools" hidden>
+            <button id="yj-previous-message" type="button">上一条</button>
+            <span id="yj-message-label" aria-live="polite"></span>
+            <button id="yj-next-message" type="button">下一条</button>
+          </div>
+          <div id="chat"></div>
+          <form id="send_form"><textarea id="send_textarea" hidden></textarea><button type="button" id="send_but" hidden></button></form>
+          <button id="update_oai_preset" type="button" hidden></button>
           <button id="extensionsMenuButton" type="button" hidden aria-hidden="true"></button>
           <div id="extensionsMenu"></div>
           <div id="extensions_settings"></div>
@@ -3478,5 +5476,586 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         </body>
         </html>
         """
+    }
+}
+
+// MARK: - Voluntary persona sharing, scoped to one active panel
+
+extension StoryPersistentWebHost {
+    fileprivate func personaOffer(owner: StoryPluginFileExport) -> StoryHostPersonaOffer? {
+        guard interactiveFiles === owner, canAccessTranscript, !hostBusy, !transcript.busy,
+              StoryPluginTurnCenter.shared.requests[sessionID] == nil,
+              personaCall == nil, personaReceiptPage == nil, StoryHostPopupCenter.shared.activePopup == nil,
+              let session = projectedSpeaker, let cast = session.profile?.cast, cast.isValid else { return nil }
+        return StoryHostPersonaOffer(id: personaEpoch, document: pageID, session: session,
+                                     selected: personaGrant?.selected ?? [])
+    }
+
+    fileprivate func revokeSharedPersonas(invalidating: Bool = false) {
+        personaEpoch = UUID()
+        let pending = personaCall
+        personaCall = nil
+        pending?.job.cancel()
+        let shared = personaGrant != nil
+        personaGrant = nil
+        guard !invalidating, !tornDown, personaReceiptPage == nil else { return }
+        if shared { runScriptIgnoringResult("window.__yjRuntime?.receiveSharedPersonas?.(null);") }
+        if let pending { rejectPersonaChange(pending.id) }
+    }
+
+    private func validatePersonaPage(_ grant: StoryPluginPersonaGrant, document: String, epoch: UUID,
+                                     owner: StoryPluginFileExport) async throws -> LibraryService {
+        guard let service = activeService else { throw StoryPluginPersonaGrant.Failure.unavailable }
+        let session = grant.expected
+        let presetID = hasRealPreset ? activePreset?.summary.id : nil
+        @MainActor func current() throws {
+            try checkCommandPage(document, interactive: true)
+            guard personaEpoch == epoch, personaReceiptPage == nil, interactiveFiles === owner, !hostBusy,
+                  !transcript.busy, canAccessTranscript, speakerBookCallID == nil,
+                  StoryPluginTurnCenter.shared.requests[sessionID] == nil,
+                  pendingNativeRequests.isEmpty, externalFetchTasks.isEmpty,
+                  StoryHostPopupCenter.shared.activePopup == nil, session == projectedSpeaker,
+                  session.id == sessionID, StoryPresetSelection.active(sessionPresetID: session.presetID) == presetID
+            else { throw StoryPluginPersonaGrant.Failure.changed }
+        }
+        try current()
+        var preset: StoryPresetVersion?
+        if let presetID { preset = try await service.store.storyPreset(id: presetID) }
+        let verified: Bool? = await pageWrites.readSettled {
+            do {
+                try current()
+                try await grant.validate(in: service)
+                return true
+            } catch { return nil }
+        }
+        guard verified == true else { throw StoryPluginPersonaGrant.Failure.changed }
+        try current()
+        let tasks = StoryCustomScheduledTaskStore.isMasterEnabled()
+            ? StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).filter(\.autoRuns).map(\.task) : []
+        let fingerprint = Self.makeFingerprint(session: session, preset: preset, hookTasks: tasks,
+            plugins: Self.enabledPluginInputs(session: session), allowExternalNet: StoryPluginBridgeSettings.allowsExternalNetwork(),
+            hearingScope: projectedHearingScope)
+        guard loadedFingerprint == fingerprint else { throw StoryPluginPersonaGrant.Failure.changed }
+        return service
+    }
+
+    fileprivate func sharePersonas(_ offer: StoryHostPersonaOffer, selected: Set<UUID>,
+                                    owner: StoryPluginFileExport) async throws {
+        guard offer.document == pageID, offer.id == personaEpoch, interactiveFiles === owner else {
+            throw StoryPluginPersonaGrant.Failure.changed
+        }
+        if selected.isEmpty {
+            revokeSharedPersonas()
+            interactiveNoticeHandler?("本页已停止共享身份。")
+            return
+        }
+        guard let grant = StoryPluginPersonaGrant(session: offer.session, selecting: selected) else {
+            throw StoryPluginPersonaGrant.Failure.unavailable
+        }
+        _ = try await validatePersonaPage(grant, document: offer.document, epoch: offer.id, owner: owner)
+        let literal = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(try grant.projection())
+        guard offer.id == personaEpoch, offer.document == pageID, personaCall == nil else {
+            throw StoryPluginPersonaGrant.Failure.unavailable
+        }
+        personaEpoch = UUID()
+        personaGrant = grant
+        let receipt = try? await webView.evaluateJavaScript(
+            "window.__yjRuntime?.receiveSharedPersonas?.(JSON.parse(\(literal)));"
+        ) as? String
+        guard !Task.isCancelled, receipt == grant.id.uuidString, offer.document == pageID,
+              personaGrant?.id == grant.id, interactiveFiles === owner else {
+            if personaGrant?.id == grant.id { revokeSharedPersonas() }
+            throw StoryPluginPersonaGrant.Failure.changed
+        }
+        interactiveNoticeHandler?("已向本页分享 \(selected.count) 个身份。请重新打开插件的身份列表查看。")
+    }
+
+    private func rejectPersonaChange(_ callID: String) {
+        startPageOperation { host in
+            await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: "身份切换已取消，或本页没有可用的授权。")
+        }
+    }
+
+    private func requestPersonaChange(_ message: [String: Any]) {
+        guard let callID = message["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+        guard personaCall == nil, StoryPluginTurnCenter.shared.requests[sessionID] == nil,
+              let owner = interactiveFiles, let grant = personaGrant,
+              let id = message["grant"] as? String, let avatar = message["avatar"] as? String,
+              let change = try? grant.change(avatar: avatar, grant: id) else {
+            rejectPersonaChange(callID)
+            return
+        }
+        let document = pageID, epoch = personaEpoch
+        let job = Task { @MainActor [weak self, weak owner] in
+            guard let self, let owner else { return }
+            do {
+                _ = try await validatePersonaPage(grant, document: document, epoch: epoch, owner: owner)
+                try await StoryHostPersonaReview.confirm(change, sessionID: sessionID)
+                let service = try await validatePersonaPage(grant, document: document, epoch: epoch, owner: owner)
+                // Stop new native work before yielding to the store. A page
+                // replacement invalidates this seal along with its call ID.
+                personaReceiptPage = document
+                let saved = try await service.updateStoryCast(change.cast, expected: grant.expected)
+                // Return only the already shared alias. No callbacks from this
+                // page may read the new persona's books.
+                if !Task.isCancelled, pageID == document, interactiveFiles === owner,
+                   personaEpoch == epoch, canAccessTranscript {
+                    let receipt = StoryTavernBrowserRuntime.payload(["grant": id, "avatar": avatar])
+                    await resolveHostCallRaw(callId: callID, rawJSON: receipt, error: nil)
+                }
+                let sameDocument = !tornDown && pageID == document
+                let container = sameDocument ? webView.superview : nil
+                if sameDocument {
+                    personaCall = nil
+                    retireProjection()
+                }
+                // The store can finish just before the panel closes. Publish
+                // the actual saved session even if the original page is gone.
+                StoryHostLiveBridgeState.shared.retireManualPages(sessionID: saved.id)
+                NotificationCenter.default.post(name: StoryHostPersonaReview.didChange, object: saved)
+                guard !Task.isCancelled, interactiveFiles === owner, isInteractivePresented,
+                      let container, container.window?.windowScene?.activationState == .foregroundActive else { return }
+                interactiveNoticeHandler?("本局身份已切换，正在重载扩展页。本次分享已结束。")
+                _ = await ensureBootstrappedForInteractiveSheet(service: service, owner: container)
+            } catch {
+                if pageID == document, personaReceiptPage == document {
+                    personaReceiptPage = nil
+                    if personaEpoch != epoch {
+                        runScriptIgnoringResult("window.__yjRuntime?.receiveSharedPersonas?.(null);")
+                        rejectPersonaChange(callID)
+                    }
+                }
+                guard personaEpoch == epoch, pageID == document, personaCall?.id == callID else { return }
+                personaCall = nil
+                rejectPersonaChange(callID)
+            }
+        }
+        personaCall = (callID, job)
+    }
+}
+
+// MARK: - Current, visible extension panel only
+
+extension StoryPersistentWebHost {
+    fileprivate func cancelSpeakerBook() {
+        worldbookApprovals.discard()
+        guard let id = speakerBookCallID else { return }
+        speakerBookCallID = nil
+        if let operation = serviceOperations[id] { pageOperations[operation]?.cancel() }
+        startPageOperation { host in
+            await host.resolveHostCallRaw(callId: id, rawJSON: "null", error: "已取消本局主书操作。")
+        }
+    }
+
+    private func handleSpeakerBook(_ request: [String: Any]) {
+        guard let id = request["callId"] as? String, id.hasPrefix(pageID + ":"), serviceOperations[id] == nil else { return }
+        guard canAccessTranscript, !hostBusy, !transcript.busy, speakerBookCallID == nil,
+              personaCall == nil, personaReceiptPage == nil, pendingNativeRequests.isEmpty,
+              let speaker = projectedSpeaker, let service = activeService, let owner = interactiveFiles,
+              StoryHostPopupCenter.shared.activePopup == nil else {
+            startPageOperation { host in
+                await host.resolveHostCallRaw(callId: id, rawJSON: "null", error: "请在本局扩展面板空闲时绑定讲者主书。")
+            }
+            return
+        }
+        speakerBookCallID = id
+        let document = pageID
+        let state = loadedScriptRevision
+        let legacy = StoryWorldBookGroupSettings.loadMap()
+        let presetID = hasRealPreset ? activePreset?.summary.id : nil
+        startPageOperation(nativeRequest: true, serviceCall: id) { host in
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && host.speakerBookCallID == id && host.canAccessTranscript &&
+                    host.personaCall == nil && host.personaReceiptPage == nil && !host.transcript.busy &&
+                    host.interactiveFiles === owner && host.pageID == document && host.projectedSpeaker == speaker &&
+                    state == host.loadedScriptRevision && state == host.scriptRevision &&
+                    legacy == StoryWorldBookGroupSettings.loadMap()
+            }
+            @MainActor func check() async throws {
+                guard current() else { throw CancellationError() }
+                _ = try await host.commandProjection(speaker, presetID: presetID, document: document, interactive: true)
+                guard current() else { throw CancellationError() }
+            }
+            let json: String
+            let failure: String?
+            do {
+                guard !host.hostBusy else { throw CancellationError() }
+                host.hostBusy = true
+                defer { host.releaseHost() }
+                await host.pendingSave?.value
+                try await check()
+                let review = try await StoryTavernBrowserRuntime.speakerBookReview(request, service: service, session: speaker)
+                guard current(), await host.worldbookApprovals.confirmPrimary(review, sessionID: host.sessionID) else {
+                    throw CancellationError()
+                }
+                try await check()
+                try await service.commitPluginWorldbookBinding(review)
+                StoryHostLiveBridgeState.shared.retireManualPages(sessionID: host.sessionID)
+                guard current() else { throw CancellationError() }
+                json = StoryTavernBrowserRuntime.payload(["name": review.name])
+                failure = nil
+            } catch {
+                json = "null"
+                failure = error is CancellationError ? "已取消本局主书操作。" : "主书绑定失败。请核对书的归属、讲者和条目版本。"
+            }
+            guard host.speakerBookCallID == id else { return }
+            host.speakerBookCallID = nil
+            await host.resolveHostCallRaw(callId: id, rawJSON: json, error: failure)
+        }
+    }
+
+    fileprivate func cancelTranscript() {
+        guard let callID = transcript.cancel() else { return }
+        rejectTranscript(callID, .cancelled)
+    }
+
+    private func rejectTranscript(_ callID: String, _ failure: StoryPluginTranscriptHost.Failure) {
+        startPageOperation { host in
+            await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: failure.message)
+        }
+    }
+
+    private func handlePluginTurn(_ message: [String: Any]) {
+        guard let callID = message["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+        guard let input = StoryPluginTurnRequest.Input(message, sessionID: sessionID, pageID: pageID),
+              !hostBusy, !transcript.busy, canAccessTranscript, pendingNativeRequests.isEmpty,
+              personaCall == nil, personaReceiptPage == nil, speakerBookCallID == nil,
+              let speaker = projectedSpeaker, let owner = interactiveFiles, let service = activeService,
+              let metadata = metadataPage.transcriptBaseline(sessionID: sessionID, revision: input.revision),
+              input.tipID == metadata.tipID, StoryHostPopupCenter.shared.activePopup == nil else {
+            rejectTranscript(callID, .unavailable)
+            return
+        }
+        let document = pageID
+        let scope = projectedHearingScope
+        let preset = hasRealPreset ? activePreset?.summary.id : nil
+        startPageOperation(nativeRequest: true, serviceCall: callID) { [weak owner] host in
+            guard let owner else { return }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && !host.tornDown && host.canAccessTranscript && !host.transcript.busy &&
+                host.pageID == document && host.interactiveFiles === owner && host.projectedSpeaker == speaker &&
+                host.projectedHearingScope == scope && host.personaCall == nil && host.speakerBookCallID == nil &&
+                host.metadataPage.transcriptBaseline(sessionID: host.sessionID, revision: input.revision) == metadata
+            }
+            do {
+                let snapshot: StoryPluginTranscriptReceipt? = await host.pageWrites.readSettled {
+                    guard current(), !host.hostBusy,
+                          (try? await host.commandProjection(speaker, presetID: preset, document: document,
+                                                            interactive: true)) != nil, current() else { return nil }
+                    return try? await service.readPluginTranscript(session: speaker, expected: metadata,
+                        editable: host.snapshotTurnsByID, hearingScope: scope)
+                }
+                guard current(), let snapshot, snapshot.editable == host.snapshotTurnsByID,
+                      StoryHostPopupCenter.shared.activePopup == nil else { throw StoryTurnError.staleCount }
+                let request = StoryPluginTurnRequest(input: input, session: speaker, expected: snapshot.turns) {
+                    [weak host, weak owner] result, error in
+                    // Regeneration may have retired the caller to isolate a
+                    // rewind. Never deliver a result to the replacement page.
+                    Task { @MainActor in
+                        guard let host, host.pageID == document else { return }
+                        guard let owner, host.interactiveFiles === owner, host.projectedSpeaker == speaker,
+                              host.projectedHearingScope == scope, host.loadedScriptRevision == host.scriptRevision else {
+                            await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: "当前面板已变化，请回到剧场核对发言。")
+                            return
+                        }
+                        let json = result.map { StoryTavernBrowserRuntime.payload(["text": $0]) } ?? "null"
+                        await host.resolveHostCallRaw(callId: callID, rawJSON: json, error: error)
+                    }
+                }
+                StoryPluginTurnCenter.shared.offer(request)
+            } catch {
+                await host.resolveHostCallRaw(callId: callID, rawJSON: "null", error: "对话已变化或当前面板无法请求发言。")
+            }
+        }
+    }
+
+    private var canAccessTranscript: Bool {
+        StoryPluginTurnCenter.shared.requests[sessionID] == nil && acceptsAgentRequest && agentCallID == nil && helperEnvironment?.running != true &&
+            webView.isUserInteractionEnabled && !webView.isHidden && webView.superview?.isHidden == false &&
+            webView.window?.windowScene?.activationState == .foregroundActive
+    }
+
+    private func handleTranscript(_ message: [String: Any], saving: Bool) {
+        guard let callID = message["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+        guard let request = StoryPluginTranscriptHost.Request(
+            message, callID: callID, sessionID: sessionID, saving: saving
+        ), !hostBusy, !transcript.busy, canAccessTranscript,
+           personaCall == nil, personaReceiptPage == nil, speakerBookCallID == nil,
+           let speaker = projectedSpeaker, let owner = interactiveFiles,
+           StoryHostPopupCenter.shared.activePopup == nil else {
+            rejectTranscript(callID, .unavailable)
+            return
+        }
+        let document = pageID
+        let revision = loadedScriptRevision
+        let scope = projectedHearingScope
+        transcript.begin(request) { [weak self, weak owner] ticket in
+            guard let self, let owner else { throw StoryPluginTranscriptHost.Failure.unavailable }
+            return try await self.processTranscript(request, ticket: ticket, document: document, owner: owner,
+                                                    speaker: speaker, revision: revision, scope: scope)
+        } reply: { [weak self] json, error in
+            guard let self, self.pageID == document else { return }
+            await self.resolveHostCallRaw(callId: callID, rawJSON: json, error: error)
+        }
+    }
+
+    private func processTranscript(
+        _ request: StoryPluginTranscriptHost.Request, ticket: UUID, document: String, owner: StoryPluginFileExport,
+        speaker: StorySession, revision: Data?, scope: String?
+    ) async throws -> String {
+        typealias Failure = StoryPluginTranscriptHost.Failure
+        guard !hostBusy, let service = activeService else { throw Failure.unavailable }
+        hostBusy = true
+        defer { releaseHost() }
+        let presetID = hasRealPreset ? activePreset?.summary.id : nil
+        @MainActor func current() throws -> StoryTavernChatMetadata {
+            guard transcript.isCurrent(ticket), canAccessTranscript, interactiveFiles === owner,
+                  projectedSpeaker == speaker, projectedHearingScope == scope, loadedScriptRevision == revision,
+                  let expected = metadataPage.transcriptBaseline(sessionID: sessionID, revision: request.revision)
+            else { throw Failure.changed }
+            try checkCommandPage(document, interactive: true)
+            return expected
+        }
+        // Only reads may be repeated while older WebKit writes settle. Never
+        // enqueue the review or its database commit into the queue it awaits.
+        @MainActor func validated() async throws -> StoryTavernChatMetadata {
+            let baseline: StoryTavernChatMetadata? = await pageWrites.readSettled {
+                do {
+                    _ = try current()
+                    _ = try await self.commandProjection(
+                        speaker, presetID: presetID, document: document, interactive: true
+                    )
+                    return try current()
+                } catch { return nil }
+            }
+            guard let baseline else { throw Failure.changed }
+            return baseline
+        }
+        let expected = try await validated()
+        let editable = snapshotTurnsByID
+        let receipt: StoryPluginTranscriptReceipt
+        let saving = request.body != nil
+        var includesVariables = false
+        if let body = request.body {
+            reviewingChatWrite = true
+            defer { reviewingChatWrite = false }
+            let baseline = activeVariables
+            let review = try await service.reviewPluginTranscript(
+                body: body, session: speaker, expected: expected, editable: editable, hearingScope: scope,
+                expectedVariables: baseline
+            )
+            includesVariables = review.changesVariables
+            guard try current() == expected, snapshotTurnsByID == editable, activeVariables == baseline else { throw Failure.changed }
+            try await transcript.confirm(review, for: speaker, ticket: ticket)
+            guard try await validated() == expected, snapshotTurnsByID == editable, activeVariables == baseline else {
+                throw Failure.changed
+            }
+            receipt = try await service.commitPluginTranscript(review)
+        } else {
+            receipt = try await service.readPluginTranscript(
+                session: speaker, expected: expected, editable: editable, hearingScope: scope
+            )
+        }
+        let matching = (try? current()) == expected && snapshotTurnsByID == editable &&
+            receipt.metadata.sessionID == sessionID &&
+            StoryTavernChatProjection.scopeKey(session: speaker, turns: receipt.turns) == scope
+        if saving {
+            // The store may finish immediately before dismissal. In that case
+            // ask the theater to refresh without publishing another page's data.
+            StoryHostLiveBridgeState.shared.retireManualPages(sessionID: sessionID)
+            if matching {
+                for (id, prior) in editable where prior != receipt.editable[id] { editsSinceProjection.insert(id) }
+                snapshotTurnsByID = receipt.editable
+                if includesVariables { activeVariables = receipt.variables }
+                // Revising the text at the tip can preserve both its UUID
+                // and metadata. An older request must not own that new text.
+                metadataPage.replace(receipt.metadata, renewRevision: true)
+                metadataPage.publish(receipt.metadata)
+            }
+            StoryPluginTranscriptHost.changes.send(.init(
+                sessionID: sessionID, previousTip: expected.tipID, turns: matching ? receipt.turns : nil
+            ))
+        }
+        guard matching else { throw Failure.changed }
+        // JS reconciles existing object references from this response only.
+        var response: [String: Any] = [
+            "saved": saving, "metadata": metadataPage.projection, "chatJSON": receipt.chatJSON
+        ]
+        if !saving || includesVariables { response["variables"] = receipt.variables }
+        if !saving { response["globalVariables"] = workingGlobals }
+        return StoryTavernBrowserRuntime.payload(response)
+    }
+}
+
+// MARK: - Explicit plugin command sheet
+
+extension StoryPersistentWebHost {
+    /// No bootstrap, navigation, direct network transport, or synthetic chat event.
+    /// A blank selection reads the registry of this exact, already loaded document.
+    func reviewedPluginCommands(
+        session: StorySession, presetID: String?, selection: StoryPluginCommandSelection?
+    ) async throws -> StoryPluginCommandPage {
+        guard !hostBusy else { throw StoryPluginCommandIssue.busy }
+        hostBusy = true
+        defer { releaseHost() }
+        let document = pageID
+        if let selection, selection.page.document != document { throw StoryPluginCommandIssue.changed }
+        try checkCommandPage(document)
+        while let save = pendingSave {
+            await save.value
+            try checkCommandPage(document)
+            if pendingSave == save { break }
+        }
+        let visible = try await commandProjection(session, presetID: presetID, document: document)
+        if let selection {
+            guard selection.page.visible == visible, selection.page.rows.contains(selection.row) else {
+                throw StoryPluginCommandIssue.changed
+            }
+        }
+        let encoded: String
+        if let selection {
+            encoded = String(decoding: try JSONEncoder().encode(selection.row), as: UTF8.self)
+        } else { encoded = "" }
+        try checkCommandPage(document)
+        let raw = try await callReviewedCommand(encoded, arguments: selection?.arguments ?? "")
+        try checkCommandPage(document)
+        if selection != nil {
+            while let save = pendingSave {
+                await save.value
+                try checkCommandPage(document)
+                if pendingSave == save { break }
+            }
+        }
+        let response = try JSONDecoder().decode(StoryPluginCommandReply.self, from: Data(raw.utf8))
+        if response.unavailable == true { throw StoryPluginCommandIssue.unavailable }
+        if response.changed == true { throw StoryPluginCommandIssue.changed }
+        let latest = try await commandProjection(session, presetID: presetID, document: document)
+        try checkCommandPage(document)
+        if let selection {
+            guard let result = response.result else { throw StoryPluginCommandIssue.failed }
+            return StoryPluginCommandPage(document: document, visible: latest, rows: selection.page.rows, result: result)
+        }
+        guard latest == visible else { throw StoryPluginCommandIssue.changed }
+        guard let rows = response.rows, Set(rows.map(\.registrationID)).count == rows.count,
+              rows.allSatisfy({ !$0.registrationID.isEmpty && !$0.name.isEmpty }) else {
+            throw StoryPluginCommandIssue.failed
+        }
+        return StoryPluginCommandPage(document: document, visible: latest, rows: rows, result: nil)
+    }
+
+    /// No bootstrap or chat read. Only the already presented, authorized and
+    /// idle document may run a fixed test in a separate WebKit content world.
+    func checkHelperEnvironment(_ probe: StoryHelperEnvironmentProbe) {
+        guard !hostBusy, helperEnvironment?.running != true, let speaker = projectedSpeaker else {
+            probe.unavailable()
+            return
+        }
+        do { try checkCommandPage(pageID, interactive: true) }
+        catch {
+            probe.unavailable()
+            return
+        }
+        let preset = hasRealPreset ? activePreset : nil
+        let plugins = Self.enabledPluginInputs(session: speaker)
+        let tasks = StoryCustomScheduledTaskStore.isMasterEnabled()
+            ? StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).filter(\.autoRuns).map(\.task) : []
+        guard StoryPresetSelection.active(sessionPresetID: speaker.presetID) == preset?.summary.id,
+              !plugins.isEmpty || StoryTavernHostPlan.hasWork(preset: preset, sessionID: sessionID),
+              Self.makeFingerprint(session: speaker, preset: preset, hookTasks: tasks, plugins: plugins,
+                                   allowExternalNet: StoryPluginBridgeSettings.allowsExternalNetwork(),
+                                   hearingScope: projectedHearingScope) == loadedFingerprint else {
+            probe.unavailable()
+            return
+        }
+        helperEnvironment = probe
+        probe.begin(in: webView)
+    }
+
+    private func checkCommandPage(_ document: String, interactive: Bool = false) throws {
+        try Task.checkCancellation()
+        guard !tornDown, isPageLoaded, loadedFingerprint != nil,
+              StoryPersistentWebHostPool.shared.existingHost(for: sessionID) === self else {
+            throw StoryPluginCommandIssue.unavailable
+        }
+        guard pageID == document, loadedScriptRevision == scriptRevision else { throw StoryPluginCommandIssue.changed }
+        guard isInteractivePresented == interactive, commandGenerationID == nil, workspace == nil, eligibility.requestID == nil,
+              activeVirtualRequestContext == nil, activeVirtualTurns.isEmpty, !collectingHookWrites,
+              pendingPhaseID == nil, inFlightBootTask == nil else { throw StoryPluginCommandIssue.busy }
+    }
+
+    private func commandProjection(_ session: StorySession, presetID: String?, document: String,
+                                   interactive: Bool = false) async throws -> [StoryTurn] {
+        guard let service = activeService, sessionID == session.id, let loaded = projectedSpeaker else {
+            throw StoryPluginCommandIssue.unavailable
+        }
+        let sessions = try await service.store.storySessions()
+        guard let current = sessions.first(where: { $0.id == sessionID }),
+              [session, loaded].allSatisfy({ value in
+                  value.id == current.id && value.speakerID == current.speakerID &&
+                  value.speakerCard?.sourceID == current.speakerCard?.sourceID &&
+                  value.profile?.cast?.activePersona?.id == current.profile?.cast?.activePersona?.id &&
+                  value.isNarratorGeneration == current.isNarratorGeneration &&
+                  value.characterName == current.characterName && value.playerName == current.playerName &&
+                  value.personaText == current.personaText && value.displayOpening == current.displayOpening
+              }), projectedCardScope == current.cardPromptScope,
+              (hasRealPreset ? activePreset?.summary.id : nil) == presetID else {
+            throw StoryPluginCommandIssue.changed
+        }
+        var preset: StoryPresetVersion?
+        if let presetID { preset = try await service.store.storyPreset(id: presetID) }
+        let turns = try await service.store.storyTurns(sessionID: sessionID)
+        try checkCommandPage(document, interactive: interactive)
+        let visible = current.heardTurns(turns)
+        let scope = StoryTavernChatProjection.scopeKey(session: current, turns: visible)
+        let tasks = StoryCustomScheduledTaskStore.isMasterEnabled()
+            ? StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).filter(\.autoRuns).map(\.task) : []
+        let plugins = Self.enabledPluginInputs(session: current)
+        if interactive, plugins.isEmpty, !StoryTavernHostPlan.hasWork(preset: preset, sessionID: sessionID) {
+            throw StoryPluginCommandIssue.unavailable
+        }
+        let fingerprint = Self.makeFingerprint(
+            session: current, preset: preset, hookTasks: tasks, plugins: plugins,
+            allowExternalNet: StoryPluginBridgeSettings.allowsExternalNetwork(), hearingScope: scope
+        )
+        guard StoryPresetSelection.active(sessionPresetID: current.presetID) == presetID,
+              loadedFingerprint == fingerprint, projectedHearingScope == scope,
+              StoryTavernChatProjection.editableOriginals(visible, session: current) == snapshotTurnsByID else {
+            throw StoryPluginCommandIssue.changed
+        }
+        return visible
+    }
+
+    private func cancelCommandCall(_ id: UUID) {
+        guard let request = commandCall, request.id == id else { return }
+        commandCall = nil
+        // JavaScript promises cannot be forcibly cancelled in a live page.
+        // Detach the mutating document and cancel its pending native requests.
+        if request.running { retireProjection() }
+        request.reply.resume(throwing: CancellationError())
+    }
+
+    private func callReviewedCommand(_ encoded: String, arguments: String) async throws -> String {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+                guard !Task.isCancelled else { reply.resume(throwing: CancellationError()); return }
+                commandCall = CommandCall(id: id, running: !encoded.isEmpty, reply: reply)
+                webView.callAsyncJavaScript(
+                    "return await window.__yjReviewedCommands(command,rawArguments);",
+                    arguments: ["command": encoded, "rawArguments": arguments], in: nil, in: .page
+                ) { [weak self] result in
+                    let payload = (try? result.get()) as? String
+                    Task { @MainActor [weak self] in
+                        guard let self, let request = self.commandCall, request.id == id else { return }
+                        self.commandCall = nil
+                        if request.running { self.worldbookApprovals.discard() }
+                        if let payload { request.reply.resume(returning: payload) }
+                        else { request.reply.resume(throwing: StoryPluginCommandIssue.failed) }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelCommandCall(id) }
+        }
     }
 }

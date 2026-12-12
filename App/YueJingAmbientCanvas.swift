@@ -11,9 +11,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Ambient celestial-astrolabe & ink-aurora backdrop used across YueJing's shelf, explore, and settings surfaces.
-/// Uses explicit Double/CGFloat separation for fast Swift 6 / Xcode 16.4 type-checking,
-/// caps frame rate to 24fps when active, and renders a zero-cost static composition under Reduce Motion.
+/// Moving between tabs shifts the entire painted layer. An idle page needs no clock.
 @MainActor
 struct YueJingCelestialBackdrop: View {
     let appearance: LibraryAppearance
@@ -31,12 +29,10 @@ struct YueJingCelestialBackdrop: View {
         let x: Double
         let y: Double
         let radius: Double
-        let drift: Double
-        let phase: Double
         let isSeal: Bool
     }
 
-    private static let nodes: [StarNode] = (0..<18).map { i in
+    private static let nodes: [StarNode] = (0..<10).map { i in
         let seed = Double(i)
         let rawX = sin(seed * 19.173 + 1.4) * 43758.5453
         let rawY = cos(seed * 47.821 + 2.7) * 24634.6345
@@ -46,30 +42,29 @@ struct YueJingCelestialBackdrop: View {
             x: fracX,
             y: fracY * 0.72,
             radius: 1.0 + Double(i % 3) * 0.75,
-            drift: 0.004 + Double(i % 4) * 0.0025,
-            phase: seed * 0.91,
             isSeal: i % 4 == 0
         )
     }
 
     var body: some View {
         Canvas { context, size in
-            drawBackdrop(in: context, size: size, time: 0, animated: false)
+            drawBackdrop(in: context, size: size)
         }
+        .scaleEffect(1.06)
+        .rotationEffect(.degrees(prefersStaticBackdrop ? 0 : (Double(activeSectionIndex) - 1) * 0.9))
+        .offset(x: prefersStaticBackdrop ? 0 : CGFloat(1 - activeSectionIndex) * 6)
+        .animation(prefersStaticBackdrop ? nil : .easeInOut(duration: 0.48), value: activeSectionIndex)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func drawBackdrop(in context: GraphicsContext, size: CGSize, time: Double, animated: Bool) {
+    private func drawBackdrop(in context: GraphicsContext, size: CGSize) {
         let isDark: Bool = appearance.isDarkSurface
-        let sectionShift: Double = Double(activeSectionIndex) * 0.14
-        let waveX: CGFloat = 0
-        let waveY: CGFloat = 0
 
         // 1. Primary celestial aurora wash (top-trailing)
         let primaryCenter = CGPoint(
-            x: size.width * CGFloat(0.82 - sectionShift * 0.45) + waveX,
-            y: size.height * 0.11 + waveY
+            x: size.width * 0.79,
+            y: size.height * 0.11
         )
         let primaryRadius: CGFloat = max(size.width, size.height) * 0.56
         let primaryAlpha: Double = (isDark ? 0.22 : 0.125) * intensity
@@ -96,8 +91,8 @@ struct YueJingCelestialBackdrop: View {
 
         // 2. Warm seal counter-glow (mid-leading)
         let sealCenter = CGPoint(
-            x: size.width * CGFloat(0.12 + sectionShift * 0.35) - waveX * 0.65,
-            y: size.height * 0.44 - waveY * 0.5
+            x: size.width * 0.16,
+            y: size.height * 0.44
         )
         let sealRadius: CGFloat = max(size.width, size.height) * 0.42
         let sealAlpha: Double = (isDark ? 0.13 : 0.075) * intensity
@@ -121,7 +116,7 @@ struct YueJingCelestialBackdrop: View {
         )
 
         // 3. Precision astrolabe meridian arcs near the header horizon
-        let arcOrigin = CGPoint(x: size.width * 0.88 + waveX * 0.35, y: -size.width * 0.12 + waveY * 0.35)
+        let arcOrigin = CGPoint(x: size.width * 0.88, y: -size.width * 0.12)
         let ringRadii: [CGFloat] = [size.width * 0.42, size.width * 0.60, size.width * 0.78]
         let ringStrokeAlpha: Double = (isDark ? 0.14 : 0.09) * intensity
 
@@ -136,9 +131,7 @@ struct YueJingCelestialBackdrop: View {
                 : appearance.accent.opacity(ringStrokeAlpha)
             context.stroke(Path(ellipseIn: rect), with: .color(strokeColor), style: style)
 
-            // Orbiting astrolabe bead on each meridian ring
-            let baseAngle: Double = Double(index) * 1.15 + 2.05
-            let angle: Double = animated ? (baseAngle + time * (0.045 - Double(index) * 0.011)) : baseAngle
+            let angle: Double = Double(index) * 1.15 + 2.05
             let bx: CGFloat = arcOrigin.x + CGFloat(cos(angle)) * r
             let by: CGFloat = arcOrigin.y + CGFloat(sin(angle)) * r
             if bx >= -8 && bx <= size.width + 8 && by >= -8 && by <= size.height * 0.62 {
@@ -154,19 +147,13 @@ struct YueJingCelestialBackdrop: View {
 
         // 4. Subtle luminous dust motes
         let moteBaseAlpha: Double = (isDark ? 0.24 : 0.14) * intensity
-        let count: Int = animated ? Self.nodes.count : 10
-        for idx in 0..<count {
-            let node = Self.nodes[idx]
-            let rawY: Double = animated ? (node.y - time * node.drift).truncatingRemainder(dividingBy: 0.78) : node.y
-            let normY: Double = rawY < 0 ? rawY + 0.78 : rawY
-            let swayX: CGFloat = animated ? CGFloat(sin(time * 0.45 + node.phase) * 10.0) : 0
-            let px: CGFloat = CGFloat(node.x) * size.width + swayX
-            let py: CGFloat = CGFloat(normY) * size.height
-            let pulse: Double = animated ? (0.45 + 0.55 * sin(time * 1.1 + node.phase)) : 0.75
+        for node in Self.nodes {
+            let px: CGFloat = CGFloat(node.x) * size.width
+            let py: CGFloat = CGFloat(node.y) * size.height
             let r: CGFloat = CGFloat(node.radius)
             let rect = CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)
             let c: Color = node.isSeal ? appearance.sealAccent : appearance.accent
-            context.fill(Path(ellipseIn: rect), with: .color(c.opacity(moteBaseAlpha * pulse)))
+            context.fill(Path(ellipseIn: rect), with: .color(c.opacity(moteBaseAlpha * 0.75)))
         }
     }
 }

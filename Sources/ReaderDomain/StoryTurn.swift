@@ -1,17 +1,80 @@
 import Foundation
 import GRDB
 
-/// A saved offline branch, not a passage from the book. Sequence starts at one.
-public struct StoryTurn: Identifiable, Equatable, Sendable {
+/// Message boundaries survive swipes, exports and changes to the active persona.
+/// An ordinary pre-v24 turn has no envelope and still represents a user/assistant pair.
+public enum StoryMessageKind: String, Codable, Sendable {
+    case pair, user, assistant, system, narrator, ooc
+}
+
+struct StoryMessageEnvelope: Codable, Equatable, Sendable {
+    var kind: StoryMessageKind
+    var player: String?
+    var speaker: String?
+    var speakerID: UUID?
+    var originalUser: Data?
+    var originalReply: Data?
+    var originalSwipe: Data?
+    var trailingSwipeInfo: [Data]?
+    var hidden: Bool?
+    var timestamp: Date?
+    var lastInContextMessageID: Int?
+    // A pair has independent user and assistant message dictionaries. Each
+    // alternate carries only its own reply data and never addresses it by index.
+    var userVariables: Data?
+    var replyVariables: Data?
+    var trailingReplyVariables: [Data]?
+    var swipeIndex: Int?
+    var userHearing: [String: StoryHearing]?
+    var replyHearing: [String: StoryHearing]?
+    // This marker can only be issued by a reviewed native append. Never
+    // derive deletion rights from a plugin field or an imported JSONL extra.
+    var pluginAuthored: Bool?
+
+    static func decode(_ data: Data?) throws -> Self? {
+        try data.map { try JSONDecoder().decode(Self.self, from: $0) }
+    }
+}
+
+/// A saved branch turn. Sequence starts at one.
+public struct StoryTurn: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let sequence: Int
     public let action: String
     public let narration: String
     public let modelName: String?
+    let envelope: StoryMessageEnvelope?
+    // Only transient read copies carry this marker. Original rows stay writable
+    // for the player, and never contain the projected text as a replacement.
+    let hearingDigest: String?
+    public var isHearingProjection: Bool { hearingDigest != nil }
+    public var messageKind: StoryMessageKind { envelope?.kind ?? .pair }
+    public var playerName: String? { envelope?.player }
+    public var speakerName: String? { envelope?.speaker }
+    public var speakerID: UUID? { envelope?.speakerID }
+    public var isSystem: Bool { messageKind == .system || envelope?.hidden == true }
+    public var canContinueReply: Bool {
+        !isSystem && (messageKind == .pair || messageKind == .assistant || messageKind == .narrator)
+    }
+    public var userText: String? {
+        switch messageKind {
+        case .pair, .user, .ooc: return action
+        default: return nil
+        }
+    }
+    public var assistantText: String? {
+        switch messageKind {
+        case .user, .ooc: return nil
+        default: return narration
+        }
+    }
 
-    init(id: UUID, sequence: Int, action: String, narration: String, modelName: String? = nil) {
+    init(id: UUID, sequence: Int, action: String, narration: String, modelName: String? = nil,
+         envelope: StoryMessageEnvelope? = nil, hearingDigest: String? = nil) {
+        self.hearingDigest = hearingDigest
         self.id = id; self.sequence = sequence; self.action = action
         self.narration = narration; self.modelName = modelName
+        self.envelope = envelope
     }
 }
 
@@ -54,15 +117,16 @@ enum StoryTurnRows {
         let sequence: Int
         let action: String
         let narration: String
+        let messageJSON: Data?
     }
 
     private static func context(_ key: String, in db: Database) throws -> StoryTurnContext {
         guard let context = try StoryTurnContext.fetchOne(db, sql: """
             SELECT s.roleName, s.roleKind, s.premise, s.opening
-            FROM storySessions AS s JOIN books AS b ON b.id=s.bookID AND b.versionID=s.versionID
-            WHERE s.id=?
+            FROM storySessions AS s LEFT JOIN books AS b ON b.id=s.bookID AND b.versionID=s.versionID
+            WHERE s.id=? AND (s.bookID IS NULL OR b.id IS NOT NULL)
             """, arguments: [key]) else { throw StoryTurnError.unavailableSession }
-        guard !context.opening.isEmpty, !context.roleName.isEmpty else { throw StoryTurnError.storage }
+        guard !context.roleName.isEmpty else { throw StoryTurnError.storage }
         return context
     }
 
@@ -71,14 +135,27 @@ enum StoryTurnRows {
         let key = sessionID.uuidString
         _ = try context(key, in: db)
         let records = try Saved.fetchAll(db, sql: """
-            SELECT id, sequence, action, narration FROM storyTurns WHERE sessionID=? ORDER BY sequence ASC
+            SELECT id, sequence, action, narration, messageJSON FROM storyTurns WHERE sessionID=? ORDER BY sequence ASC
             """, arguments: [key])
         let origins = try StoryGenerationRows.origins(sessionKey: key, in: db)
         return try records.enumerated().map { index, row in
             try Task.checkCancellation()
             guard let id = UUID(uuidString: row.id), row.sequence == index + 1 else { throw StoryTurnError.storage }
-            return StoryTurn(id: id, sequence: row.sequence, action: row.action, narration: row.narration, modelName: origins[row.id])
+            return StoryTurn(id: id, sequence: row.sequence, action: row.action, narration: row.narration,
+                             modelName: origins[row.id], envelope: try StoryMessageEnvelope.decode(row.messageJSON))
         }
+    }
+
+    private static func visibleConsequence(_ key: String, in db: Database) throws -> String? {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT messageJSON,consequence FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC
+            """, arguments: [key])
+        while let row = try rows.next() {
+            try Task.checkCancellation()
+            let message = try StoryMessageEnvelope.decode(row["messageJSON"])
+            if message?.hidden != true && message?.kind != .system { return row["consequence"] as String }
+        }
+        return nil
     }
 
     // Called inside DatabaseQueue.write: the catalog check, count compare, previous consequence
@@ -96,7 +173,8 @@ enum StoryTurnRows {
             """, arguments: [key, expectedCount, key]) else { throw StoryTurnError.staleCount }
         guard state.n == 0 || state.consequence != nil else { throw StoryTurnError.storage }
         let sequence = state.n + 1
-        let beat = StoryTurnProse.compose(context, action: action, sequence: sequence, previous: state.consequence)
+        let previous = try visibleConsequence(key, in: db)
+        let beat = StoryTurnProse.compose(context, action: action, sequence: sequence, previous: previous)
         let turn = StoryTurn(id: UUID(), sequence: sequence, action: action, narration: beat.narration)
         try db.execute(sql: """
             INSERT INTO storyTurns(id, sessionID, sequence, action, narration, consequence) VALUES (?, ?, ?, ?, ?, ?)

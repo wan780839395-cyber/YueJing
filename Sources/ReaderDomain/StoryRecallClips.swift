@@ -1,7 +1,7 @@
 import Foundation
 
 /// A textual mention, not a claim about the world, its speaker, or anyone's knowledge.
-struct StoryRecallClip: Equatable, Sendable {
+struct StoryRecallClip: Codable, Equatable, Sendable {
     let entity: String
     let quote: String
     let byteStart: Int
@@ -60,6 +60,26 @@ enum StoryRecallClips {
             result.append(.init(entity: entity, quote: quote, byteStart: span.lowerBound))
         }
         return independentSpans(spans, in: narration) ? result : []
+    }
+
+    /// A continuation preserves verified sentences at their original UTF-8 offsets.
+    /// A newly repeated quotation is no longer a unique citation. The existing
+    /// table accepts six clips per turn, so previously valid citations get priority.
+    static func carryingForward(_ prior: [StoryRecallClip], adding additions: [StoryRecallClip],
+                                narration: String) -> [StoryRecallClip] {
+        guard !prior.isEmpty else { return additions }
+        let bytes = Data(narration.utf8)
+        var result: [StoryRecallClip] = []
+        var used = Set<Int>()
+        for clip in prior + additions {
+            let needle = Data(clip.quote.utf8)
+            guard let span = bytes.range(of: needle), span.lowerBound == clip.byteStart,
+                  bytes.range(of: needle, in: (span.lowerBound + 1)..<bytes.endIndex) == nil,
+                  independentSpans([span], in: narration), used.insert(clip.byteStart).inserted else { continue }
+            result.append(clip)
+            if result.count == 6 { break }
+        }
+        return result
     }
 
     private static let generic: Set<String> = [

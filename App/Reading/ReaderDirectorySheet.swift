@@ -67,7 +67,7 @@ struct ReaderDirectorySheet: View {
                                 .accessibilityFocused($focusedChapterID, equals: item.element.id)
                                 .accessibilityValue(current ? "当前章节" : "")
                                 .accessibilityHint("阅读本章")
-                                .buttonStyle(.plain)
+                                .buttonStyle(ReaderPressedCardStyle(tint: appearance.accent, radius: 12))
                                 .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
                                 .listRowBackground(appearance.surface)
                                 .listRowSeparator(.hidden)

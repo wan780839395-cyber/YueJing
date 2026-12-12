@@ -18,6 +18,14 @@ public struct StoryDeclarativePluginSpec: Codable, Sendable, Identifiable {
         self.id = id; self.name = name; self.enabled = enabled
         self.tools = tools; self.rules = rules; self.scriptSource = scriptSource
     }
+    /// On the App route the persistent web host owns JavaScript lifecycle events.
+    /// Retain separately declared tools and extraction rules without re-evaluating
+    /// the same script in a second engine. A pure script has no native work.
+    public var nativeDeclarations: Self? {
+        guard !tools.isEmpty || !rules.isEmpty else { return nil }
+        return .init(id: id, name: name, enabled: enabled, tools: tools, rules: rules)
+    }
+
     public struct Tool: Codable, Sendable {
         public let name: String, description: String, arguments: [String: String]
     }
@@ -147,8 +155,8 @@ struct StoryDeclarativePlugin: StoryPlugin {
             worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
         )
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-        persistLocalStorageChanges(from: result, initial: storedLS)
-        if let err = result.errorMessage {
+        let saved = persistLocalStorageChanges(from: result, initial: storedLS)
+        if let err = result.errorMessage ?? (saved ? nil : "脚本存储冲突或保存失败，原数据已保留。") {
             StoryPluginExecutionLogCenter.recordDetached(.init(
                 sessionID: context.sessionID,
                 pluginID: pluginID,
@@ -225,8 +233,8 @@ struct StoryDeclarativePlugin: StoryPlugin {
             worldBookEntries: context.worldBookEntries.map { (name: $0.name, content: $0.content, keywords: $0.keywords) }
         )
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-        persistLocalStorageChanges(from: result, initial: storedLS)
-        if let err = result.errorMessage {
+        let saved = persistLocalStorageChanges(from: result, initial: storedLS)
+        if let err = result.errorMessage ?? (saved ? nil : "脚本存储冲突或保存失败，原数据已保留。") {
             StoryPluginExecutionLogCenter.recordDetached(.init(
                 sessionID: context.sessionID,
                 pluginID: pluginID,
@@ -257,12 +265,12 @@ struct StoryDeclarativePlugin: StoryPlugin {
         ))
     }
 
-    private func persistLocalStorageChanges(from result: StoryTavernScriptResult, initial: [String: String]) {
-        guard !result.localStorageUpdates.isEmpty || !result.removedLocalStorageKeys.isEmpty else { return }
+    private func persistLocalStorageChanges(from result: StoryTavernScriptResult, initial: [String: String]) -> Bool {
+        guard result.errorMessage == nil, !result.localStorageUpdates.isEmpty || !result.removedLocalStorageKeys.isEmpty else { return true }
         var next = initial
         for (k, v) in result.localStorageUpdates { next[k] = v }
         for k in result.removedLocalStorageKeys { next.removeValue(forKey: k) }
-        StoryPluginWebStorageStore.shared.replaceLocalStorage(next)
+        return StoryPluginWebStorageStore.shared.replaceLocalStorage(next, matching: initial)
     }
 }
 
