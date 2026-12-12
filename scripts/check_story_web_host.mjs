@@ -2613,6 +2613,7 @@ if(typeof vm.SourceTextModule==='function'){
       manifest:{hooks:{activate:'activate'}}};
     const shadow={id:'shadow',name:'Fixture Pack',source:'void 0',digest:'shadow',bundleRoot:'yuejing-st://bundle/shadow/'};
     const w={URL:LocalURL,Blob,Worker:LocalWorker,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,
+      location:new LocalURL('yuejing-st://localhost/'),
       Headers,URLSearchParams,AbortController,DOMException,trace,setTimeout,clearTimeout,
       document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
       webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
@@ -2620,6 +2621,7 @@ if(typeof vm.SourceTextModule==='function'){
         if(m.type==='readPluginAsset')queueMicrotask(()=>w.__stResolveHostCall(m.callId,
           m.digest==='fixture-digest'&&Object.hasOwn(assets,m.path)?
           {mime:m.path.endsWith('.json')?'application/json':'text/css',data:Buffer.from(assets[m.path]).toString('base64')}:null,null));
+        if(m.type==='generateRaw'||m.type==='serviceFetch')queueMicrotask(()=>w.__stResolveHostCall(m.callId,null,'denied'));
       }}}}};
     w.window=w;
     vm.createContext(w);
@@ -2652,6 +2654,20 @@ if(typeof vm.SourceTextModule==='function'){
       'XHR resolves dot-relative paths against an exact installed folder before a conflicting display name');
     const head=await w.fetch(relative,{method:'HEAD'});
     verify(head.ok&&!await head.text()&&head.url===viaXHR.responseURL,'HEAD reports the mounted address without a body');
+    const localRequest=new Request(new URL(relative,w.location.href));
+    const localAsset=await w.fetch(localRequest);
+    verify(localAsset.ok&&localAsset.url===head.url&&(await localAsset.json()).css==='./theme.css',
+      'relative Request on a mounted page resolves to the same digest and query');
+    const localStatus=await w.fetch(new URL('/api/backends/chat-completions/status',w.location.href),{method:'POST'});
+    verify(localStatus.status===503&&(await localStatus.json()).error==='offline',
+      'the package document uses virtual backend status without a model call');
+    const csrf=await w.fetch(new URL('/csrf-token', w.location.href));
+    verify(csrf.ok&&(await csrf.json()).token==='st-virtual-csrf','absolute package document CSRF stays local');
+    for(const address of ['yuejing-st://bundle','yuejing-st://localhost:443','yuejing-st://name@localhost','yuejing-st://localhost.invalid']) {
+      verify((await w.fetch(address+'/api/plugins/test')).status===403,'a package URL is not an authorized service origin');
+    }
+    const residentAPI=await w.__yjImportHost('yuejing-st://localhost/lib.js');
+    verify(residentAPI===(await w.__yjImportHost('/lib.js')),'absolute virtual host imports still resolve on the page');
     const before=posts.filter(m=>m.type==='readPluginAsset').length;
     for(const address of ['https://localhost/scripts/extensions/third-party/unknown/dist/manifest.json',
         'https://localhost/'+'b'.repeat(64)+'/dist/manifest.json',
@@ -2664,6 +2680,18 @@ if(typeof vm.SourceTextModule==='function'){
       posts.filter(m=>m.type==='readPluginAsset').length===before&&
       !posts.some(m=>m.type==='virtualExternalFetch'||m.type==='virtualBackendFetch'||m.type==='serviceFetch'),
       'unsupported verbs, traversal and invalid aliases never read another package or use external transport');
+    const proxy=new URL('/proxy/https%3A%2F%2Ffixture.invalid%2Fv1', w.location.href);
+    await assert.rejects(w.fetch(proxy));
+    const custom={apiurl:proxy.href,model:'fixture'};
+    await assert.rejects(w.TavernHelper.generateRaw({prompt:'synthetic',custom_api:custom}));
+    const attempts=posts.filter(m=>m.type==='generateRaw');
+    verify(attempts.length===1 && attempts[0].customAPI.apiurl===proxy.pathname &&
+      custom.apiurl===proxy.href && !posts.some(m=>m.type==='virtualExternalFetch'||m.type==='virtualBackendFetch'),
+      'the local proxy keeps its existing native profile approval path with outbound access disabled');
+    const serviceURL = new URL('/api/plugins/session/test',w.location.href);
+    await assert.rejects(w.fetch(serviceURL));
+    const denied=posts.filter(m=>m.type==='serviceFetch');
+    verify(denied.length===1 && denied[0].path===serviceURL.pathname,'same-page service URLs still require native approval');
   }
   verify(await page.STscript('/local text')==='text:loaded','module-registered slash command');
   const registered=page.__yjPluginCommands().find(x=>x.name==='local');
@@ -2757,6 +2785,45 @@ if(typeof vm.SourceTextModule==='function'){
   const stale=await pageWithHooks({claim:null});
   verify(stale.trace.join()==='active'&&stale.messages.some(m=>m.kind==='lifecycleStale'),
     'a withdrawn ticket prevents setup and activation of the affected package');
+}
+if(typeof vm.SourceTextModule==='function') {
+  // Exercise the exact WK test sequence, with one in-memory classic resource
+  // and one synthetic Blob module. The VM cannot verify WebKit scheme policy.
+  const file=readFileSync(new URL('../Tests/YueJingHostTests/StoryTavernBrowserTests.swift',import.meta.url),'utf8');
+  const scenario=file.split('private static let libraries = #"""')[1].split('"""#')[0];
+  const scripts=[], requests=[], blobs=new Map(), addresses=[];
+  class FixtureURL extends URL {
+    static createObjectURL(blob){const id='blob:yuejing-st://localhost/'+blobs.size;blobs.set(id,blob);return id;}
+    static revokeObjectURL(id){blobs.delete(id);}
+  }
+  const context={...ctx,extensionSettings:{},chat:[]};
+  const host={URL:FixtureURL,Blob,Response,Headers,Event,location:new FixtureURL('yuejing-st://localhost/'),
+    SillyTavern:{getContext:()=>context},TavernHelper:{getVariables:()=>({})},__stScriptModule:{},__stEventSource:events,
+    check:verify,receipts:[],step:'init',document:{
+      createElement(name){assert.equal(name,'script');const tag={remove(){this.done=true;}};scripts.push(tag);return tag;},
+      querySelector(selector){return selector==='script[src]'&&scripts.find(tag=>!tag.done);},
+      head:{appendChild(tag){
+        assert.equal(tag.src,'yuejing-st://bundle/test/box.js');
+        requests.push(tag.src);
+        new vm.Script("window.TestBox={wrap:value=>'['+value+']'};").runInContext(host);
+        tag.onload();
+      }}
+    }};
+  host.window=host;
+  vm.createContext(host);
+  const importModuleDynamically=async id=>{
+    assert.ok(blobs.has(id));
+    addresses.push(id);
+    const mod=new vm.SourceTextModule(await blobs.get(id).text(),{context:host,identifier:id});
+    await mod.link(()=>assert.fail('fixture module has no dependencies'));
+    await mod.evaluate();
+    return mod;
+  };
+  new vm.Script(raw,{importModuleDynamically}).runInContext(host);
+  host.install=(config,tasks,items)=>host.__yjInstall({session:'synthetic',...config},tasks,items,
+    row=>host.receipts.push(row),()=>assert.fail('no native operations'));
+  await new vm.Script('(async function(){'+scenario+'})();').runInContext(host);
+  verify(requests.length===1 && addresses.length>0 && !blobs.size,'classic script reaches the mount once and the ES fixture is revoked');
 }
 {
   // The only scripts here are synthetic browser fixtures. Nothing is fetched.

@@ -8,8 +8,15 @@ struct StoryDraftInsertion: Equatable {
     let after: NSRange
 
     init?(text: String, selection: NSRange, opening: String, closing: String) {
-        guard let range = Range(selection, in: text) else { return nil }
-        let selected = String(text[range])
+        // UIKit hands us UTF-16 offsets. A zero-length Foundation range can
+        // otherwise land between a pair of surrogates or inside a grapheme.
+        let units = text.utf16
+        guard selection.location >= 0, selection.length >= 0, selection.location != NSNotFound,
+              let left = units.index(units.startIndex, offsetBy: selection.location, limitedBy: units.endIndex),
+              let right = units.index(left, offsetBy: selection.length, limitedBy: units.endIndex),
+              let start = String.Index(left, within: text),
+              let end = String.Index(right, within: text) else { return nil }
+        let selected = String(text[start..<end])
         replacement = opening + selected + closing
         after = NSRange(location: selection.location + opening.utf16.count, length: selection.length)
     }

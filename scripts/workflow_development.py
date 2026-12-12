@@ -58,6 +58,9 @@ def select(plan):
               'test_timeout_seconds', 'case_timeout_seconds', 'total_timeout_seconds'}
     if plan['schema'] == 2:
         fields.update(('swift_groups', 'expanded_sha256'))
+        if 'scheme_partitions' in plan:
+            fields.add('scheme_partitions')
+            require(plan['scheme_partitions'] == ['ReaderDomain', 'YueJingUI'], 'Unexpected development partitions')
     require(set(plan) == fields, 'Plan fields differ')
     require(re.fullmatch(r'dev/[A-Za-z0-9][A-Za-z0-9_/-]{0,79}', plan['branch']) is not None
             and '..' not in plan['branch'] and '//' not in plan['branch'], 'Unapproved development branch')
@@ -83,13 +86,76 @@ def select(plan):
     return specs
 
 
-def selection_summary(plan):
+def plan_partitions(plan):
     specs = select(plan)
+    partitions = plan.get('scheme_partitions', ['all'])
+    if partitions != ['all']:
+        require({s['scheme'] for s in specs} == set(partitions), 'Incomplete partition coverage')
+    return partitions
+
+
+def partition_specs(plan, partition):
+    if partition is None:
+        return select(plan)  # Whole-plan inventory or an offline schedule.
+    require(partition in plan_partitions(plan), 'Missing or foreign development partition')
+    return [s for s in select(plan) if partition == 'all' or s['scheme'] == partition]
+
+
+def selection_summary(plan, partition=None):
+    specs = partition_specs(plan, partition)
     selected = [dict(file=rel, name=name) for spec in specs for rel, name in spec['pairs']]
-    return dict(qualification='DEVELOPMENT_ONLY', release_qualified=False, selected_declarations=len(selected),
-                planned_executions=sum(groups.executions(case['name']) for case in selected),
-                planned_invocations=len(specs), native_executions=None, selected=selected,
-                not_selected_declarations=inventory.TOTAL-len(selected))
+    result = dict(qualification='DEVELOPMENT_ONLY', release_qualified=False, selected_declarations=len(selected),
+                  planned_executions=sum(groups.executions(case['name']) for case in selected),
+                  planned_invocations=len(specs), native_executions=None, selected=selected,
+                  not_selected_declarations=inventory.TOTAL-len(selected))
+    if partition not in (None, 'all'):
+        whole = selection_summary(plan)
+        result.update(partition=partition, plan_declarations=whole['selected_declarations'],
+                      plan_executions=whole['planned_executions'], plan_invocations=whole['planned_invocations'],
+                      not_selected_declarations=whole['not_selected_declarations'])
+    return result
+
+
+def verify_partition_reports(plan, reports, *, source, run_id, digest):
+    """Reconcile sealed reports after download. Raw-log and xcresult review remains separate."""
+    from collections import Counter
+    partitions = plan_partitions(plan)
+    require(partitions != ['all'] and len(reports) == len(partitions), 'Missing or extra reports')
+    require(re.fullmatch('[0-9a-f]{40}', source) and re.fullmatch('[1-9][0-9]*', run_id)
+            and re.fullmatch('[0-9a-f]{64}', digest), 'Invalid receipt provenance')
+    provenance = dict(source_commit=source, run_id=run_id, run_attempt='1')
+    canonical = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    by_scheme = {doc.get('partition'): doc for doc in reports}
+    require(set(by_scheme) == set(partitions), 'Missing, foreign or duplicate partition')
+    observed = Counter()
+    for partition, doc in by_scheme.items():
+        require(doc['provenance'] == provenance and doc['approved_plan_sha256'] == digest and
+                doc['plan_canonical_sha256'] == canonical, 'Cannot combine different runs, products or plans')
+        selection = selection_summary(plan, partition)
+        require(all(doc[k] == v for k, v in selection.items() if k != 'native_executions'),
+                'Partition selection drift')
+        require(doc['status'] == 'passed' and not doc.get('stopped_reason') and
+                doc['native_executions'] == doc['observed_passed_executions'] == selection['planned_executions'],
+                'Unverified partition')
+        require(len(doc['builds']) == 1 and doc['builds'][0]['scheme'] == partition and
+                doc['builds'][0]['status'] == 'passed', 'Wrong or failed build')
+        specs = partition_specs(plan, partition)
+        require(len(doc['invocations']) == len(specs), 'Invocation count differs')
+        cases = iter(doc['cases'])
+        for index, (spec, invocation) in enumerate(zip(specs, doc['invocations'], strict=True)):
+            require(invocation['status'] == 'passed' and invocation['index'] == index and
+                    invocation['target'] == spec['target'] and invocation['executions'] ==
+                    sum(groups.executions(name) for name in spec['cases']), 'Unverified invocation')
+            for rel, name in spec['pairs']:
+                row = next(cases, None)
+                require(row and row['file'] == rel and row['name'] == name and row['target'] == spec['target']
+                        and row['evidence'] == f'group-{index+1:02d}' and row['status'] == 'passed'
+                        and row['executions'] == groups.executions(name), 'Unverified or misplaced declaration')
+                observed[(rel, name)] += row['executions']
+        require(next(cases, None) is None, 'Extra declarations')
+    expected = {(rel, name): groups.executions(name) for spec in select(plan) for rel, name in spec['pairs']}
+    require(observed == expected, 'Combined coverage differs')
+    return dict(declarations=len(observed), executions=sum(observed.values()), partitions=partitions)
 
 
 def check_identity(plan, env, head, clean, digest):
@@ -306,13 +372,14 @@ def export_results(folder, bundle, *, deadline, root, runner):
         require(not failures, '; '.join(failures))
 
 
-def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, parser=None, exporter=None):
+def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, parser=None, exporter=None,
+            partition=None):
     from workflow_process import run_logged, ProcessCleanupError
     from workflow_failure_details import failure_details
     import run_epub_freeze_validation as freeze
     runner = runner or run_logged
     exporter = exporter or export_results
-    specs = select(plan)
+    specs = partition_specs(plan, partition)
     grouped = plan['schema'] == 2
     prefix = 'group' if grouped else 'case'
 
@@ -321,7 +388,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
         return f"{spec['target']}-{index + 1:02d}" if len(spec['cases']) > 1 else spec['cases'][0]
 
     output.mkdir(parents=True, exist_ok=False)
-    result = dict(**selection_summary(plan), builds=[], cases=[], timing={'queue_seconds': None,
+    result = dict(**selection_summary(plan, partition), builds=[], cases=[], timing={'queue_seconds': None,
                   'runner_startup_seconds': None, 'upload_seconds': None}, platform=os.name,
                   provenance={key: os.environ.get(env, 'unknown') for key, env in
                               [('source_commit','GITHUB_SHA'), ('run_id','GITHUB_RUN_ID'), ('run_attempt','GITHUB_RUN_ATTEMPT')]},
@@ -642,14 +709,16 @@ def main():
         print(json.dumps(selection_summary(json.loads((ROOT/PLAN).read_text())), indent=2))
         return
     plan = preflight()
+    partition = os.environ.get('DEVELOPMENT_PARTITION', 'all')
+    require(partition in plan_partitions(plan), 'Unbound development partition')
     if args.action == 'preflight':
-        summary = selection_summary(plan)
+        summary = selection_summary(plan, partition)
         summary.pop('selected')
         print(json.dumps(summary, indent=2))
         return
     prepare_runtime(ROOT, phase='resolve')
     plan = preflight()  # Recheck actual source, selection and clean checkout after resolution.
-    result = execute(plan, args.output, root=ROOT)
+    result = execute(plan, args.output, root=ROOT, partition=partition)
     raise SystemExit(0 if result['status']=='passed' else 1)
 
 if __name__ == '__main__':

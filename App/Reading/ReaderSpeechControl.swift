@@ -33,6 +33,7 @@ struct ReaderSpeechControl: View {
         }
         .font(.subheadline)
         .padding(.horizontal, 10)
+        .padding(.vertical, session.isActive ? 0 : 6)
     }
 
     @ViewBuilder private var transport: some View {

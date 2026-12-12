@@ -211,9 +211,22 @@ final class StoryWorldbookApprovals {
 enum StoryTavernBrowserRuntime {
     enum ConfigurationError: Error { case unavailable }
 
+    // On WebKit versions that treat a custom-scheme script as mixed content
+    // under HTTPS, the load can fail before the scheme handler is called.
+    // Use the registered scheme for a mounted page, with a separate host from
+    // ://bundle/ so package documents don't inherit the main frame's origin.
+    static func pageAddress(hasBundles: Bool) -> String {
+        hasBundles ? "\(StoryTavernBundleMount.scheme)://localhost/" : "https://localhost/"
+    }
+
     /// Block direct browser subresources as well as native proxy requests when the
     /// user turns external access off. Bundled modules never need outbound access.
-    static func networkPolicy(allowExternal: Bool) -> String {
+    static func networkPolicy(allowExternal: Bool, hasBundles: Bool = false) -> String {
+        if allowExternal && hasBundles {
+            // Retain the HTTPS document's restriction on insecure active content.
+            // The native transport still applies the user's own network grants.
+            return #"<meta http-equiv="Content-Security-Policy" content="default-src https: blob: data: yuejing-st:; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data: yuejing-st:; style-src 'unsafe-inline' https: blob: data: yuejing-st:; connect-src https: wss: blob: data: yuejing-st:; form-action https:; base-uri 'none'">"#
+        }
         if allowExternal { return "" }
         return #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: yuejing-st:; worker-src blob:; style-src 'unsafe-inline' blob: yuejing-st:; img-src data: blob: yuejing-st:; font-src data: blob: yuejing-st:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">"#
     }
@@ -3742,10 +3755,16 @@ enum StoryTavernBrowserRuntime {
         } catch (_) {return json({error:'invalid_or_read_only'},400);}
       }
       const packages=items.filter(item=>item.bundleRoot && item.digest);
+      // new Request('/...') and new URL('/...', location.href) expose the
+      // package page's absolute origin. Only its exact local authority is an
+      // alias for a relative request. Bundle and external hosts stay distinct.
+      const packagePage=window.location?.protocol==='yuejing-st:' && window.location.host==='localhost';
+      const residentAddress=value=>packagePage
+        ? String(value||'').replace(/^yuejing-st:\/\/localhost(?=\/)/i,'') : String(value||'');
       // Only a local ST plugin path is a candidate for a service grant. The
       // user's server origin and the server's CSRF token stay in native code.
       function servicePath(address) {
-        const raw=String(address || '');
+        const raw=residentAddress(address);
         const local=raw.replace(/^https:\/\/localhost(?::443)?(?=\/)/i,'').replace(/^\.\//,'/');
         const pattern=/^\/?api\/plugins(?:\/|[?#]|$)/i;
         if (pattern.test(local)) return local.startsWith('api/')?'/'+local:local;
@@ -3781,7 +3800,7 @@ enum StoryTavernBrowserRuntime {
         return requestService(endpoint,args||{},true);
       }
       function requestService(input,init={},extrasOnly=false) {
-        const address=typeof input==='string'?input:String(input?.url || input?.href || '');
+        const address=residentAddress(typeof input==='string'?input:input?.url || input?.href);
         const extrasRoute=extrasPath(address,extrasOnly);
         const path=extrasRoute ?? servicePath(address);
         const local=address.replace(/^https?:\/\/localhost(?=\/)/i,'').replace(/^\.\//,'/');
@@ -3905,7 +3924,7 @@ enum StoryTavernBrowserRuntime {
           return [{item,root,path}];
         } catch (_) {return [];}
       });
-      const assetHead=address=>String(address||'').split(/[?#]/)[0]
+      const assetHead=address=>residentAddress(address).split(/[?#]/)[0]
         .replace(/^(?:https:\/\/localhost(?::443)?|http:\/\/localhost(?::80)?)(?=\/)/i,'')
         .replace(/^(?:\.\/)+/,'');
       function assetNamespace(address) {
@@ -3934,7 +3953,7 @@ enum StoryTavernBrowserRuntime {
         const matches=packages.filter(item=>(item.paths || []).includes(filePath(item,path)));
         return matches.length===1 ? [matches[0],filePath(matches[0],path)] : null;
       }
-      // A yuejing-st module and the localhost page have different origins.
+      // A yuejing-st://bundle module and the localhost page have different origins.
       // Keep authored entry and import paths in the package, and give WebKit
       // a same-origin Blob for each source actually requested by a Worker.
       const workerPackages=new Set(),workerURLs=new Map();
@@ -4961,12 +4980,13 @@ enum StoryTavernBrowserRuntime {
         if(!values.length)return null;
         const value=values[0];
         if(typeof value!=='string' || values.some(item=>item!==value))throw new Error('Conflicting model addresses');
-        const raw=value.replace(/^(?:https?:\/\/localhost)?\/proxy\//,'');
+        const local=residentAddress(value);
+        const raw=local.replace(/^(?:https?:\/\/localhost)?\/proxy\//,'');
         let url;
         try {url=new URL(value===raw?raw:decodeURIComponent(raw));} catch {throw new Error('Invalid model address');}
         if(!['https:','http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
           throw new Error('Invalid model address');
-        return value;
+        return local;
       }
       function makeGeneration(data,owner) {
         if(data.tools?.length || data.functions?.length || data.function_call || data.tool_choice ||
@@ -5210,7 +5230,7 @@ enum StoryTavernBrowserRuntime {
       };
       window.__yjImportHost=async specifier=>{
         const address=String(specifier);
-        let path=address.replace(/^https?:\/\/localhost(?=\/)/i,'').replace(/^(?:\.\.?\/)+/,'').replace(/^\//,'').split(/[?#]/)[0];
+        let path=residentAddress(address).replace(/^https?:\/\/localhost(?=\/)/i,'').replace(/^(?:\.\.?\/)+/,'').replace(/^\//,'').split(/[?#]/)[0];
         const parents=/^(?:\.\.\/)+/.test(address);
         if (address.startsWith('./') && path!=='script.js' && !path.startsWith('scripts/'))return import(address);
         if (parents && path==='regex/engine.js')path='scripts/extensions/'+path;

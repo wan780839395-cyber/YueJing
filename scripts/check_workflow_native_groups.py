@@ -83,6 +83,7 @@ class GroupedChecks(unittest.TestCase):
     def test_legacy_cap_not_changed_by_grouped_selector(self):
         plan = deepcopy(PLAN)
         plan.pop('swift_groups')
+        plan.pop('scheme_partitions')
         plan.pop('expanded_sha256')
         plan['schema'] = 1
         plan['cases'] = dev.selection_summary(PLAN)['selected'][:25]
@@ -92,7 +93,9 @@ class GroupedChecks(unittest.TestCase):
         self.assertEqual(len(dev.select(plan)), 24)
 
     def test_plan_drift_rejected(self):
-        for mutate in (lambda p: p['swift_groups'].pop(),
+        for mutate in (lambda p: p['scheme_partitions'].pop(),
+                       lambda p: p['scheme_partitions'].append('ReaderDomain'),
+                       lambda p: p['swift_groups'].pop(),
                        lambda p: p['swift_groups'].reverse(),
                        lambda p: p['swift_groups'][0].append(p['swift_groups'][0][0]),
                        lambda p: p['cases'].append(p['cases'][0]),
@@ -176,9 +179,10 @@ class GroupedChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed during linkage'):
                 dev.app_linkage(products, hashes)
 
-    def exercises(self, corrupt, *, failed_build=False, bad_link=False):
+    def exercises(self, corrupt, *, failed_build=False, bad_link=False, partition=None):
         blocked = failed_build or bad_link
-        scheduled = [s for s in SPECS if not blocked or s['scheme'] != 'YueJingUI']
+        selected = dev.partition_specs(PLAN, partition)
+        scheduled = [s for s in selected if not blocked or s['scheme'] != 'YueJingUI']
         builds, tests = [], []
 
         def run(cmd, path, budget, *, cwd):
@@ -217,14 +221,15 @@ class GroupedChecks(unittest.TestCase):
                 patch.object(dev, 'prepare_runtime', return_value='simulator-fixture'):
             output = Path(temp)/'evidence'
             data = dev.execute(PLAN, output, root=Path(temp), runner=run, identity_factory=lambda s: {'scheme': s},
-                               exporter=lambda *a, **kw: None)
-            self.assertEqual(builds, ['ReaderDomain', 'YueJingUI'])
+                               exporter=lambda *a, **kw: None, partition=partition)
+            self.assertEqual(builds, [partition] if partition else ['ReaderDomain', 'YueJingUI'])
             self.assertEqual(len(tests), len(scheduled))
-            ui = data['builds'][1]
-            self.assertEqual(ui['status'], 'failed' if blocked else 'passed')
-            self.assertEqual('simulator_linkage' in ui, not failed_build)
-            if bad_link:
-                self.assertIn('overlay', ui['error'])
+            if 'YueJingUI' in builds:
+                ui = data['builds'][-1]
+                self.assertEqual(ui['status'], 'failed' if blocked else 'passed')
+                self.assertEqual('simulator_linkage' in ui, not failed_build)
+                if bad_link:
+                    self.assertIn('overlay', ui['error'])
             self.assertEqual(data['selected_declarations'], len(data['cases']))
             self.assertFalse(data['release_qualified'])
             self.assertEqual(len(workflow_case_layers.replay(output)), data['selected_declarations'])
@@ -245,6 +250,46 @@ class GroupedChecks(unittest.TestCase):
             failed = corrupt or blocked
             self.assertEqual(data['status'], 'failed' if failed else 'passed')
             self.assertEqual(data['native_executions'], None if failed else data['planned_executions'])
+            return data
+
+    def test_signed_plan_partitions_are_disjoint_and_together_cover_every_case(self):
+        parts = dev.plan_partitions(PLAN)
+        self.assertEqual(parts, ['ReaderDomain', 'YueJingUI'])
+        for bad in ('all', 'unknown', 'YueJingHost'):
+            with self.assertRaises(ValueError):
+                dev.partition_specs(PLAN, bad)
+        legacy = dict(PLAN)
+        legacy.pop('scheme_partitions')
+        self.assertEqual(dev.plan_partitions(legacy), ['all'])
+        self.assertEqual(dev.partition_specs(legacy, 'all'), SPECS)
+        source, run, digest = 'a'*40, '21', dev.sha(dev.ROOT/dev.PLAN)
+        with patch.dict(dev.os.environ, GITHUB_SHA=source, GITHUB_RUN_ID=run,
+                        GITHUB_RUN_ATTEMPT='1', DEVELOPMENT_PLAN_SHA256=digest):
+            reports = [self.exercises(False, partition=p) for p in parts]
+
+        def verify(rows):
+            return dev.verify_partition_reports(PLAN, rows, source=source, run_id=run, digest=digest)
+
+        result = verify(reports[::-1])
+        full = dev.selection_summary(PLAN)
+        self.assertEqual(result['declarations'], full['selected_declarations'])
+        self.assertEqual(result['executions'], full['planned_executions'])
+        for incomplete in (reports[:1], reports+[reports[0]], [reports[0]]*2):
+            with self.assertRaises(ValueError):
+                verify(incomplete)
+        for change in (lambda r: r['provenance'].update(run_id='22'),
+                       lambda r: r['provenance'].update(source_commit='b'*40),
+                       lambda r: r['provenance'].update(run_attempt='2'),
+                       lambda r: r.update(approved_plan_sha256='f'*64),
+                       lambda r: r['cases'].pop(),
+                       lambda r: r['cases'].append(r['cases'][0]),
+                       lambda r: r['cases'][0].update(name=r['cases'][1]['name']),
+                       lambda r: r['cases'][0].update(status='skipped'),
+                       lambda r: r['invocations'][-1].update(status='timed_out')):
+            altered = deepcopy(reports[0])
+            change(altered)
+            with self.assertRaises(ValueError):
+                verify([altered, reports[1]])
 
     def test_failed_app_build_never_inspects_missing_products(self):
         self.exercises(False, failed_build=True)

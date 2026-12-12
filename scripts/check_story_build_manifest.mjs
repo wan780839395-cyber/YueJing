@@ -36,4 +36,31 @@ sample('// fetch(asset("ignore/manifest.json"))\n/* new Worker("ignore.js") */ f
 sample("const note='fetch(asset(\"ignore/manifest.json\"))'; let other=`new Worker('ignore.js')`");
 sample('fetch(config.name);new Worker(path);fetch(folder + "/manifest.json"); fetch("partial/manifest.json"+suffix)');
 sample('let extensionfetch = other; extensionfetch("ignored/manifest.json"); const fetcher="fetch";');
+
+// Apply the production declaration and URL expressions to the exact native
+// fixture. RegExp.index and NSRegularExpression locations both use UTF-16.
+const bindings = swift.split('private static let workerBindings = ')[1].match(/pattern: #"(.*)"#/)[1];
+const bindingExpression = new RegExp(bindings.slice(4),'gs');
+function boundWorker(script,...expected) {
+  const blocks=[new Map()], offsets=new Set();
+  for(const m of script.matchAll(bindingExpression)) {
+    const block=blocks.at(-1);
+    if(m[1]) block.set(m[1],m.index+m[0].length);
+    else if(m[2] && block.has(m[2])) offsets.add(block.get(m[2]));
+    else if(m[3]==='{') blocks.push(new Map());
+    else if(m[3]==='}' && blocks.length>1) blocks.pop();
+  }
+  const paths=[...script.matchAll(expression)].filter(m=>m[4] && offsets.has(m.index)).map(m=>m[4]);
+  assert.deepEqual(paths,expected);
+  total++;
+}
+const native=readFileSync(new URL('../Tests/YueJingHostTests/StoryTavernBrowserTests.swift',import.meta.url),'utf8');
+const lazy=native.split('"/sample/dist/shared/lazy.js": #"""')[1].split('"""#')[0];
+boundWorker(lazy,'../assets/compute.js');
+boundWorker('/* 🫧 */ const $src = new URL("./compute.mjs", import.meta.url); new SharedWorker($src.href);','./compute.mjs');
+boundWorker('const a=new URL("./ordinary.js",import.meta.url); // new Worker(a)\n "new Worker(a)"');
+boundWorker('function f(){const src=new URL("./unused.js",import.meta.url)} function g(src){new Worker(src)}');
+boundWorker('let url=new URL("./changed.js",import.meta.url); url=other; new Worker(url);');
+boundWorker('const url=new URL("./unused.js",import.meta.url); new Worker(url + suffix);');
+boundWorker('const url=new URL("./unused.js",import.meta.url); new Worker(other);');
 console.log('OFFLINE_BUILD_MANIFEST discovery='+total+' native=0 network=0 externalCode=0');

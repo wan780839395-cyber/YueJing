@@ -296,21 +296,23 @@ struct LibraryManagementOptions: View {
                 }
                 .accessibilityHidden(true)
 
-                HStack(alignment: .center, spacing: 4) {
-                    VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
                         Text(option.title)
                             .font(.subheadline.weight(selected ? .bold : .medium))
                             .foregroundStyle(appearance.foreground)
-                        Text(option.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                            .lineLimit(dynamicType.isAccessibilitySize ? 2 : 1)
+                        Spacer(minLength: 0)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.subheadline)
+                            .foregroundStyle(selected ? appearance.accent : appearance.secondary.opacity(0.45))
+                            .accessibilityHidden(true)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .font(.subheadline)
-                        .foregroundStyle(selected ? appearance.accent : appearance.secondary.opacity(0.45))
-                        .accessibilityHidden(true)
+                    Text(dynamicType.isAccessibilitySize ? option.subtitle
+                         : option.subtitle.replacingOccurrences(of: " · ", with: "\n"))
+                        .font(.caption2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(10)

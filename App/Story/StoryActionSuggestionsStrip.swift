@@ -40,6 +40,7 @@ struct StoryActionSuggestionsStrip: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.accent)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("story.suggestions.section")
                 Spacer(minLength: 6)
                 Text("点选填入草稿，可继续编辑")
                     .font(.caption2)
@@ -142,7 +143,6 @@ struct StoryActionSuggestionsStrip: View {
             }
         }
         .padding(.top, 2)
-        .accessibilityIdentifier("story.suggestions.section")
     }
 
     private func draftConflictBanner(choice: String) -> some View {

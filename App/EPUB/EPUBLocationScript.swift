@@ -1188,6 +1188,16 @@ enum EPUBLocationScript {
             return result;
         }
 
+        function isNetworkImageInPublication(img) {
+            // The native content rules and publication CSP both prohibit HTTP(S).
+            // Inspect the browser's selected URL without rewriting or retrying it.
+            if (window.location.protocol !== "yjepub:") { return false; }
+            try {
+                var protocol = new URL(img.currentSrc || img.src, document.baseURI).protocol;
+                return protocol === "https:" || protocol === "http:";
+            } catch (_) { return false; }
+        }
+
         function waitForImagesAndTwoFrames(expectedSession, expectedEpoch, done) {
             var imagesStarted = diagnosticNow(), expectedGeneration = state.syncGeneration;
             recordDiagnostic("initial-images-start");
@@ -1206,7 +1216,7 @@ enum EPUBLocationScript {
             var images = Array.prototype.slice.call(document.images || []);
             if (images.length === 0) { proceed(); return; }
             Promise.all(images.map(function(img) {
-                return waitForImage(img, 10000, false);
+                return waitForImage(img, 10000, false, isNetworkImageInPublication(img));
             })).then(proceed).catch(function() {
                 if (!live()) { return; }
                 cancelImagePreloads();
@@ -1324,7 +1334,7 @@ enum EPUBLocationScript {
             cancels.forEach(function(cancel) { cancel(); });
         }
 
-        function waitForImage(img, budget, removeSourceOnCancel) {
+        function waitForImage(img, budget, removeSourceOnCancel, networkDenied) {
             return new Promise(function(resolve, reject) {
                 var imageStarted = diagnosticNow(), finished = false, decoding = false;
                 recordDiagnostic("image-start");
@@ -1338,7 +1348,8 @@ enum EPUBLocationScript {
                 function finish(ok, cancelled) {
                     if (finished) { return; }
                     finished = true;
-                    recordDiagnostic(cancelled ? "image-cancelled" : ok ? "image-ready" : "image-failed", diagnosticNow() - imageStarted);
+                    var outcome = cancelled ? "image-cancelled" : !ok ? "image-failed" : networkDenied ? "image-blocked" : "image-ready";
+                    recordDiagnostic(outcome, diagnosticNow() - imageStarted);
                     window.clearTimeout(timer);
                     img.removeEventListener("load", loaded);
                     img.removeEventListener("error", failed);
@@ -1346,10 +1357,15 @@ enum EPUBLocationScript {
                     if (index >= 0) { state.imageCancels.splice(index, 1); }
                     if (ok) { resolve(); } else { reject(new Error("image-not-ready")); }
                 }
-                function failed() { finish(false); }
+                // A blocked network image can settle without pixels. A decoded
+                // external image, a broken book image or a timeout still fails.
+                function failed() {
+                    finish(networkDenied === true && img.naturalWidth === 0 && img.naturalHeight === 0 &&
+                        isNetworkImageInPublication(img));
+                }
                 function loaded() {
                     if (finished || decoding) { return; }
-                    if (!img.naturalWidth) { finish(false); return; }
+                    if (networkDenied || !img.naturalWidth) { finish(false); return; }
                     decoding = true;
                     if (typeof img.decode === "function") {
                         Promise.resolve().then(function() { return img.decode(); }).then(function() {
@@ -1361,7 +1377,9 @@ enum EPUBLocationScript {
                 state.imageCancels.push(cancel);
                 img.addEventListener("load", loaded);
                 img.addEventListener("error", failed);
-                if (img.complete) { loaded(); }
+                if (img.complete) {
+                    if (img.naturalWidth) { loaded(); } else { failed(); }
+                }
             });
         }
         function preloadChapter(chapter) {

@@ -36,10 +36,18 @@ final class StoryPluginFileExport: NSObject, ObservableObject, WKDownloadDelegat
     private var temporaryFile: URL?
     private var expectedLength: Int64?
 
-    static func accepts(url: URL, scheme: String, host: String, port: Int) -> Bool {
-        guard scheme == "https", host == "localhost", port == 0 || port == 443 else { return false }
+    static func accepts(url: URL, scheme: String, host: String, port: Int, packagePage: Bool = false) -> Bool {
+        guard host == "localhost" else { return false }
+        let prefixes: [String]
+        if packagePage {
+            guard scheme == StoryTavernBundleMount.scheme, port == 0 else { return false }
+            prefixes = ["blob:" + StoryTavernBrowserRuntime.pageAddress(hasBundles: true)]
+        } else {
+            guard scheme == "https", port == 0 || port == 443 else { return false }
+            prefixes = ["blob:https://localhost/", "blob:https://localhost:443/"]
+        }
         let raw = url.absoluteString
-        for prefix in ["blob:https://localhost/", "blob:https://localhost:443/"] where raw.hasPrefix(prefix) {
+        for prefix in prefixes where raw.hasPrefix(prefix) {
             let suffix = String(raw.dropFirst(prefix.count))
             guard let id = UUID(uuidString: suffix) else { return false }
             return id.uuidString.lowercased() == suffix.lowercased()
@@ -104,13 +112,19 @@ final class StoryPluginFileExport: NSObject, ObservableObject, WKDownloadDelegat
         return validAppearanceData(data, suffix: url.pathExtension)
     }
 
-    func policy(for action: WKNavigationAction, in web: WKWebView,
+    func policy(for action: WKNavigationAction, in web: WKWebView, packagePage: Bool = false,
                 stillPresented: @escaping @MainActor () -> Bool) -> WKNavigationActionPolicy {
         guard action.shouldPerformDownload, action.sourceFrame.webView === web, stillPresented(),
               mode == .panel || action.sourceFrame.isMainFrame else { return .cancel }
+        // Mounted package documents use a distinct origin. Their child frames
+        // and opaque blob:null URLs cannot request a download on the host's behalf.
+        if packagePage {
+            guard mode == .panel, action.sourceFrame.isMainFrame else { return .cancel }
+        }
         let source = action.sourceFrame.securityOrigin
         guard let url = action.request.url,
-              Self.accepts(url: url, scheme: source.protocol, host: source.host, port: source.port) else {
+              Self.accepts(url: url, scheme: source.protocol, host: source.host, port: source.port,
+                           packagePage: packagePage) else {
             notice = "仅支持本机扩展页生成的文件。"
             return .cancel
         }

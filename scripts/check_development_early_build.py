@@ -22,6 +22,7 @@ def exercise(fault, schemes):
     plan = json.loads((dev.ROOT/dev.PLAN).read_text())
     plan['schema'] = 1
     plan.pop('swift_groups', None)
+    plan.pop('scheme_partitions', None)
     plan.pop('expanded_sha256', None)
     available = {s: [(p, n) for p, names in dev.inventory.FILES.items()
                      if dev.SCHEMES.get(p.split('/')[0]) == s for n in names.split()

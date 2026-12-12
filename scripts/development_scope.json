@@ -1,5 +1,9 @@
 {
   "schema": 2,
+  "scheme_partitions": [
+    "ReaderDomain",
+    "YueJingUI"
+  ],
   "scope": "development-targeted",
   "branch": "dev/workflow-optimization",
   "cases": [

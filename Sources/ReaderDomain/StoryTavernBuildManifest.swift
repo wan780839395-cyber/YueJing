@@ -41,6 +41,36 @@ struct StoryTavernBuildManifest {
     private static let references = try! NSRegularExpression(
         pattern: #"(?s)//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|\bfetch\s*\(\s*(?:([\w$]+(?:\.[\w$]+)*)\s*\(\s*)?['"\x60]([^'"\x60]+)['"\x60](?=\s*[,)])|\bnew\s+(?:Shared)?Worker\s*\(\s*(?:new\s+URL\s*\(\s*["'\x60]{2}\s*\+\s*)?(?:new\s+URL\s*\(\s*)?['"\x60]([^'"\x60]+)['"\x60](?=\s*[,)])|\bnew\s+URL\s*\(\s*['"\x60]([^'"\x60]+)['"\x60]\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)"#
     )
+    // Also recognise "const entry = new URL(..., import.meta.url); new Worker(entry)".
+    // Match the declaration to a consumer in the same block, not the filename or a
+    // similarly named variable in another function. The normal URL scanner below
+    // still requires a literal and checks the package boundary.
+    private static let workerBindings = try! NSRegularExpression(
+        pattern: #"(?s)//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*(?=new\s+URL\s*\()|\bnew\s+(?:Shared)?Worker\s*\(\s*([A-Za-z_$][\w$]*)(?:\.href)?(?=\s*[,)])|([{}])"#
+    )
+
+    private static func boundWorkerURLs(in text: String, range: NSRange) -> Set<Int> {
+        guard text.contains("Worker"), text.contains("const") else { return [] }
+        let source = text as NSString
+        var blocks: [[String: Int]] = [[:]]
+        var locations = Set<Int>()
+        workerBindings.enumerateMatches(in: text, range: range) { match, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
+            guard let match else { return }
+            let block = blocks.count - 1
+            if match.range(at: 1).location != NSNotFound {
+                blocks[block][source.substring(with: match.range(at: 1))] = NSMaxRange(match.range)
+            } else if match.range(at: 2).location != NSNotFound,
+                      let offset = blocks[block][source.substring(with: match.range(at: 2))] {
+                locations.insert(offset)
+            } else if match.range(at: 3).location != NSNotFound {
+                if source.substring(with: match.range(at: 3)) == "{" { blocks.append([:]) }
+                else if block > 0 { blocks.removeLast() }
+            }
+        }
+        return locations
+    }
+
     private static let scripts: Set<String> = ["js", "mjs"]
     private let manifest: URL
     private let prefix: String
@@ -143,6 +173,8 @@ struct StoryTavernBuildManifest {
         var added: [File] = []
         var pending: [String: URL] = [:]
         let range = NSRange(text.startIndex..., in: text)
+        let boundWorkers = Self.boundWorkerURLs(in: text, range: range)
+        try Task.checkCancellation()
         for match in Self.references.matches(in: text, range: range) {
             try Task.checkCancellation()
             guard let slot = (2...4).first(where: { match.range(at: $0).location != NSNotFound }),
@@ -152,8 +184,8 @@ struct StoryTavernBuildManifest {
             let path = String(text[span].prefix { $0 != "?" && $0 != "#" })
             if path.contains("${") { continue }
             let leaf = (path as NSString).lastPathComponent.lowercased()
-            if slot == 3 || (slot == 4 && leaf.contains("worker") && Self.scripts.contains((leaf as NSString).pathExtension)) {
-                guard Self.scripts.contains((leaf as NSString).pathExtension) else { continue }
+            let workerURL = slot == 4 && (boundWorkers.contains(match.range.location) || leaf.contains("worker"))
+            if (slot == 3 || workerURL) && Self.scripts.contains((leaf as NSString).pathExtension) {
                 let worker = try resolve(path, base: source, types: Self.scripts, fromSource: true)
                 workerEntries.insert(worker.path)
                 // Only a directly quoted argument needs an alias. In
@@ -170,7 +202,7 @@ struct StoryTavernBuildManifest {
                 pending[worker.path] = worker
                 continue
             }
-            guard leaf == "manifest.json" || leaf.hasSuffix("-manifest.json") else { continue }
+            guard slot != 3, leaf == "manifest.json" || leaf.hasSuffix("-manifest.json") else { continue }
             let required = match.range(at: 1).location != NSNotFound
             let url: URL
             do { url = try resolve(path, base: required ? manifest : source, types: ["json"], fromSource: !required) }

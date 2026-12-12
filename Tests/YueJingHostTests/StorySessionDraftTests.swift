@@ -131,5 +131,14 @@ struct StorySessionDraftTests {
         #expect(insert.replacement == "**" && insert.after == NSRange(location: end.location + 1, length: 0))
         let splitSurrogate = NSRange(location: 2, length: 0)
         #expect(StoryDraftInsertion(text: text, selection: splitSurrogate, opening: "(", closing: ")") == nil)
+        for offset in 0...text.utf16.count {
+            let caret = NSRange(location: offset, length: 0)
+            let edit = StoryDraftInsertion(text: text, selection: caret, opening: "(", closing: ")")
+            // The accent and the astronaut must each stay one whole character.
+            let valid = [0, 1, 3, 5, 12, 13].contains(offset)
+            #expect((edit != nil) == valid)
+        }
+        let halfAccent = NSRange(location: prefix.utf16.count, length: 1)
+        #expect(StoryDraftInsertion(text: text, selection: halfAccent, opening: "(", closing: ")") == nil)
     }
 }

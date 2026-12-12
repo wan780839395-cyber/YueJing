@@ -16,6 +16,20 @@ struct StoryPluginFileExportTests {
         #expect(!StoryPluginFileExport.accepts(url: blob, scheme: "https", host: "remote.invalid", port: 443))
         #expect(!StoryPluginFileExport.accepts(url: blob, scheme: "https", host: "localhost", port: 8080))
         #expect(!StoryPluginFileExport.accepts(url: blob, scheme: "http", host: "localhost", port: 0))
+        let mounted = try #require(URL(string: "blob:yuejing-st://localhost/" + token))
+        #expect(StoryPluginFileExport.accepts(url: mounted, scheme: "yuejing-st", host: "localhost",
+                                              port: 0, packagePage: true))
+        #expect(!StoryPluginFileExport.accepts(url: mounted, scheme: "yuejing-st", host: "localhost", port: 0))
+        #expect(!StoryPluginFileExport.accepts(url: mounted, scheme: "yuejing-st", host: "bundle",
+                                               port: 0, packagePage: true))
+        #expect(!StoryPluginFileExport.accepts(url: mounted, scheme: "yuejing-st", host: "localhost",
+                                               port: 443, packagePage: true))
+        for prefix in ["blob:null/", "blob:https://localhost/", "blob:yuejing-st://bundle/",
+                       "blob:yuejing-st://localhost@remote.invalid/", "blob:yuejing-st://localhost/other/"] {
+            let other = try #require(URL(string: prefix + token))
+            #expect(!StoryPluginFileExport.accepts(url: other, scheme: "yuejing-st", host: "localhost",
+                                                   port: 0, packagePage: true))
+        }
         for other in ["blob:null/", "blob:https://remote.invalid/", "blob:https://localhost@remote.invalid/",
                       "https://localhost/", "blob:https://localhost/folder/", "file:///"] {
             let url = try #require(URL(string: other + token))
@@ -57,13 +71,16 @@ struct StoryPluginFileExportTests {
     @MainActor
     private final class Probe: NSObject, WKNavigationDelegate {
         let files: StoryPluginFileExport
+        let packagePage: Bool
         var active = true
         var receivedDownload = false
         var childSource = false
         var rejectedNavigation = false
+        var localPackageBlob = false
 
-        init(mode: StoryPluginFileExport.Mode) {
+        init(mode: StoryPluginFileExport.Mode, packagePage: Bool) {
             files = StoryPluginFileExport(mode: mode)
+            self.packagePage = packagePage
             super.init()
         }
 
@@ -71,9 +88,13 @@ struct StoryPluginFileExportTests {
             if action.shouldPerformDownload {
                 receivedDownload = true
                 childSource = !action.sourceFrame.isMainFrame
-                return files.policy(for: action, in: webView) { [weak self] in self?.active == true }
+                let origin = action.sourceFrame.securityOrigin
+                localPackageBlob = origin.protocol == "yuejing-st" && origin.host == "localhost"
+                    && action.request.url?.absoluteString.hasPrefix("blob:yuejing-st://localhost/") == true
+                return files.policy(for: action, in: webView, packagePage: packagePage) { [weak self] in self?.active == true }
             }
-            if let url = action.request.url, ["about:blank", "about:srcdoc", "https://localhost/"].contains(url.absoluteString),
+            let base = StoryTavernBrowserRuntime.pageAddress(hasBundles: packagePage)
+            if let url = action.request.url, ["about:blank", "about:srcdoc", base].contains(url.absoluteString),
                action.navigationType == .other { return .allow }
             rejectedNavigation = true
             return .cancel
@@ -91,6 +112,10 @@ struct StoryPluginFileExportTests {
                            data: Data("首行\r\n转述📜\n".utf8))
         try await exercise(source: .parentAnchor, name: "binary.epub", mime: "application/epub+zip",
                            data: Data([0x50, 0x4b, 3, 4, 0, 0xff, 0x80, 0, 0x1a]))
+        try await exercise(source: .main, name: "mounted.txt", mime: "text/plain",
+                           data: Data("本地扩展\r\n原样输出📎".utf8), packagePage: true)
+        try await exercise(source: .child, name: "subpage.txt", mime: "text/plain",
+                           data: Data("unapproved".utf8), packagePage: true)
     }
 
     @Test func hiddenPanelCannotStageAFile() async throws {
@@ -116,7 +141,8 @@ struct StoryPluginFileExportTests {
     private enum Source { case main, child, parentAnchor }
 
     private func exercise(source: Source, name: String, mime: String, data: Data, active: Bool = true,
-                          mode: StoryPluginFileExport.Mode = .panel, rejectsContent: Bool = false) async throws {
+                          mode: StoryPluginFileExport.Mode = .panel, rejectsContent: Bool = false,
+                          packagePage: Bool = false) async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let root = UIViewController()
@@ -124,8 +150,11 @@ struct StoryPluginFileExportTests {
         window.isHidden = false
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        if packagePage {
+            config.setURLSchemeHandler(StoryPluginBundleSchemeHandler(), forURLScheme: StoryPluginBundleSchemeHandler.scheme)
+        }
         let web = WKWebView(frame: window.bounds, configuration: config)
-        let delegate = Probe(mode: mode)
+        let delegate = Probe(mode: mode, packagePage: packagePage)
         delegate.active = active
         web.navigationDelegate = delegate
         root.view.addSubview(web)
@@ -156,14 +185,19 @@ struct StoryPluginFileExportTests {
         setTimeout(()=>source.URL.revokeObjectURL(url), 4000);
         </script></body></html>
         """
-        web.loadHTMLString(script, baseURL: URL(string: "https://localhost/"))
+        let address = StoryTavernBrowserRuntime.pageAddress(hasBundles: packagePage)
+        web.loadHTMLString(script, baseURL: URL(string: address))
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
-        let permitted = active && (mode == .panel || source == .main)
+        let permitted = active && (mode == .panel || source == .main) && (!packagePage || source == .main)
         while ContinuousClock.now < deadline && delegate.files.offer == nil && delegate.files.notice == nil
                 && !delegate.rejectedNavigation && (permitted || !delegate.receivedDownload) {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(delegate.receivedDownload && !delegate.rejectedNavigation)
+        if packagePage {
+            #expect(delegate.childSource == (source == .child))
+            if source == .main { #expect(delegate.localPackageBlob) }
+        }
         guard permitted else {
             #expect(delegate.files.attempt == nil && delegate.files.offer == nil)
             return

@@ -23,6 +23,61 @@ def require(value, message):
         raise ValueError(message)
 
 
+def bookmark_lifecycle(model):
+    # Bound each probe to one production method. Search and toolbar jumps also use
+    # navigationContext / preparedJump, and must not satisfy a missing bookmark check.
+    def method(name):
+        match = re.search(r'^    (?:private )?func ' + name + r'\(.*?^    }$', model, re.M | re.S)
+        require(match, 'bookmark method missing: ' + name)
+        return ' '.join(re.sub(r'//[^\n]*', '', match[0]).split())
+
+    def ordered(name, *steps):
+        body = method(name)
+        for step in steps:
+            _, found, body = body.partition(step)
+            require(found, name + ': missing or reordered ' + step)
+
+    ordered('navigationContext', 'BookmarkPanelContext(presentation: presentation, life: lifecycle,',
+            'generation: generation', 'positionRevision: positionRevision', 'owner: owner',
+            'controller: viewport.controller.map(ObjectIdentifier.init)',
+            'binding: viewport.controller?.sceneBindingID', 'window: window?.id')
+    ordered('bookmarkViewportIsCurrent', 'viewport.controller.map(ObjectIdentifier.init) == context.controller &&',
+            'viewport.controller?.sceneBindingID == context.binding')
+    ordered('bookmarkOwnerIsCurrent', 'bookmarkContext?.presentation == context.presentation',
+            'lifecycle == context.life', 'reader === context.owner', '!closing && !suspended && !exitSaveFailed',
+            'viewport.interactionActive && bookmarkViewportIsCurrent(context)')
+    ordered('bookmarkPositionIsCurrent', 'guard bookmarkOwnerIsCurrent(context), !loading, !layoutNeedsRefresh,',
+            'navigationGate.navigation == nil, !viewport.interacting,',
+            'generation == context.generation, positionRevision == context.positionRevision,',
+            'let id = context.window, window?.id == id,',
+            'viewport.controller?.window?.id == id, navigationGate.isDisplayed(window: id) else { return false }')
+    ordered('visibleChanged', 'if anchor != value { bookmarks.invalidatePosition(); preparedJump = nil',
+            'positionRevision &+= 1 }', 'anchor = value')
+    ordered('windowApplied', 'guard !closing, !suspended, window?.id == id else { return }',
+            'guard viewport.controller?.window?.id == id else {',
+            'if let context = bookmarkContext, let presentation = context.presentation, !bookmarkViewportIsCurrent(context) {',
+            'endBookmarkPanel(presentation, notify: false, resumeSpeechFollow: false) } return }',
+            'if pendingSpeechFollow?.window == id', '!bookmarkOwnerIsCurrent(context)',
+            'endBookmarkPanel(context.presentation, notify: false)', 'navigationGate.applied(window: id)')
+    ordered('endBookmarkPanel', 'if let presentation, bookmarkContext?.presentation != presentation { return }',
+            'bookmarks.dismiss(presentation: presentation)', 'bookmarkContext = nil', 'preparedJump = nil')
+    valid = 'guard bookmarkPositionIsCurrent(context) else { throw BookmarkJumpError.stateChanged }'
+    ordered('prepareBookmarkWindow', 'panel.presentation == presentation, bookmarkOwnerIsCurrent(panel)',
+            'let context = navigationContext(owner: panel.owner, presentation: presentation)', 'preparedJump = nil',
+            valid, 'try await context.owner.bookmarkAnchor(', 'try request.check()', valid,
+            'try await context.owner.window(', 'try request.check()', valid,
+            'preparedJump = (rendered.id, context, false)', 'return rendered')
+    require(not re.search(r'\b(?:anchor|window)\s*=(?!=)', method('prepareBookmarkWindow')),
+            'prepare mutates current position/window')
+    ordered('applyBookmarkWindow', 'guard let jump = preparedJump, jump.window == rendered.id,',
+            'jump.context.presentation == presentation, bookmarkPositionIsCurrent(jump.context),',
+            'rendered.anchor.bookID == jump.context.owner.book.id,',
+            'rendered.anchor.versionID == jump.context.owner.book.versionID else { return false }',
+            'preparedJump = nil', 'applyNavigationWindow(rendered, effect: effect)')
+    ordered('applyNavigationWindow', 'navigationGate.begin()',
+            'navigationGate.expect(window: rendered.id, navigation: navigation)', 'window = rendered')
+
+
 def contracts(text):
     required = {
         DOMAIN + "LibrarySchema.swift": [
@@ -46,19 +101,15 @@ def contracts(text):
         DOMAIN + "ReadingBookmarkPage.swift": ['pageSize = 32'],
         DOMAIN + "BookmarkRequest.swift": ['NSLock()', 'Task.checkCancellation()', 'lock.lock()', 'lock.unlock()'],
         APP + "ReaderViewController.swift": ['func bookmarkAnchor()', '!restoring, !interacting', 'let visible = actualVisibleAnchor()'],
-        APP + "ReaderViewModel.swift": ['func prepareBookmarkWindow(', 'func applyBookmarkWindow(',
-            'preparedBookmarkWindow == rendered.id', 'bookmarkPositionIsCurrent(context)',
-            'viewport.controller?.sceneBindingID == context.binding', 'navigationGate.expect(window: rendered.id, navigation: navigation)',
-            'let panel = bookmarkContext', 'let context = BookmarkPanelContext(presentation: presentation, life: lifecycle,',
-            'preparedBookmarkContext = context', 'let context = preparedBookmarkContext',
-            'if anchor != value', 'func refreshBookmarkCapture('],
+        APP + "ReaderViewModel.swift": ['let panel = bookmarkContext', 'func refreshBookmarkCapture('],
         APP + "ReaderBookmarksViewModel.swift": ['@MainActor', 'ObservableObject', 'cancelOperation()',
             'defer { finish(operation.id) }', 'operationID == id', 'reader === owner',
             'if activity == .adding { cancelOperation() }', 'func rename(', 'catch is ReaderViewModel.BookmarkJumpError'],
         APP + "ReaderBookmarksView.swift": ['.confirmationDialog(', 'role: .destructive',
             '.buttonStyle(.borderless)', 'reader.bookmarks.confirmDelete', 'reader.bookmarks.empty',
             'Text(bookmark.displayTitle)', 'reader.bookmarks.confirmRename', 'ReadingBookmark.validatedCustomName(editedName)'],
-        APP + "ReaderContentsSheet.swift": ['showingBookmarks = false', 'ReaderDirectorySheet(', 'ReaderBookmarksView(',
+        APP + "ReaderContentsSheet.swift": ['activeTab: ContentsTab = .directory', 'if activeTab == .bookmarks {',
+            'ReaderDirectorySheet(', 'ReaderBookmarksView(',
             'model.refreshBookmarkCapture(presentationID)'],
         APP + "ReaderScreen.swift": ['model.beginBookmarkPanel(id)', 'model.endBookmarkPanel(old)', 'selectedBookmark: selectBookmark'],
     }
@@ -74,11 +125,7 @@ def contracts(text):
         require(not re.search(r'\b(?:saveProgress|savePreferences|finishReading)\s*\(', appended),
                 path + ': bookmark operations write reader state')
     require('saveProgress(' not in text[APP + 'ReaderBookmarksViewModel.swift'], 'UI bookmark mutation writes progress')
-    prepare = text[APP + 'ReaderViewModel.swift'].split('func prepareBookmarkWindow(', 1)[1].split('func applyBookmarkWindow(', 1)[0]
-    require(prepare.index('let context = BookmarkPanelContext(') < prepare.index('bookmarkPositionIsCurrent(context)'),
-            'jump still uses stale add context')
-    require(prepare.count('bookmarkPositionIsCurrent(context)') == 3, 'jump lease missing await boundary checks')
-    require(not re.search(r'\b(?:anchor|window) =', prepare), 'prepare mutates current position/window')
+    bookmark_lifecycle(text[APP + 'ReaderViewModel.swift'])
     same_position = text[DOMAIN + 'ReadingBookmark.swift'].split('func hasSamePosition(', 1)[1].split('public init(', 1)[0]
     require('customName' not in same_position and 'rawByteOffset == other.rawByteOffset' in same_position,
             'rename must not invalidate strict anchor identity')
@@ -232,10 +279,19 @@ def negative_contracts(text):
         (DOMAIN + 'LibraryStore.swift', 'book.activeSession == session.id', 'true'),
         (DOMAIN + 'OpenedReader.swift', 'start == utf16.value', 'true'),
         (DOMAIN + 'LibrarySchema.swift', 'UNIQUE (bookID, versionID, unit, rawByteOffset)', ''),
-        (APP + 'ReaderViewModel.swift', 'preparedBookmarkWindow == rendered.id', 'true'),
+        (APP + 'ReaderViewModel.swift', 'jump.window == rendered.id', 'true'),
         (APP + 'ReaderBookmarksView.swift', '.confirmationDialog(', '.alert('),
         (DOMAIN + 'LibraryStore.swift', 'UPDATE bookmarks SET customName = ? WHERE id = ? AND bookID = ?', 'UPDATE bookmarks SET customName = ? WHERE id = ?'),
-        (APP + 'ReaderViewModel.swift', 'preparedBookmarkContext = context', ''),
+        (APP + 'ReaderViewModel.swift', 'preparedJump = (rendered.id, context, false)', ''),
+        (APP + 'ReaderViewModel.swift', 'navigationContext(owner: panel.owner, presentation: presentation)', 'panel'),
+        (APP + 'ReaderViewModel.swift', 'jump.context.presentation == presentation', 'true'),
+        (APP + 'ReaderViewModel.swift', 'positionRevision == context.positionRevision', 'true'),
+        (APP + 'ReaderViewModel.swift', 'guard bookmarkPositionIsCurrent(context) else { throw BookmarkJumpError.stateChanged }', 'guard true else { throw BookmarkJumpError.stateChanged }'),
+        (APP + 'ReaderViewModel.swift', '!bookmarkViewportIsCurrent(context)', 'true'),
+        (APP + 'ReaderViewModel.swift', 'viewport.controller?.sceneBindingID == context.binding', 'true'),
+        (APP + 'ReaderViewModel.swift', 'endBookmarkPanel(presentation, notify: false, resumeSpeechFollow: false)', ''),
+        (APP + 'ReaderViewModel.swift', 'guard viewport.controller?.window?.id == id else {', 'guard true else {'),
+        (APP + 'ReaderContentsSheet.swift', 'activeTab: ContentsTab = .directory', 'activeTab: ContentsTab = .bookmarks'),
         (APP + 'ReaderViewModel.swift', 'if anchor != value', 'if true'),
         (APP + 'ReaderBookmarksView.swift', 'reader.bookmarks.confirmRename', 'missingRename'),
         (DOMAIN + 'ReadingBookmark.swift', 'name.count <= 80', 'true'),
@@ -245,8 +301,10 @@ def negative_contracts(text):
         (APP + 'ReaderBookmarksView.swift', 'if active && model.canAdd { editName() }', 'if active { model.add() }'),
         (APP + 'ReaderBookmarksView.swift', 'editor.presentation == presentationID', 'true'),
     ]
+    contracts(text)  # A broken baseline must never count as rejecting a mutation.
     for path, before, after in mutations:
         changed = dict(text); changed[path] = changed[path].replace(before, after)
+        require(changed[path] != text[path], 'Negative fixture no longer changes production: ' + before)
         try:
             contracts(changed)
         except ValueError:

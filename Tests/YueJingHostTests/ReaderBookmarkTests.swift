@@ -207,6 +207,9 @@ struct ReaderBookmarkTests {
             #expect(!model.applyBookmarkWindow(prepared, presentation: presentation))
             try await waitUntil { model.window?.id != controller.window?.id }
             let reflowed = try #require(model.window)
+            // The viewport has not yet applied the new layout, but still owns this panel.
+            model.windowApplied(reflowed.id)
+            #expect(model.bookmarks.owns(presentation) && !model.bookmarks.canAdd)
             apply(reflowed, to: model, controller: controller, navigation: false)
             // Old prepared result stays rejected, but a NEW request after reflow is valid.
             #expect(!model.applyBookmarkWindow(prepared, presentation: presentation))
@@ -216,15 +219,39 @@ struct ReaderBookmarkTests {
             model.endBookmarkPanel(presentation)
             let current = UUID()
             model.beginBookmarkPanel(current)
+            let displaced = try await model.prepareBookmarkWindow(
+                id: saved.id, presentation: current, request: BookmarkRequest())
             let replacement = ReaderViewController()
             model.viewport.attach(replacement)
+            #expect(replacement.window == nil)
             #expect(!model.bookmarks.owns(current) && !model.bookmarks.canAdd)
             await #expect(throws: LibraryError.invalidAnchor) {
                 try await model.prepareBookmarkWindow(id: saved.id, presentation: current, request: BookmarkRequest())
             }
             model.windowApplied(reflowed.id)
             #expect(model.bookmarks.presentationID == nil)
+            #expect(!model.applyBookmarkWindow(displaced, presentation: current))
+            #expect(model.window?.id == reflowed.id && replacement.window == nil)
+
+            // A late close or repeat callback cannot cancel a new owner's queued load.
+            let pending = UUID()
+            model.beginBookmarkPanel(pending)
+            model.bookmarks.show()
+            model.endBookmarkPanel(current)
+            model.windowApplied(reflowed.id)
+            #expect(model.bookmarks.owns(pending) && model.bookmarks.isBusy)
+            #expect(model.viewport.controller === replacement && !model.bookmarks.canAdd)
             model.viewport.attach(controller)
+            model.windowApplied(reflowed.id)
+            #expect(model.bookmarks.presentationID == nil && !model.bookmarks.isBusy)
+            let restored = UUID()
+            model.beginBookmarkPanel(restored)
+            model.endBookmarkPanel(pending)
+            model.windowApplied(displaced.id)
+            model.bookmarks.show()
+            try await waitUntil { !model.bookmarks.isBusy }
+            #expect(model.bookmarks.owns(restored))
+            #expect(model.bookmarks.page?.items.first?.id == saved.id)
             model.beginBookmarkPanel(UUID())
             model.viewport.setInteractionActive(false)
             #expect(!model.bookmarks.canAdd)

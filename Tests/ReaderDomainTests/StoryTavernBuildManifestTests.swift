@@ -126,12 +126,23 @@ struct StoryTavernBuildManifestTests {
                 new SharedWorker( './task.js?cache=2' );
                 new Worker("./local.js#entry");
                 new Worker(new URL("../assets/thread.js?cache=3",import.meta.url));
+                const url=new URL("../assets/compute.js?cache=4",import.meta.url);
+                const w=window.task=new Worker(url,{type:"module"});
+                const shared=new URL("./helper.mjs", import.meta.url);
+                new SharedWorker(shared.href);
+                const unused=new URL("./ignore.js",import.meta.url);
+                // new Worker(unused)
+                const example="new Worker(unused)";
             }
+            function unrelated() { const url=new URL("./not-used.js",import.meta.url); }
+            function dynamic(url) { new Worker(url); }
             """#,
             "dist/host/task.js": "/* first */",
             "dist/shared/task.js": "/* second */",
             "dist/shared/local.js": "/* third */",
             "dist/assets/thread.js": "/* fourth */",
+            "dist/assets/compute.js": "self.onmessage=()=>postMessage(5);",
+            "dist/shared/helper.mjs": "self.onconnect=()=>{};",
             "pages/info.html": #"<img src="./icon.svg?v=2">"#,
             "pages/icon.svg": "<svg/>"
         ]
@@ -148,6 +159,9 @@ struct StoryTavernBuildManifestTests {
         #expect(bundle.workerAliases?["./local.js"] == ["dist/shared/local.js"])
         #expect(bundle.workerAliases?.count == 2)
         #expect(bundle.workerPaths?.contains("dist/assets/thread.js") == true)
+        #expect(bundle.workerPaths?.contains("dist/assets/compute.js") == true)
+        #expect(bundle.workerSources["dist/assets/compute.js"] == files["dist/assets/compute.js"])
+        #expect(bundle.workerPaths?.contains("dist/shared/helper.mjs") == true)
         let data = try JSONEncoder().encode(bundle)
         let restored = try JSONDecoder().decode(StoryPluginBundleStorage.Bundle.self, from: data)
         #expect(restored.workerAliases == bundle.workerAliases)
@@ -197,6 +211,16 @@ struct StoryTavernBuildManifestTests {
             let requests = await source.requests
             #expect(Set(requests.keys) == ["manifest.json", "main.js", "out/manifest.json"])
         }
+        let source = Source([
+            "manifest.json": #"{"name":"outside","js":"main.js"}"#,
+            "main.js": #"const src=new URL("../other/compute.js",import.meta.url); new Worker(src);"#
+        ])
+        do {
+            _ = try await StoryTavernRemoteInstaller.prepareForOpenHost(from: root) { try await source.read($0) }
+            Issue.record("Accepted an out-of-package worker URL")
+        } catch StoryTavernBuildManifest.Failure.outside {}
+        let requests = await source.requests
+        #expect(Set(requests.keys) == ["manifest.json", "main.js"])
     }
 
     @Test func declaredModulesCannotImportFilesAboveTheRoot() async throws {

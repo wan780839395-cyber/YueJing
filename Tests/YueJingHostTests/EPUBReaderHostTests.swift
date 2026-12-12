@@ -416,6 +416,7 @@ struct EPUBReaderHostTests {
               <body onload="window.__onloadExecuted = 'yes'">
                 <img id="ext-probe" src="https://example.com/evil.png" onerror="window.__onerrorExecuted = 'yes'"/>
                 \(spansMarkup)
+                <img id="book-probe" src="../images/cover.png" alt="Local illustration"/>
               </body>
             </html>
             """
@@ -439,20 +440,27 @@ struct EPUBReaderHostTests {
                 #expect(controller.webView.configuration.defaultWebpagePreferences.allowsContentJavaScript == false)
                 #expect(payload.kind == .ready)
                 #expect(payload.epoch == token.epoch)
+                #expect(payload.sessionID == token.sessionID && payload.path == path)
                 #expect(payload.visibleText.contains("EPUB_CH1_START"))
+                #expect(controller.resourceHandler.servedPaths.contains("OEBPS/images/cover.png"))
 
                 let check = try await controller.evaluateLocatorJavaScriptForTesting(
                     """
                     (function() {
                         var ext = document.getElementById('ext-probe');
+                        var book = document.getElementById('book-probe');
                         return {
                             locatorInstalled: Boolean(window.__yjEpubInstalled),
+                            networkBlocked: window.__yjEpub.diagnostics().counts["image-blocked"] === 1,
+                            bookLoaded: Boolean(book && book.complete && book.naturalWidth > 0),
                             extWidth: ext ? (ext.naturalWidth || 0) : -1
                         };
                     })();
                     """
                 ) as? [String: Any]
                 #expect(check?["locatorInstalled"] as? Bool == true)
+                #expect(check?["networkBlocked"] as? Bool == true)
+                #expect(check?["bookLoaded"] as? Bool == true)
                 #expect((check?["extWidth"] as? Int ?? -1) == 0)
 
                 let pageGlobals = try await controller.evaluatePageJavaScriptForTesting(

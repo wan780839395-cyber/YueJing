@@ -150,7 +150,7 @@ struct StoryTavernBrowserTests {
     }
 
     @Test func webKitLoadsIsolatedTavernLibrariesAndRejectsMissingExports() async throws {
-        let paths = try await exercise(Self.libraries)
+        let paths = try await exercise(Self.libraries, mountClassic: true)
         #expect(paths == ["/test/box.js"])
     }
 
@@ -202,7 +202,7 @@ struct StoryTavernBrowserTests {
         func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
     }
 
-    private func exercise(_ scenario: String, includeDOM: Bool = false,
+    private func exercise(_ scenario: String, includeDOM: Bool = false, mountClassic: Bool = false,
                           bundle: StoryPluginBundleStorage.Bundle? = nil) async throws -> [String] {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -227,10 +227,12 @@ struct StoryTavernBrowserTests {
             window.isHidden = true
             window.rootViewController = nil
         }
+        let hasBundles = mountClassic || bundle != nil
+        let pageAddress = StoryTavernBrowserRuntime.pageAddress(hasBundles: hasBundles)
         let panelSource = includeDOM ? StoryTaskJSWebViewRepresentable.Coordinator.jQueryShimJS() : ""
         let document = """
         <!doctype html><html><head><meta charset="utf-8">
-        \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: false))
+        \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: false, hasBundles: hasBundles))
         <script>\(panelSource)</script></head><body><textarea id="send_textarea"></textarea>
         <div id="extensions_settings2"></div><div id="yj-current-settings" hidden></div>
         <div id="yj-message-tools" hidden><button id="yj-previous-message"></button>
@@ -268,7 +270,7 @@ struct StoryTavernBrowserTests {
         </script></body></html>
         """
         // Matches the resident document's base. No URLRequest is loaded.
-        web.loadHTMLString(document, baseURL: URL(string: "https://localhost/"))
+        web.loadHTMLString(document, baseURL: URL(string: pageAddress))
         let done = await XCTWaiter.fulfillment(of: [probe.finished], timeout: 15)
         try #require(done == .completed)
         #expect(probe.status == "ok")
@@ -287,6 +289,7 @@ struct StoryTavernBrowserTests {
             "/sample/dist/shared/lazy.js": #"""
             export function start() {
               window.started++;
+              window.entryURL=import.meta.url;
               const url=new URL("../assets/compute.js",import.meta.url);
               const worker=window.worker=new Worker(url,{type:'module'});
               window.result=new Promise((resolve,reject)=>{
@@ -309,6 +312,8 @@ struct StoryTavernBrowserTests {
         let entry = try #require(mount.address(bundle.entryPath))
         let manifest = try #require(bundle.manifest)
         let workers = try #require(bundle.workerPaths)
+        #expect(workers == ["dist/assets/compute.js"])
+        #expect(bundle.workerSources["dist/assets/compute.js"] == fixture["/sample/dist/assets/compute.js"])
         let item: [String: Any] = [
             "id": bundle.pluginID, "bundleRoot": mount.root, "moduleURL": entry,
             "manifest": try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest)),
@@ -324,6 +329,7 @@ struct StoryTavernBrowserTests {
           await host.boot(); await host.boot();
           check(window.started===1 && receipts.filter(m=>m.event==='extension_activate').length===1,
             'single named activation from mounted package');
+          check(window.entryURL===source.bundleRoot+'dist/shared/lazy.js','re-export target keeps its own package URL');
           step='mounted module Worker reply';
           check(await window.result===15 && !receipts.some(m=>m.type==='runtimeIssue'),'mounted worker completed');
         } finally { window.worker?.terminate(); }
@@ -413,12 +419,20 @@ struct StoryTavernBrowserTests {
       await runtime.boot();
       step='host library import';
       const api=await window.__yjImportHost('/lib.js');
+      check(typeof window.TestBox?.wrap==='function' && window.TestBox.wrap('ok')==='[ok]' &&
+            receipts.some(r=>r.type==='libraryLoaded' && r.pluginID==='box'),'classic package loaded');
       check(api.FixtureBox===window.TestBox && !window.FixtureBox &&
             !document.querySelector('script[src]'),'classic package and temporary script cleanup');
+      check(typeof api.FixtureES==='function' && api.FixtureES('ok')==='ok!' &&
+            receipts.some(r=>r.type==='libraryLoaded' && r.pluginID==='module'),'named export loaded');
       check(window.output==='[book]!' && api.default.FixtureES===api.FixtureES &&
             receipts.filter(r=>r.type==='libraryLoaded').length===2,'local ES export and dependent extension');
       check(!window.unexpected && !api.Absent && receipts.some(r=>r.pluginID==='missing' && r.kind==='library') &&
             receipts.some(r=>r.pluginID==='blocked' && r.kind==='dependency'),'missing export and dependency refusal');
+      step='relative resident API on local package page';
+      const status=await window.__yjServiceFetch(new URL('/api/backends/chat-completions/status',location.href),
+                                                 {method:'POST'});
+      check(status?.status===503 && (await status.json()).error==='offline','local status stays on the virtual bridge');
     } finally { URL.revokeObjectURL(moduleURL); }
     """#
 

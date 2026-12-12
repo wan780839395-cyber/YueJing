@@ -666,9 +666,20 @@ final class ReaderViewModel: ObservableObject {
     }
     /// UIKit application completion is not a displayed-pixels/first-paint timestamp.
     func windowApplied(_ id: UUID) {
-        guard !closing, !suspended, window?.id == id, viewport.controller?.window?.id == id else { return }
+        guard !closing, !suspended, window?.id == id else { return }
+        guard viewport.controller?.window?.id == id else {
+            // A callback from the old controller can arrive before its replacement has a window.
+            // Revoke only the displaced panel. The same owner's reflow still awaits UIKit.
+            if let context = bookmarkContext, let presentation = context.presentation,
+               !bookmarkViewportIsCurrent(context) {
+                endBookmarkPanel(presentation, notify: false, resumeSpeechFollow: false)
+            }
+            return
+        }
         if pendingSpeechFollow?.window == id { pendingSpeechFollow = nil }
-        if let context = bookmarkContext, !bookmarkOwnerIsCurrent(context) { endBookmarkPanel(notify: false) }
+        if let context = bookmarkContext, !bookmarkOwnerIsCurrent(context) {
+            endBookmarkPanel(context.presentation, notify: false)
+        }
         let navigation = navigationGate.navigation
         let navigationApplied = navigationGate.applied(window: id)
         if navigationApplied { pendingSpeechAnchor = nil }
@@ -789,8 +800,10 @@ extension ReaderViewModel {
     private func bookmarkOwnerIsCurrent(_ context: BookmarkPanelContext) -> Bool {
         bookmarkContext?.presentation == context.presentation && lifecycle == context.life &&
             reader === context.owner && !closing && !suspended && !exitSaveFailed &&
-            viewport.interactionActive &&
-            viewport.controller.map(ObjectIdentifier.init) == context.controller &&
+            viewport.interactionActive && bookmarkViewportIsCurrent(context)
+    }
+    private func bookmarkViewportIsCurrent(_ context: BookmarkPanelContext) -> Bool {
+        viewport.controller.map(ObjectIdentifier.init) == context.controller &&
             viewport.controller?.sceneBindingID == context.binding
     }
     private func bookmarkPositionIsCurrent(_ context: BookmarkPanelContext) -> Bool {

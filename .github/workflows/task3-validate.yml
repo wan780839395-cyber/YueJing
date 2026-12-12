@@ -69,6 +69,7 @@ jobs:
     outputs:
       device_route: ${{ steps.admit.outputs.device_route }}
       delivery_mode: ${{ steps.privacy.outputs.delivery_mode }}
+      development_partitions: ${{ steps.admit.outputs.development_partitions || '["all"]' }}
     env:
       VALIDATION_SCOPE: ${{ inputs.validation_scope }}
       SCOPE_ACKNOWLEDGEMENT: ${{ inputs.scope_acknowledgement }}
@@ -1577,9 +1578,14 @@ jobs:
   development:
     needs: admission
     if: ${{ inputs.validation_scope == 'development-targeted' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(needs.admission.outputs.development_partitions) }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
+      DEVELOPMENT_PARTITION: ${{ matrix.partition }}
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       VALIDATION_SCOPE: ${{ inputs.validation_scope }}
       DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
@@ -1611,7 +1617,7 @@ jobs:
               search_path.insert(0, 'scripts')
               from workflow_development import selection_summary
               plan = json.loads(Path('scripts/development_scope.json').read_text())
-              data = selection_summary(plan)
+              data = selection_summary(plan, os.environ['DEVELOPMENT_PARTITION'])
               data.update(status='blocked', reason='preparation or execution receipt incomplete',
                           cases=[dict(row, status='blocked', reason='no verified execution receipt') for row in data['selected']])
               path.parent.mkdir(parents=True, exist_ok=True)
@@ -1619,7 +1625,8 @@ jobs:
                   json.dump(data, receipt, indent=2)
           # Keep raw logs, failed assertions and paths in the sealed bundle.
           from collections import Counter
-          summary = {k: data.get(k) for k in ('qualification', 'release_qualified', 'status',
+          summary = {k: data.get(k) for k in ('qualification', 'release_qualified', 'status', 'partition',
+                     'plan_declarations', 'plan_executions', 'plan_invocations',
                      'selected_declarations', 'planned_executions', 'planned_invocations',
                      'native_executions', 'observed_passed_executions', 'not_selected_declarations')}
           summary['declarations'] = Counter(row['status'] for row in data['cases'])
@@ -1631,7 +1638,7 @@ jobs:
         if: ${{ always() && needs.admission.outputs.delivery_mode == 'legacy' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: development-evidence-${{ github.run_id }}-${{ github.sha }}
+          name: ${{ matrix.partition == 'all' && 'development-evidence' || format('development-evidence-{0}', matrix.partition) }}-${{ github.run_id }}-${{ github.sha }}
           path: |
             artifacts/development/
             artifacts/task3/
@@ -1645,7 +1652,7 @@ jobs:
         if: ${{ always() && steps.seal_evidence.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: development-evidence-${{ github.run_id }}-${{ github.sha }}
+          name: ${{ matrix.partition == 'all' && 'development-evidence' || format('development-evidence-{0}', matrix.partition) }}-${{ github.run_id }}-${{ github.sha }}
           path: ${{ runner.temp }}/kokoro-development-evidence/development-evidence.cms
           compression-level: 0
           retention-days: 3

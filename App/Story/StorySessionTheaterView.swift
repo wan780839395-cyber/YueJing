@@ -212,6 +212,7 @@ struct StorySessionTheaterView: View {
     @State private var isCheckingCommit = false
     @State private var isShowingProgressDetails = false
     @State private var awayFromBottom = false
+    @State private var composerScrollRequest = false
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var pendingDraftPreparedConfig: StoryModelConfiguration?
     @State private var isPreparingDraft = false
@@ -873,6 +874,10 @@ struct StorySessionTheaterView: View {
                     settling.cancel(); anchorSettleTask = nil; hasRestoredInitialAnchor = true
                 }
             })
+            .onChange(of: composerScrollRequest) { _ in
+                scrollToBottom(proxy: proxy)
+                persistLastAnchor("bottom")
+            }
             .onChange(of: recapJump) { target in
                 guard let target else { return }
                 recapJump = nil
@@ -915,9 +920,9 @@ struct StorySessionTheaterView: View {
                     anchorSettleTask = nil
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .bottom) {
                 StoryJumpToBottomButton(
-                    shouldShow: awayFromBottom && hasRestoredInitialAnchor,
+                    shouldShow: awayFromBottom && hasRestoredInitialAnchor && !showsComposerTools,
                     style: style,
                     reduceMotion: reduceMotion
                 ) {
@@ -3753,6 +3758,10 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private var showsComposerTools: Bool {
+        isActionFocused && !isBusyWithTurn && !isImmersiveReading && isNormalChromeVisible
+    }
+
     private var actionComposerBar: some View {
         let style = resolvedStyle
         return VStack(alignment: .leading, spacing: 5) {
@@ -3766,7 +3775,7 @@ struct StorySessionTheaterView: View {
             }
             configuredInputRow
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
-            if isActionFocused && !isBusyWithTurn {
+            if showsComposerTools {
                 HStack(spacing: 12) {
                     Button { chooseCreativeAction(.editor) } label: {
                         Label("展开写", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -3781,6 +3790,18 @@ struct StorySessionTheaterView: View {
                         .font(.caption2)
                         .foregroundStyle(style.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if awayFromBottom && hasRestoredInitialAnchor {
+                        Button { composerScrollRequest.toggle() } label: {
+                            Label("回到底部", systemImage: "arrow.down.to.line")
+                                .labelStyle(.iconOnly)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(style.accent)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(YuePressStyle())
+                        .accessibilityIdentifier("story.theater.jumpToBottom")
+                    }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .yueRevealTransition()
@@ -8553,12 +8574,13 @@ private struct StoryJumpToBottomButton: View {
                         .strokeBorder(style.edge.opacity(0.48), lineWidth: 0.5)
                 }
                 .shadow(color: Color.black.opacity(style.isDark ? 0.14 : 0.07), radius: 5, y: 2)
+                .frame(minHeight: LibraryAppearance.minimumControlHeight)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YuePressStyle())
             .accessibilityLabel("回到底部")
             .accessibilityIdentifier("story.theater.jumpToBottom")
-            .padding(.trailing, LibraryAppearance.horizontalInset)
-            .padding(.bottom, 12)
+            .padding(.bottom, 6)
             .transition(reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity))
         }
     }

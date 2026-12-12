@@ -10,6 +10,7 @@ struct AutoReadControl: View {
     let start: @MainActor () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @Environment(\.horizontalSizeClass) private var horizontalSize
 
     private enum PaceDisplayStyle {
         case regular, compact, stacked
@@ -83,7 +84,7 @@ struct AutoReadControl: View {
                     expandGap: !session.isRunning
                 ) {
                     playControl(fillsWidth: false)
-                    paceMenu(style: .regular)
+                    paceMenu(style: horizontalSize == .compact ? .compact : .regular)
                 }
             }
         }

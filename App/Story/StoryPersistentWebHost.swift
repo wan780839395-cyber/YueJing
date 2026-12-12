@@ -1312,6 +1312,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var presetChangeCount = 0
     private var messageEditCount = 0
     private let schemeHandler = StoryPluginBundleSchemeHandler()
+    private var documentAddress: String {
+        StoryTavernBrowserRuntime.pageAddress(hasBundles: !schemeHandler.bundles.isEmpty)
+    }
 
     // Virtual fetch & turn driver tracking
     private var activeVirtualRequestContext: VirtualRequestContext?
@@ -2308,7 +2311,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if action.shouldPerformDownload {
             guard let files = interactiveFiles, webView === self.webView else { return .cancel }
             let document = pageID
-            return files.policy(for: action, in: webView) { [weak self, weak files, weak webView] in
+            return files.policy(for: action, in: webView, packagePage: !schemeHandler.bundles.isEmpty) { [weak self, weak files, weak webView] in
                 guard let self, let files, let webView else { return false }
                 return !self.tornDown && self.isPageLoaded && self.pageID == document
                     && self.webView === webView && self.isInteractivePresented && self.interactiveFiles === files
@@ -2325,7 +2328,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             ) ? .allow : .cancel
         }
         guard action.navigationType == .other, bootContinuation != nil,
-              let url = action.request.url, ["about:blank", "https://localhost/"].contains(url.absoluteString)
+              let url = action.request.url, ["about:blank", documentAddress].contains(url.absoluteString)
         else { return .cancel }
         return .allow
     }
@@ -2447,7 +2450,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.finishBoot()
             self.bootContinuation = cont
-            if let navigation = self.webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/")) {
+            if let navigation = self.webView.loadHTMLString(html, baseURL: URL(string: self.documentAddress)) {
                 self.bootNavigation = ObjectIdentifier(navigation)
             } else {
                 self.finishBoot()
@@ -4280,7 +4283,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         <html>
         <head>
           <meta charset="utf-8">
-          \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: allowExternalNet))
+          \(StoryTavernBrowserRuntime.networkPolicy(allowExternal: allowExternalNet, hasBundles: !schemeHandler.bundles.isEmpty))
           <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">\(bundleCSSTags)
           <style>
             body {
@@ -4531,10 +4534,17 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               }
             }
 
+            // Request and URL resolve relative paths against the current document.
+            // Keep virtual ST requests local and leave ://bundle/ assets intact.
+            function residentRequestAddress(rawAddress) {
+              return window.location?.protocol==='yuejing-st:' && window.location.host==='localhost'
+                ? rawAddress.replace(/^yuejing-st:\\/\\/localhost(?=\\/)/i,'') : rawAddress;
+            }
+
             window.__stOrigFetch = async function(input, init) {
               const service=window.__yjServiceFetch?.(input,init);
               if (service) return service;
-              const urlStr = typeof input === 'string' ? input : String(input?.url || input?.href || '');
+              const urlStr = residentRequestAddress(typeof input === 'string' ? input : String(input?.url || input?.href || ''));
               const lower = urlStr.toLowerCase();
               const local = window.__yjAssetResponse?.(urlStr,init?.method || input?.method || 'GET');
               if (local) return local;
@@ -4978,7 +4988,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   }
                   if (typeof opts.system_prompt === 'string') systemPrompt = opts.system_prompt;
                   else if (typeof opts.systemPrompt === 'string') systemPrompt = opts.systemPrompt;
-                  if (opts.custom_api && typeof opts.custom_api === 'object') customAPI = opts.custom_api;
+                  if (opts.custom_api && typeof opts.custom_api === 'object') {
+                    customAPI = opts.custom_api;
+                    for (const key of ['apiurl','url','custom_url','reverse_proxy']) {
+                      const value = customAPI[key];
+                      if (typeof value === 'string' && /^yuejing-st:\\/\\/localhost\\/proxy\\//i.test(value)) {
+                        customAPI = {...customAPI,[key]:residentRequestAddress(value)};
+                      }
+                    }
+                  }
                 }
                 return new Promise(function(resolve, reject) {
                   pendingHostCalls[callId] = { resolve: resolve, reject: reject };

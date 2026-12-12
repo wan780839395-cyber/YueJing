@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 from device_registry import BATCHES, DEVICE_SCOPES, dispatch_batch
-from workflow_development import preflight
+from workflow_development import plan_partitions, preflight
 
 HISTORICAL = {'host-natural-root-5c88543-exact3', 'reuse-native-205-d2110a9', 'epub-compat-33',
               'epub-paging-6', 'epub-reading-15', 'epub-diagnostic-a0fbb60',
@@ -65,7 +65,7 @@ def main():
             identity()
             read_cases()
     elif scope == 'development-targeted':
-        preflight()
+        partitions = plan_partitions(preflight())
     else:
         if os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch' or os.environ.get('GITHUB_RUN_ATTEMPT') != '1':
             raise ValueError('Explicit first-attempt dispatch required')
@@ -75,6 +75,8 @@ def main():
                  dict(batch='', runner='macos-15', architecture='arm64', job_minutes=30, prepare_minutes=5))
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print('device_route=' + json.dumps(route, separators=(',', ':')), file=output)
+            if scope == 'development-targeted':
+                print('development_partitions=' + json.dumps(partitions, separators=(',', ':')), file=output)
     print('Admitted scope:', scope, '(not a release qualification)')
 
 if __name__ == '__main__':
