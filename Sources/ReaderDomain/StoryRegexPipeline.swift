@@ -455,12 +455,19 @@ public struct StoryRegexPipeline: Sendable {
         evaluate(stage, text: text, placement: placement, depth: depth, visibleMessageDepth: visibleMessageDepth, report: nil)
     }
 
+    /// Tavern promptOnly scripts can format the pending user message. The
+    /// native history stage is restricted to material already in the history.
+    func promptForCurrentInput(_ text: String) -> String {
+        evaluate(.promptHistory, text: text, placement: .action, depth: 0, currentInput: true, report: nil)
+    }
+
     private func evaluate(_ stage: Stage, text: String, placement: Placement, depth: Int?,
-                          visibleMessageDepth: Int? = nil, isEdit: Bool = false,
+                          visibleMessageDepth: Int? = nil, isEdit: Bool = false, currentInput: Bool = false,
                           project: ((Compiled, String, String) -> Void)? = nil,
                           report: ((Trace) -> Void)?) -> String {
         var value = text
         for rule in rules where rule.stage == stage && (!isEdit || rule.runOnEdit) {
+            if currentInput && rule.origin == .native { continue }
             guard rule.enabled else { report?(.init(name: rule.name, outcome: .disabled, firstMatch: nil, origin: rule.origin)); continue }
             guard rule.permitsSourceWrite,
                   (rule.placement.isEmpty ? (placement == .action || placement == .narration) : rule.placement.contains(placement.rawValue)) else {

@@ -101,13 +101,31 @@ struct EPUBUserFontStoreTests {
         let tmp = try EPUBTestSupport.makeWorkspace()
         defer { try? FileManager.default.removeItem(at: tmp) }
         let root = tmp.appendingPathComponent("library"), source = tmp.appendingPathComponent("budget.ttf")
+        // User-supplied fonts have their own single-file allowance. Keep the
+        // exact-boundary import out of the four-file aggregate quota fixture.
+        do {
+            let store = EPUBUserFontStore(root: tmp.appendingPathComponent("single"))
+            let singleLimit = 16 * 1024 * 1024
+            #expect(EPUBUserFontStore.maxFontBytes == singleLimit)
+            let fixture = sfnt()
+            var bytes = Data(count: singleLimit + 1)
+            bytes.replaceSubrange(0..<fixture.count, with: fixture)
+            try bytes.write(to: source)
+            await #expect(throws: EPUBError.limitExceeded) { _ = try await store.importFont(from: source) }
+            let afterRejection = try await store.list()
+            #expect(afterRejection.isEmpty)
+            bytes.removeLast()
+            try bytes.write(to: source)
+            let exact = try await store.importFont(from: source)
+            #expect(exact.id == EPUBResourceStore.digest(bytes))
+            #expect(exact.displayName == "Paper Finch")
+        }
+
+        #expect(EPUBAuthorStyles.maxTotalFontBytes == 32 * 1024 * 1024)
         let store = EPUBUserFontStore(root: root)
         let limit = 8 * 1024 * 1024
         var bytes = sfnt()
-        bytes.append(Data(repeating: 0, count: limit + 1 - bytes.count))
-        try bytes.write(to: source)
-        await #expect(throws: EPUBError.limitExceeded) { _ = try await store.importFont(from: source) }
-        bytes.removeLast()
+        bytes.append(Data(repeating: 0, count: limit - bytes.count))
         var accepted: [EPUBUserFont] = []
         for i in 0..<4 {
             bytes[limit - 1] = UInt8(i)

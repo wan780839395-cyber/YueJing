@@ -55,8 +55,16 @@ public struct EPUBFontDiagnostic: Codable, Sendable, Equatable, Hashable {
     }
 
     public static func bounded(_ rows: [Self]) -> [Self] {
+        // A lazy collection can re-evaluate its predicate while locating slice
+        // bounds and copying elements. Record first occurrences in one pass.
         var seen = Set<Self>()
-        return Array(rows.lazy.filter { seen.insert($0).inserted }.prefix(128))
+        var result: [Self] = []
+        for row in rows {
+            guard seen.insert(row).inserted else { continue }
+            result.append(row)
+            if result.count == 128 { break }
+        }
+        return result
     }
 
     public static func summary(_ rows: [Self], includeNames: Bool = false) -> String {

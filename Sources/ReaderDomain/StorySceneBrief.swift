@@ -196,7 +196,7 @@ public struct StorySceneBrief: Sendable {
         var actionSlot = messages.count
         if !action.isEmpty || actionAlreadyStored {
             let sourcedCurrentAction = actionAlreadyStored ? action : regex.apply(.source, to: action, placement: .action, depth: 0)
-            let promptCurrentAction = regex.apply(.promptHistory, to: sourcedCurrentAction, placement: .action, depth: 0)
+            let promptCurrentAction = regex.promptForCurrentInput(sourcedCurrentAction)
             rows.append(.init(.playerAction, sourcedCurrentAction, "本轮行动，结果尚未发生"))
             let text = named(promptCurrentAction, name: storedPlayerName, current: session.playerName)
             messages.append(StoryModelMessage(role: "user", content: text).attributed(.currentInput))

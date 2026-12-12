@@ -86,7 +86,12 @@ public enum StoryTavernRemoteInstaller {
                   decoded != ".", decoded != "..", !decoded.contains("/"), !decoded.contains("\\"),
                   !decoded.contains("%"), !decoded.contains("\0") else { return nil }
         }
-        if let url = URL(string: path, relativeTo: base) { return url.absoluteURL.standardized }
+        // When an authored path mixes Unicode with an existing escape, automatic
+        // URL repair can encode the percent sign as well (e.g. %20 -> %2520).
+        // Escape the raw characters ourselves, preserving the validated escapes.
+        if !path.contains("%"), let url = URL(string: path, relativeTo: base) {
+            return url.absoluteURL.standardized
+        }
         var allowed = CharacterSet.urlPathAllowed.union(.urlQueryAllowed)
         allowed.formUnion(.urlFragmentAllowed)
         allowed.insert(charactersIn: "%?#[]")

@@ -1,4 +1,4 @@
-"""Execute the production v10–v24 migrations and timeline statements. No user data or network.
+"""Execute the production v10–v25 migrations and timeline statements. No user data or network.
 Python supplies arguments and transactions. Swift Codable, GRDB and App behavior need native tests.
 """
 import re
@@ -270,7 +270,42 @@ class Timeline(unittest.TestCase):
         self.assertEqual(self.sql("SELECT sequence,selected,legacyBaseline FROM storyTurnFrames ORDER BY sequence").fetchall(),
                          [(1, 0, None), (2, 1, b'original')])
 
+    def test_source_rules_preserve_legacy_rows_cascade_and_the_shared_order_clock(self):
+        insert = ("INSERT INTO storyRegexRules(id,sessionID,name,pattern,replacement,stage,priority,enabled) "
+                  "VALUES(?,?,?,?,?,?,1,?)")
+        read = "SELECT rowid,* FROM storyRegexRules ORDER BY rowid"
+        clock = "SELECT lastOrder FROM storyTavernOrderClock WHERE id=1"
+        with self.db:
+            self.sql(insert, ('g', None, '全局', 'b', 'c', 'promptHistory', 0))
+            self.sql("UPDATE storyRegexRules SET rowid=42 WHERE id='g'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.sql(insert, ('src', 'p', '写入', '桥', '石桥', 'source', 1))
+        old = self.sql(read).fetchall()
+        before = self.sql(clock).fetchone()[0]
+        migrate(self.db, 25)
+        self.assertEqual(self.sql(read).fetchall(), old)
+        self.assertEqual(self.sql(clock).fetchone()[0], before)
+        with self.db:
+            self.sql(insert, ('src', 'p', '写入', '桥', '石桥', 'source', 1))
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.sql(insert, ('x', None, '错误', 'a', 'b', 'unknown', 1))
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.sql(insert, ('x', 'missing', '错误', 'a', 'b', 'display', 1))
+            self.sql("INSERT INTO storyWorldBookEntries(id,keywords,content,constant,priority,scanDepth,position,enabled) "
+                     "VALUES('after-rule','[]','词条',1,1,2,'beforePreset',1)")
+        self.db.close()
+        self.open()
+        self.assertEqual(self.sql("SELECT stage,tavernOrder FROM storyRegexRules WHERE id='src'").fetchone(),
+                         ('source', before + 1))
+        self.assertEqual(self.sql("SELECT tavernOrder FROM storyWorldBookEntries WHERE id='after-rule'").fetchone(),
+                         (before + 2,))
+        with self.db:
+            self.sql("DELETE FROM storySessions WHERE id='p'")
+        self.assertEqual(self.sql(read).fetchall(), [row for row in old if row[2] is None])
+        self.assertFalse(self.sql("PRAGMA foreign_key_check").fetchall())
+
     def test_legacy_and_new_rules_keep_tie_order_across_delete_reinsert_and_reopen(self):
+        migrate(self.db, 25)
         select = "SELECT id,tavernOrder FROM storyRegexRules WHERE sessionID IS NULL OR sessionID='p' ORDER BY priority,tavernOrder,rowid"
         create = ("INSERT INTO storyRegexRules(id,sessionID,name,pattern,replacement,stage,priority,enabled) "
                   "VALUES(?,?,?,?,?,'display',1,1)")

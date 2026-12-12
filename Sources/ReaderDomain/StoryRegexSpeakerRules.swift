@@ -7,6 +7,7 @@ final class StoryRegexSpeakerRules: Sendable {
     let members: [UUID: StoryRegexPipeline]
     let aliases: [String: UUID]
     let opening: UUID?
+    private let legacyPairOwner: UUID?
     let hasDisplayDepthFilter: Bool
 
     private static func key(_ name: String) -> String {
@@ -39,6 +40,7 @@ final class StoryRegexSpeakerRules: Sendable {
         let unique: [String: UUID] = names.compactMapValues { $0.count == 1 ? $0.first : nil }
         aliases = unique
         members = variants
+        legacyPairOwner = session.profile?.cast == nil ? session.id : nil
         if let cast = session.profile?.cast, cast.members.count > 1 {
             // Older group saves can lack an opening identity. The session's
             // fallback display name would be today's speaker in that case.
@@ -55,8 +57,14 @@ final class StoryRegexSpeakerRules: Sendable {
         // A removed actor may have a namesake. Never resolve a stale UUID as
         // that other actor. A report's placeholder is not an author either.
         if let id = turn.speakerID { return members[id] ?? shared }
-        guard !turn.isHearingProjection, let name = turn.speakerName,
-              let id = aliases[Self.key(name)] else { return shared }
+        guard !turn.isHearingProjection else { return shared }
+        // Before message envelopes, native generations in a single-card
+        // story had a model origin but no author fields. An explicit envelope
+        // with an unknown author must still use only shared rules.
+        if turn.envelope == nil, turn.modelName != nil, let legacyPairOwner {
+            return members[legacyPairOwner] ?? shared
+        }
+        guard let name = turn.speakerName, let id = aliases[Self.key(name)] else { return shared }
         return members[id] ?? shared
     }
 }

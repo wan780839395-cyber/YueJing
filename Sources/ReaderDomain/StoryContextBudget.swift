@@ -12,6 +12,7 @@ public enum StoryPromptSource: Equatable, Hashable, Sendable {
     case plugin(String)
     case continuity
     case instruction
+    case illustration
 
     public var label: String {
         switch self {
@@ -25,6 +26,7 @@ public enum StoryPromptSource: Equatable, Hashable, Sendable {
         case .plugin(let name): return "扩展 · \(name)"
         case .continuity: return "本局记忆"
         case .instruction: return "生成指令"
+        case .illustration: return "插图指令"
         }
     }
 }

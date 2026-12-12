@@ -160,7 +160,15 @@ struct StoryExperienceRepairTests {
         typealias Style = StoryImageStylePreset
         let suite = UUID().uuidString, defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        #expect(Store.allPresets(defaults: defaults).count == 9 && Store.selectedStyleID(defaults: defaults) == "default")
+        let originalStyles = ["default", "anime-cel", "painterly-fantasy", "guofeng-ink", "cinematic-live",
+                              "watercolor-ln", "gothic-oil", "cyberpunk-neon", "retro-film"]
+        let initialStyles = Store.allPresets(defaults: defaults)
+        #expect(initialStyles.map(\.id) == originalStyles + ["nextgen-3d-cg"])
+        #expect(initialStyles.allSatisfy { $0.isBuiltIn })
+        #expect(Store.selectedStyleID(defaults: defaults) == "default")
+        Store.selectStyle(id: "nextgen-3d-cg", defaults: defaults)
+        #expect(Store.selectedPreset(defaults: defaults).id == "nextgen-3d-cg")
+        Store.selectStyle(id: "default", defaults: defaults)
         var custom = Style(id: "ink", name: "墨", subtitle: "纸", promptTokens: " ink wash ")
         #expect(Style.composePrompt(base: "  trees ", style: custom) == "ink wash, trees")
         #expect(Style.composePrompt(base: " trees, INK WASH ", style: custom) == "trees, INK WASH")

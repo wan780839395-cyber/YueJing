@@ -220,6 +220,14 @@ struct StoryTavernPackageTests {
         #expect(preview.result.bundle?.cssPath == "样式/字体.css")
         #expect(preview.included.contains("脚本/另 一段.mjs") && preview.included.contains("卡片/说明 页面.html"))
         #expect(preview.result.bundle?.missingAssetCount == 0)
+        #expect(preview.result.bundle?.files["卡片/说明 页面.html"] == Data("中文资源".utf8))
+
+        let base = try #require(URL(string: "https://package.invalid/ext/entry.js"))
+        let mixed = try #require(StoryTavernRemoteInstaller.resourceURL("卡片/说明%20页面.html", relativeTo: base))
+        #expect(mixed.path == "/ext/卡片/说明 页面.html")
+        #expect(!mixed.absoluteString.contains("%2520"))
+        #expect(StoryTavernRemoteInstaller.resourceURL("卡片/%2E%2E/页面.html", relativeTo: base) == nil)
+        #expect(StoryTavernRemoteInstaller.resourceURL("卡片/说明%2520页面.html", relativeTo: base) == nil)
     }
 
     @Test func manifestReadByAPluginGetsOnlyProjectedFieldsAndTheArchiveStaysIntact() async throws {

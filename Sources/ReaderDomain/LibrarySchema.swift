@@ -475,6 +475,28 @@ enum LibrarySchema {
                 END;
                 """)
         }
+        // The v16 table predates the source stage. Retain both ordering keys
+        // and copy rows before reinstalling the shared insertion clock.
+        migrator.registerMigration("v25-story-source-regex") { db in
+            try db.execute(sql: """
+                CREATE TABLE storyRegexRulesV25 (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    sessionID TEXT REFERENCES storySessions(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, pattern TEXT NOT NULL, replacement TEXT NOT NULL,
+                    stage TEXT NOT NULL CHECK(stage IN ('source','promptHistory','display')), priority INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), tavernOrder INTEGER
+                );
+                INSERT INTO storyRegexRulesV25(rowid,id,sessionID,name,pattern,replacement,stage,priority,enabled,tavernOrder)
+                    SELECT rowid,id,sessionID,name,pattern,replacement,stage,priority,enabled,tavernOrder FROM storyRegexRules;
+                DROP TABLE storyRegexRules;
+                ALTER TABLE storyRegexRulesV25 RENAME TO storyRegexRules;
+                CREATE INDEX storyRegexScope ON storyRegexRules(sessionID, priority);
+                CREATE TRIGGER storyRuleOrder AFTER INSERT ON storyRegexRules WHEN NEW.tavernOrder IS NULL BEGIN
+                    UPDATE storyTavernOrderClock SET lastOrder=lastOrder+1;
+                    UPDATE storyRegexRules SET tavernOrder=(SELECT lastOrder FROM storyTavernOrderClock) WHERE id=NEW.id;
+                END;
+                """)
+        }
         return migrator
     }
 }

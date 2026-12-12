@@ -54,13 +54,14 @@ struct StoryOfflineBuilderTests {
         try await withPage(html) { host, web in
             #expect(!web.configuration.websiteDataStore.isPersistent)
             #expect(!web.allowsLinkPreview && !web.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
-            #expect(try await evaluate(web, """
+            let inlineOnly = try await evaluate(web, """
                 window.inlineWorked && window.blocked && !window.receivedChild && !window.externalRan
                 && !navigator.sendBeacon && !navigator.serviceWorker
                 && document.querySelector('input[type=file]').files.length === 0
                 && typeof FileReader === 'function' && typeof Blob === 'function'
                 && typeof URL.createObjectURL === 'function'
-                """))
+                """)
+            #expect(inlineOnly)
             #expect(host.files.offer == nil && host.files.attempt == nil)
         }
     }
@@ -105,10 +106,12 @@ struct StoryOfflineBuilderTests {
 
     @Test func aFreshToolDoesNotShareThePreviousLocalStorageOrNativeState() async throws {
         try await withPage("<script>localStorage.setItem('test','one');</script>") { _, web in
-            #expect(try await evaluate(web, "localStorage.getItem('test') === 'one'"))
+            let stored = try await evaluate(web, "localStorage.getItem('test') === 'one'")
+            #expect(stored)
         }
         try await withPage("<p>new document</p>") { host, web in
-            #expect(try await evaluate(web, "localStorage.getItem('test') === null"))
+            let isolated = try await evaluate(web, "localStorage.getItem('test') === null")
+            #expect(isolated)
             #expect(host.files.attempt == nil && host.files.offer == nil)
         }
     }

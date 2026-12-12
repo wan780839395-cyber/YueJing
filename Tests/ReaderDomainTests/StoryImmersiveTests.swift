@@ -696,6 +696,13 @@ struct StoryImmersiveTests {
         #expect(!brief.history.contains { $0.content.contains("另一个开场") })
         #expect(brief.entries.contains { $0.layer == .recentNarration && $0.text == "旧旧门旧" })
         #expect(rows == [turn] && turn.action == "旧" && turn.narration == "旧旧门旧")
+        #expect(turn.speakerName == fields.name)
+        let legacy = StoryTurn(id: UUID(), sequence: 1, action: "旧", narration: turn.narration, modelName: config.model)
+        let unknown = StoryTurn(id: UUID(), sequence: 1, action: "旧", narration: turn.narration,
+                                modelName: config.model, envelope: .init(kind: .pair))
+        let legacyRule = brief.regex.forHistory(legacy)
+        #expect(legacyRule.apply(.promptHistory, to: legacy.narration, placement: .narration) == "$<旧>旧$<旧>旧门旧")
+        #expect(brief.regex.forHistory(unknown).apply(.promptHistory, to: unknown.narration, placement: .narration) == turn.narration)
         let child = try await f.service.forkStory(sessionID: saved.id, after: 1, expectedCount: 1)
         #expect(child.profile == saved.profile)
 

@@ -53,7 +53,7 @@ enum StoryGenerationRows {
         try check(d, in: db)
         let restored = try StoryReplyRows.prepareCommit(d, in: db)
         var envelope = d.replyEnvelope
-        if envelope == nil, d.session.profile?.cast != nil || d.action.isEmpty || d.presetID != nil {
+        if envelope == nil, d.session.profile?.cast != nil || d.session.speakerCard != nil || d.action.isEmpty || d.presetID != nil {
             envelope = .init(kind: d.action.isEmpty ? .assistant : .pair,
                              player: d.session.playerName, speaker: d.session.characterName,
                              speakerID: d.session.speakerID, timestamp: Date())

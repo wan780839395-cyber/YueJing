@@ -395,7 +395,7 @@ private struct StoryCastMemberFields: View {
 
     var body: some View {
         DisclosureGroup {
-            Toggle("在场", isOn: Binding(get: { member.isPresent }, set: onPresent))
+            Toggle("在场", isOn: Binding(get: { member.isPresent }, set: { value in onPresent(value) }))
             if !speaking {
                 Button("让此角色发言", action: onSpeak).buttonStyle(.borderless)
             }

@@ -18,6 +18,19 @@ struct EPUBFontCompletionTests {
         let rows = (0..<200).map { EPUBFontDiagnostic(family: "Face\($0)", source: .embedded, outcome: .verified) }
         let compatibility = EPUBStyleCompatibility(fontDiagnostics: rows + rows)
         #expect(compatibility.fontDiagnostics.count == 128)
+        let expected = Array(rows.prefix(128))
+        #expect(compatibility.fontDiagnostics == expected)
+        #expect(EPUBFontDiagnostic.bounded([]).isEmpty)
+        #expect(EPUBFontDiagnostic.bounded([row, row]) == [row])
+        #expect(EPUBFontDiagnostic.bounded([rows[7], rows[0], rows[7], rows[3]]) == [rows[7], rows[0], rows[3]])
+        #expect(EPUBFontDiagnostic.bounded(expected) == expected)
+        let interleaved = rows.flatMap { [$0, $0] }
+        #expect(EPUBFontDiagnostic.bounded(interleaved) == expected)
+        // A full persisted list may have omitted a WOFF2 candidate.
+        #expect(compatibility.mayContainEmbeddedWOFF2)
+        let partial = EPUBStyleCompatibility(fontDiagnostics: Array(expected.dropLast()) + [rows[0]])
+        #expect(partial.fontDiagnostics.count == 127)
+        #expect(!partial.mayContainEmbeddedWOFF2)
         #expect(try JSONDecoder().decode(EPUBStyleCompatibility.self, from: JSONEncoder().encode(compatibility)) == compatibility)
         let legacy = try JSONDecoder().decode(EPUBStyleCompatibility.self, from: Data("{\"issues\":[],\"usesReaderLayout\":false}".utf8))
         #expect(legacy.fontDiagnostics.isEmpty)

@@ -40,7 +40,10 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
         var merged: [StoryModelMessage] = []
         merged.reserveCapacity(messages.count)
         for message in messages {
-            if message.role == "system", let last = merged.last, last.role == "system" {
+            // Preserve the native illustration note as its own instruction.
+            // Adjacent author-provided system prompts still form one run.
+            if message.role == "system", let last = merged.last, last.role == "system",
+               !message.sources.contains(.illustration), !last.sources.contains(.illustration) {
                 let combined: String
                 if last.content.isEmpty { combined = message.content }
                 else if message.content.isEmpty { combined = last.content }
@@ -701,7 +704,8 @@ enum StoryGenerationBuilder {
         if preset == nil, !guidance.isEmpty {
             // The illustration note is not a historical turn: never count it when computing preset depth.
             let actionSlot = brief.actionIndex
-            injections[actionSlot, default: []].insert((Int.min, .init(role: "system", content: guidance)), at: 0)
+            let note = StoryModelMessage(role: "system", content: guidance).attributed(.illustration)
+            injections[actionSlot, default: []].insert((Int.min, note), at: 0)
         }
         if let diceRuling {
             injections[brief.actionIndex, default: []].append((Int.max - 1, .init(role: "system", content: diceRuling.ruling)))
@@ -739,7 +743,8 @@ enum StoryGenerationBuilder {
         default: break
         }
         if preset != nil, !guidance.isEmpty {
-            messages.append(.init(role: "system", content: guidance + "\n无论序幕或上一幕是否已配图，本回合均须在正文对应段落后另起一行输出 [img: 英文画面描述]。"))
+            let note = guidance + "\n无论序幕或上一幕是否已配图，本回合均须在正文对应段落后另起一行输出 [img: 英文画面描述]。"
+            messages.append(StoryModelMessage(role: "system", content: note).attributed(.illustration))
         }
         markup.moveCurrentAction(in: &messages)
         if let continuationPrefill {

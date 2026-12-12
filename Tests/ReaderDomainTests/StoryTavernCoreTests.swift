@@ -365,6 +365,17 @@ struct StoryTavernCoreTests {
         #expect(next.messages.contains { $0.role == "assistant" && $0.content == "<think>听\n风</think>石门开了。" })
         #expect(next.messages.contains { $0.content == "推石门" })
         #expect(next.messages.last?.content == "看旧门")
+
+        var mixed = tavern
+        mixed.regex = tavern.regex.addingPresetRules([
+            .init(name: "仅提示词", pattern: "/看旧门/g", replacement: "看侧门", enabled: true,
+                  stages: [.promptHistory], placement: [1], maxDepth: 0, runOnEdit: false)
+        ])
+        let formatted = try await f.service.prepareStoryGeneration(session: s, expectedCount: 1, action: "看旧门",
+                                                                    configuration: config, tavern: mixed)
+        #expect(formatted.messages.last?.content == "看侧门")
+        #expect(formatted.action == "看旧门")
+        #expect(formatted.messages.contains { $0.content == "推石门" })
     }
 
     @Test func copperKeyDebitRequiresCommitAndStaysInItsBranch() async throws {
