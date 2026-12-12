@@ -247,7 +247,10 @@ final class ReadingFlowUITests: XCTestCase {
     @MainActor func testStoryDraftEditorPreservesUnsentChangesOnReopen() {
         withFixture(v1Fixture: "folioDraft") { app in
             let explore = app.buttons["library.tab.explore"]
-            waitHittable(explore); explore.tap()
+            waitHittable(explore)
+            waitHittable(app.buttons["导入书籍"])
+            Self.captureEvidence(app, testName: name, stage: "story-shelf")
+            explore.tap()
             let hub = app.buttons["library.planned.entry.aiStory"]
             revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
             let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
@@ -264,6 +267,18 @@ final class ReadingFlowUITests: XCTestCase {
             revealSetting(choice, app, in: prose)
             let suggestion = "问阿宁：你是亲眼看见的，还是听别人说的？"
             XCTAssertEqual(choice.label, "行动建议 1：" + suggestion)
+            let tab = app.buttons["story.floatingOrb.button"]
+            waitHittable(tab)
+            XCTAssertGreaterThanOrEqual(tab.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(tab.frame.height, 44)
+            Self.captureEvidence(app, testName: name, stage: "story-before-editing")
+            tab.tap()
+            let extensions = app.buttons["story.floatingOrb.extensions"]
+            waitHittable(extensions)
+            XCTAssertEqual(extensions.label, "插件与任务")
+            tab.tap()
+            XCTAssertFalse(extensions.exists)
+            waitHittable(choice)
             choice.tap()
 
             let composer = app.descendants(matching: .any)["story.action.input"]
@@ -272,6 +287,8 @@ final class ReadingFlowUITests: XCTestCase {
             let close = app.navigationBars["本幕草稿"].buttons["收起"]
             waitHittable(expand)
             XCTAssertEqual(composer.value as? String, suggestion)
+            waitHittable(tab)
+            XCTAssertLessThanOrEqual(tab.frame.maxY, composer.frame.minY)
             expand.tap()
             waitHittable(editor)
             XCTAssertEqual(editor.label, "本幕草稿")
@@ -282,6 +299,7 @@ final class ReadingFlowUITests: XCTestCase {
             waitHittable(dialogue); dialogue.tap()
             let edited = suggestion + "“”"
             XCTAssertEqual(editor.value as? String, edited)
+            Self.captureEvidence(app, testName: name, stage: "story-draft-dialogue")
             waitHittable(close); close.tap()
             waitHittable(composer)
             XCTAssertFalse(editor.exists)

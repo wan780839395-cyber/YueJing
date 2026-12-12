@@ -638,6 +638,11 @@ struct StorySessionTheaterView: View {
         ZStack {
             VStack(spacing: 0) {
                 theaterScrollColumn(style: style)
+                    .overlay {
+                        if !shouldShowOnboardingOverlay && !isDeletingSession {
+                            theaterQuickMenu(style: style)
+                        }
+                    }
                 if !isImmersiveReading && isNormalChromeVisible {
                     theaterBottomComposer(style: style)
                 }
@@ -705,17 +710,6 @@ struct StorySessionTheaterView: View {
                 .zIndex(15)
             }
             if !shouldShowOnboardingOverlay && !isDeletingSession {
-                StoryTheaterFloatingQuickOrb(style: style, characterCount: floatingDeckCharacterCount,
-                    hasVariables: !branchVariables.isEmpty, isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded, isBusy: isBusyWithTurn,
-                    shouldDock: isActionFocused || isImmersiveReading || isPreparingDraft || isGeneratingRemote,
-                    scriptButtons: hostLiveState.scriptButtonsBySession[session.id] ?? [],
-                    onOpenCharacterDeck: { dismissKeyboard(); isPresentingCharacterDeck = true },
-                    onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
-                    onToggleVariables: { toggleBranchVariablesInspector() },
-                    onTriggerScriptButton: { title in
-                        StoryHaptics.selection()
-                        StoryPersistentWebHostPool.shared.triggerScriptButton(sessionID: session.id, name: title)
-                    })
                 if isPresentingCharacterDeck {
                     StoryHandFanCharacterDeckOverlay(session: effectiveSession, appearance: appearance, style: style,
                         turns: turns,
@@ -774,10 +768,37 @@ struct StorySessionTheaterView: View {
             .ignoresSafeArea()
     }
 
-    private func theaterScrollColumn(style: StoryResolvedStyle) -> some View {
-        let bottomSpacerHeight: CGFloat = isImmersiveReading
+    private var theaterTopInset: CGFloat {
+        isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 24
+    }
+
+    private var theaterBottomInset: CGFloat {
+        isImmersiveReading
             ? ((externalErrorMessage != nil || submitBannerMessage != nil) ? 132 : 80)
             : 16
+    }
+
+    private func theaterQuickMenu(style: StoryResolvedStyle) -> some View {
+        StoryTheaterFloatingQuickOrb(
+            style: style, characterCount: floatingDeckCharacterCount,
+            hasVariables: !branchVariables.isEmpty,
+            isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded,
+            isBusy: isBusyWithTurn, isComposing: isActionFocused,
+            scriptButtons: hostLiveState.scriptButtonsBySession[session.id] ?? [],
+            onOpenMenu: { if isActionFocused { dismissKeyboard() } },
+            onOpenCharacterDeck: { dismissKeyboard(); isPresentingCharacterDeck = true },
+            onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
+            onToggleVariables: { toggleBranchVariablesInspector() },
+            onTriggerScriptButton: { title in
+                StoryHaptics.selection()
+                StoryPersistentWebHostPool.shared.triggerScriptButton(sessionID: session.id, name: title)
+            })
+        .padding(.top, theaterTopInset)
+        .padding(.bottom, theaterBottomInset)
+    }
+
+    private func theaterScrollColumn(style: StoryResolvedStyle) -> some View {
+        let bottomSpacerHeight = theaterBottomInset
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
@@ -827,7 +848,7 @@ struct StorySessionTheaterView: View {
                         }
                 }
                 .padding(.horizontal, style.proseHorizontalInset)
-                .padding(.top, isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 24)
+                .padding(.top, theaterTopInset)
                 .padding(.bottom, 16)
             }
             .clipped()
@@ -7923,7 +7944,7 @@ private struct StoryTheaterSettingsSheet: View {
 
                             Button(action: onOpenCharacterVisuals) {
                                 StoryConfigActionRow(appearance: appearance, icon: "person.2.crop.square.stack", title: "生图角色形象库",
-                                    subtitle: "管理外貌、服装、武器锚点与 3:4 定妆照；手牌角色卡请从剧场悬浮球打开",
+                                    subtitle: "管理外貌、服装与 3:4 定妆照。轻点剧场页边的星标可打开角色手牌。",
                                     badgeText: characterVisualCount > 0 ? "\(characterVisualCount) 位" : "管理", isHighlighted: characterVisualCount > 0)
                             }
                             .buttonStyle(.plain)

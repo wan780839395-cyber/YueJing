@@ -28,7 +28,7 @@ private struct StoryOrbPressStyle: ButtonStyle {
 private struct StoryBookmarkShape: Shape {
     let right: Bool
     func path(in rect: CGRect) -> Path {
-        let r = min(18, rect.height / 2)
+        let r = min(rect.width * 0.60, rect.height / 2)
         var path = Path()
         path.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
         path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
@@ -50,8 +50,9 @@ struct StoryTheaterFloatingQuickOrb: View {
     let hasVariables: Bool
     let isVariablesExpanded: Bool
     let isBusy: Bool
-    var shouldDock = false
+    let isComposing: Bool
     var scriptButtons: [String] = []
+    let onOpenMenu: () -> Void
     let onOpenCharacterDeck: () -> Void
     let onOpenExtensionsAndTasks: () -> Void
     let onToggleVariables: () -> Void
@@ -66,7 +67,10 @@ struct StoryTheaterFloatingQuickOrb: View {
     @State private var isExpanded = false
     @State private var showAllScripts = false
     private var isDragging: Bool { origin != nil }
-    private var tucked: Bool { shouldDock && !isExpanded && !isDragging }
+    private var tucked: Bool { !isExpanded && !isDragging }
+    // The visible tab fits inside the current text margin. Keep a 48 pt
+    // touch target even with compact prose or while the keyboard is up.
+    private var tabWidth: CGFloat { style.proseHorizontalInset - 1 }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let orbSize: CGFloat = 46
@@ -76,13 +80,15 @@ struct StoryTheaterFloatingQuickOrb: View {
     private var orbAccent: Color { style.accent }
 
     private func dockPoint(in size: CGSize) -> CGPoint {
-        let inset: CGFloat = shouldDock && !isExpanded ? 24 : edgeInset + orbSize / 2
+        let inset: CGFloat = isExpanded ? edgeInset + orbSize / 2 : 24
         return bounded(CGPoint(x: dockRight ? size.width - inset : inset, y: size.height * CGFloat(verticalFraction)), in: size)
     }
 
     private func bounded(_ point: CGPoint, in size: CGSize) -> CGPoint {
-        let top = min(106, max(24, size.height * 0.2))
-        let bottom = max(top, size.height - (shouldDock ? 110 : 132))
+        // The parent already excludes the status bar, composer and immersive
+        // dock. Re-clamp during interactive keyboard and text-height changes.
+        let top = min(24, size.height / 2)
+        let bottom = size.height - top
         return CGPoint(x: min(max(24, point.x), max(24, size.width - 24)), y: min(max(top, point.y), bottom))
     }
 
@@ -131,10 +137,10 @@ struct StoryTheaterFloatingQuickOrb: View {
     var body: some View {
         GeometryReader { geo in
             let safeWidth = max(geo.size.width, 160)
-            let safeHeight = max(geo.size.height, 160)
+            let safeHeight = geo.size.height
             let currentX = center.x
             let currentY = center.y
-            let menuHeight = min(max(130, safeHeight - 120), CGFloat(174 + min(scriptButtons.count, 4) * 50 + (scriptButtons.count > 4 ? 54 : 0)))
+            let menuHeight = min(max(0, safeHeight - 16), CGFloat(174 + min(scriptButtons.count, 4) * 50 + (scriptButtons.count > 4 ? 54 : 0)))
 
             ZStack {
                 if isExpanded {
@@ -187,6 +193,7 @@ struct StoryTheaterFloatingQuickOrb: View {
     private var orbButton: some View {
         Button {
             guard !isDragging, !suppressTap else { return }
+            if !isExpanded { onOpenMenu() }
             StoryHaptics.selection()
             if reduceMotion {
                 isExpanded.toggle()
@@ -206,15 +213,20 @@ struct StoryTheaterFloatingQuickOrb: View {
                             }
                             StoryBookmarkShape(right: dockRight).stroke(style.edge.opacity(0.48), lineWidth: 0.5)
                         }
-                        .frame(width: 34, height: 44)
+                        .frame(width: tabWidth, height: 44)
+                        .overlay {
+                            Image(systemName: StorySafeSymbol.resolved("sparkle", fallback: "star.fill"))
+                                .font(.system(size: min(13, tabWidth - 4), weight: .semibold))
+                                .foregroundStyle(orbAccent)
+                        }
                 } else {
                     Circle().fill(style.surface)
                         .overlay { Circle().strokeBorder(style.edge.opacity(0.48), lineWidth: 0.5) }
                         .frame(width: orbSize, height: orbSize)
+                    Image(systemName: isExpanded ? "xmark" : StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "rectangle.stack"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(orbAccent)
                 }
-                Image(systemName: isExpanded ? "xmark" : StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "rectangle.stack"))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(orbAccent)
             }
             .shadow(color: Color.black.opacity(isDragging ? 0.25 : 0.12), radius: isDragging ? 10 : 4, y: isDragging ? 5 : 2)
             .opacity(tucked && !reduceTransparency ? 0.84 : 1)
@@ -222,8 +234,10 @@ struct StoryTheaterFloatingQuickOrb: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(StoryOrbPressStyle(reduceMotion: reduceMotion, dragging: isDragging))
-        .onChange(of: shouldDock) { dock in if dock { collapseMenu() } }
-        .accessibilityLabel(isExpanded ? "收起悬浮快捷菜单" : "展开剧场悬浮快捷菜单")
+        .onChange(of: isComposing) { active in if active { collapseMenu() } }
+        .onChange(of: isBusy) { busy in if busy { collapseMenu() } }
+        .accessibilityLabel(isExpanded ? "收起剧场快捷菜单" : "展开剧场快捷菜单")
+        .accessibilityHint("可拖到屏幕两侧，打开角色、插件和变量")
         .accessibilityIdentifier("story.floatingOrb.button")
     }
 
@@ -327,7 +341,7 @@ struct StoryTheaterFloatingQuickOrb: View {
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(style.foreground)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 4)
 
