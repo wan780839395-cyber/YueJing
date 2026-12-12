@@ -143,10 +143,10 @@ struct StoryTavernCompatibilityAlignmentTests {
 
         Custom.save([custom], scope: scope)
         defer { Custom.save([], scope: scope) }
-        var paused = custom
-        paused.disabled = true
+        var disabledCustom = custom
+        disabledCustom.disabled = true
         do {
-            _ = try await f.service.runStoryCustomScheduledTask(sessionID: session.id, task: paused,
+            _ = try await f.service.runStoryCustomScheduledTask(sessionID: session.id, task: disabledCustom,
                 transport: StoryModelTransport(configuration: config) { _, _ in
                     Issue.record("A disabled task must not contact a provider")
                     return "[summary]Unexpected[/summary]"

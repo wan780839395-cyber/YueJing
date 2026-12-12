@@ -213,13 +213,18 @@ def validate_build(receipt, identity, products):
     require(receipt.get('products') == tree_fingerprints(products), 'Build product bytes drift')
 
 
-def build_command(scheme, destination, derived, bundle):
-    return ['xcodebuild', 'build-for-testing', '-project', 'YueJing.xcodeproj', '-scheme', scheme,
+def build_command(scheme, destination, derived, bundle, *, grouped=False):
+    command = ['xcodebuild', 'build-for-testing', '-project', 'YueJing.xcodeproj', '-scheme', scheme,
             '-configuration', 'Debug', '-sdk', 'iphonesimulator', '-destination', destination,
             '-derivedDataPath', str(derived), '-clonedSourcePackagesDirPath', 'build/SourcePackages',
             '-disableAutomaticPackageResolution', '-skipPackageUpdates', '-onlyUsePackageVersionsFromResolvedFile',
             '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(bundle),
             'CODE_SIGNING_ALLOWED=NO', 'ARCHS=arm64', 'ONLY_ACTIVE_ARCH=YES']
+    # The pinned simulator compiler uses batch mode. Start a partition per
+    # processor so a failure in the first wave can report more source files.
+    if grouped and (processors := os.cpu_count()):
+        command.append(f'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-count {processors}')
+    return command
 
 
 def test_command(spec, destination, derived, bundle, case_timeout):
@@ -369,8 +374,8 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
             try:
                 require(not derived.exists(), 'Refuse stale DerivedData; use a fresh checkout')
                 identity = identity_for(scheme)
-                build.update(invoke(build_command(scheme, GENERIC_SIM, derived, build_folder/'build.xcresult'),
-                                    build_folder/'native.log', plan['build_timeout_seconds'], build))
+                command = build_command(scheme, GENERIC_SIM, derived, build_folder/'build.xcresult', grouped=grouped)
+                build.update(invoke(command, build_folder/'native.log', plan['build_timeout_seconds'], build))
                 identity_for(scheme)
                 if build['status'] != 'passed':
                     broken.update(failed_targets((build_folder/'native.log').read_text(encoding='utf-8', errors='replace'), scheme))

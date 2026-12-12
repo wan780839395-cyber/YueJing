@@ -63,6 +63,20 @@ class GroupedChecks(unittest.TestCase):
         self.assertLess(len(SPECS), len(pairs))
         self.assertEqual(dev.selection_summary(PLAN)['selected_declarations'], len(pairs))
 
+    def test_partitioning_only_changes_grouped_simulator_compiler_schedule(self):
+        for scheme in ('ReaderDomain', 'YueJingUI'):
+            args = (scheme, dev.GENERIC_SIM, 'derived', 'build.xcresult')
+            original = dev.build_command(*args)
+            self.assertFalse(any('OTHER_SWIFT_FLAGS=' in value for value in original))
+            with patch.object(dev.os, 'cpu_count', return_value=3):
+                self.assertEqual(dev.build_command(*args, grouped=True),
+                                 original + ['OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-count 3'])
+            with patch.object(dev.os, 'cpu_count', return_value=None):
+                self.assertEqual(dev.build_command(*args, grouped=True), original)
+        for spec in SPECS:
+            command = dev.test_command(spec, 'sim', 'derived', 'test.xcresult', PLAN['case_timeout_seconds'])
+            self.assertFalse(any('OTHER_SWIFT_FLAGS=' in value for value in command))
+
     def test_legacy_cap_not_changed_by_grouped_selector(self):
         plan = deepcopy(PLAN)
         plan.pop('swift_groups')

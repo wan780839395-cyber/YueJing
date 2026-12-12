@@ -73,7 +73,9 @@ private struct StoryTavernServerBrowser: UIViewControllerRepresentable {
     @MainActor final class Coordinator: NSObject, SFSafariViewControllerDelegate {
         let dismiss: DismissAction
         init(_ dismiss: DismissAction) { self.dismiss = dismiss }
-        func safariViewControllerDidFinish(_ controller: SFSafariViewController) { dismiss() }
+        nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            Task { @MainActor [weak self] in self?.dismiss() }
+        }
     }
     func makeCoordinator() -> Coordinator { Coordinator(dismiss) }
     func makeUIViewController(context: Context) -> SFSafariViewController {
