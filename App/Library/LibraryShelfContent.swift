@@ -243,7 +243,7 @@ struct LibraryShelfContent: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(active ? appearance.accent : appearance.secondary)
                 .accessibilityHidden(true)
-            TextField("搜索书名", text: $query.title)
+            TextField("搜索书名", text: $query.title, prompt: Text("搜索书名").foregroundColor(appearance.secondary))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($searching)

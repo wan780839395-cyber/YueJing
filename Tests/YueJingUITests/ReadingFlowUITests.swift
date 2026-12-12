@@ -486,6 +486,8 @@ final class ReadingFlowUITests: XCTestCase {
             revealDockControl("reader.tools.settings", app, deadline: dockDeadline)
             XCTAssertGreaterThanOrEqual(settings.frame.width, 44)
             XCTAssertGreaterThanOrEqual(settings.frame.height, 44)
+            XCTAssertTrue(directory.isHittable && settings.isHittable,
+                          "Large text should leave both actions reachable together")
             XCTAssertFalse(app.buttons["reader.tools.expand"].exists)
             XCTAssertFalse(app.buttons["reader.tools.collapse"].exists)
             openSettings(app, sharedDeadline: dockDeadline)
@@ -867,7 +869,11 @@ final class ReadingFlowUITests: XCTestCase {
             open("UITest-Long-A", app)
             let play = app.buttons["reader.autoRead.play"], pace = app.buttons["reader.autoRead.pace"]
             waitHittable(play); XCTAssertEqual(play.label, "自动阅读")
-            let original = pace.value as? String
+            waitHittable(pace)
+            guard let original = pace.value as? String, !original.isEmpty else {
+                XCTFail("The current pace must be exposed before starting")
+                return
+            }
             play.tap(); waitHittable(play); XCTAssertEqual(play.label, "暂停自动阅读")
             waitHittable(pace); pace.tap()
             let name = original == "快速" ? "适中" : "快速"
@@ -875,7 +881,19 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertEqual(pace.value as? String, name)
             XCTAssertEqual(play.label, "暂停自动阅读")
             play.tap(); waitHittable(play); XCTAssertEqual(play.label, "自动阅读")
-            if let original { pace.tap(); let old = app.buttons[original].firstMatch; waitHittable(old); old.tap() }
+            // Verify a single tap on the restored toolbar. Changing pace while
+            // stopped must not restart playback or lose the previous choice.
+            waitHittable(app.buttons["reader.tools.settings"])
+            let pausedPace = app.buttons["reader.autoRead.pace"]
+            waitHittable(pausedPace)
+            XCTAssertTrue(pausedPace.isEnabled)
+            XCTAssertEqual(pausedPace.value as? String, name)
+            pausedPace.tap()
+            let old = app.buttons[original].firstMatch
+            waitHittable(old)
+            old.tap()
+            XCTAssertEqual(pace.value as? String, original)
+            XCTAssertEqual(play.label, "自动阅读")
             exitReader(app)
         }
     }

@@ -47,8 +47,11 @@ struct ReaderFloatingToolsView: View {
     @State private var measuredContentHeight: CGFloat = 0
 
     private var visible: Bool { state.visible && state.panel == nil }
+    private var showsTransport: Bool {
+        state.canInteract && state.panel == nil && (state.visible || autoRead.isRunning)
+    }
     private var canReturnFromSearch: Bool {
-        returnFromSearch != nil && visible && state.canInteract && state.exitRequest == nil && !exitSaveFailed
+        showsTransport && !autoRead.isRunning && returnFromSearch != nil && !exitSaveFailed
     }
     private var resolvedChapterContext: String {
         let trimmed = chapterContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -58,22 +61,7 @@ struct ReaderFloatingToolsView: View {
     var body: some View {
         let allowAnimation = !reduceMotion && !state.suspended
         ZStack(alignment: .bottomTrailing) {
-            if autoRead.isRunning, state.canInteract, state.panel == nil, state.exitRequest == nil {
-                dockSurface(cornerRadius: 18) {
-                    AdaptiveSpeechTransportLayout(horizontalSpacing: 4, verticalSpacing: 4) {
-                        AutoReadControl(
-                            session: autoRead,
-                            mode: autoReadMode,
-                            available: true,
-                            appearance: appearance,
-                            start: startAutoRead
-                        )
-                        ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech,
-                                            appearance: appearance)
-                    }
-                }
-                .frame(maxWidth: ReaderVisualStyle.toolPanelMaximumWidth)
-            } else if visible, state.canInteract {
+            if showsTransport {
                 VStack(alignment: .trailing, spacing: 8) {
                     if canReturnFromSearch, let returnFromSearch {
                         dockSurface(cornerRadius: 26) {
@@ -93,8 +81,8 @@ struct ReaderFloatingToolsView: View {
         .transaction { transaction in
             if !allowAnimation { transaction.animation = nil }
         }
-        .allowsHitTesting((visible || autoRead.isRunning) && state.canInteract && state.panel == nil)
-        .accessibilityHidden(!visible && !autoRead.isRunning)
+        .allowsHitTesting(showsTransport)
+        .accessibilityHidden(!showsTransport)
     }
 
     private func chapterPanel(_ context: String) -> some View {
@@ -114,7 +102,7 @@ struct ReaderFloatingToolsView: View {
             }
             .transaction { transaction in transaction.animation = nil }
             .onPreferenceChange(ToolContentHeightKey.self) { height in
-                guard visible, state.canInteract else { return }
+                guard showsTransport else { return }
                 if abs(measuredContentHeight - height) > 0.5 {
                     measuredContentHeight = height
                 }
@@ -164,8 +152,12 @@ struct ReaderFloatingToolsView: View {
 
     private func toolContent(_ context: String) -> some View {
         VStack(spacing: 0) {
-            chapterPanelContent(context)
-            Divider().padding(.horizontal, 12).accessibilityHidden(true)
+            if !autoRead.isRunning {
+                chapterPanelContent(context)
+                Divider().padding(.horizontal, 12).accessibilityHidden(true)
+            }
+            // Keep the same playback controls and their system menu mounted
+            // while a start or pause changes the surrounding chapter tools.
             ReaderToolsPlaybackSection(
                 autoRead: autoRead,
                 speech: speech,
@@ -176,6 +168,7 @@ struct ReaderFloatingToolsView: View {
                 startAutoRead: startAutoRead,
                 startSpeech: startSpeech
             )
+            .padding(.horizontal, autoRead.isRunning ? 5 : 0)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -185,13 +178,17 @@ struct ReaderFloatingToolsView: View {
         let stacked = dynamicType.isAccessibilitySize || (dynamicType >= .xxLarge && !metrics.compactHeight)
         if stacked {
             VStack(alignment: .leading, spacing: 10) {
-                chapterSummary(context)
                 if dynamicType.isAccessibilitySize {
-                    VStack(spacing: 6) {
+                    // A long chapter title must not push navigation outside
+                    // the first screen. Preserve Dynamic Type and both labels.
+                    HStack(spacing: 8) {
                         panelDirectoryButton(fillsWidth: true)
                         panelSettingsButton(fillsWidth: true)
                     }
+                    .labelStyle(.titleOnly)
+                    chapterSummary(context)
                 } else {
+                    chapterSummary(context)
                     HStack(spacing: 8) {
                         panelDirectoryButton(fillsWidth: true)
                         panelSettingsButton(fillsWidth: true)

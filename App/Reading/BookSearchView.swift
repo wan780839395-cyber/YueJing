@@ -318,7 +318,7 @@ struct BookSearchView: View {
             TextField("搜索本书正文", text: Binding(
                 get: { query },
                 set: { handleQueryEdit($0) }
-            ))
+            ), prompt: Text("搜索本书正文").foregroundColor(appearance.secondary))
             .focused($queryFocused)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
