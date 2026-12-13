@@ -507,7 +507,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
     let onOpenProfileEditor: () -> Void
     let onOpenVisualManager: () -> Void
     let onDismiss: () -> Void
-    var onJumpToTurn: ((Int) -> Void)? = nil
+    let onJumpToTurn: (Int) -> Void
 
     private struct DeckRequest: Equatable, Sendable {
         let sessionID: UUID
@@ -708,8 +708,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
     private func panelContent(_ target: DeckPanel) -> some View {
         switch target {
         case .roster(let person):
-            StoryPeopleSheet(session: session, turns: turns, appearance: appearance, genre: genre, initialID: person,
-                             jump: onJumpToTurn == nil ? nil : requestJump)
+            StoryPeopleSheet(session: session, turns: turns, appearance: appearance, genre: genre, initialID: person) { turn in
+                pendingJump = turn
+                panel = nil
+            }
         case .portrait(let subject):
             StoryPortraitStudioSheet(sessionID: session.id, sheet: subject.sheet, protagonistName: session.playerName,
                                      profile: subject.sheet.isProtagonist ? session.profile : nil,
@@ -717,16 +719,11 @@ struct StoryHandFanCharacterDeckOverlay: View {
         }
     }
 
-    private func requestJump(_ turn: Int) {
-        pendingJump = turn
-        panel = nil
-    }
-
     private func finishPanel() {
         if let turn = pendingJump {
             pendingJump = nil
             onDismiss()
-            onJumpToTurn?(turn)
+            onJumpToTurn(turn)
         } else { portraitRevision &+= 1 }
     }
 

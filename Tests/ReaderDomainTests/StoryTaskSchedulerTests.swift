@@ -90,7 +90,8 @@ struct StoryTaskSchedulerTests {
         let story = try await scheduler.run(.story, sessionID: session, turn: 1, automatic: false) { await calls.submit() }
         let manual = try await scheduler.run(.people, sessionID: session, turn: 1, automatic: false) { await calls.submit() }
         let other = try await scheduler.run(.memory, sessionID: UUID(), turn: 1, automatic: true) { await calls.submit() }
-        #expect([story,manual,other] == [1,2,3])
+        let order: [Int] = [story, manual, other]
+        #expect(order == [1, 2, 3])
         await scheduler.cancelWaiting(id: id)
         await #expect(throws: CancellationError.self) { try await task.value }
         let final = await scheduler.snapshot(sessionID: session, turn: 1)

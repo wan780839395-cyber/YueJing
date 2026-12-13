@@ -34,8 +34,13 @@ public struct StoryTaskUsage: Equatable, Codable, Sendable {
         /// replaces a previous count. A missing key adds no new information.
         func updating(_ old: StoryTaskUsage?) -> StoryTaskUsage? {
             guard input != nil || output != nil || total != nil else { return old }
-            return .init(inputTokens: input ?? old?.inputTokens, outputTokens: output ?? old?.outputTokens,
-                         totalTokens: total ?? old?.totalTokens, isPartial: false)
+            func latest(_ incoming: Int?, _ previous: Int?) -> Int? {
+                if let incoming { return incoming }
+                return previous
+            }
+            return .init(inputTokens: latest(input, old?.inputTokens),
+                         outputTokens: latest(output, old?.outputTokens),
+                         totalTokens: latest(total, old?.totalTokens), isPartial: false)
         }
     }
 

@@ -29,6 +29,7 @@ struct StoryTaskUsageTests {
             + Self.frame(#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#)
             + Self.frame(#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14,"note":"不应记录"}}"#)
             + Self.frame(#"{"choices":[],"usage":{"total_tokens":14}}"#)
+            + Self.frame(#"{"choices":[],"usage":{"prompt_tokens":10}}"#)
             + Self.frame("[DONE]")
             + Self.frame(#"{"choices":[],"usage":{"total_tokens":999}}"#)
         let body = try await StoryTaskUsage.registering(id) {

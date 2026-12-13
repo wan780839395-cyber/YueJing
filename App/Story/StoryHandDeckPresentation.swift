@@ -35,7 +35,7 @@ struct StoryHandDeckLayer: ViewModifier {
     let onOpenProfileEditor: () -> Void
     let onOpenVisualManager: () -> Void
     let onReturnToStage: () -> Void
-    var onJumpToTurn: ((Int) -> Void)? = nil
+    let onJumpToTurn: (Int) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
