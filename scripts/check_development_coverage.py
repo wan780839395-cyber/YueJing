@@ -94,7 +94,8 @@ class CoverageTests(unittest.TestCase):
                    summary={'builds':[{'identity':{'plan':self.full}}]}, environment={'sdk':'stable'})
         current = {s['partition']:dict(summary=s, environment={'sdk':'stable'}, origin={}) for s in self.reports}
 
-        def replay(base, revision, run, job):
+        def replay(base, revision, run, job, *, history=False):
+            self.assertEqual(history, run == '221')
             return old if run == '221' else current[job]
 
         with patch.object(proof, 'source_at'), patch.object(proof, 'source_proof', return_value={}), \

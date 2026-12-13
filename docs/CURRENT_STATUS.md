@@ -14,6 +14,7 @@
 
 - **已定位**　早期设备包中部分网页弹窗和权限回调没有正确注册。修正后的[两项 WebKit 快验](https://github.com/wan780839395-cyber/YueJing/actions/runs/49054828970)通过。[下一轮](https://github.com/wan780839395-cyber/YueJing/actions/runs/49056098035)业务分区通过，宿主组在 TXT 后台听书启动处等待超时，整体失败。移除该功能后，专属用例记为退役。保留的锁屏恢复行为重新验证。
 - **旧候选**　[中间设备构建](https://github.com/wan780839395-cyber/YueJing/actions/runs/49056179985)已通过当时设备校验。它仍带有此后撤下的功能，不能用作本轮交付包。多个候选使用同一版本号，认准最终提交和包摘要。
+- **首次清理验证**　[49062515243](https://github.com/wan780839395-cyber/YueJing/actions/runs/49062515243)整体失败。第二个 App 分区的两条 Swift Testing 事件被模拟器诊断打断。两组各 16 条的原始 Xcode 结果均通过，事件校验未过，均需整组重测。[相应设备候选](https://github.com/wan780839395-cyber/YueJing/actions/runs/49062582702)通过独立包检查，未作为交付包。
 - **验证进度**　已核对源码、离线用例及旧分区原始记录。新运行和历史来源分别核验，完成前不计作交付通过。
 - **未验证**　iPhone 13 的 iOS 16.6.1 实机安装、长时滚动、键盘和实际音色仍待体验。原版扩展全部依赖、真实服务与原站同场景对照另列，详见[矩阵](STORY_TAVERN_PARITY_LOCAL.md)。
 

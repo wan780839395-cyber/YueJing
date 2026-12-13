@@ -17,8 +17,8 @@ import subprocess
 import zipfile
 
 import workflow_development as dev
+import development_host_log
 from development_schedule import assignment, baseline, group_id, require, scheme
-import run_epub_freeze_validation as freeze
 
 
 def sha(data):
@@ -98,12 +98,7 @@ def archive_receipt(folder, revision, run, partition, branch):
                 evidence_sha256=dev.sha(folder/'development-evidence.zip'))
 
 
-def check_group(spec, invocation, log, counts, tree, summary, simulator, cases):
-    require(invocation['status'] == 'passed' and invocation['invocation_started'] is True
-            and invocation['target'] == spec['target'] and invocation['exit_code'] == 0
-            and not invocation['timed_out'] and not invocation['case_timed_out'], 'Failed native group')
-    parsed = freeze.parse_log_for_spec(str(invocation['index']), spec, log, 0, False, action='test-without-building')
-    require(parsed == counts and parsed['executions'] == invocation['executions'], 'Native log drift')
+def checked_runtime(spec, counts, tree, summary, simulator):
     dev.groups.check_result(spec, counts, tree, summary)
     config, = summary['devicesAndConfigurations']
     device = config['device']
@@ -111,9 +106,19 @@ def check_group(spec, invocation, log, counts, tree, summary, simulator, cases):
             and device['osVersion'] == simulator['runtime_version'] and device['osBuildNumber']
             and device['architecture'] == simulator['architecture'] == 'arm64'
             and device['modelName'] == simulator['device_name'] and simulator['physical_device'] is False
-            and config['passedTests'] == invocation['executions'] and
+            and config['passedTests'] == counts['executions'] and
             config['expectedFailures'] == config['failedTests'] == config['skippedTests'] == 0,
             'Wrong simulator or result totals')
+    return {k: device[k] for k in ('platform', 'architecture', 'modelName', 'osVersion', 'osBuildNumber')}
+
+
+def check_group(spec, invocation, log, counts, tree, summary, simulator, cases):
+    require(invocation['status'] == 'passed' and invocation['invocation_started'] is True
+            and invocation['target'] == spec['target'] and invocation['exit_code'] == 0
+            and not invocation['timed_out'] and not invocation['case_timed_out'], 'Failed native group')
+    parsed = development_host_log.parse(str(invocation['index']), spec, log, 0, False, action='test-without-building')
+    require(parsed == counts and parsed['executions'] == invocation['executions'], 'Native log drift')
+    runtime = checked_runtime(spec, counts, tree, summary, simulator)
     events = {event['name']: event for event in parsed['events']['cases']}
     for (file, name), case in zip(spec['pairs'], cases, strict=True):
         require(case['file'] == file and case['name'] == name and case['target'] == spec['target']
@@ -121,10 +126,31 @@ def check_group(spec, invocation, log, counts, tree, summary, simulator, cases):
                 and case['executions'] == dev.groups.executions(name) and case['log_sha256'] == sha(log)
                 and case['start_line'] == events[name]['starts'][0]['line']
                 and case['finish_line'] == events[name]['finishes'][0]['line'], 'Case attribution drift')
-    return {k: device[k] for k in ('platform', 'architecture', 'modelName', 'osVersion', 'osBuildNumber')}
+    return runtime
 
 
-def audited_partition(base, revision, run, partition):
+def isolate_console_error(spec, invocation, log, tree, summary, simulator, cases):
+    """Diagnose an old collector failure. Never return a passing receipt for this group."""
+    require(spec['kind'] == 'host' and invocation['target'] == spec['target']
+            and invocation['status'] == 'failed' and invocation['error'] == 'Impure/incomplete events'
+            and invocation['invocation_started'] is True and invocation['exit_code'] == 0
+            and not invocation['timed_out'] and not invocation['case_timed_out']
+            and not invocation.get('export_error') and 'executions' not in invocation,
+            'Cannot isolate a test, build or export failure')
+    for (file, name), row in zip(spec['pairs'], cases, strict=True):
+        require(row['target'] == spec['target'] and row['file'] == file and row['name'] == name
+                and row['invocation_status'] == 'failed' and row['status'] == 'unverified'
+                and 'executions' not in row, 'Invalid excluded group receipt')
+    parsed = development_host_log.parse(str(invocation['index']), spec, log, 0, False, action='test-without-building')
+    spans = parsed['events'].get('host_interleaves')
+    require(spans and parsed['log_sha256'] == sha(log), 'No confirmed console interleave')
+    runtime = checked_runtime(spec, parsed, tree, summary, simulator)
+    return runtime, dict(group=group_id(spec), log_sha256=sha(log), reason=invocation['error'],
+                         spans=[{k: s[k] for k in ('name', 'field', 'line', 'end_line', 'raw_span_sha256')}
+                                for s in spans])
+
+
+def audited_partition(base, revision, run, partition, *, history=False):
     """Replay every invocation from the verified archive, never a summary copied from a different run."""
     require(re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('[1-9][0-9]*', run),
             'Invalid provenance')
@@ -146,8 +172,12 @@ def audited_partition(base, revision, run, partition):
             return json.loads(raw(name))
 
         summary = doc('development-summary.json')
+        # A failed *current* job can never pass. In an old host job only independent,
+        # intact groups can be candidates after accounting for every collector error.
+        review = history and target == 'YueJingUI' and summary['status'] == 'failed'
+        excluded = {}
         require(summary['provenance'] == dict(run_attempt='1', source_commit=revision, run_id=run)
-                and summary['partition'] == partition and summary['status'] == 'passed'
+                and summary['partition'] == partition and (summary['status'] == 'passed' or review)
                 and not summary.get('stopped_reason') and summary['simulator_setup'] == {'status':'passed'}
                 and summary['approved_plan_sha256'] == sha(raw_plan)
                 and summary['plan_canonical_sha256'] == sha(json.dumps(plan, sort_keys=True).encode())
@@ -192,26 +222,44 @@ def audited_partition(base, revision, run, partition):
                 require(case['index'] == index and case['evidence'] == label and
                         case == doc(f'case-{index+1:04d}/execution.json'), 'Misplaced case receipt')
                 index += 1
-            require(invocation['index'] == i and invocation == doc(label+'/execution.json')
+            receipt_row = doc(label+'/execution.json')
+            isolate = review and invocation['status'] == 'failed'
+            if isolate:
+                details = invocation['failure_details']
+                require(details['mode'] == 'DISPLAY_ONLY' and details['provenance'] == summary['provenance']
+                        and details['group'] == invocation['name']
+                        and 'development/execution/'+label+'/counts.json' not in names,
+                        'Inconsistent excluded evidence')
+                receipt_row = dict(receipt_row, failure_details=details)
+            require(invocation['index'] == i and invocation == receipt_row
                     and invocation['timeout_seconds_used'] <= plan['test_timeout_seconds']
                     and invocation['command'] == dev.test_command(spec, summary['test_destination'], work,
                            out/label/'test.xcresult', plan['case_timeout_seconds'])
                     and raw(label+'/test.xcresult/Info.plist'), 'Invocation or selector drift')
-            result = check_group(spec, invocation, raw(label+'/native.log'), doc(label+'/counts.json'),
-                                 doc(label+'/xcresult-tests.json'), doc(label+'/xcresult-summary.json'),
-                                 simulator, segment)
+            log = raw(label+'/native.log')
+            tree, totals = doc(label+'/xcresult-tests.json'), doc(label+'/xcresult-summary.json')
+            if isolate:
+                result, excluded[str(i+1)] = isolate_console_error(
+                    spec, invocation, log, tree, totals, simulator, segment)
+            else:
+                result = check_group(spec, invocation, log, doc(label+'/counts.json'), tree,
+                                     totals, simulator, segment)
+                executions += invocation['executions']
             require(platform is None or result == platform, 'Mixed simulator environments')
             platform = result
-            executions += invocation['executions']
         require(index == len(cases) == summary['selected_declarations'] and
-                executions == summary['native_executions'] == summary['observed_passed_executions']
-                == summary['planned_executions'] and len(specs) == summary['planned_invocations'],
+                summary['planned_executions'] == execution_totals(specs)['executions']
+                and executions == summary['observed_passed_executions']
+                and len(specs) == summary['planned_invocations']
+                and (bool(excluded) == review)
+                and (summary['native_executions'] is None if review else
+                     executions == summary['native_executions'] == summary['planned_executions']),
                 'Partition totals drifted')
         environment = {k: digest(identity[k]) for k in ('tools', 'dependencies', 'resolved_sha256',
                        'generated_scheme_sha256', 'architecture', 'destination', 'configuration', 'scheme')}
         environment.update(platform=digest(platform), generator=digest(generator['result']),
                            build=digest(build['command']), packages=sha(z.read('task3/dependency-resolution.json')))
-        return dict(origin=receipt, specs=specs, environment=environment, summary=summary)
+        return dict(origin=receipt, specs=specs, environment=environment, summary=summary, excluded=excluded)
 
 # An audited exception for removing two self-contained book narration types. Their only
 # declarations are TXTSpeechCursor, NarrationPhrase and a file-private Character extension.
@@ -227,10 +275,12 @@ _REMOVED = {
 _NEW_TEST = 'Tests/ReaderDomainTests/DerivedTextWindowTests.swift'
 _NEW_HASH = 'f9cf14cc5a9d638459c14f1e25c20e749377623eb0674ed916ed9b191b02acf0'
 _PLIST = b'        INFOPLIST_FILE: Config/ReaderAudioInfo.plist\n'
+_HOST_PARSER = 'scripts/development_host_log.py'
+_HOST_PARSER_HASH = '0c12dd569ec20355a2110ec0d41d6f00e59ab4d75bab4454ad7839d1eb8cc889'
 
 
 def relevant(path, target):
-    if path.startswith(('Sources/', '.github/workflows/')) or path == 'project.yml':
+    if path.startswith(('Sources/', '.github/workflows/')) or path in ('project.yml', _HOST_PARSER):
         return True
     if path.startswith(('App/', 'Config/')):
         return target == 'YueJingUI'
@@ -251,6 +301,12 @@ def same_execution_functions(old, new, path):
         text = git('show', f'{revision}:{path}').decode()
         if path.endswith('workflow_development.py'):
             text = text.replace("grouped = plan['schema'] == 2", "grouped = plan['schema'] in (2, 3)")
+            # Only the reviewed console adapter may replace the old parser call.
+            # Every reusable receipt must still replay identically under the new parser.
+            if source_at(revision).get(_HOST_PARSER) == _HOST_PARSER_HASH:
+                text = text.replace("import development_host_log\n", "")
+                text = text.replace("else development_host_log.parse(*args, action=command[1])",
+                                    "else freeze.parse_log_for_spec(*args, action=command[1])")
             skip = {'select', 'partition_specs', 'plan_partitions', 'verify_partition_reports'}
         else:
             skip = {'expand'}
@@ -267,6 +323,8 @@ def source_proof(old, new, target, specs, fresh):
     before, after = ({k: v for k, v in table.items() if relevant(k, target)} for table in inputs)
     changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
     exceptions = set()
+    if _HOST_PARSER not in before and after.get(_HOST_PARSER) == _HOST_PARSER_HASH:
+        exceptions.add(_HOST_PARSER)
     if target == 'ReaderDomain':
         if 'project.yml' in changed:
             project = git('show', old+':project.yml')
@@ -311,6 +369,15 @@ def prove_union(full, fresh, prior):
     return dict(fresh=execution_totals(fresh), historical=execution_totals(prior),
                 combined=execution_totals(full))
 
+
+def require_fresh_exclusions(record, selected, fresh):
+    excluded = record.get('excluded', {})
+    require(not (set(selected) & set(excluded)), 'Cannot reuse an excluded group')
+    live = {group_id(spec) for spec in fresh}
+    require(all(row['group'] in live for row in excluded.values()),
+            'A console error requires its entire original group to run again')
+
+
 def verify(base, revision, run=None):
     """With no current run, check eligibility only. A plan alone never gets native credit."""
     source_at(revision)
@@ -335,10 +402,11 @@ def verify(base, revision, run=None):
         old, partition = item['source'], item['partition']
         target = scheme(partition)
         require(item['run_id'] != run, 'Old and current run ids collide')
-        record = audited_partition(base, old, item['run_id'], partition)
+        record = audited_partition(base, old, item['run_id'], partition, history=True)
         require(record['origin'] == {k:v for k,v in item.items() if k != 'groups'},
                 'Historical evidence differs from its pre-dispatch receipt')
         native = record['specs']
+        require_fresh_exclusions(record, item['groups'], fresh)
         retained = []
         for index, identity in item['groups'].items():
             require(0 < int(index) <= len(native) and group_id(native[int(index)-1]) == identity,
@@ -354,6 +422,7 @@ def verify(base, revision, run=None):
                     'Environment mismatch, rerun affected groups: ' +
                     ', '.join(k for k, v in record['environment'].items() if environments[target].get(k) != v))
         sources.append(dict(**item, equivalence=proof, environment=record['environment'],
+                            excluded_groups=record.get('excluded', {}),
                             totals=execution_totals(retained)))
         prior.extend(retained)
     totals = prove_union(full, fresh, prior)

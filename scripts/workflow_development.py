@@ -15,6 +15,7 @@ import time
 import task3_test_inventory as inventory
 import workflow_native_groups as groups
 import development_schedule as schedule
+import development_host_log
 
 ROOT = Path(__file__).resolve().parents[1]
 SCOPE = 'development-targeted'
@@ -533,7 +534,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                 if current['status'] == 'passed':
                     validate_build(builds[scheme], identity_for(scheme), products)
                     args = (str(index), spec, raw, current['exit_code'], current['timed_out'])
-                    counts = parser(*args) if parser else freeze.parse_log_for_spec(*args, action=command[1])
+                    counts = parser(*args) if parser else development_host_log.parse(*args, action=command[1])
                     require((folder/'test.xcresult').is_dir(), 'Missing native xcresult')
                     if grouped:
                         groups.check_result(spec, counts, json.loads((folder/'xcresult-tests.json').read_bytes()),

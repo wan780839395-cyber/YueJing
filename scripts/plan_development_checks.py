@@ -87,11 +87,12 @@ def propose_history(full, evidence, origins, timings, app_jobs):
     history = []
     for origin in origins:
         revision, run_id, partition, indices = origin.split('/')
-        row = audit.audited_partition(evidence, revision, run_id, partition)
+        row = audit.audited_partition(evidence, revision, run_id, partition, history=True)
         positions = indices.split(',')
         dev.require(len(set(positions)) == len(positions) and all(
             n.isdecimal() and 0 < int(n) <= len(row['specs']) for n in positions), 'Invalid source group numbers')
         selected = {n: dev.schedule.group_id(row['specs'][int(n)-1]) for n in positions}
+        dev.require(not (set(selected) & set(row['excluded'])), 'Cannot reuse an excluded invocation')
         history.append(dict(**row['origin'], groups=selected))
 
     samples, costs = {}, {}
