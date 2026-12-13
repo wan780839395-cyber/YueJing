@@ -144,6 +144,97 @@ struct StoryTavernBrowserTests {
         #expect(try Data(contentsOf: file) == bytes)
     }
 
+    // An optional Swift protocol method with a mismatched actor annotation can
+    // compile without exporting the Objective-C entry point WebKit calls.
+    @Test func webKitCanDispatchStoryDialogsAndBuilderPermissionPolicies() {
+        let delegates: [NSObject.Type] = [
+            StorySandboxedWKWebView.Coordinator.self,
+            StoryPersistentWebHost.self,
+            StoryOfflineBuilderHost.self
+        ]
+        let panels = [
+            "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:",
+            "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:",
+            "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"
+        ]
+        for delegate in delegates {
+            for panel in panels {
+                let registered = delegate.instancesRespond(to: NSSelectorFromString(panel))
+                #expect(registered, "Missing \(panel) on \(delegate)")
+            }
+        }
+        for policy in [
+            "webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:",
+            "webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:"
+        ] {
+            let registered = StoryOfflineBuilderHost.instancesRespond(to: NSSelectorFromString(policy))
+            #expect(registered, "Missing builder policy \(policy)")
+        }
+    }
+
+    @Test func residentPageDialogsWaitForTheRightSessionAndReturnTheSelectedValues() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        let sessionID = UUID()
+        let host = StoryPersistentWebHost(sessionID: sessionID)
+        host.isInteractivePresented = true
+        host.attach(to: controller.view, interactive: true)
+        let web = host.webView
+        let probe = Probe()
+        let center = StoryHostPopupCenter.shared
+        // Supply only this inline document, without a story boot or server.
+        // Retain the actual UI delegate connected by the production host.
+        web.navigationDelegate = nil
+        web.configuration.userContentController.add(probe, name: "testReceipt")
+        defer {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "testReceipt")
+            host.teardown()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        let connected = (web.uiDelegate as? StoryPersistentWebHost) === host
+        try #require(connected)
+        web.loadHTMLString("""
+        <!doctype html><meta charset="utf-8"><script>
+        alert("notice");
+        const chosen = confirm("continue");
+        const response = prompt("name", "initial");
+        window.webkit.messageHandlers.testReceipt.postMessage(
+          chosen === true && response === "edited" ? "ok" : "wrong response");
+        </script>
+        """, baseURL: nil)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        for message in ["notice", "continue", "name"] {
+            while center.activePopup == nil && probe.status == nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let request = try #require(center.activePopup)
+            try #require(request.sessionID == sessionID)
+            #expect(request.presentWhenInteractive)
+            #expect(request.message == message)
+            #expect(probe.status == nil)
+            switch request.kind {
+            case .text: #expect(message == "notice")
+            case .confirm: #expect(message == "continue")
+            case .input:
+                #expect(message == "name")
+                #expect(request.defaultInput == "initial")
+            default: Issue.record("Unexpected dialog kind")
+            }
+            center.cancelSession(UUID())
+            #expect(center.activePopup?.id == request.id)
+            center.finishCurrent(accepted: true, input: message == "name" ? "edited" : nil)
+        }
+        let done = await XCTWaiter.fulfillment(of: [probe.finished], timeout: 15)
+        try #require(done == .completed)
+        #expect(probe.status == "ok")
+        #expect(center.activePopup == nil)
+    }
+
     @Test func webKitBootsTavernTasksMacrosAndReviewedCommands() async throws {
         let paths = try await exercise(Self.tasksAndCommands)
         #expect(paths.isEmpty)

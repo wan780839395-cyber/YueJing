@@ -226,7 +226,7 @@ final class StoryOfflineBuilderHost: NSObject, ObservableObject, WKNavigationDel
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping @MainActor @Sendable () -> Void) { completionHandler() }
+                 completionHandler: @escaping @Sendable () -> Void) { completionHandler() }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
@@ -240,7 +240,10 @@ final class StoryOfflineBuilderHost: NSObject, ObservableObject, WKNavigationDel
                  initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision { .deny }
 
     func webView(_ webView: WKWebView, requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
-                 initiatedByFrame frame: WKFrameInfo) async -> WKPermissionDecision { .deny }
+                 initiatedByFrame frame: WKFrameInfo,
+                 decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+        decisionHandler(.deny)
+    }
 }
 
 /// WebKit keeps a weak navigation delegate. A closing tool may outlive its

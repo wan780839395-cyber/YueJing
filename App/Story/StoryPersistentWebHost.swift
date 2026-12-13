@@ -3870,7 +3870,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor @Sendable () -> Void
+        completionHandler: @escaping @Sendable () -> Void
     ) {
         guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(); return }
         StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(

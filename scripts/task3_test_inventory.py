@@ -129,7 +129,7 @@ FILES = {
     "YueJingHostTests/StorySessionDraftTests.swift": """independentBranchesRestoreExactDraftBytes onlyTheCorrespondingSavedTurnConsumesTheDraft staleWritersAndDeletedSessionsCannotResurrectDrafts shelfRefreshPrunesRemovedBooksWithoutDroppingNewerEditors expandedEditorPreservesSelectedGraphemesAndInsertsAtTheCaret""",
     "ReaderDomainTests/StoryRewindVariableTests.swift": """nativeOnlyRewindKeepsSharedGlobalsButCannotReadOrReplaceSessionScopedKeys nativeRetrievalAndPromptUseOneFrozenGlobalInput""",
     "ReaderDomainTests/StoryChatHearingArchiveTests.swift": """indexedRosterSeparatesSameNamesAndRestoresSilentMembersWithFreshIDs ordinaryImportAndReexportNeverCarryTheHearingManifestOrReportText swipesAndRewrittenActionsKeepSeparateRulesWithoutOriginalExtensionData standaloneLinesKeepBoundariesAndHiddenNotesStayHidden changedTranscriptOrManifestCannotRestoreAndNeverPublishesAPartialBranch validDigestDoesNotBypassStructuralChecksOrGuessARemovedMember""",
-    "YueJingHostTests/StoryTavernBrowserTests.swift": """retiredPanelWaitsForCommittedResumeOrAnExplicitNewAttempt pageSnapshotWaitsForAcceptedAndFollowupWrites retiringPageCancelsTheActiveWriteAndItsQueue retiredSnapshotDoesNotRetryAgainstTheNextPage promptSaveSurvivesReopeningAndRejectsAStaleReceipt webKitBootsTavernTasksMacrosAndReviewedCommands webKitLoadsIsolatedTavernLibrariesAndRejectsMissingExports webKitMountsPanelToolsOnProjectedMessagesOnly webKitStartsAPackagedWorkerFromTheTrustedPageUsingOnlyItsOwnImports webKitActivatesAnInstalledModuleThroughTheProductionSchemeAndStartsItsRelativeWorker""",
+    "YueJingHostTests/StoryTavernBrowserTests.swift": """retiredPanelWaitsForCommittedResumeOrAnExplicitNewAttempt pageSnapshotWaitsForAcceptedAndFollowupWrites retiringPageCancelsTheActiveWriteAndItsQueue retiredSnapshotDoesNotRetryAgainstTheNextPage promptSaveSurvivesReopeningAndRejectsAStaleReceipt webKitCanDispatchStoryDialogsAndBuilderPermissionPolicies residentPageDialogsWaitForTheRightSessionAndReturnTheSelectedValues webKitBootsTavernTasksMacrosAndReviewedCommands webKitLoadsIsolatedTavernLibrariesAndRejectsMissingExports webKitMountsPanelToolsOnProjectedMessagesOnly webKitStartsAPackagedWorkerFromTheTrustedPageUsingOnlyItsOwnImports webKitActivatesAnInstalledModuleThroughTheProductionSchemeAndStartsItsRelativeWorker""",
     "ReaderDomainTests/StoryCharacterCardPackTests.swift": """parserAcceptsOnlyOneExplicitInlineDataBlock packageDefaultsSkipEverythingAndConflictsNeedAnExactExistingTarget generatedHelperIDsPreserveLaterExplicitIDsAndSeparateButtonsDataAndConsent sameNameAndIDCannotTransferConsentWhenCardOrScriptBytesChange appendCannotStealAnIDFromAFolderOrAnEmptyPlaceholder mismatchedLegacyCopiesBlockOnlyTheSelectedChanges proseIsOnlyAppendedToTheChosenWorldBookRowIncludingAnEmptyOriginal missingOrStaleSourcesCannotPublishAChangedBuild newPNGInCatalogDoesNotReplaceTheSourceOrGrantScriptPermission editedPNGRemovesAllStaleCarriersAndChecksumsTheImageAndTrailingChunks pairedMetadataLargeCardRetainsAllScriptsBookRulesAndAlternativeOpening""",
     "ReaderDomainTests/StoryHostGenerationRequestTests.swift": """reviewedWireRetainsAllOrderedMessagesAndSupportedNumbersWithoutConnectionMetadata textAndGeminiUseTheReviewedProtocolAndNativeOutputLimits malformedNumbersRolesAndTransportOptionsCannotBecomeAnIndependentRequest assertedTargetsCannotChangeProfileMethodPathOrModel injectedTransportReceivesOnlyFinalReviewedBytesAndNoBranchHistory""",
     "ReaderDomainTests/StoryTavernBuildManifestTests.swift": """buildGraphIncludesDynamicModulesPagesAndWorkersExactlyOnce legacyBundleWriterAcceptsOnlyAnIndependentTemporaryDirectory nestedWorkerAliasesAndRootAssetsSurviveArchiveRoundTrip directManifestSupportsManyOutputFilesWithoutAFileCountCutoff untrustedPathsNeverLeaveTheSelectedRoot declaredModulesCannotImportFilesAboveTheRoot unavailableRequiredBuildMemberNamesItsRelativePath optionalManifestsAreAssetsAndExamplesDoNotTriggerDownloads cancellationAndCumulativeBudgetAreHonoredDuringBuildAcquisition archivedBuildUsesTheSameGraphAndLeavesUnreferencedFilesOut""",
@@ -158,10 +158,10 @@ FILES = {
     "YueJingHostTests/StoryRecapTests.swift": """recapSearchesRenderedHistoryBySpeakerAndActWithoutExposingNotes longLateHitStaysInContextAndTargetCannotJumpAcrossBranches""",
 }
 COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 858, "TXTBlockDecoderTests": 6,
-          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 143,
+          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 145,
           "YueJingUITests": 18, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1063  # Declarations. Bool adds one execution, the migration matrix adds seven.
+TOTAL = 1065  # Declarations. Bool adds one execution, the migration matrix adds seven.
 MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
 PARAMETERIZED = {
     "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
@@ -172,7 +172,7 @@ PARAMETERIZED = {
                    "currentRevision", "currentProgress"]},
 }
 EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 866}
-EXECUTION_TOTAL = 1071
+EXECUTION_TOTAL = 1073
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 
