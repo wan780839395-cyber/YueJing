@@ -687,6 +687,7 @@ struct StoryWorldEmptyState: View {
 /// Static backdrop. Overlay transitions never need to invalidate the paper.
 struct StoryStyledAtmosphereCanvas: View {
     let style: StoryResolvedStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
