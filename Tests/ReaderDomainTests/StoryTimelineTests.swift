@@ -1806,6 +1806,10 @@ struct StoryTimelineTests {
         #expect(draft.messages.filter { $0.role == "user" && $0.content == "AA 石桥" }.count == 1)
         #expect(draft.messages.contains { $0.content.contains("桥上有灯") })
         #expect(draft.messages.contains { $0.content.contains("灯已点亮") })
+        let payload = try #require(try JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
+        let sent = try #require(payload["messages"] as? [[String: Any]])
+        #expect(sent.filter { ($0["content"] as? String)?.contains("灯已点亮") == true }.count == 1)
+        #expect(StoryHostPromptInjectionStore.load(sessionID: key).isEmpty)
         #expect(draft.initialToolState.variables["activation"] == "stone")
         #expect(try await f.store.storyTurns(sessionID: key).isEmpty)
         #expect(try await f.store.exportStoryVariables(sessionID: key).values.isEmpty)
@@ -1813,6 +1817,7 @@ struct StoryTimelineTests {
         #expect(reply.id == work.requestID && reply.userText == "AA 石桥")
         #expect(reply.messageVariablesJSON(isUser: true) == bytes)
         #expect(try await f.store.exportStoryVariables(sessionID: key).values["activation"] == "stone")
+        #expect(StoryHostPromptInjectionStore.load(sessionID: key).map(\.content) == ["灯已点亮"])
         let reroll = try await f.store.storyTavernHookWorkspace(for: room, requestID: UUID(), turns: [],
             rewindingLast: reply.id, action: reply.action)
         #expect(!reroll.sendsUserEvent && reroll.pendingUser?.playerName == reply.playerName)

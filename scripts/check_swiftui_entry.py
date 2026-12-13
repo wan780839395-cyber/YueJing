@@ -75,6 +75,12 @@ def review(names):
                 largest_body_symbol_bytes=dict(sorted(bodies.items(), key=lambda row: -row[1])))
 
 
+def named_world_calls(text):
+    """Report direct Swift overloads for review. Mach-O checks cover the actual imports."""
+    call = re.compile(r'\.(?:evaluateJavaScript|callAsyncJavaScript)\s*\([^();{}]*?,\s*in\s*:\s*[^,()]+,\s*in\s*:')
+    return [text.count('\n', 0, match.start()) + 1 for match in call.finditer(text)]
+
+
 def inspect_ipa(path):
     with zipfile.ZipFile(path) as archive:
         folder = 'Payload/YueJing.app/'
@@ -84,6 +90,7 @@ def inspect_ipa(path):
                 'Missing or duplicate executable')
         binary = archive.read(folder + 'YueJing')
     return dict(version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'],
+                webkit_linkage=inspect_macho(binary),
                 executable_sha256=hashlib.sha256(binary).hexdigest(), **review(swift_symbols(binary)))
 
 
@@ -98,8 +105,15 @@ def main():
     declared = inventory.validate_source()['cases']['YueJingUITests']
     require(all(declared.count(case) == 1 for case in CASES), 'Missing entry, theater interaction or frame-report UI test')
     report = dict(scope='STATIC_ONLY', declared_ui=CASES, native_executions=0, device_fps=None)
+    app = Path(__file__).resolve().parents[1] / 'App'
+    suspect = {file.relative_to(app).as_posix(): lines for file in sorted(app.rglob('*.swift'))
+               if (lines := named_world_calls(file.read_text(encoding='utf-8')))}
+    report['review_named_world_overloads'] = suspect
+    if suspect:
+        print('Review Swift WebKit overlay calls before building:', suspect)
     if args.ipa:
         current = inspect_ipa(args.ipa)
+        require(current['webkit_linkage']['passed'], 'Device executable requires the Swift WebKit overlay')
         report['device_binary'] = current
         if args.baseline:
             before = inspect_ipa(args.baseline)

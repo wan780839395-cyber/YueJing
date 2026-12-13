@@ -208,7 +208,6 @@ private enum MemoryGrammar {
                 } else {
                     guard !insideReport, doubt?.firstMatch(in: sentence, range: range) != nil else { throw MemoryError.unsupported }
                 }
-                unresolved = true
             } else if requireEverySentence {
                 throw MemoryError.unsupported
             } else {
@@ -223,7 +222,9 @@ private enum MemoryGrammar {
         }
         guard stack.isEmpty else { throw MemoryError.unsupported }
         if partial {
-            guard unresolved, text[start...].allSatisfy(\.isWhitespace) else { throw MemoryError.unsupported }
+            // A broken manifest can leave a completely understood sentence pending.
+            // Project it read-only, still rejecting unknown clauses and unfinished tails.
+            guard text[start...].allSatisfy(\.isWhitespace) else { throw MemoryError.unsupported }
         } else {
             // Even legacy possession/meeting facts cannot certify the rest of a mixed turn.
             if !facts.isEmpty && (unresolved || text.contains("：") || text.contains(":") ||

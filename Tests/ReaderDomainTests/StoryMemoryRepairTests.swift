@@ -211,7 +211,9 @@ struct StoryMemoryRepairTests {
     @Test func pendingBranchComparisonTracksVerifiedRepairs() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
-        let room = try await f.service.startStory(book:nil,roleKind:.original,roleName:"我",premise:"",title:"渡口")
+        let cast = StoryCast(playerName: "我", mode: .roleplay, isPureTavern: false)
+        let room = try await f.service.startStory(book:nil,roleKind:.original,roleName:"我",premise:"",
+                                                 profile:cast.applying(to:.init()),title:"渡口")
         let config = StoryModelConfiguration(endpoint:URL(string:"https://fixture.invalid/v1/chat/completions")!,model:"offline")
         let earlier = Fact(kind:"possession",subject:"钥匙",value:"甲",evidence:"甲拿着钥匙。")
         let recent = Fact(kind:"possession",subject:"钥匙",value:"乙",evidence:"甲拿着钥匙，甲把钥匙交给乙。")
@@ -225,6 +227,8 @@ struct StoryMemoryRepairTests {
             recent.evidence + "<!--<div>面板</div>私密备注-->" + place.evidence + StoryMemoryProtocol.marker + "{bad"
         }
         let child = try await f.service.forkStory(sessionID:room.id,after:1,expectedCount:2)
+        let pending = try await f.store.storyMemoryPending(sessionID:room.id)
+        try #require(pending.map(\.id) == [turn.id])
         let draft = try await f.service.prepareStoryMemoryRepair(sessionID:room.id,turnID:turn.id,configuration:config)
         #expect(!draft.messages.contains { $0.content.contains("私密备注") })
         let partial = try await f.service.runConfirmedMemoryRepair(draft) { _,body in
@@ -267,7 +271,9 @@ struct StoryMemoryRepairTests {
     @Test func partialBatchSurvivesRestartAndDoesNotChargeTwice() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
-        let room = try await f.service.startStory(book:nil,roleKind:.original,roleName:"我",premise:"",title:"云港")
+        let cast = StoryCast(playerName: "我", mode: .roleplay, isPureTavern: false)
+        let room = try await f.service.startStory(book:nil,roleKind:.original,roleName:"我",premise:"",
+                                                 profile:cast.applying(to:.init()),title:"云港")
         let config = StoryModelConfiguration(endpoint:URL(string:"https://fixture.invalid/v1/chat/completions")!,model:"offline")
         var replies = [String](), turns = [StoryTurn]()
         // Four synthetic turns. Every entry is newly authored, one of the
@@ -288,6 +294,7 @@ struct StoryMemoryRepairTests {
         }
         let last = try #require(turns.last)
         let initial = try await f.store.storyMemoryReview(sessionID:room.id)
+        try #require(initial.turns.map(\.id) == turns.map(\.id))
         let stale = try await f.service.prepareStoryMemoryRepair(sessionID:room.id,turnID:last.id,configuration:config)
         let staleStory = try await f.service.prepareStoryGeneration(session:room,expectedCount:4,action:"等候",configuration:config,preset:nil)
         let packets = replies

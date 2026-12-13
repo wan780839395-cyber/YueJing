@@ -6,6 +6,9 @@ struct StoryTurnEditEvidenceTests {
     @Test func temporaryRecallNeverBorrowsAThoughtOrAnImagePromptAsEvidence() {
         let evidence = "甲拿着钥匙。"
         let fact = StoryMemoryFact(kind: "possession", subject: "钥匙", value: "甲", evidence: evidence)
+        #expect(StoryMemoryProtocol.pendingFacts(evidence) == [fact])
+        #expect(StoryMemoryProtocol.pendingFacts(evidence + evidence).isEmpty)
+        #expect(StoryMemoryProtocol.pendingFacts(evidence + "尾句未完").isEmpty)
         let hidden = [
             "<think_nya>灯灭了。\(evidence)</think_nya>",
             "<thinking>传闻有误。</thinking>",
@@ -39,7 +42,9 @@ struct StoryTurnEditEvidenceTests {
     @Test func controlCleanupKeepsVerifiedRepairThroughReopenButAStoryEditRetiresIt() async throws {
         let fixture = try EPUBLibraryFixture()
         defer { fixture.remove() }
-        let room = try await fixture.service.startStory(book: nil, roleKind: .original, roleName: "我", premise: "", title: "灯市")
+        let cast = StoryCast(playerName: "我", mode: .roleplay, isPureTavern: false)
+        let room = try await fixture.service.startStory(book: nil, roleKind: .original, roleName: "我", premise: "",
+                                                        profile: cast.applying(to: .init()), title: "灯市")
         let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "offline")
         let draft = try await fixture.service.prepareStoryGeneration(session: room, expectedCount: 0, action: "跟上",
                                                                       configuration: config, preset: nil)
@@ -47,6 +52,8 @@ struct StoryTurnEditEvidenceTests {
         let turn = try await fixture.service.runConfirmedStoryGeneration(draft) { _, _ in
             story + StoryMemoryProtocol.marker + "{broken"
         }
+        let pending = try await fixture.store.storyMemoryPending(sessionID: room.id)
+        try #require(pending.map(\.id) == [turn.id])
         let repair = try await fixture.service.prepareStoryMemoryRepair(sessionID: room.id, turnID: turn.id,
                                                                         configuration: config)
         let receipt = try await fixture.service.runConfirmedMemoryRepair(repair) { _, _ in

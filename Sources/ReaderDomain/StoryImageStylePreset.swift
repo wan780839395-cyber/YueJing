@@ -19,8 +19,8 @@ public struct StoryImageStylePreset: Identifiable, Codable, Equatable, Sendable 
     public static let builtInPresets: [Self] = [
         builtIn("default", "跟随剧情", "不附加画风关键词", ""),
         builtIn("anime-cel", "日系赛璐璐动漫", "清晰线稿与鲜明色块", "anime cel animation, crisp linework, flat colour fields and clean-edged shadow shapes"),
-        builtIn("painterly-fantasy", "厚涂幻想插画", "丰富笔触与色块层次", "painterly fantasy illustration, rich brushwork, broad blocks of paint and atmospheric perspective"),
-        builtIn("guofeng-ink", "国风仙侠水墨", "东方水墨与金色点染", "Chinese ink painting, dry-brush contours, diluted washes, negative space and restrained gold accents"),
+        builtIn("painterly-fantasy", "厚涂幻想插画", "丰富笔触与色块层次", "painterly illustration, rich brushwork, broad blocks of paint and atmospheric perspective"),
+        builtIn("guofeng-ink", "国风仙侠水墨", "东方水墨与金色点染", "Chinese guofeng ink painting, dry-brush contours, diluted washes, negative space and restrained gold accents"),
         builtIn("cinematic-live", "真人电影质感", "真实质地与胶片色阶", "live-action cinema, lifelike surfaces, filmic tonal response and natural texture"),
         builtIn("watercolor-ln", "水彩轻小说", "透明水色与轻柔笔触", "soft watercolor illustration, translucent washes, gentle expressive linework and pigment edges"),
         builtIn("gothic-oil", "哥特暗黑油画", "暗色调与画布肌理", "gothic oil painting, antique muted palette, textured canvas impasto and haunting elegance"),

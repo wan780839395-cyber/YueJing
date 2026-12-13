@@ -143,7 +143,11 @@ public struct StoryCinemaSettings: Codable, Equatable, Sendable {
 
     public subscript(_ module: StoryCinemaModule) -> StoryCinemaRule {
         get { overrides[module.rawValue] ?? StoryCinemaRule(module) }
-        set { overrides[module.rawValue] = newValue }
+        set {
+            // Importing a default rule clears an earlier override, just as
+            // returning the controls to their defaults does in the editor.
+            overrides[module.rawValue] = newValue == StoryCinemaRule(module) ? nil : newValue
+        }
     }
 
     public func option(_ module: StoryCinemaModule) -> StoryCinemaModule.Option {

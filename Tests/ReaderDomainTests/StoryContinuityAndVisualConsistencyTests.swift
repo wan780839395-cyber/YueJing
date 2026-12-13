@@ -394,6 +394,8 @@ extension StoryContinuityAndVisualConsistencyTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let initial = Store.mergeDetailed(sessionID: id, updates: [.init(name: "青", aliases: ["Qing"], favorabilityTier: .friendly, favorabilityImpression: "健谈", favorabilityReason: "好")], effectiveTurnIndex: 1, defaults: defaults)
         let old = try #require(initial.sheets.first)
+        #expect(Store.load(sessionID: id, defaults: defaults) == [old])
+        #expect(old.portrait.firstRequest == .pending && old.portrait.pendingSessionID == id)
         #expect(old.favorabilityTier == .stranger && old.favorabilityImpression == "健谈" && initial.shifts.isEmpty)
         let shifted = Store.mergeDetailed(sessionID: id, updates: [
             .init(name: "Qing", favorabilityTier: .friendly, favorabilityReason: "归还遗失的令牌"),
@@ -414,7 +416,12 @@ extension StoryContinuityAndVisualConsistencyTests {
         let prompt = try #require(Store.buildFavorabilityPromptBlock(sheets: [bound, friend], presentCharacters: ["Qing", "莲"], tavernVariables: ["Qing.好感度": "5"]))
         #expect(prompt.contains("莲") && !prompt.contains("青"))
         Store.clone(from: id, to: fork, maxTurnIndex: 1, defaults: defaults)
-        #expect(Store.load(sessionID: fork, defaults: defaults) == [old])
+        // Keep the exact first-turn card, but never authorize the new branch
+        // to send a portrait request on behalf of the original branch.
+        var forked = old
+        forked.portrait.firstRequest = .restored
+        forked.portrait.pendingSessionID = nil
+        #expect(Store.load(sessionID: fork, defaults: defaults) == [forked])
     }
 
     @Test func portraitRetriesRejectedReferenceAndBindsSavedBytes() async throws {

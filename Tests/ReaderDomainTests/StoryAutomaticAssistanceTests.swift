@@ -139,16 +139,6 @@ struct StoryAutomaticAssistanceTests {
         return turn
     }
 
-    private func queued(_ scheduler: StoryTaskScheduler, _ sessionID: UUID) async throws -> UUID {
-        let until = ContinuousClock.now.advanced(by:.seconds(5))
-        while ContinuousClock.now < until {
-            let state = await scheduler.snapshot(sessionID:sessionID, turn:1)
-            if let row = state.entries.first(where: { $0.phase == .waiting }) { return row.id }
-            await Task.yield()
-        }
-        throw StoryTaskProblem.timeout
-    }
-
     @Test func oneSavedTurnOneCombinedRequestAndThreeSeparateReceipts() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
@@ -437,7 +427,7 @@ struct StoryAutomaticAssistanceTests {
         let probe = Probe(), env = environment(policy(1))
         await env.scheduler.pause(true, sessionID:session.id)
         try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, wait:false)
-        let waiting = try await queued(env.scheduler, session.id)
+        let waiting = try await awaitPausedStoryJob(f.service, scheduler:env.scheduler, sessionID:session.id, timeout:.seconds(5))
         #expect(try await f.service.failedStoryAssistance(sessionID:session.id).isEmpty)
         try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env, wait:false)
         await env.scheduler.cancelWaiting(id:waiting)
@@ -460,7 +450,7 @@ struct StoryAutomaticAssistanceTests {
         let env = environment(policy(1)), probe = Probe()
         await env.scheduler.pause(true, sessionID:session.id)
         let first = try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, wait:false)
-        _ = try await queued(env.scheduler, session.id)
+        _ = try await awaitPausedStoryJob(f.service, scheduler:env.scheduler, sessionID:session.id, timeout:.seconds(5))
         let fork = try await f.service.forkStory(sessionID:session.id, after:1, expectedCount:1)
         defer { clearFixtures(fork.id) }
         #expect(try await f.service.pendingStoryAssistance(sessionID:fork.id).isEmpty)

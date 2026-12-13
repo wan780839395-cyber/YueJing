@@ -87,8 +87,12 @@ struct StoryModelExecutionTests {
         let b = try await f.service.forkStory(sessionID: a.id, after: 0, expectedCount: 0)
         let local = StoryWorldBookRecord(sessionID: a.id, content: "旧桥", constant: true)
         try await f.service.saveStoryWorldBookEntry(local)
+        var config = self.config
+        config.directStorySend = true
+        let environment = StoryAutomaticEnvironment.stageFixture()
         func commit(_ count: Int, enabled: Bool, analyze: @escaping StoryCompletion) async throws -> StoryTurn {
             var tavern = StoryTavernConfiguration()
+            tavern.automaticEnvironment = environment
             tavern.plugins = [StoryRecurringTaskPlugin(every: 2, enabled: enabled)]
             let draft = try await f.service.prepareStoryGeneration(session: a, expectedCount: count, action: "问路", configuration: config, tavern: tavern)
             return try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: analyze) { _, _ in "第\(count + 1)幕正文" }
@@ -109,6 +113,9 @@ struct StoryModelExecutionTests {
             return #"{"summary":"桥已修好","entries":[{"content":"渡口有灯","keywords":["渡口"]},{"id":"\#(local.id)","content":"新桥"}]}"#
         }
         let drafts = await f.service.storySummaryDrafts(sessionID: a.id)
+        let fourthUsage = await environment.scheduler.snapshot(sessionID:a.id, turn:4)
+        #expect(fourthUsage.textAttempts == 1 && fourthUsage.entries.count == 1)
+        #expect(fourthUsage.entries.first?.phase == .succeeded)
         #expect(drafts.map(\.turnID) == [fourth.id])
         let reopened = LibraryService(store: try LibraryStore(root: f.managed))
         #expect(try await reopened.savedStorySummaries(sessionID: a.id).map(\.text) == ["桥已修好"])
@@ -129,7 +136,10 @@ struct StoryModelExecutionTests {
         let book = try await f.install(f.archive()).book
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "渡客", premise: "")
         let template = "只总结天气变化，以 JSON 的 summary 字段返回。"
+        var config = self.config
+        config.directStorySend = true
         var tavern = StoryTavernConfiguration()
+        tavern.automaticEnvironment = .stageFixture()
         tavern.plugins = [StoryRecurringTaskPlugin(every: 1, enabled: true, customPromptTemplate: template)]
         let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "看天", configuration: config, tavern: tavern)
         #expect(!draft.messages.contains { $0.content.contains(template) })
@@ -141,6 +151,8 @@ struct StoryModelExecutionTests {
             return #"{"summary":"雨停"}"#
         }) { _, _ in "雨停了。" }
         #expect(await f.service.storySummaryDrafts(sessionID: session.id).map(\.text) == ["雨停"])
+        let stage = await tavern.automaticEnvironment.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(stage.textAttempts == 1 && stage.entries.first?.phase == .succeeded)
     }
 
     private func response(_ wire: String, status: Int = 200, mime: String = "text/event-stream") async throws -> StoryModelReply {

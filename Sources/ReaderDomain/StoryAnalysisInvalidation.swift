@@ -125,9 +125,9 @@ extension StoryAnalysisPublication {
             var current = StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults)
             var ignored: [StoryFavorabilityShiftSignal] = []
             for var update in visuals {
-                guard let target = StoryCharacterVisualStore.apply(update, to: &current, shifts: &ignored,
-                                                                   effectiveTurnIndex: sequence) else { continue }
-                update.requiredID = target
+                guard let target = StoryCharacterVisualStore.applyForPublication(&update, to: &current, shifts: &ignored,
+                    effectiveTurnIndex: sequence, sessionID: sessionID, defaults: defaults) else { continue }
+                update.requiredID = target.id
                 acceptedVisuals.append(update)
             }
         }

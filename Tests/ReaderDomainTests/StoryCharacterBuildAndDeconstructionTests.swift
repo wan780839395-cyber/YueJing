@@ -347,11 +347,14 @@ extension StoryCharacterBuildAndDeconstructionTests {
         let f = try EPUBLibraryFixture(); defer { f.remove() }
         let book = try await f.install(f.archive()).book
         let session = try await f.service.startStory(book: book, roleKind: .original, roleName: "R", premise: "")
-        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture", directStorySend: true)
         var tavern = StoryTavernConfiguration(); tavern.plugins = [StoryRecurringTaskPlugin(every: 1, enabled: true)]
+        tavern.automaticEnvironment = .stageFixture()
         let draft = try await f.service.prepareStoryGeneration(session: session, expectedCount: 0, action: "Walk", configuration: config, tavern: tavern)
         let turn = try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: { _, _ in throw StoryModelTransportError.http(429) }) { _, _ in "River scene." }
         _ = await f.service.storySummaryDrafts(sessionID: session.id) // Join the actual post-commit worker.
+        let stage = await tavern.automaticEnvironment.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(stage.textAttempts == 1 && stage.entries.first?.phase == .failed)
         let notice = await StoryAuxiliaryModelNoticeCenter.shared.latestFailureBySession[session.id]
         #expect(notice?.kind == .stageSummary && notice?.message.contains("429") == true && notice?.taskID == nil)
         #expect(try await f.store.storyTurns(sessionID: session.id) == [turn])

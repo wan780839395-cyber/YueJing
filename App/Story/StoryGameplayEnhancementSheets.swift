@@ -2443,7 +2443,7 @@ private struct StoryVisualLibraryRow: View {
                 StoryArchiveField(title: "角色名", text: sheet.name)
                     .font(.subheadline.weight(.semibold))
                 Spacer(minLength: 4)
-                Toggle("启用该角色形象管理", isOn: Binding(get: { target.sheet.locked }, set: setLocked))
+                Toggle("启用该角色形象管理", isOn: Binding(get: { target.sheet.locked }, set: { setLocked($0) }))
                     .labelsHidden()
                     .tint(appearance.accent)
             }

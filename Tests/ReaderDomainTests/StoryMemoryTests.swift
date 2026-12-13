@@ -215,6 +215,10 @@ struct StoryMemoryTests {
         let fact = try #require(StoryContinuityLedgerStore.load(sessionID: id).first { $0.subject == "渡船" })
         let sheet = try #require(StoryCharacterVisualStore.load(sessionID: id).first { $0.name == "船工" })
         #expect(fact.automaticTurn == 1 && sheet.automaticTurn == 1)
+        #expect(sheet.portrait.firstRequest == .pending && sheet.portrait.pendingSessionID == id)
+        var forkedSheet = sheet
+        forkedSheet.portrait.firstRequest = .restored
+        forkedSheet.portrait.pendingSessionID = nil
         #expect(StoryContinuityLedgerStore.load(sessionID: id).contains { $0.subject == "新条" && $0.detail == "新值" })
         #expect(StoryCharacterVisualStore.load(sessionID: id).contains { $0.name == "后加角色" && $0.outfitTokens == "绿衣" })
         let reopened = try LibraryStore(root: fixture.managed)
@@ -233,7 +237,7 @@ struct StoryMemoryTests {
             #expect(try await reopened.exportStoryVariables(sessionID: branch).values["later"] == nil)
             #expect(try await reopened.savedStorySummaries(sessionID: branch).map(\.text) == ["船到渡口"])
             #expect(StoryContinuityLedgerStore.load(sessionID: branch) == [locked, fact])
-            #expect(StoryCharacterVisualStore.load(sessionID: branch) == [sheet])
+            #expect(StoryCharacterVisualStore.load(sessionID: branch) == [branch == id ? sheet : forkedSheet])
             let anchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: branch)
             #expect(anchor.currentLocation == "渡口" && anchor.currentTime == "清晨")
         }
@@ -243,7 +247,7 @@ struct StoryMemoryTests {
         #expect(StoryContinuityLedgerStore.load(sessionID: id) == [locked])
         #expect(StoryCharacterVisualStore.load(sessionID: id).isEmpty)
         #expect(try await reopened.savedStorySummaries(sessionID: id).isEmpty)
-        #expect(StoryCharacterVisualStore.load(sessionID: fork.id) == [sheet])
+        #expect(StoryCharacterVisualStore.load(sessionID: fork.id) == [forkedSheet])
     }
 
     private func checkRepairRouting(_ service: LibraryService, sessionID: UUID, turnID: UUID,

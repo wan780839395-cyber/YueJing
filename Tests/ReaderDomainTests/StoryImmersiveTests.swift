@@ -482,10 +482,17 @@ struct StoryImmersiveTests {
         let book = try await f.install(f.archive()).book
         let s = try await f.service.startStory(book: book, roleKind: .original, roleName: "甲", premise: "")
         let other = try await f.service.startStory(book: book, roleKind: .original, roleName: "乙", premise: "")
+        var config = self.config
+        config.directStorySend = true
         var tavern = StoryTavernConfiguration()
+        tavern.automaticEnvironment = .stageFixture()
         tavern.plugins = [StoryRecurringTaskPlugin(every: 1, enabled: true)]
         let d = try await f.service.prepareStoryGeneration(session: s, expectedCount: 0, action: "入城", configuration: config, tavern: tavern)
         _ = try await f.service.runConfirmedStoryGeneration(d, analysisCompletion: { _, _ in #"{"summary":"桥头留信"}"# }) { _, _ in "街上灯亮了。" }
+        // Only summaries already saved when the next prompt is prepared may be included.
+        let saved = await f.service.storySummaryDrafts(sessionID: s.id)
+        try #require(saved.map(\.text) == ["桥头留信"])
+        #expect(try await f.service.savedStorySummaries(sessionID:s.id).map(\.text) == ["桥头留信"])
         let next = try await f.service.prepareStoryGeneration(session: s, expectedCount: 1, action: "寻人", configuration: config)
         #expect(next.messages.contains { $0.content.contains("桥头留信") })
         let reopened = LibraryService(store: try LibraryStore(root: f.managed))

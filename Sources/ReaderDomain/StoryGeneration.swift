@@ -1077,6 +1077,9 @@ extension LibraryService {
                                                           latestTurn: turns.last(where: { !$0.isSystem }),
                                                           settings: effective.divergenceProfile?.references ?? .init())
         }
+        // Install the branch snapshot before WORLD_INFO_ACTIVATED. The callback
+        // overlays its prompt and script writes onto this scene for this request.
+        effective.projectedScene = scene
         if let workspace = effective.hookWorkspace {
             let frozen = try StoryFrozenWorldInfo.scan(session: session, turns: turns, action: query, preset: preset,
                 configuration: configuration, tavern: effective, snippets: snippets ?? [])
@@ -1103,7 +1106,6 @@ extension LibraryService {
         if activeStoryGenerations.contains(session.id), !effective.plugins.isEmpty || effective.declarativePlugins.contains(where: \.enabled) {
             throw StoryGenerationError.busy
         }
-        effective.projectedScene = scene
         var draft = try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references.map(\.formatted), tavernSummary: summary, bookSnippets: snippets,

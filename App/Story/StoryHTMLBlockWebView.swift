@@ -1988,7 +1988,9 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                 if let loaded = entry.webView, entry.hasLoadedContent {
                     bind(loaded, to: host, measuredHeight: entry.latestMeasuredHeight)
                     if enabled {
-                        loaded.evaluateJavaScript(mountScript, in: nil, in: .defaultClient, completionHandler: nil)
+                        // The named-world Swift overload imports libswiftWebKit. Use
+                        // WebKit's public Objective-C entry point on iOS 16.
+                        loaded.__evaluateJavaScript(mountScript, inFrame: nil, in: .defaultClient, completionHandler: nil)
                     }
                     // A page can resize while its handler is disconnected.
                     let reattach = (enabled ? mountScript : "") + "window.__yjMeasureHeight?.(true); void 0;"

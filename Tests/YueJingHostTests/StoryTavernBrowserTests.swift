@@ -364,6 +364,7 @@ struct StoryTavernBrowserTests {
         mount(initial, first, same)
         try await waitFor(ready)
         let web = try #require(first.attachedWebView)
+        let originalMount = try await requireMatchingMount(web)
         try await requireInlineJS(web, """
             window.firstMount = window.__yjInlineMount;
             signals === 1 && typeof firstMount === 'string' && firstMount.length > 0
@@ -382,6 +383,8 @@ struct StoryTavernBrowserTests {
         try await waitFor(remounted)
         #expect(second.attachedWebView === web)
         try await requireInlineJS(web, "signals === 1 && firstMount !== window.__yjInlineMount")
+        let renewedMount = try await requireMatchingMount(web)
+        #expect(renewedMount != originalMount)
         let edit = StoryTurn(id: visible.id, sequence: 2, action: "question", narration: "edited")
         let updated = cache.snapshot(session: session, turns: [hidden, edit], allowsSharing: true)
         #expect(!chat.isCurrent && updated !== chat)
@@ -395,6 +398,24 @@ struct StoryTavernBrowserTests {
         #expect(!resumed.interactiveBridgeEnabled && second.attachedWebView !== web)
         cache.clear()
         #expect(!denied.isCurrent)
+    }
+
+    /// A cached page is usable only if the click observer and the page's
+    /// command bridge agree on the new owner. A page-side update alone is insufficient.
+    private func requireMatchingMount(_ web: WKWebView) async throws -> String {
+        @MainActor func mount(in world: WKContentWorld) async throws -> String {
+            let value: String? = try await withCheckedThrowingContinuation { continuation in
+                web.__evaluateJavaScript("window.__yjInlineMount", inFrame: nil, in: world) { result, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: result as? String) }
+                }
+            }
+            return try #require(value)
+        }
+        let visible = try await mount(in: .page)
+        let observer = try await mount(in: .defaultClient)
+        try #require(!visible.isEmpty && visible == observer)
+        return visible
     }
 
     private func requireInlineJS(_ web: WKWebView, _ expression: String) async throws {

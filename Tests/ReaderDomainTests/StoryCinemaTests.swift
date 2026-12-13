@@ -198,8 +198,18 @@ struct StoryCinemaTests {
         let imported = StoryCinemaSettings.load(defaults: target)
         #expect(imported.ratio == .portrait && imported[.camera].optionID == "high")
         #expect(StoryImageStyleStore.selectedPreset(defaults: target) == local)
+        var withCustomArt = imported
+        withCustomArt[.art].note = "Earlier local direction"
+        try withCustomArt.save(defaults: target)
+        try inspected.apply(including: [.camera], defaults: target)
+        #expect(StoryCinemaSettings.load(defaults: target) == withCustomArt)
         try StoryCinemaPreset.apply(package, defaults: target)
+        let complete = StoryCinemaSettings.load(defaults: target)
+        #expect(complete == imported && complete[.art].note.isEmpty)
+        let selected = StoryImageStyleStore.selectedPreset(defaults: target)
         try StoryCinemaPreset.apply(package, defaults: target)
+        #expect(StoryCinemaSettings.load(defaults: target) == complete)
+        #expect(StoryImageStyleStore.selectedPreset(defaults: target) == selected)
         #expect(StoryImageStyleStore.selectedPreset(defaults: target).promptTokens == "indigo")
         #expect(StoryImageStyleStore.customPresets(defaults: target).count == 2)
         #expect(StoryImageStyleStore.customPresets(defaults: target).contains(local))
@@ -209,6 +219,7 @@ struct StoryCinemaTests {
         let altered = Data(json.replacingOccurrences(of: "\"high\"", with: "\"unsupported\"").utf8)
         #expect(throws: StoryCinemaPreset.Failure.self) { try StoryCinemaPreset.apply(altered, defaults: target) }
         #expect(StoryCinemaSettings.load(defaults: target) == imported)
+        #expect(StoryImageStyleStore.selectedPreset(defaults: target) == selected)
         let misplaced = Data(json.replacingOccurrences(of: "\"camera\"", with: "\"foreignModule\"").utf8)
         #expect(throws: StoryCinemaPreset.Failure.self) { try StoryCinemaPreset.apply(misplaced, defaults: target) }
         StoryImageStyleStore.selectStyle(id: "guofeng-ink", defaults: source)

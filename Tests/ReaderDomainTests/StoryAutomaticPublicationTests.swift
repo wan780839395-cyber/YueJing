@@ -2,6 +2,68 @@ import Foundation
 import Testing
 @testable import ReaderDomain
 
+extension StoryAutomaticEnvironment {
+    /// No selected summary profile in this fixture. Exercise the committed
+    /// story fallback without reading a simulator's Keychain or shared budget.
+    static func stageFixture() -> Self {
+        .init(scheduler: StoryTaskScheduler(policy: .init()), settings: {
+            var settings = StoryWorldSettings()
+            settings.enabled = false
+            return settings
+        }, resolve: { kind, _, fallback in
+            guard kind == .memory, let fallback, fallback.endpoint.host == "fixture.invalid",
+                  fallback.directStorySend else { throw StoryModelVaultError.directSendNotApproved }
+            let defaults = try #require(UserDefaults(suiteName: "StageFixture." + UUID().uuidString))
+            let selection = try StoryModelVault.selectFeatureConfiguration(for: .stageSummary, fallback: fallback,
+                                                                           defaults: defaults, readSummary: { nil })
+            let selected = try #require(selection)
+            try StoryModelVault.verifyAutomaticFallback(selected, fallback: fallback, defaults: defaults, currentChat: { fallback })
+            return selected
+        })
+    }
+}
+
+/// Observe the actual scheduler entry while the test's independent reader
+/// joins the same background worker a caller of storySummaryDrafts would.
+/// The next prompt remains free to run before this reader returns.
+func awaitPausedStoryJob(_ service: LibraryService, scheduler: StoryTaskScheduler,
+                         sessionID id: UUID, timeout: Duration) async throws -> UUID {
+    let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let center = NotificationCenter.default
+    let token = center.addObserver(forName: StoryTaskScheduler.didChange, object: nil, queue: nil) { note in
+        if note.object as? UUID == id { signal.yield(()) }
+    }
+    let timer = Task {
+        try await Task.sleep(for: timeout)
+        signal.finish()
+    }
+    defer {
+        timer.cancel()
+        center.removeObserver(token)
+        signal.finish()
+    }
+    let reader = Task {
+        _ = await service.storySummaryDrafts(sessionID: id)
+        signal.finish()
+    }
+    // Subscribe before inspecting the snapshot, including already queued work.
+    signal.yield(())
+    for await _ in changes {
+        let snapshot = await scheduler.snapshot(sessionID: id, turn: 1)
+        if let job = snapshot.entries.first(where: { $0.phase == .waiting }) {
+            #expect(snapshot.paused && snapshot.waiting == 1 && snapshot.textAttempts == 0)
+            #expect(job.automatic && job.turn == 1 && job.attempts == 0)
+            return job.id
+        }
+    }
+    let state = await scheduler.snapshot(sessionID: id, turn: 1)
+    Issue.record("No paused job. Scheduler phases: \(state.entries.map(\.phase)), attempts: \(state.textAttempts)")
+    await service.cancelStoryAnalyses(sessionID: id)
+    await scheduler.pause(false, sessionID: id)
+    await reader.value
+    throw StoryTaskProblem.timeout
+}
+
 struct StoryAutomaticPublicationTests {
     private struct Plugin: StoryRecurringTask {
         func summary(for turn: StoryTurn, sessionID: UUID) async -> String? {
@@ -26,12 +88,7 @@ struct StoryAutomaticPublicationTests {
     private func makeEnvironment() throws -> (StoryModelConfiguration, StoryAutomaticEnvironment) {
         let endpoint = try #require(URL(string: "https://fixture.invalid/v1/chat/completions"))
         let configuration = StoryModelConfiguration(endpoint: endpoint, model: "fixture", directStorySend: true)
-        let scheduler = StoryTaskScheduler(policy: .init())
-        return (configuration, StoryAutomaticEnvironment(scheduler: scheduler, settings: {
-            var settings = StoryWorldSettings()
-            settings.enabled = false
-            return settings
-        }, resolve: { _, _, _ in configuration }))
+        return (configuration, .stageFixture())
     }
 
     @Test(.timeLimit(.minutes(1))) func pausedAutomationCannotBlockAPluginOrTheNextPrompt() async throws {
@@ -72,13 +129,7 @@ struct StoryAutomaticPublicationTests {
         }
         let opening = try await prepare(0)
         _ = try await play(opening)
-        let until = ContinuousClock.now.advanced(by: .seconds(10))
-        var status = await scheduler.snapshot(sessionID: id, turn: 1)
-        while status.waiting == 0 && ContinuousClock.now < until {
-            try await Task.sleep(for: .milliseconds(10))
-            status = await scheduler.snapshot(sessionID: id, turn: 1)
-        }
-        #expect(status.paused && status.waiting == 1)
+        let waitingID = try await awaitPausedStoryJob(service, scheduler: scheduler, sessionID: id, timeout: .seconds(10))
         let second = try await prepare(1)
         #expect(second.messages.contains { $0.content.contains("PLUGIN_1") })
         let latest = try await play(second)
@@ -88,6 +139,7 @@ struct StoryAutomaticPublicationTests {
         #expect(!text.contains("SAVED_STAGE"))
         let waiting = await scheduler.snapshot(sessionID: id, turn: 1)
         #expect(waiting.paused && waiting.textAttempts == 0)
+        #expect(waiting.entries.contains { $0.id == waitingID && $0.phase == .waiting })
         #expect(await probe.calls == 0)
         await scheduler.pause(false, sessionID: id)
         let joined = await service.storySummaryDrafts(sessionID: id)

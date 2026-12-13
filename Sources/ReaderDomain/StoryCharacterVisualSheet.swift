@@ -878,6 +878,9 @@ public enum StoryCharacterVisualStore {
         let insertionID: UUID
         var requiredID: UUID?
         var personaOwnerID: UUID?
+        // Only an accepted analysis may carry its original intent into a
+        // historical frame. Replaying that frame never creates a new intent.
+        var firstPortraitOwner: UUID?
         init(_ value: StoryCharacterVisualUpdate) { self.init(value, insertionID: UUID()) }
         init(_ value: StoryCharacterVisualUpdate, insertionID: UUID) {
             self.value = value
@@ -897,22 +900,38 @@ public enum StoryCharacterVisualStore {
         let result = lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
             var shifts: [StoryFavorabilityShiftSignal] = []
-            for update in updates {
-                let previous = StoryPeople.uniqueIndex(id: update.requiredID, name: update.value.name, in: list).map { list[$0] }
-                if let id = apply(update, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) {
-                    changed.insert(id)
-                    if let current = list.first(where: { $0.id == id }), current.canStartFirstPortrait,
-                       previous == nil || (previous?.hasPortraitBasics() == false && current.hasPortraitBasics()) {
-                        candidates.insert(id)
-                    }
+            for var update in updates {
+                if let result = applyForPublication(&update, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex,
+                                                    sessionID: sessionID, defaults: defaults) {
+                    changed.insert(result.id)
+                    if result.pending { candidates.insert(result.id) }
                     StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
                 }
             }
             StoryTurnHistory.write(shifts, storageKey(for: sessionID) + ".shifts", defaults)
             return (list, shifts)
         }
-        notifyChanges(sessionID: sessionID, ids: changed, portraitIDs: candidates, defaults: defaults)
+        if !changed.isEmpty { postChanges(sessionID: sessionID, ids: changed, candidates: candidates, defaults: defaults) }
         return result
+    }
+
+    /// Compute the same branch-local intent for the live write and for accepted
+    /// analysis snapshots. Notification must not be the step that changes storage.
+    static func applyForPublication(_ change: inout PreparedUpdate, to list: inout [StoryCharacterVisualSheet],
+                                    shifts: inout [StoryFavorabilityShiftSignal], effectiveTurnIndex: Int?,
+                                    sessionID: UUID, defaults: UserDefaults) -> (id: UUID, pending: Bool)? {
+        let previous = StoryPeople.uniqueIndex(id: change.requiredID, name: change.value.name, in: list).map { list[$0] }
+        guard let id = apply(change, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) else { return nil }
+        guard let index = list.firstIndex(where: { $0.id == id }), list[index].canStartFirstPortrait,
+              previous == nil || (previous?.hasPortraitBasics() == false && list[index].hasPortraitBasics()),
+              StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) else { return (id, false) }
+        let turn = list[index].effectiveTurnIndex
+        let created = markFirstIntent(&list[index], sessionID: sessionID, turn: turn, prior: firstSubmissions(sessionID, defaults))
+        let pending = list[index].portrait.firstRequest == .pending && list[index].portrait.pendingSessionID == sessionID
+        // Existing intent can resume when missing details arrive, but must not
+        // be retroactively inserted in a frame which never authorized it.
+        if created && pending { change.firstPortraitOwner = sessionID }
+        return (id, pending)
     }
 
     @discardableResult
@@ -959,6 +978,10 @@ public enum StoryCharacterVisualStore {
         if let notes = update.notes { current.notes = notes }
         if let signal = applyFavorabilityUpdate(to: &current, proposedTier: update.favorabilityTier, impression: update.favorabilityImpression, reason: update.favorabilityReason, turnIndex: turn) { shifts.append(signal) }
         if let index, current == list[index] { return nil }
+        if let owner = change.firstPortraitOwner, current.canStartFirstPortrait, current.portrait.firstRequest == nil {
+            current.portrait.firstRequest = .pending
+            current.portrait.pendingSessionID = owner
+        }
         current.effectiveTurnIndex = turn
         current.automaticTurn = turn
         if let index { list[index] = current }
