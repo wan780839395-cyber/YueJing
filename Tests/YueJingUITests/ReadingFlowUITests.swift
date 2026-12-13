@@ -114,6 +114,106 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor func testFrameReportTracksShelfAndClearsWithDeveloperMode() {
+        withFixture(v1Fixture: "appearance") { app in
+            let mode = openDeveloperSwitch(app)
+            if mode.value as? String == "0" { mode.tap() }
+            XCTAssertEqual(mode.value as? String, "1")
+            let entry = app.buttons["library.importDiagnostics"]
+            let toggle = app.buttons["diagnostics.frames.toggle"]
+            let back = app.navigationBars["流畅度与导入诊断"].buttons.firstMatch
+            let sample = app.descendants(matching: .any)["diagnostics.frames.书架"]
+            func openReport() {
+                self.revealSetting(entry, app, in: app.scrollViews.firstMatch)
+                entry.tap()
+                self.waitHittable(toggle)
+            }
+            openReport()
+            XCTAssertEqual(toggle.label, "开始记录")
+            toggle.tap()
+            XCTAssertEqual(toggle.label, "停止记录")
+            waitHittable(back); back.tap()
+
+            let shelf = app.buttons["library.tab.shelf"]
+            waitHittable(shelf); shelf.tap()
+            let search = app.textFields["library.shelf.search"]
+            XCTAssertTrue(search.waitForExistence(timeout: 10))
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+            app.scrollViews.firstMatch.swipeDown(velocity: .slow)
+            _ = openDeveloperSwitch(app)
+            openReport()
+            XCTAssertTrue(sample.waitForExistence(timeout: 5))
+            XCTAssertEqual(toggle.label, "停止记录")
+            toggle.tap()
+            XCTAssertEqual(toggle.label, "重新记录")
+            XCTAssertTrue(sample.exists)
+            waitHittable(back); back.tap()
+            revealSetting(mode, app, in: app.scrollViews.firstMatch)
+            mode.tap()
+            XCTAssertFalse(entry.exists)
+            mode.tap()
+            openReport()
+            XCTAssertEqual(toggle.label, "开始记录")
+            XCTAssertFalse(sample.exists)
+        }
+    }
+
+    @MainActor func testStoryColdLaunchFromExploreAndReentry() {
+        // The default Debug fixture seeds books only. A clean Release simulator can use the same UI without any books.
+        withFixture { app in
+            let explore = app.buttons["library.tab.explore"]
+            let portal = app.buttons["library.planned.entry.aiStory"]
+            let empty = app.descendants(matching: .any)["story.sessions.empty"]
+            let novel = app.buttons["story.action.new"]
+            let tavern = app.buttons["story.action.tavern"]
+            let importChat = app.buttons["story.action.importChat"]
+            let checkEmptyLobby = {
+                self.waitHittable(novel)
+                XCTAssertTrue(empty.exists)
+                XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.session.item.")).firstMatch.exists)
+                let scroll = app.scrollViews.containing(.button, identifier: "story.action.new").firstMatch
+                for action in [importChat, tavern] {
+                    self.revealSetting(action, app, in: scroll)
+                    XCTAssertTrue(action.isEnabled)
+                }
+                XCTAssertTrue(novel.isEnabled)
+            }
+
+            waitHittable(explore)
+            explore.tap()
+            revealSetting(portal, app, in: app.scrollViews.firstMatch)
+            portal.tap()
+            checkEmptyLobby()
+
+            tavern.tap()
+            let cancel = app.navigationBars["自由开局"].buttons["取消"]
+            waitHittable(cancel)
+            cancel.tap()
+            waitHittable(novel)
+            XCTAssertTrue(empty.exists)
+
+            novel.tap()
+            let returnToLobby = app.buttons["story.nav.back"]
+            waitHittable(returnToLobby)
+            XCTAssertTrue(app.descendants(matching: .any)["story.setup.wizard"].exists)
+            XCTAssertTrue(app.buttons["story.setup.importBook"].exists)
+            returnToLobby.tap()
+            waitHittable(novel)
+            XCTAssertTrue(empty.exists)
+
+            let back = app.navigationBars["AI 故事"].buttons.matching(
+                NSPredicate(format: "identifier != %@", "story.config.open")
+            ).firstMatch
+            waitHittable(back)
+            back.tap()
+            waitHittable(portal)
+            XCTAssertFalse(empty.exists)
+            portal.tap()
+            checkEmptyLobby()
+            XCTAssertEqual(app.state, .runningForeground)
+        }
+    }
+
     @MainActor func testStoryCachedIllustrationOpensFromProseAndGallery() {
         withFixture(v1Fixture: "imagePreview") { app in
             let scroll = app.scrollViews.firstMatch
@@ -415,7 +515,7 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertEqual(openDeveloperSwitch(app).value as? String, "1")
             checkShelfAbout(app)
             revealSetting(imports, app, in: app.scrollViews.firstMatch); imports.tap()
-            let importPage = app.navigationBars["导入诊断"]
+            let importPage = app.navigationBars["流畅度与导入诊断"]
             waitHittable(importPage.buttons.firstMatch); importPage.buttons.firstMatch.tap()
             waitHittable(app.buttons["library.tab.shelf"]); app.buttons["library.tab.shelf"].tap()
             open("UITest-Long-A", app)

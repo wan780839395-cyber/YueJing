@@ -385,8 +385,10 @@ struct StoryModelConfigSheet: View {
         return fetchedModels.filter { $0.lowercased().contains(q) }
     }
 
-    var body: some View {
-        NavigationStack {
+    // Keep a single scroll identity across roles. On iOS 16 the form, toolbar and
+    // observers must not require decoding one combined SwiftUI type.
+    private var roleEditorPage: AnyView {
+        AnyView(
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     roleSwitcherSection
@@ -421,25 +423,31 @@ struct StoryModelConfigSheet: View {
             }
             .foregroundStyle(appearance.foreground)
             .tint(appearance.accent)
-            .navigationTitle("模型配置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(appearance.page, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { finishConfiguration() }
-                        .font(AppVisualStyle.actionFont)
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityIdentifier("story.model.close")
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            roleEditorPage
+                .navigationTitle("模型配置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(appearance.page, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("完成") { finishConfiguration() }
+                            .font(AppVisualStyle.actionFont)
+                            .foregroundStyle(appearance.accent)
+                            .accessibilityIdentifier("story.model.close")
+                    }
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("收起键盘") { focusedField = nil }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                    }
                 }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("收起键盘") { focusedField = nil }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                }
-            }
         }
         .confirmationDialog(
             "删除模型配置？",
@@ -703,8 +711,9 @@ struct StoryModelConfigSheet: View {
         .accessibilityIdentifier("story.model.savedSummary")
     }
 
-    private var formCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    // Each boundary owns a fixed stack. Field focus and drafts stay on this sheet.
+    private var chatEndpointFields: AnyView {
+        AnyView(
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text("接口地址")
@@ -783,7 +792,11 @@ struct StoryModelConfigSheet: View {
                     }
                 }
             }
+        )
+    }
 
+    private var chatModelFields: AnyView {
+        AnyView(
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
                     Text("模型")
@@ -886,7 +899,11 @@ struct StoryModelConfigSheet: View {
                     fetchedModelsPickerBlock
                 }
             }
+        )
+    }
 
+    private var chatCredentialFields: AnyView {
+        AnyView(
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("API Key（可选）")
@@ -933,7 +950,14 @@ struct StoryModelConfigSheet: View {
                     )
                 }
             }
+        )
+    }
 
+    private var formCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            chatEndpointFields
+            chatModelFields
+            chatCredentialFields
             runtimeHairline
             chatHealthCheckSection
         }
@@ -2573,7 +2597,7 @@ struct StoryImageModelConfigCard: View {
         VStack(alignment: .leading, spacing: 12) {
             headerRow
             endpointField
-            modelField
+            AnyView(modelField)
             apiKeyField
             defaultImageStyleRow
             imageRuntimeControlsSection

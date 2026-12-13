@@ -11,7 +11,8 @@ module.exports = async function authorLayoutFixture(source, readerCSS, authorCSS
         const prefix = `html[data-yj-layout="original"] [data-yj-author-scope="scope${i}"]`;
         const css = `${prefix} .same {font-size:${26 + i * 8}px;line-height:42px;text-indent:30px;}
 ${prefix} [data-yj-original-id="original"] {color:rgb(${i ? '20, 80, 40' : '80, 20, 40'});}` +
-            (font ? '@font-face {font-family:"fixture-font";src:url("/OPS/font.ttf");font-weight:700;font-style:italic;}' : '');
+            (font ? '@font-face {font-family:"fixture-font";src:url("/OPS/font.ttf");font-weight:700;font-style:italic;}' : '') +
+            (font === 'variants' ? '@font-face {font-family:"fixture-font";src:url("/OPS/font-regular.ttf");font-weight:400;font-style:normal;}' : '');
         const body = texts.map((text, n) => `<p class="same"${n === 0 ? ' id="original"' : ''}><span id="yj-t${n}">${text}</span></p>`).join('');
         return {path:`OPS/c${i}.xhtml`, index:i, lengths:texts.map(t => t.length), body, css,
             xhtml:`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>fixture</title><style data-yj-author-style="true">${css}</style></head><body data-yj-author-scope="scope${i}">${body}</body></html>`};
@@ -218,7 +219,7 @@ ${prefix} [data-yj-original-id="original"] {color:rgb(${i ? '20, 80, 40' : '80, 
     }
     results.push('real FontFace SFNT width unchanged for valid font; broken SFNT falls back to usable width and exact anchor');
 
-    f = await create(true);
+    f = await create('variants');
     try {
         let finish, loads = 0;
         const delayed = new Promise(resolve => finish = resolve);
@@ -244,7 +245,7 @@ ${prefix} [data-yj-original-id="original"] {color:rgb(${i ? '20, 80, 40' : '80, 
         const mountedReleases = [];
         faces.forEach(face => {face.load=()=> f.d.querySelector('[data-yj-author-scope="scope1"]')
             ? new Promise(resolve=>mountedReleases.push(()=>resolve(face))) : Promise.resolve(face);});
-        const appended = chapter(1, true);
+        const appended = chapter(1, 'variants');
         appended.url = 'yjepub://s-fresh-session--e-font-new-session/OPS/c1.xhtml';
         f.api.setScrollActive(true);
         ok(f.api.syncWindow({sessionID:'fresh-session',epoch:'font-new-session',chapters:[appended],keepPaths:['OPS/c0.xhtml','OPS/c1.xhtml']}), 'font append accepted');

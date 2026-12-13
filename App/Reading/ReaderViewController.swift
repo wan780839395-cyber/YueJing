@@ -659,12 +659,20 @@ final class ReaderViewController: UIViewController, UITableViewDataSource, UITab
     private func actualVisibleAnchor() -> ReadingAnchor? {
         guard let window else { return nil }
         let top = table.contentOffset.y + table.adjustedContentInset.top
-        for path in (table.indexPathsForVisibleRows ?? []).sorted() where window.slices.indices.contains(path.row) {
+        func anchor(in path: IndexPath) -> ReadingAnchor? {
+            guard window.slices.indices.contains(path.row) else { return nil }
             let slice = window.slices[path.row]
             let relative = max(0, Double(top - table.rectForRow(at: path).minY))
-            guard let line = slice.lines.first(where: { $0.top + $0.height > relative }) else { continue }
+            guard let line = slice.lines.first(where: { $0.top + $0.height > relative }) else { return nil }
             return ReadingAnchor(bookID: window.anchor.bookID, versionID: window.anchor.versionID,
                 rawByteOffset: line.rawByteStart, lineFraction: min(1, max(0, (relative - line.top) / line.height)))
+        }
+        // Ordinary scroll ticks need one row. Preserve the scan for the top
+        // inset, bounce, or a gap after the last baseline of a slice.
+        if let path = table.indexPathForRow(at: CGPoint(x: table.bounds.midX, y: top)),
+           let visible = anchor(in: path) { return visible }
+        for path in (table.indexPathsForVisibleRows ?? []).sorted() {
+            if let visible = anchor(in: path) { return visible }
         }
         return nil
     }

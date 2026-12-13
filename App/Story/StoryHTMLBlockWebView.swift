@@ -1281,17 +1281,9 @@ final class StoryLiveWKWebViewPool: ObservableObject {
     private static let sharedProcessPool = WKProcessPool()
 
     private var entries: [Entry] = []
-    private var prewarmed: (webView: WKWebView, proxy: StoryWeakScriptMessageProxy)?
     private var accessCounter: UInt64 = 0
 
     private init() {}
-
-    /// Asynchronously prewarms one idle WKWebView sharing `sharedProcessPool`
-    /// so the first frontend HTML card skips WebKit XPC cold-start latency.
-    func prewarmIfNeeded() {
-        guard prewarmed == nil, entries.isEmpty else { return }
-        prewarmed = makeRawWebView()
-    }
 
     func checkout(
         sessionID: UUID?,
@@ -1328,15 +1320,9 @@ final class StoryLiveWKWebViewPool: ObservableObject {
             return existing
         }
 
-        // 2. Otherwise consume prewarmed idle WKWebView if available
-        let pair: (webView: WKWebView, proxy: StoryWeakScriptMessageProxy)
-        if let warm = prewarmed {
-            prewarmed = nil
-            pair = warm
-        } else {
-            pair = makeRawWebView()
-        }
-
+        // Plain-text sessions should not start a WebKit process. Only the
+        // first block needing a browser pays for it. Plugin hosts are separate.
+        let pair = makeRawWebView()
         let entry = Entry(key: key, webView: pair.webView, proxy: pair.proxy)
         entry.isMounted = true
         entry.lastUsedSeq = accessCounter
@@ -1399,10 +1385,6 @@ final class StoryLiveWKWebViewPool: ObservableObject {
             teardownRaw(webView: entry.webView, proxy: entry.proxy)
         }
         entries.removeAll(keepingCapacity: false)
-        if let warm = prewarmed {
-            teardownRaw(webView: warm.webView, proxy: warm.proxy)
-            prewarmed = nil
-        }
     }
 
     private func evictIfNeeded() {

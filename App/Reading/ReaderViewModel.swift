@@ -3,6 +3,41 @@ import Foundation
 import ReaderDomain
 import TXTCore
 
+/// Hand scrolling postpones its write until the last sample settles. Playback
+/// replaces the value but keeps the original checkpoint, even on a long run.
+struct ReaderProgressSchedule {
+    struct Sample {
+        let anchor: ReadingAnchor
+        let sequence: Int64
+        let automatic: Bool
+        let deadline: ContinuousClock.Instant
+    }
+
+    private(set) var latest: Sample?
+
+    /// Rearm the sleeper only for a new interval or a change of cadence.
+    mutating func enqueue(_ anchor: ReadingAnchor, sequence: Int64, automatic: Bool,
+                          at now: ContinuousClock.Instant) -> Bool {
+        let rearm = latest?.automatic != automatic
+        let deadline: ContinuousClock.Instant
+        if automatic, let previous = latest, previous.automatic {
+            deadline = previous.deadline
+        } else {
+            deadline = now.advanced(by: .milliseconds(automatic ? 3000 : 700))
+        }
+        latest = Sample(anchor: anchor, sequence: sequence, automatic: automatic, deadline: deadline)
+        return rearm
+    }
+
+    mutating func takeDue(at now: ContinuousClock.Instant) -> Sample? {
+        guard let latest, now >= latest.deadline else { return nil }
+        self.latest = nil
+        return latest
+    }
+
+    mutating func cancel() { latest = nil }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var title = "正在打开"
@@ -64,7 +99,7 @@ final class ReaderViewModel: ObservableObject {
     private var layoutTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var steppingAutoRead = false
-    private var queuedAutoProgress: (ReadingAnchor, Int64)?
+    private var progressSchedule = ReaderProgressSchedule()
     private var settingsTask: Task<Void, Never>?
     private var openingStarted: ContinuousClock.Instant?
     private var openingMeasurements: [ProcessingMeasurement] = []
@@ -215,23 +250,36 @@ final class ReaderViewModel: ObservableObject {
             positionRevision &+= 1
         }
         anchor = value; userPosition = true; sequence += 1
-        let serial = sequence, request = lifecycle
-        // Sampled playback anchors share one pending checkpoint. A pause between
-        // samples delivers its final exact anchor through the normal save path.
-        let auto = steppingAutoRead, alreadyQueued = queuedAutoProgress != nil
-        queuedAutoProgress = auto ? (value, serial) : nil
-        if auto && alreadyQueued { return }
+        let clock = ContinuousClock()
+        guard progressSchedule.enqueue(value, sequence: sequence, automatic: steppingAutoRead, at: clock.now) else { return }
+        let request = lifecycle
         saveTask?.cancel()
-        saveTask = Task {
+        saveTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(auto ? 3000 : 700)); try Task.checkCancellation()
-                let progress = queuedAutoProgress ?? (value, serial)
-                queuedAutoProgress = nil
-                _ = try await reader.saveProgress(progress.0, sequence: progress.1)
+                while let deadline = self?.progressSchedule.latest?.deadline {
+                    try await clock.sleep(until: deadline)
+                    try Task.checkCancellation()
+                    guard let self, lifecycle == request, !closing, !suspended else { return }
+                    guard let sample = progressSchedule.takeDue(at: clock.now) else { continue }
+                    _ = try await reader.saveProgress(sample.anchor, sequence: sample.sequence)
+                    return
+                }
             } catch is CancellationError { }
-            catch { if lifecycle == request, !closing { message = "位置暂未保存，原记录已保留。" } }
+            catch {
+                if let self, !Task.isCancelled, lifecycle == request, !closing {
+                    message = "位置暂未保存，原记录已保留。"
+                }
+            }
         }
     }
+
+    private func cancelPendingSaves() {
+        saveTask?.cancel()
+        saveTask = nil
+        progressSchedule.cancel()
+        settingsTask?.cancel()
+    }
+
     func extendWindow(_ visible: ReadingAnchor, windowID: UUID) {
         guard !closing, !suspended, !exitSaveFailed, navigationGate.accepts(window: windowID) else { return }
         anchor = visible; requestWindow()
@@ -278,8 +326,7 @@ final class ReaderViewModel: ObservableObject {
         let request = lifecycle
         let reliable = userPosition ? viewport.anchor() : nil
         if let reliable, navigationGate.navigation == nil { anchor = reliable }
-        saveTask?.cancel(); settingsTask?.cancel()
-        queuedAutoProgress = nil
+        cancelPendingSaves()
         sequence += 1; preferencesSequence += 1
         let serial = sequence, settingsSerial = preferencesSequence, settings = preferences.validated
         do {
@@ -319,8 +366,7 @@ final class ReaderViewModel: ObservableObject {
         searchReturn = .init()
         endBookmarkPanel()
         openTask?.cancel(); openTask = nil; layoutTask?.cancel(); directory.dismiss()
-        saveTask?.cancel(); settingsTask?.cancel()
-        queuedAutoProgress = nil
+        cancelPendingSaves()
         let reliable = userPosition ? viewport.anchor() : nil
         if let reliable { anchor = reliable }
         sequence += 1; preferencesSequence += 1
@@ -342,8 +388,7 @@ final class ReaderViewModel: ObservableObject {
         searchReturn = .init()
         endBookmarkPanel()
         openTask?.cancel(); openTask = nil; layoutTask?.cancel(); directory.dismiss()
-        saveTask?.cancel(); settingsTask?.cancel()
-        queuedAutoProgress = nil
+        cancelPendingSaves()
         if let reader { try? await reader.close(sequence: sequence + 1) }
         reader = nil; window = nil; chapterTotal = 0; directory.detach()
     }
@@ -355,8 +400,7 @@ final class ReaderViewModel: ObservableObject {
         endBookmarkPanel()
         let request = lifecycle, old = reader
         openTask?.cancel(); openTask = nil; directory.dismiss()
-        layoutTask = nil; saveTask?.cancel(); settingsTask?.cancel()
-        queuedAutoProgress = nil
+        layoutTask = nil; cancelPendingSaves()
         let reliable = userPosition ? viewport.anchor() : nil
         sequence += 1; preferencesSequence += 1; loading = true
         do {

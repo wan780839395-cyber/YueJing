@@ -83,9 +83,8 @@ struct LibraryHeaderView: View {
     private func filterChip(_ filter: LibraryShelfFormatFilter, count: Int) -> some View {
         let selected = selectedFilter == filter
         return Button {
-            if selectedFilter != filter {
-                StoryHaptics.selection()
-            }
+            guard !selected else { return }
+            StoryHaptics.selection()
             onSelectFilter?(filter)
         } label: {
             HStack(spacing: 5) {

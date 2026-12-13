@@ -9,7 +9,8 @@ struct LibraryShelfContent: View {
         case list
     }
 
-    let books: [LibraryBook]
+    let index: LibraryShelfIndex
+    private var books: [LibraryBook] { index.books }
     let notice: LibraryNotice?
     let importing: Bool
     let importPresentation: LibraryImportPresentation
@@ -39,11 +40,9 @@ struct LibraryShelfContent: View {
     }
 
     var body: some View {
-        let visibleBooks = query.results(in: books)
-        let txtCount = books.lazy.filter { $0.format == .txt }.count
-        let titleCounts = books.reduce(into: [String: Int]()) { counts, book in
-            counts[book.title, default: 0] += 1
-        }
+        let visibleBooks = index.results(for: query)
+        let txtCount = index.txtCount
+        let titleCounts = index.titleCounts
         let showsLead = !query.isFiltering && query.order == .library
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -73,7 +72,7 @@ struct LibraryShelfContent: View {
                 }
 
                 if importing {
-                    importingCard
+                    AnyView(importingCard)
                 }
 
                 if !serviceUnavailable && (!books.isEmpty || query.isFiltering) {
@@ -98,16 +97,16 @@ struct LibraryShelfContent: View {
                 }
 
                 if serviceUnavailable {
-                    serviceUnavailableCard
+                    AnyView(serviceUnavailableCard)
                 } else if visibleBooks.isEmpty && query.isFiltering {
-                    noMatchesCard
+                    AnyView(noMatchesCard)
                 } else if books.isEmpty {
-                    emptyStudyCard
+                    AnyView(emptyStudyCard)
                 } else if query.isFiltering {
                     searchResultsHeader(count: visibleBooks.count)
-                    shelfCollection(visibleBooks, titleCounts: titleCounts)
+                    shelfCollection(visibleBooks[...], titleCounts: titleCounts)
                 } else {
-                    let restBooks = showsLead ? Array(visibleBooks.dropFirst()) : visibleBooks
+                    let restBooks = visibleBooks.dropFirst(showsLead ? 1 : 0)
                     if !restBooks.isEmpty {
                         collectionHeader(count: restBooks.count)
                         shelfCollection(restBooks, titleCounts: titleCounts)
@@ -132,7 +131,7 @@ struct LibraryShelfContent: View {
 
     @ViewBuilder
     private func shelfCollection(
-        _ items: [LibraryBook],
+        _ items: ArraySlice<LibraryBook>,
         titleCounts: [String: Int]
     ) -> some View {
         if layoutMode == .gallery {

@@ -49,6 +49,22 @@ struct ContentView: View {
         return try await LibraryService.openDefault()
     }
 
+    private var interactionPage: InteractionPage? {
+        guard developerMode, informationRoute == nil else { return nil }
+        if let reader = readerRoutes.presentation {
+            switch reader.content {
+            case .txt: return .txt
+            case .epub: return .epub
+            }
+        }
+        if plannedNavigation.activeRoute?.feature == .aiStory { return .lobby }
+        switch selectedSection {
+        case .shelf: return .shelf
+        case .explore: return .explore
+        case .settings: return .settings
+        }
+    }
+
     var body: some View {
         ZStack {
             managementStack
@@ -61,8 +77,12 @@ struct ContentView: View {
                 mountedReaderView(for: route)
             }
         }
+        .modifier(InteractionFrameLifecycle(page: interactionPage))
         .onChange(of: developerMode) { enabled in
-            if !enabled, informationRoute?.page == .diagnostics { informationRoute = nil }
+            if !enabled {
+                InteractionFrameRecorder.shared.stop(clear: true)
+                if informationRoute?.page == .diagnostics { informationRoute = nil }
+            }
         }
         .task { await model.start() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -169,7 +189,7 @@ struct ContentView: View {
 
     private var shelfContent: some View {
         LibraryShelfContent(
-            books: model.books,
+            index: model.shelf,
             notice: model.notice,
             importing: model.importing,
             importPresentation: model.importPresentation,

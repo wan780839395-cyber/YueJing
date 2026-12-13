@@ -66,7 +66,7 @@ FILES = {
     "YueJingHostTests/TXTBodyFontHostTests.swift": """sharedPageSpecimenRendersTheSelectedFaceAtDraftSize bodyCanvasPaintsTheWideAAndRestoresItsDefaultInk reflowAndReopenKeepScrolledTextWithSelectedAndRestoredFont""",
     "YueJingHostTests/ReaderBookmarkTests.swift": """bookmarkVisibleCaptureAndMutationsDoNotSaveProgress bookmarkQueuedCancellationAndOldDismissCannotAffectNewPanel bookmarkPreparationPreservesWindowUntilExactApplication bookmarkReflowAndOwnerReplacementRevokeCapturedAndPreparedPositions txtSearchReturnConsumesExactVisibleAnchorOnlyAfterActiveWindowApplication""",
     "YueJingHostTests/SearchReturnTests.swift": """epubSearchReturnPreservesFirstLocatorUntilConfirmedReturn""",
-    "YueJingUITests/ReadingFlowUITests.swift": """testSettingsCloseThenScrollExitAndReopenSameAndOtherBook testReaderThemeDoesNotChangeShelfEnvironment testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch testStoryCachedIllustrationOpensFromProseAndGallery testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow testV1ShelfRoutesAndStoryDraftWithoutSending testStoryDraftEditorPreservesUnsentChangesOnReopen testDirectoryPagingCurrentChapterAndReentryAfterSettings testFullViewportStaysStableAndLongAndShortBookLastLinesFit testRepeatedPanelsAndAuxiliarySheetsReturnOnlyToReading testAccessibilityFontLeavesExitAndPanelControlsReachable testTypographySliderPresetsAndConfirmedRestore testTypographyAndChapterSurviveProcessRelaunch testOtherAppRoundTripRestoresCentralTapAndWindowUpdates testBookmarksPersistIsolateAndJumpAfterRelaunch testNearbyBookmarksKeepIndependentNamesAndExactJumps testBookmarksAccessibilityCloseAndConfirmedDeletion testAutoReadingToolbarStartsChangesPaceAndPauses""",
+    "YueJingUITests/ReadingFlowUITests.swift": """testSettingsCloseThenScrollExitAndReopenSameAndOtherBook testReaderThemeDoesNotChangeShelfEnvironment testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch testFrameReportTracksShelfAndClearsWithDeveloperMode testStoryColdLaunchFromExploreAndReentry testStoryCachedIllustrationOpensFromProseAndGallery testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow testV1ShelfRoutesAndStoryDraftWithoutSending testStoryDraftEditorPreservesUnsentChangesOnReopen testDirectoryPagingCurrentChapterAndReentryAfterSettings testFullViewportStaysStableAndLongAndShortBookLastLinesFit testRepeatedPanelsAndAuxiliarySheetsReturnOnlyToReading testAccessibilityFontLeavesExitAndPanelControlsReachable testTypographySliderPresetsAndConfirmedRestore testTypographyAndChapterSurviveProcessRelaunch testOtherAppRoundTripRestoresCentralTapAndWindowUpdates testBookmarksPersistIsolateAndJumpAfterRelaunch testNearbyBookmarksKeepIndependentNamesAndExactJumps testBookmarksAccessibilityCloseAndConfirmedDeletion testAutoReadingToolbarStartsChangesPaceAndPauses""",
     "YueJingCanvasTests/ReadingCanvasRenderingTests.swift": """dirtyRegionCoversTheSentinelInEveryThemeAndPreservesOutsidePixels reuseRemovesOldInkAndAccessibilityActionsWithoutResettingTheTheme fractionalResizeRerasterizesToTheSameImageAsAFreshCanvas""",
     "TXTCorePerformanceTests/TXTLargeFilePerformanceTests.swift": """automaticDecodeAndChaptersBaseline""",
     "ReaderDomainTests/EPUBLibraryTests.swift": """epubOriginalArchiveAndValidatedResourcesSurviveReopen epubWarmReopenTransfersFolderWithFreshSessionPositionAndPreferences epubOverlappingReadersUseIndependentLeasesAndSessions epubConcurrentWorkspaceTakesConsumeTheSlotOnlyOnce epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime epubWarmPackageMatchIncludesMetadataNotOnlyVersion epubFailedOrCancelledCloseNeverReturnsWorkspace epubFailureAfterWarmTakeDeletesTransferredFolderNotAnUnusedDestination epubCancelledWarmTakeAndImporterDeinitCleanTheirOwnSlot epubDuplicateKeepsProgressAndRepairsMissingArchive epubCancellationBeforeCommitLeavesNoBook epubCancellationAfterCommitReturnsReceipt epubFailedImportCleansOnlyItsWorkspace epubV6MigrationPreservesTXTProgressBookmarksAndPreferences epubCoverThumbnailBoundsAndDamagedFallback epubBooksAndTXTStayIsolated""",
@@ -152,14 +152,16 @@ FILES = {
     "ReaderDomainTests/StoryTavernHelperGzipTests.swift": """bridgeAdmitsOnlyACompleteEmbeddedMember temporarySpeakerMustStillHaveTheSameScriptsAndLiveGrant historicalSpeakerMayDifferButCannotRecoverRemovedAuthorization pluginMatchIsReadOnlyAndRejectsChangedInstallations""",
     "YueJingHostTests/StoryPluginTurnTests.swift": """pluginCannotSupplyCredentialsAProviderAnApprovalOrAnotherBranch pluginTurnNeedsTheVisibleGroupAndExactTipAndCanBeClaimedOnce onlyTheMatchingDraftCanApproveAndCancellationSettlesTheWait""",
     "YueJingHostTests/BookSearchExcerptTests.swift": """highlightKeepsLiteralUTF16AndCompleteGraphemes excerptMarksRepeatedLiteralMatchesWithoutChangingTheSnippet""",
+    "YueJingHostTests/LibraryCoverPipelineTests.swift": """coverRequestsShareWorkUntilLastSubscriberLeaves coverClearRejectsLateImagesAndSeparatesVersions coverDecoderPreservesOrientationAndRejectsInvalidData""",
+    "YueJingHostTests/InteractionPerformanceTests.swift": """interactionIntervalsSeparateTransitionsAndIgnoreBackgroundTime manualScrollHasOneSleeperAndSavesLastAnchorAfterQuietPeriod automaticCheckpointUsesLatestSampleWithoutSlidingAndCancelsOnExit shelfSnapshotRefreshesQueriesCountsAndOrderingForSameSizeChanges indexedStoryTurnsPreservePositionsAndStableIDsWhenHistoryChanges streamProjectionSeparatesThoughtAndConcealsSplitTagsWithoutLosingProse streamReplacementDiscardsOldPreviewAndKeepsNewestRawTextForInterruption""",
     "YueJingHostTests/LibraryShelfNavigationTests.swift": """filterResetKeepsStableOrderAndDoesNotRewriteProgress storyLobbyRejectsCompetingTapsAndObsoleteDismissAfterReopening""",
     "YueJingHostTests/StoryRecapTests.swift": """recapSearchesRenderedHistoryBySpeakerAndActWithoutExposingNotes longLateHitStaysInContextAndTargetCannotJumpAcrossBranches""",
 }
 COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 856, "TXTBlockDecoderTests": 6,
-          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 130,
-          "YueJingUITests": 18, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
+          "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 140,
+          "YueJingUITests": 20, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1048  # Declarations. Bool adds one execution, the migration matrix adds seven.
+TOTAL = 1060  # Declarations. Bool adds one execution, the migration matrix adds seven.
 MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
 PARAMETERIZED = {
     "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
@@ -170,7 +172,7 @@ PARAMETERIZED = {
                    "currentRevision", "currentProgress"]},
 }
 EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 864}
-EXECUTION_TOTAL = 1056
+EXECUTION_TOTAL = 1068
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

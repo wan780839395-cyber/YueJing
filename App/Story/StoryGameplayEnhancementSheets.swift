@@ -1353,7 +1353,7 @@ struct StoryCharacterProfileSheet: View {
                             .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                    protagonistCardSection
+                    AnyView(protagonistCardSection)
                     templateToolbarRow
 
                     if isEditingProfile {
@@ -1365,7 +1365,7 @@ struct StoryCharacterProfileSheet: View {
                         traitsCard
                     }
 
-                    supportingBondsSection
+                    AnyView(supportingBondsSection)
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
                 .padding(.top, 12)
@@ -3810,10 +3810,10 @@ struct StoryPresetScheduledTasksSheet: View {
     var body: some View {
         Group {
             if embedded {
-                tasksScrollContent
+                AnyView(tasksScrollContent)
             } else {
                 NavigationStack {
-                    tasksScrollContent
+                    AnyView(tasksScrollContent)
                         .storyKeyboardDismissible()
                         .navigationTitle("预设周期任务与脚本")
                         .navigationBarTitleDisplayMode(.inline)

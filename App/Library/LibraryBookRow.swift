@@ -59,6 +59,13 @@ enum LibraryBookMetrics {
             return hasEmbeddedCover ? "EPUB · 封面" : "EPUB · 文字占位"
         }
     }
+
+    @MainActor
+    static func formatBadge(for book: LibraryBook, resolvedCoverKey: String?) -> String {
+        guard book.format == .epub else { return formatBadge(for: book, hasEmbeddedCover: false) }
+        let key = book.shelfCoverKey
+        return formatBadge(for: book, hasEmbeddedCover: resolvedCoverKey == key || LibraryCoverMemoryCache.shared.image(for: key) != nil)
+    }
 }
 
 /// Editorial list card for a real book. Caller owns book identity and the open action.
@@ -70,23 +77,13 @@ struct LibraryBookRow: View {
     var showsEditionDetails: Bool = false
     @State private var resolvedCoverKey: String?
 
-    private var coverKey: String { book.id + ":" + book.versionID }
-
-    private var formatBadge: String {
-        let hasResolved = resolvedCoverKey == coverKey
-        let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
-        return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
-    }
-
     var body: some View {
         HStack(alignment: .center, spacing: 15) {
             LibraryBookCoverView(
                 book: book,
                 appearance: appearance,
                 coverLoader: coverLoader,
-                onCoverResolved: { image in
-                    resolvedCoverKey = image == nil ? nil : coverKey
-                }
+                resolvedCoverKey: $resolvedCoverKey
             )
             VStack(alignment: .leading, spacing: 7) {
                 Text(book.title)
@@ -96,7 +93,7 @@ struct LibraryBookRow: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 6) {
-                    Text(formatBadge)
+                    Text(LibraryBookMetrics.formatBadge(for: book, resolvedCoverKey: resolvedCoverKey))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
                         .padding(.horizontal, 7.5)
@@ -153,14 +150,12 @@ struct LibraryBookRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [appearance.elevatedSurface, appearance.surface.opacity(0.95)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-        )
+        .background {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .fill(LinearGradient(colors: [appearance.elevatedSurface, appearance.surface.opacity(0.95)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
+        }
         .overlay {
             YueJingSpecularCardBorder(
                 cornerRadius: LibraryAppearance.cardCornerRadius,
@@ -168,7 +163,6 @@ struct LibraryBookRow: View {
                 lineWidth: 0.75
             )
         }
-        .shadow(color: appearance.cardShadow, radius: 8, x: 0, y: 3)
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 
@@ -200,13 +194,6 @@ struct LibraryHeroBookCard: View {
     @State private var resolvedCoverKey: String?
     @Environment(\.dynamicTypeSize) private var dynamicType
 
-    private var coverKey: String { book.id + ":" + book.versionID }
-
-    private var formatBadge: String {
-        let hasResolved = resolvedCoverKey == coverKey
-        let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
-        return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
-    }
     private var hasBeenRead: Bool { book.lastReadAt != nil }
     private var moonTier: LibraryMoonPhaseTier? { LibraryMoonPhaseTier(fraction: heroFraction) }
 
@@ -256,8 +243,9 @@ struct LibraryHeroBookCard: View {
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            ZStack(alignment: .topTrailing) {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
+            let paper = RoundedRectangle(cornerRadius: 26, style: .continuous)
+            ZStack {
+                paper
                     .fill(
                         LinearGradient(
                             colors: [
@@ -269,8 +257,8 @@ struct LibraryHeroBookCard: View {
                             endPoint: .bottomTrailing
                         )
                     )
-
-                RadialGradient(
+                    .shadow(color: appearance.shadow, radius: 18, x: 0, y: 8)
+                paper.fill(RadialGradient(
                     colors: [
                         (hasBeenRead ? appearance.sealAccent : appearance.accent)
                             .opacity(appearance.isDarkSurface ? 0.14 : 0.08),
@@ -279,15 +267,13 @@ struct LibraryHeroBookCard: View {
                     center: .topTrailing,
                     startRadius: 6,
                     endRadius: 170
-                )
+                ))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .allowsHitTesting(false)
         }
         .overlay {
             StoryShimmerBorder(cornerRadius: 26, appearance: appearance)
         }
-        .shadow(color: appearance.shadow, radius: 18, x: 0, y: 8)
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
@@ -305,9 +291,7 @@ struct LibraryHeroBookCard: View {
                 appearance: appearance,
                 size: CGSize(width: LibraryAppearance.heroCoverWidth, height: LibraryAppearance.heroCoverHeight),
                 coverLoader: coverLoader,
-                onCoverResolved: { image in
-                    resolvedCoverKey = image == nil ? nil : coverKey
-                }
+                resolvedCoverKey: $resolvedCoverKey
             )
         }
     }
@@ -322,7 +306,7 @@ struct LibraryHeroBookCard: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 6) {
-                Text(formatBadge)
+                Text(LibraryBookMetrics.formatBadge(for: book, resolvedCoverKey: resolvedCoverKey))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
                     .padding(.horizontal, 8.5)
@@ -373,15 +357,12 @@ struct LibraryHeroBookCard: View {
             .foregroundStyle(primaryCTAForeground)
             .padding(.horizontal, 16)
             .padding(.vertical, 8.5)
-            .background(
-                LinearGradient(
-                    colors: [appearance.accent, appearance.accent.opacity(0.86)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: Capsule()
-            )
-            .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.34 : 0.22), radius: 8, x: 0, y: 3)
+            .background {
+                Capsule()
+                    .fill(LinearGradient(colors: [appearance.accent, appearance.accent.opacity(0.86)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .shadow(color: appearance.accent.opacity(appearance.isDarkSurface ? 0.34 : 0.22), radius: 8, x: 0, y: 3)
+            }
             .padding(.top, 3)
             .accessibilityHidden(true)
         }
@@ -399,13 +380,6 @@ struct LibraryBookGridCard: View {
     var showsEditionDetails: Bool = false
     @State private var resolvedCoverKey: String?
 
-    private var coverKey: String { book.id + ":" + book.versionID }
-
-    private var formatBadge: String {
-        let hasResolved = resolvedCoverKey == coverKey
-        let cached = book.format == .epub && LibraryCoverMemoryCache.shared.image(for: coverKey) != nil
-        return LibraryBookMetrics.formatBadge(for: book, hasEmbeddedCover: hasResolved || cached)
-    }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
@@ -430,9 +404,7 @@ struct LibraryBookGridCard: View {
                     appearance: appearance,
                     size: CGSize(width: 76, height: 108),
                     coverLoader: coverLoader,
-                    onCoverResolved: { image in
-                        resolvedCoverKey = image == nil ? nil : coverKey
-                    }
+                    resolvedCoverKey: $resolvedCoverKey
                 )
                 .padding(.vertical, 15)
             }
@@ -448,7 +420,7 @@ struct LibraryBookGridCard: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(formatBadge)
+                    Text(LibraryBookMetrics.formatBadge(for: book, resolvedCoverKey: resolvedCoverKey))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
                         .lineLimit(1)
@@ -486,14 +458,12 @@ struct LibraryBookGridCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            LinearGradient(
-                colors: [appearance.elevatedSurface, appearance.surface],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
-        )
+        .background {
+            RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
+                .fill(LinearGradient(colors: [appearance.elevatedSurface, appearance.surface],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .shadow(color: appearance.cardShadow, radius: 9, x: 0, y: 4)
+        }
         .overlay {
             YueJingSpecularCardBorder(
                 cornerRadius: LibraryAppearance.cardCornerRadius,
@@ -501,7 +471,6 @@ struct LibraryBookGridCard: View {
                 lineWidth: 0.8
             )
         }
-        .shadow(color: appearance.cardShadow, radius: 9, x: 0, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
     }
 }

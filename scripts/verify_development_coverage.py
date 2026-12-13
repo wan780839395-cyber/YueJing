@@ -19,6 +19,7 @@ import zipfile
 import workflow_development as dev
 import development_host_log
 from development_schedule import assignment, baseline, group_id, require, scheme
+from device_registry import REGISTRY_PATH, load_registry
 
 
 def sha(data):
@@ -278,14 +279,76 @@ _PLIST = b'        INFOPLIST_FILE: Config/ReaderAudioInfo.plist\n'
 _HOST_PARSER = 'scripts/development_host_log.py'
 _HOST_PARSER_HASH = '0c12dd569ec20355a2110ec0d41d6f00e59ab4d75bab4454ad7839d1eb8cc889'
 
+# Reviewed Git blobs at 625a4cd. Only targets.YueJing.settings.base contains this
+# version pair. ReaderDomainTests has no app host. Pin everything outside the pair
+# too, including target structure, dependencies, build settings and scheme wiring.
+_PROJECT_HASH = '26452d7d85c94405dffd29c71918ee57b8a565f5661b4f54805b2c5e78954856'
+_APP_SETTINGS = b'        MARKETING_VERSION: "0.5.1"\n        CURRENT_PROJECT_VERSION: "63"\n'
+_VERSION = rb'((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})'
+_APP_PAIR = re.compile(rb'^        MARKETING_VERSION: "' + _VERSION +
+                       rb'"\n        CURRENT_PROJECT_VERSION: "([1-9][0-9]*)"\n', re.M)
+_POLICY = 'scripts/private_kokoro_delivery.py'
+_POLICY_HASH = 'a0b77a9fd05cb7d11094a5e1c11dff27e9e2fd8f67ade577d61e38071a76b042'
+_PRIVATE_PAIR = re.compile(rb", \('" + _VERSION + rb"', '([1-9][0-9]*)'\)")
+_POLICY_INPUTS = {
+    'scripts/device_registry.py': 'a89307aa7aae920fcc5359e213406d584bbc2b58535069a77d61c683ff683926',
+    'scripts/package_ipa.py': '21288c36c543aadf6ee496d6bdc9d9b37000ec5b20c492f4c012e5e2d0ec139b',
+    'Config/kokoro-test-recipient.pem': '76a17d0bc5ba98d3ae2c877a7187d517f31a6958570f8ec48a3b844a2ea2479a',
+}
+
+
+def app_identity(project):
+    match = _APP_PAIR.search(project)
+    require(match and sha(project[:match.start()] + _APP_SETTINGS + project[match.end():]) == _PROJECT_HASH,
+            'Expected only the reviewed YueJing application version settings')
+    return match.groups()
+
+
+def check_private_append(old, new, previous, current):
+    """Compare literal bytes only. Never import or evaluate the archived policy."""
+    prefix, anchor, rest = old.partition(b", ('0.5.1', '63')")
+    additions, scopes, tail = rest.partition(b") and scope in ('development-targeted', 'device-active'):\n"
+                                             b"        return 'cms40'\n")
+    require(anchor and scopes and sha(prefix + anchor + scopes + tail) == _POLICY_HASH,
+            'Unreviewed private delivery policy')
+    # Preserve every original pair, both CMS scopes, the device registry check,
+    # the legacy cutoff, all refusals and the actual encryption path byte for byte.
+    pairs = list(_PRIVATE_PAIR.finditer(anchor + additions))
+    require(b''.join(m[0] for m in pairs) == anchor + additions and pairs[-1].groups() == previous,
+            'Previous app identity is not the latest private version')
+    identities = [m.groups() for m in pairs] + [current]
+    require(all(int(a[1]) < int(b[1]) and tuple(map(int, a[0].split(b'.'))) < tuple(map(int, b[0].split(b'.')))
+                for a, b in zip(identities, identities[1:])), 'Expected increasing app version and build')
+    require(new == prefix + anchor + additions + (b", ('%s', '%s')" % current) + scopes + tail,
+            'Expected exactly one matching private version append')
+
+
+def check_app_bump(old, new, inputs, project, updated):
+    previous, current = app_identity(project), app_identity(updated)
+    require(all(table.get(path) == value for table in inputs for path, value in _POLICY_INPUTS.items()),
+            'Private delivery dependencies changed')
+    check_private_append(git('show', old+':'+_POLICY), git('show', new+':'+_POLICY), previous, current)
+    # Device batches are registered separately. Only read their data with the
+    # current parser. New ordinary batches cannot introduce another dispatch scope.
+    registries = [json.loads(git('show', rev+':'+REGISTRY_PATH)) for rev in (old, new)]
+    (prior, active), (latest, updated_active) = map(load_registry, registries)
+    additions = latest.keys() - prior.keys()
+    require(active is not None and (updated_active == active or updated_active in additions) and
+            registries[0]['defaults'] == registries[1]['defaults'] and
+            all(latest.get(key) == batch for key, batch in prior.items()) and
+            all(not latest[key].legacy_source for key in additions) and
+            'development-targeted' not in latest, 'Device policy changed beyond ordinary batch additions')
+
 
 def relevant(path, target):
-    if path.startswith(('Sources/', '.github/workflows/')) or path in ('project.yml', _HOST_PARSER):
+    if (path.startswith(('Sources/', '.github/workflows/')) or path in ('project.yml', _HOST_PARSER)
+            or path in _POLICY_INPUTS):
         return True
     if path.startswith(('App/', 'Config/')):
         return target == 'YueJingUI'
     if path.startswith('Tests/'):
-        return (path.startswith('Tests/ReaderDomainTests/') if target == 'ReaderDomain'
+        return (path.startswith(('Tests/ReaderDomainTests/', 'Tests/ProcessingReuseMeasurementTests/'))
+                if target == 'ReaderDomain'
                 else path.startswith(('Tests/YueJingHostTests/', 'Tests/YueJingUITests/', 'Tests/YueJingEPUBUITests/')))
     # The execution contract and all parsers remain inputs. Inventory and selection are
     # checked per declaration, group, parameter expansion and command in the archive.
@@ -327,10 +390,19 @@ def source_proof(old, new, target, specs, fresh):
         exceptions.add(_HOST_PARSER)
     if target == 'ReaderDomain':
         if 'project.yml' in changed:
+            require('project.yml' in before and 'project.yml' in after, 'Missing project configuration')
             project = git('show', old+':project.yml')
-            require(project.count(_PLIST) == 1 and _PLIST in project.split(b'  YueJing:\n', 1)[1].split(b'\n  TXTCore:', 1)[0]
-                    and project.replace(_PLIST, b'        INFOPLIST_FILE: Config/AppInfo.plist\n')
-                    == git('show', new+':project.yml'), 'Shared project configuration changed')
+            updated = git('show', new+':project.yml')
+            if _PLIST in project:
+                require(project.count(_PLIST) == 1 and
+                        _PLIST in project.partition(b'  YueJing:\n')[2].partition(b'\n  TXTCore:')[0],
+                        'Shared project configuration changed')
+                project = project.replace(_PLIST, b'        INFOPLIST_FILE: Config/AppInfo.plist\n')
+            if project != updated:
+                require(_POLICY in changed and _POLICY in before and _POLICY in after,
+                        'Shared project configuration changed without a matching private policy')
+                check_app_bump(old, new, inputs, project, updated)
+                exceptions.add(_POLICY)
             exceptions.add('project.yml')
         if changed.intersection(_REMOVED):
             require(all(before.get(k) == v and k not in after for k, v in _REMOVED.items()) and
@@ -340,7 +412,7 @@ def source_proof(old, new, target, specs, fresh):
             require(any(f == new_suite for s in fresh for f, _ in s['pairs']),
                     'Changed text window suite needs a live run')
             hits = git('grep', '-l', '-E', 'TXTSpeechCursor|NarrationPhrase', old, '--',
-                       'Sources', 'Tests/ReaderDomainTests').decode().splitlines()
+                       'Sources', 'Tests/ReaderDomainTests', 'Tests/ProcessingReuseMeasurementTests').decode().splitlines()
             require({s.split(':', 1)[1] for s in hits} == set(_REMOVED), 'Additional narration callers')
             exceptions.update(_REMOVED)
             exceptions.add(_NEW_TEST)

@@ -91,9 +91,9 @@ struct EPUBSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if settingsGroup == .common {
-                        commonContent
+                        AnyView(commonContent)
                     } else {
-                        moreContent
+                        AnyView(moreContent)
                     }
                     ReadingTimeSummary(scope: .currentBook)
                         .foregroundStyle(appearance.secondary)

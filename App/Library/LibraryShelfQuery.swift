@@ -3,7 +3,7 @@ import ReaderDomain
 
 /// Ordering and filters apply only to the current shelf view. Never persist
 /// an artificial last-read date or change which book owns the saved progress.
-struct LibraryShelfQuery {
+struct LibraryShelfQuery: Equatable {
     enum Order: String, CaseIterable {
         case library, newest, unread, title
         var title: String {
@@ -39,5 +39,40 @@ struct LibraryShelfQuery {
         case .unread: return matches.sorted { $0.lastReadAt == nil && $1.lastReadAt != nil }
         case .title: return matches.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
+    }
+}
+
+/// A new index belongs to exactly one value of the library. A notice change,
+/// layout toggle or cover completion can reuse the same localized query.
+@MainActor
+final class LibraryShelfIndex {
+    let books: [LibraryBook]
+    let txtCount: Int
+    let titleCounts: [String: Int]
+    private var cached: (query: LibraryShelfQuery, locale: Locale, books: [LibraryBook])?
+
+    nonisolated init(books: [LibraryBook]) {
+        var counts: [String: Int] = [:]
+        var txt = 0
+        for book in books {
+            counts[book.title, default: 0] += 1
+            if book.format == .txt { txt += 1 }
+        }
+        self.books = books
+        txtCount = txt
+        titleCounts = counts
+    }
+
+    nonisolated static func replacement(for previous: [LibraryBook], with books: [LibraryBook]) async -> LibraryShelfIndex? {
+        previous == books ? nil : LibraryShelfIndex(books: books)
+    }
+
+    func results(for query: LibraryShelfQuery) -> [LibraryBook] {
+        if query.order == .library && !query.isFiltering { return books }
+        let locale = Locale.current
+        if let cached, cached.query == query && cached.locale == locale { return cached.books }
+        let visible = query.results(in: books)
+        cached = (query, locale, visible)
+        return visible
     }
 }

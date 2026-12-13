@@ -74,6 +74,10 @@ struct ReaderDiagnosticsView: View {
                 }
 
                 if let state = importState {
+                    diagnosticCard("流畅度记录", symbol: "speedometer") {
+                        InteractionFrameReport()
+                    }
+
                     diagnosticCard("本次导入", symbol: "tray.and.arrow.down") {
                         if state.attempt == nil {
                             Text("本次尚无导入记录。")
@@ -182,7 +186,7 @@ struct ReaderDiagnosticsView: View {
         .background(pageBackground.ignoresSafeArea())
         .foregroundStyle(foregroundColor)
         .tint(accentColor)
-        .navigationTitle(importState == nil ? "本书诊断" : "导入诊断")
+        .navigationTitle(importState == nil ? "本书诊断" : "流畅度与导入诊断")
         .navigationBarTitleDisplayMode(.inline)
     }
 

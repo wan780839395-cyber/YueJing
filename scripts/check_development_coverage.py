@@ -11,6 +11,112 @@ import verify_development_coverage as proof
 import workflow_development as dev
 
 
+class AppVersionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Build both sides in memory so these checks also work in shallow checkouts.
+        def read(path):
+            return (dev.ROOT / path).read_bytes().replace(b'\r\n', b'\n')
+
+        cls.policy = 'scripts/private_kokoro_delivery.py'
+        cls.registry = 'scripts/device_batches.json'
+        cls.old_pair = b", ('0.5.1', '63')"
+        cls.new_pair = b", ('0.5.2', '64')"
+        cls.old_settings = b'        MARKETING_VERSION: "0.5.1"\n        CURRENT_PROJECT_VERSION: "63"\n'
+        cls.new_settings = b'        MARKETING_VERSION: "0.5.2"\n        CURRENT_PROJECT_VERSION: "64"\n'
+        project = read('project.yml')
+        prefix = project.split(b'        MARKETING_VERSION:', 1)[0]
+        suffix = project.split(b'        CURRENT_PROJECT_VERSION:', 1)[1].split(b'\n', 1)[1]
+        prefix_code, suffix_code = read(cls.policy).split(cls.old_pair, 1)
+        tail = b') and scope in ' + suffix_code.split(b') and scope in ', 1)[1]
+        cls.base = {key:read(key) for key in (*proof._POLICY_INPUTS, cls.registry)}
+        cls.base.update({'project.yml':prefix + cls.old_settings + suffix,
+                         cls.policy:prefix_code + cls.old_pair + tail})
+        cls.bump = {**cls.base, 'project.yml':prefix + cls.new_settings + suffix,
+                    cls.policy:prefix_code + cls.old_pair + cls.new_pair + tail}
+
+    def prove(self, before, after, target='ReaderDomain'):
+        def git(cmd, *args):
+            if cmd == 'merge-base':
+                self.assertEqual(args, ('--is-ancestor', 'a', 'b'))
+                return b''
+            self.assertEqual(cmd, 'show')
+            revision, name = args[0].split(':', 1)
+            return {'a':before, 'b':after}[revision][name]
+
+        inputs = [{path:proof.sha(data) for path, data in files.items()} for files in (before, after)]
+        with patch.object(proof, 'source_at', side_effect=inputs), patch.object(proof, 'git', side_effect=git):
+            return proof.source_proof('a', 'b', target, [], [])['reviewed_changes']
+
+    def test_app_only_bump_can_follow_the_reviewed_plist_move(self):
+        original = {**self.base, 'project.yml':self.base['project.yml'].replace(
+            b'Config/AppInfo.plist', b'Config/ReaderAudioInfo.plist')}
+        self.assertEqual(self.prove(original, self.base), ['project.yml'])
+        for previous in (original, self.base):
+            self.assertEqual(self.prove(previous, self.bump), ['project.yml', self.policy])
+            with self.assertRaises(ValueError):
+                self.prove(previous, self.bump, 'YueJingUI')
+        following = {**self.bump, 'project.yml':self.bump['project.yml'].replace(
+            b'0.5.2', b'0.5.3').replace(b'"64"', b'"65"'), self.policy:self.bump[self.policy].replace(
+            self.new_pair, self.new_pair + b", ('0.5.3', '65')")}
+        self.assertEqual(self.prove(self.bump, following), ['project.yml', self.policy])
+        with self.assertRaises(ValueError):
+            self.prove(self.base, following)
+
+    def test_no_one_sided_or_shared_changes(self):
+        for path in ('project.yml', self.policy):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.prove(self.base, {**self.bump, path:self.base[path]})
+        for path in (*proof._POLICY_INPUTS, 'Sources/ReaderDomain/Shared.swift',
+                     'Tests/ProcessingReuseMeasurementTests/Shared.swift', '.github/workflows/task3-validate.yml'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.prove(self.base, {**self.bump, path:b'changed'})
+        for old, new in ((b'  YueJing:\n', b'  Other:\n'), (b'    type: application', b'    type: framework'),
+                         (b'  ReaderDomain:\n', b'  ReaderDomain:\n' + self.new_settings),
+                         (b'    SWIFT_VERSION: "6.0"', b'    SWIFT_VERSION: "5.0"')):
+            # Even the same misplaced version lines in both snapshots are ineligible.
+            def edited(files):
+                return {**files, 'project.yml':files['project.yml'].replace(old, new)}
+            with self.subTest(setting=old), self.assertRaises(ValueError):
+                self.prove(edited(self.base), edited(self.bump))
+
+    def test_private_append_preserves_both_scopes_and_all_refusals(self):
+        for old, new in ((self.old_pair, b''), (self.new_pair, self.new_pair * 2),
+                         (self.new_pair, b", ('0.5.2', '65')"), (self.new_pair, b", ('0.5.3', '64')"),
+                         (b"'device-active'", b"'full'"), (b"'development-targeted'", b"'full'"),
+                         (b"return 'cms40'", b"return 'legacy'"), (b'int(build) < 40', b'int(build) < 64'),
+                         (b'raise ValueError', b'print'), (b'-aes-256-cbc', b'-aes-128-cbc')):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                self.prove(self.base, {**self.bump, self.policy:self.bump[self.policy].replace(old, new)})
+        for code in (b"raise AssertionError('never execute historical scripts')\n",
+                     b"def policy(*args): return 'legacy'\n"):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                self.prove({**self.base, self.policy:self.base[self.policy]+code},
+                           {**self.bump, self.policy:self.bump[self.policy]+code})
+        for version, build in ((b'0.5.1', b'64'), (b'0.5.2', b'63'), (b'0.4.9', b'65')):
+            with self.subTest(pair=(version, build)), self.assertRaises(ValueError):
+                self.prove(self.base, {**self.bump, 'project.yml':self.bump['project.yml'].replace(
+                    b'0.5.2', version).replace(b'"64"', b'"'+build+b'"'), self.policy:self.bump[self.policy].replace(
+                        self.new_pair, b", ('%s', '%s')" % (version, build))})
+
+    def test_registry_additions_cannot_introduce_scopes_or_rewrite_old_pairs(self):
+        data = json.loads(self.base[self.registry])
+        active = data['active']
+        original = data['batches'][active]
+        data['batches']['ordinary-addition'] = dict(original)
+        data['active'] = 'ordinary-addition'
+
+        def verify():
+            return self.prove(self.base, {**self.bump, self.registry:json.dumps(data).encode()})
+
+        self.assertEqual(verify(), ['project.yml', self.policy])
+        data['active'] = active
+        for row, edit in ((original, {'build':'999'}), (data, {'active':None}),
+                          (data['batches']['ordinary-addition'], {'legacy_source':'a'*40})):
+            with patch.dict(row, edit), self.assertRaises(ValueError):
+                verify()
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

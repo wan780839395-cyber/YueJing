@@ -406,7 +406,9 @@ struct StoryTavernWorkshopView: View {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
     }
 
-    var body: some View {
+    // On iOS 16 keep tab layouts out of the navigation and sheet metadata.
+    // Each tab keeps its own concrete lazy stack and row identities.
+    private var workshopNavigation: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 tabSwitcher
@@ -440,7 +442,7 @@ struct StoryTavernWorkshopView: View {
                             } else if isLoading && worldBookEntries.isEmpty {
                                 loadingCard
                             } else {
-                                worldBookContent
+                                AnyView(worldBookContent)
                             }
                         case .regex:
                             if model.service == nil {
@@ -451,10 +453,10 @@ struct StoryTavernWorkshopView: View {
                             } else if isLoading && regexRules.isEmpty {
                                 loadingCard
                             } else {
-                                regexContent
+                                AnyView(regexContent)
                             }
                         case .quickActions:
-                            quickActionsContent
+                            AnyView(quickActionsContent)
                         }
                     }
                     .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -493,6 +495,10 @@ struct StoryTavernWorkshopView: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        AnyView(workshopNavigation)
         .sheet(item: $privateWorldBookImport) { pending in
             if let service = model.service {
                 StoryWorldBookImportReview(pending: pending, store: service.store) { count in
@@ -1847,7 +1853,8 @@ struct StoryPluginListView: View {
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsNotice = false
-    var body: some View {
+
+    private var pluginPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let importErrorMessage {
@@ -1859,8 +1866,7 @@ struct StoryPluginListView: View {
                     )
                 }
 
-
-                declarativePluginsSection
+                AnyView(declarativePluginsSection)
 
                 StoryPluginBridgeControlsCard(appearance: appearance)
 
@@ -1950,6 +1956,10 @@ struct StoryPluginListView: View {
                 )
             }
         }
+    }
+
+    var body: some View {
+        AnyView(pluginPage)
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
         }) { attempt in

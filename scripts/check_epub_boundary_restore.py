@@ -25,9 +25,27 @@ check('configuration binds offset to scroll mode and target path',
       'if readingMode == .scroll, targetPosition?.path == token.path' in js and '"spineCount": package.spine.count' in js)
 check('bridge decodes offset and provisional readiness',
       'viewportOffset: (dict["viewportOffset"] as? NSNumber)?.doubleValue' in js and 'restorationPending:' in js)
-check('all six model position construction paths carry geometry including live layout sampling',
-      vm.count('viewportOffset:') == 6 and
-      'rawUTF16Offset: sampled.utf16Offset, viewportOffset: sampled.viewportOffset' in vm)
+constructor = 'EPUBLocationScript.makeValidatedPosition('
+sampled = 'node: sampled.node, rawUTF16Offset: sampled.utf16Offset, viewportOffset: sampled.viewportOffset'
+reported = 'node: payload.node, rawUTF16Offset: payload.utf16Offset, viewportOffset: payload.viewportOffset'
+restored = ('node: node, rawUTF16Offset: rawOffset, viewportOffset: navigationRequest?.preserveTargetAnchor == true '
+            '? navigationRequest?.targetPosition?.viewportOffset : payload.viewportOffset')
+paths = [
+    ('user font', 'func setUserFont(', 'func load()', 'sampled.path', sampled),
+    ('settings', 'func settingsChanged()', 'private func beginChapterNavigation(', 'sampled.path', sampled),
+    ('ready', 'case .ready:', 'case .scroll:', 'token.path', restored),
+    ('scroll', 'case .scroll:', 'private func promoteVisibleChapter(', 'token.path', reported),
+    ('chapter promotion', 'private func promoteVisibleChapter(', 'private func settleVisibleChapter()', 'payload.path', reported),
+    ('flush', 'func flush()', 'private func rejectUnconfirmedPosition(', 'token.path', sampled),
+    ('close', 'private func performClose()', 'func leaveKeepingSavedPosition()', 'token.path', sampled),
+]
+check('all model position construction sites accounted for', vm.count(constructor) == len(paths))
+for name, start, end, path, coordinate in paths:
+    section, found_end, _ = vm.partition(start)[2].partition(end)
+    arguments = section.partition(constructor)[2].partition(')')[0]
+    check(f'{name} carries the matching path, character and viewport offset',
+          found_end and section.count(constructor) == 1 and
+          ' '.join(arguments.split()).endswith(f'path: {path}, {coordinate}'))
 check('saved anchor identity retained on explicit restoration',
       'navigationRequest?.preserveTargetAnchor == true\n                    ? navigationRequest?.targetPosition?.viewportOffset' in vm)
 check('pending DOM cannot sample progress',

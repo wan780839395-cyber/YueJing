@@ -20,7 +20,7 @@ final class StoryDirectorActivity: ObservableObject {
 /// persisted legacy offline turns remain readable with honest source attribution.
 @MainActor
 struct StorySessionTheaterView: View {
-    struct FormattedProse: Equatable {
+    struct FormattedProse: Equatable, Sendable {
         let chapterHeading: String?
         let paragraphs: [String]
     }
@@ -36,71 +36,6 @@ struct StorySessionTheaterView: View {
         if forkSequence == 0 { return "开篇分支" }
         if forkSequence > 0 { return "第 \(forkSequence) 幕后分支" }
         return "故事分支"
-    }
-
-    /// Strips completed and unclosed trailing control/media tags (`<small`, `[img:`,
-    /// `<YJ_MEMORY_V1>`, `<YJ_RECALL_V1>`) during live streaming so raw markup never flickers
-    /// at the tail before the turn finishes and renders full interactive cards.
-    static func sanitizeStreamingDisplayText(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "" }
-        var text = raw
-
-        // 1. Strip completed blocks during streaming.
-        let completedPatterns = [
-            #"(?is)<small\b[^>]*>.*?</small>"#,
-            #"(?is)<YJ_MEMORY_V1\b[^>]*>.*?</YJ_MEMORY_V1>"#,
-            #"(?is)<YJ_RECALL_V1\b[^>]*>.*?</YJ_RECALL_V1>"#,
-            #"(?is)\[img:[^\]]*\]"#
-        ]
-        for pattern in completedPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
-            }
-        }
-
-        // 2. Strip any unclosed trailing tag block.
-        let unclosedOpeners = [
-            "<small",
-            "[img:",
-            "<yj_memory_v1",
-            "<yj_recall_v1"
-        ]
-        let lowered = text.lowercased()
-        var earliestCut: String.Index?
-        for opener in unclosedOpeners {
-            if let range = lowered.range(of: opener, options: .backwards) {
-                let offset = lowered.distance(from: lowered.startIndex, to: range.lowerBound)
-                if let idx = text.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex) {
-                    if earliestCut == nil || idx < earliestCut! {
-                        earliestCut = idx
-                    }
-                }
-            }
-        }
-        if let cut = earliestCut {
-            text = String(text[..<cut])
-        }
-
-        // 3. Strip partial tag prefixes at the very end (e.g. "<", "<sm", "<YJ_", "[im").
-        let partialTargets = ["<small", "[img:", "<yj_memory_v1>", "<yj_recall_v1>"]
-        let trimmedTail = text.lowercased()
-        let maxPrefix = 14
-        let tailCount = min(trimmedTail.count, maxPrefix)
-        if tailCount > 0 {
-            let tailStart = trimmedTail.index(trimmedTail.endIndex, offsetBy: -tailCount)
-            let tail = String(trimmedTail[tailStart...])
-            for length in stride(from: tail.count, through: 1, by: -1) {
-                let suffix = String(tail.suffix(length))
-                if partialTargets.contains(where: { $0.hasPrefix(suffix) }) {
-                    let cutIndex = text.index(text.endIndex, offsetBy: -length)
-                    text = String(text[..<cutIndex])
-                    break
-                }
-            }
-        }
-
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func isToolCallingUnsupportedError(_ error: Error) -> Bool {
@@ -275,8 +210,7 @@ struct StorySessionTheaterView: View {
     @State private var illustratingTurnID: UUID?
     @State private var isIllustratingOpening = false
     @State private var autoIllustratedOpeningSignatures: Set<String> = []
-    @State private var installedQuickActions: [StoryQuickAction] = StoryQuickActionSettings.loadAll()
-    private var quickActions: [StoryQuickAction] { replies(for: effectiveSession) }
+    @State private var installedQuickActions: [StoryQuickAction] = []
     private func replies(for target: StorySession) -> [StoryQuickAction] {
         StoryQuickReplySetStore.load(for: target).resolving(installedQuickActions)
     }
@@ -522,26 +456,27 @@ struct StorySessionTheaterView: View {
     }
     var body: some View {
         let style = resolvedStyle
-        return withDialogsAndLifecycle(
-            withEnhancementSheets(
-                withSecondarySheets(
-                    withPrimarySheets(
-                        theaterStage(style: style)
-                            .safeAreaInset(edge: .top, spacing: 0) {
-                                if let service = model.service {
-                                    StoryPresetSwitchBar(sessionID: session.id, service: service)
-                                }
-                            }
-                            .simultaneousGesture(edgeBackGesture)
-                            .tint(style.accent)
-                            .navigationBarBackButtonHidden(true)
-                            .toolbar(.hidden, for: .navigationBar)
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("story.session.screen")
-                    )
-                )
-            )
-        )
+        // Keep the stage, sheets and observers in separate concrete layouts.
+        // On iOS 16 the runtime can exhaust the main stack resolving a single
+        // generic type spanning every sheet, the entire transcript and editor.
+        let stage = AnyView(theaterStage(style: style))
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let service = model.service {
+                    StoryPresetSwitchBar(sessionID: session.id, service: service)
+                }
+            }
+            .simultaneousGesture(edgeBackGesture)
+            .tint(style.accent)
+            .navigationBarBackButtonHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("story.session.screen")
+        let primary = withPrimarySheets(stage)
+        let creative = withCreativeSheets(AnyView(primary))
+        let secondary = withSecondarySheets(AnyView(creative))
+        let tools = withEnhancementSheets(AnyView(secondary))
+        let host = withHostOverlayAndLifecycle(withToolAlerts(AnyView(tools)))
+        return withObservers(AnyView(host))
         // Navigation bars are hidden in the theater; let the presentation drive status bar contrast.
         // Leave system-following appearances unpinned so switching schemes still propagates.
         .preferredColorScheme(theaterScheme(style))
@@ -595,14 +530,13 @@ struct StorySessionTheaterView: View {
 
     private var floatingVariableSummary: String? {
         guard xiaoBaiXVariablePanelEnabled && !branchVariables.isEmpty else { return nil }
-        let sorted = branchVariables.sorted { $0.key < $1.key }
-        if let first = sorted.first {
+        if let first = branchVariables.min(by: { $0.key < $1.key }) {
             let trimmed = first.value.trimmingCharacters(in: .whitespacesAndNewlines)
             let shortVal = trimmed.count > 8 ? String(trimmed.prefix(8)) + "…" : trimmed
-            if sorted.count == 1 {
+            if branchVariables.count == 1 {
                 return "\(first.key): \(shortVal)"
             }
-            return "\(first.key): \(shortVal) +\(sorted.count - 1)"
+            return "\(first.key): \(shortVal) +\(branchVariables.count - 1)"
         }
         return "\(branchVariables.count) 项变量"
     }
@@ -620,14 +554,14 @@ struct StorySessionTheaterView: View {
     private func theaterStage(style: StoryResolvedStyle) -> some View {
         ZStack {
             VStack(spacing: 0) {
-                theaterScrollColumn(style: style)
+                AnyView(theaterScrollColumn(style: style))
                     .overlay {
                         if !shouldShowOnboardingOverlay && !isDeletingSession {
                             theaterQuickMenu(style: style)
                         }
                     }
                 if !isImmersiveReading && isNormalChromeVisible {
-                    theaterBottomComposer(style: style)
+                    AnyView(theaterBottomComposer(style: style))
                 }
             }
             .background {
@@ -679,7 +613,7 @@ struct StorySessionTheaterView: View {
             }
             .overlay(alignment: .bottom) {
                 if isImmersiveReading && !shouldShowOnboardingOverlay {
-                    immersiveFloatingDock(style: style)
+                    AnyView(immersiveFloatingDock(style: style))
                         .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -786,13 +720,13 @@ struct StorySessionTheaterView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     bookMasthead
-                    stateAnchorAndTransitionStrip(style: style)
+                    AnyView(stateAnchorAndTransitionStrip(style: style))
                     if xiaoBaiXVariablePanelEnabled && !branchVariables.isEmpty && isBranchVariablesExpanded {
-                        branchVariablesCard(style: style)
+                        AnyView(branchVariablesCard(style: style))
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
-                    StoryTheaterRenderPreferences { prefs in openingReadingSection(prefs) }
-                    StoryTheaterRenderPreferences { prefs in turnsSection(prefs) }
+                    StoryTheaterRenderPreferences { prefs in AnyView(openingReadingSection(prefs)) }
+                    StoryTheaterRenderPreferences { prefs in AnyView(turnsSection(prefs)) }
                     if let suggestionState = visibleActionSuggestions {
                         StoryActionSuggestionsDraftWrapper(
                             draftStore: actionDraftHolder.store,
@@ -1378,7 +1312,7 @@ struct StorySessionTheaterView: View {
     }
 
     private func withSecondarySheets<Content: View>(_ content: Content) -> some View {
-        withCreativeSheets(content)
+        content
         .sheet(isPresented: $isPresentingStyleSheet) {
             StoryStyleCompareSheet(
                 recipe: Binding(
@@ -1769,10 +1703,6 @@ struct StorySessionTheaterView: View {
             .preferredColorScheme(appearance.controlColorScheme)
         }
     }
-    private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
-        withObservers(withHostOverlayAndLifecycle(withToolAlerts(content)))
-    }
-
     private func withToolAlerts<Content: View>(_ content: Content) -> some View {
         content
         .alert(
@@ -1856,7 +1786,6 @@ struct StorySessionTheaterView: View {
             actionDraftHolder.store.open(session.id)
             isOnboardingDismissed = StorySessionPreferences.didSkipOpening(session.id)
             StoryPersistentWebHostPool.shared.ensureBridgeRegistered()
-            StoryLiveWKWebViewPool.shared.prewarmIfNeeded()
             installedQuickActions = StoryQuickActionSettings.loadAll()
             restoreRecipeForCurrentSession()
             syncCustomOpeningFromSession(collapseCanonIfCustomPresent: true)
@@ -2414,7 +2343,8 @@ struct StorySessionTheaterView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 13) {
-                        ForEach(Array(prose.paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                        ForEach(prose.paragraphs.indices, id: \.self) { index in
+                            let paragraph = prose.paragraphs[index]
                             Text(paragraph)
                                 .font(style.proseFont)
                                 .lineSpacing(style.proseLineSpacing)
@@ -3686,14 +3616,16 @@ struct StorySessionTheaterView: View {
 
     private var actionComposerBar: some View {
         let style = resolvedStyle
+        let visibleActions = isPreparingDraft || isGeneratingRemote
+            ? [] : replies(for: effectiveSession).filter(\.isVisible)
         return VStack(alignment: .leading, spacing: 5) {
             progressStrip(style: style)
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
             if let step = groupRound?.next {
                 groupStrip(step, style: style).padding(.horizontal, LibraryAppearance.horizontalInset)
             }
-            if quickActions.contains(where: \.isVisible) && !isPreparingDraft && !isGeneratingRemote {
-                quickActionsBar(style: style)
+            if !visibleActions.isEmpty {
+                quickActionsBar(visibleActions, style: style)
             }
             configuredInputRow
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -3740,11 +3672,11 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func quickActionsBar(style: StoryResolvedStyle) -> some View {
+    private func quickActionsBar(_ actions: [StoryQuickAction], style: StoryResolvedStyle) -> some View {
         let isDisabled = isBusyWithTurn
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 9) {
-                ForEach(Array(quickActions.filter(\.isVisible).enumerated()), id: \.element.id) { index, action in
+                ForEach(Array(actions.enumerated()), id: \.element.id) { index, action in
                     let hasDraft = !(action.draftText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                     let hasVars = !action.variableUpdates.isEmpty
                     Button {
@@ -3973,7 +3905,7 @@ struct StorySessionTheaterView: View {
 
     // MARK: - Formatting & Helpers
 
-    static func formatProse(_ raw: String) -> FormattedProse {
+    nonisolated static func formatProse(_ raw: String) -> FormattedProse {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -3996,7 +3928,7 @@ struct StorySessionTheaterView: View {
         return FormattedProse(chapterHeading: nil, paragraphs: lines)
     }
 
-    private static func looksLikeChapterHeading(_ line: String) -> Bool {
+    nonisolated private static func looksLikeChapterHeading(_ line: String) -> Bool {
         guard !StoryProseInlineParser.isSceneBreak(line) else { return false }
         if line.hasPrefix("`") || line.hasPrefix("*") {
             return false
@@ -5212,14 +5144,12 @@ struct StorySessionTheaterView: View {
                           isViewActive,
                           isRouteActive,
                           session.id == currentSession.id else { return }
-                    let sorted = refreshed.sorted { $0.sequence < $1.sequence }
-                    let changed = sorted != turns
-                    if changed {
-                        turns = sorted
+                    if refreshed != turns {
+                        turns = refreshed
                         hasLoadedTurns = true
                         refreshActionSuggestions()
                         triggerLoadPendingMemory()
-                        submitBannerMessage = "已自动同步最新回合（共 \(sorted.count) 幕），请再次发送。"
+                        submitBannerMessage = "已自动同步最新回合（共 \(refreshed.count) 幕），请再次发送。"
                     } else {
                         submitBannerMessage = "回合状态校验不一致（当前与存档均为 \(turns.count) 幕），请尝试刷新回合或重新进入本局后再试。"
                     }
@@ -5240,9 +5170,8 @@ struct StorySessionTheaterView: View {
                           isRouteActive,
                           session.id == currentSession.id else { return }
                     if let refreshed {
-                        let sorted = refreshed.sorted { $0.sequence < $1.sequence }
-                        if sorted != turns {
-                            turns = sorted
+                        if refreshed != turns {
+                            turns = refreshed
                             refreshActionSuggestions()
                             submitBannerMessage = "已自动同步最新回合，请再次发送。"
                             return
@@ -5531,7 +5460,8 @@ struct StorySessionTheaterView: View {
                       isViewActive,
                       isRouteActive,
                       session.id == targetSessionID else { return }
-                turns = loaded.sorted { $0.sequence < $1.sequence }
+                // storyTurns returns validated, consecutive sequence order.
+                turns = loaded
                 actionDraftHolder.store.clearIfCommitted { id in loaded.contains { $0.id == id } }
                 refreshSwipeCandidates()
                 hasLoadedTurns = true
@@ -8740,69 +8670,6 @@ private struct StoryInkSendKey: View {
 
 // MARK: - Isolated High-Frequency Streaming State & Card
 
-@MainActor
-private final class StoryStreamingStore: ObservableObject {
-    @Published var actionText: String = ""
-    @Published var narration: String = ""
-    @Published var startedAt: Date?
-
-    private var pendingNarration: String?
-    var latestNarration: String { pendingNarration ?? narration }
-    private var lastPublishedAt: Date?
-    private var flushTask: Task<Void, Never>?
-    private static let throttleInterval: TimeInterval = 0.06
-
-    func begin(actionText: String) {
-        flushTask?.cancel()
-        flushTask = nil
-        pendingNarration = nil
-        lastPublishedAt = nil
-        self.actionText = actionText
-        self.narration = ""
-        self.startedAt = Date()
-    }
-
-    func update(narration: String) {
-        guard self.narration != narration || pendingNarration != nil else { return }
-        let now = Date()
-        let isFirstNonEmpty = self.narration.isEmpty && !narration.isEmpty
-        let elapsed = lastPublishedAt.map { now.timeIntervalSince($0) } ?? Self.throttleInterval
-        if isFirstNonEmpty || elapsed >= Self.throttleInterval {
-            flushTask?.cancel()
-            flushTask = nil
-            pendingNarration = nil
-            self.narration = narration
-            lastPublishedAt = now
-            return
-        }
-        pendingNarration = narration
-        guard flushTask == nil else { return }
-        let remaining = max(0.01, Self.throttleInterval - elapsed)
-        flushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            self.flushTask = nil
-            if let pending = self.pendingNarration {
-                self.pendingNarration = nil
-                if self.narration != pending {
-                    self.narration = pending
-                }
-                self.lastPublishedAt = Date()
-            }
-        }
-    }
-
-    func reset() {
-        flushTask?.cancel()
-        flushTask = nil
-        pendingNarration = nil
-        lastPublishedAt = nil
-        actionText = ""
-        narration = ""
-        self.startedAt = nil
-    }
-}
-
 /// Owns `StoryStreamingStore` without publishing changes to `StorySessionTheaterView`,
 /// isolating SSE token streaming updates strictly to `StoryStreamingDraftCard`.
 @MainActor
@@ -8953,7 +8820,7 @@ private struct StoryTurnProgressStrip: View {
     private var phase: String? {
         if checking { return "核对存档…" }
         if preparing { return notice == "正在判定局势…" ? "判定局势…" : "准备钩子与请求…" }
-        if generating { return store.narration.isEmpty ? "等待首字" : "写作中" }
+        if generating { return store.preview == nil ? "等待首字" : "写作中" }
         if let notice { return notice }
         if hasFragment { return "已保留中断片段" }
         if directorRunning { return "导演提炼中" }
@@ -9017,39 +8884,29 @@ private struct StoryStreamingDraftCard: View {
     let showThinkingChain: Bool
 
     var body: some View {
-        let thinkingSplit = StoryThinkingExtractor.extract(from: store.narration, allowUnclosed: true)
-        let sanitizedStreaming = StorySessionTheaterView.sanitizeStreamingDisplayText(thinkingSplit.prose)
-        let hasThinkingSection = thinkingSplit.isStreamingThinking
-            || (thinkingSplit.thinking?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-
+        let preview = store.preview
         return VStack(alignment: .leading, spacing: 12) {
             if !store.actionText.isEmpty {
                 streamingActionBlock(text: store.actionText, subtitle: "\(roleName) · 落笔中")
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                if hasThinkingSection {
+                if let preview, preview.isStreamingThinking || preview.thinking != nil {
                     StoryThinkingChainCard(
-                        thinking: thinkingSplit.thinking ?? "",
-                        isStreaming: thinkingSplit.isStreamingThinking,
+                        thinking: preview.thinking ?? "",
+                        isStreaming: preview.isStreamingThinking,
                         defaultExpanded: showThinkingChain,
                         style: style,
                         toggleAccessibilityID: "story.streaming.thinking"
                     )
                 }
 
-                if store.narration.isEmpty {
+                if preview == nil {
                     Text("正在等待远端模型返回首个片段…")
                         .font(style.proseFont)
                         .foregroundStyle(style.secondary)
                         .accessibilityIdentifier("story.streaming.text")
-                } else if sanitizedStreaming.isEmpty {
-                    Text(thinkingSplit.isStreamingThinking ? "正在构思剧情，思考完成后开始续写正文…" : "正在整理叙事片段…")
-                        .font(style.proseFont)
-                        .foregroundStyle(style.secondary)
-                        .accessibilityIdentifier("story.streaming.text")
-                } else {
-                    let streamed = StorySessionTheaterView.formatProse(sanitizedStreaming)
+                } else if let streamed = preview?.formatted {
                     VStack(alignment: .leading, spacing: 12) {
                         if let heading = streamed.chapterHeading {
                             Text(heading)
@@ -9068,6 +8925,11 @@ private struct StoryStreamingDraftCard: View {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { hasRevealedProse = true }
                     }
                     .accessibilityIdentifier("story.streaming.text")
+                } else {
+                    Text(preview?.isStreamingThinking == true ? "正在构思剧情，思考完成后开始续写正文…" : "正在整理叙事片段…")
+                        .font(style.proseFont)
+                        .foregroundStyle(style.secondary)
+                        .accessibilityIdentifier("story.streaming.text")
                 }
             }
             .padding(.vertical, 4)
@@ -9196,6 +9058,15 @@ private struct StoryTurnRenderPreferences {
     }
 }
 
+/// Array.enumerated() lacks random access in this toolchain. Preserve the
+/// actual index and stable ID without copying every message on each update.
+struct StoryIndexedTurns: RandomAccessCollection {
+    let turns: [StoryTurn]
+    var startIndex: Int { turns.startIndex }
+    var endIndex: Int { turns.endIndex }
+    subscript(index: Int) -> (offset: Int, element: StoryTurn) { (index, turns[index]) }
+}
+
 @MainActor private struct StoryTheaterTurnsSectionView<Row: View>: View {
     let turns: [StoryTurn], appearance: LibraryAppearance
     let onRowAppear: (StoryTurn) -> Void
@@ -9229,7 +9100,7 @@ private struct StoryTurnRenderPreferences {
                     }.buttonStyle(.bordered)
                 }.font(.footnote).foregroundStyle(appearance.secondary)
             }
-            ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
+            ForEach(StoryIndexedTurns(turns: turns), id: \.element.id) { index, turn in
                 Group {
                     if StoryTurnFoldPolicy.shouldFold(turnPosition: index, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)) {
                         Button { manuallyExpandedTurnIDs.insert(turn.id) } label: {

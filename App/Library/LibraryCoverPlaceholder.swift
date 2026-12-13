@@ -44,24 +44,8 @@ struct LibraryCoverPlaceholder: View {
         let seed = title.unicodeScalars.reduce(into: 0) { acc, scalar in
             acc = (acc &* 31) &+ Int(scalar.value)
         }
-        let index = abs(seed) % Self.clothTones.count
+        let index = Int(seed.magnitude % UInt(Self.clothTones.count))
         return Self.clothTones[index]
-    }
-
-    private var fillColor: Color {
-        rgb(appearance.isDarkSurface ? tone.darkFill : tone.lightFill)
-    }
-
-    private var deepColor: Color {
-        rgb(appearance.isDarkSurface ? tone.darkDeep : tone.lightDeep)
-    }
-
-    private var inkColor: Color {
-        rgb(appearance.isDarkSurface ? tone.darkInk : tone.lightInk)
-    }
-
-    private var accentColor: Color {
-        rgb(appearance.isDarkSurface ? tone.darkAccent : tone.lightAccent)
     }
 
     private var cornerRadius: CGFloat {
@@ -69,12 +53,17 @@ struct LibraryCoverPlaceholder: View {
     }
 
     private var leadingGlyph: String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(trimmed.first ?? "阅")
+        String(title.first(where: { !$0.isWhitespace }) ?? "阅")
     }
 
     var body: some View {
         let isLarge = size.width >= 72
+        let palette = tone
+        let dark = appearance.isDarkSurface
+        let fillColor = rgb(dark ? palette.darkFill : palette.lightFill)
+        let deepColor = rgb(dark ? palette.darkDeep : palette.lightDeep)
+        let inkColor = rgb(dark ? palette.darkInk : palette.lightInk)
+        let accentColor = rgb(dark ? palette.darkAccent : palette.lightAccent)
         ZStack(alignment: .leading) {
             // Rich duo-tone clothbound base
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -85,6 +74,7 @@ struct LibraryCoverPlaceholder: View {
                         endPoint: .bottomTrailing
                     )
                 )
+                .shadow(color: appearance.shadow, radius: isLarge ? 10 : 4, x: 0, y: isLarge ? 5 : 2)
 
             // Subtle celestial ring watermark in upper trailing corner
             Circle()
@@ -202,7 +192,6 @@ struct LibraryCoverPlaceholder: View {
                     .offset(x: 3.0)
             }
         }
-        .shadow(color: appearance.shadow, radius: isLarge ? 10 : 4, x: 0, y: isLarge ? 5 : 2)
         .accessibilityHidden(true)
     }
 

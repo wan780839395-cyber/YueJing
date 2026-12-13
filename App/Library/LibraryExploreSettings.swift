@@ -426,8 +426,8 @@ struct LibraryManagementOptions: View {
                 if developerMode {
                     rowDivider
                     settingsActionRow(
-                        title: "导入诊断",
-                        detail: "查看本次导入的阶段与耗时",
+                        title: "流畅度与导入诊断",
+                        detail: "按页面记录帧间隔，查看导入耗时",
                         symbol: "waveform.path.ecg",
                         iconTint: appearance.sealAccent,
                         iconFill: appearance.sealSoft,

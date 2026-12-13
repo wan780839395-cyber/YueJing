@@ -1081,15 +1081,10 @@ enum EPUBLocationScript {
             return true;
         }
 
-        function sampleVisible(path) {
+        function sampleVisible(path, anchorOnly) {
             var sampleStarted = diagnosticNow();
             var chapters = path ? state.chapters.filter(function(c) { return c.path === path; }) : state.chapters;
-            var entries = [];
-            chapters.forEach(function(c) {
-                c.spans.forEach(function(span, node) { entries.push({span: span, node: node, path: c.path}); });
-            });
-            var spans = entries.map(function(e) { return e.span; });
-            if (!spans || spans.length === 0) { return null; }
+            if (!chapters.some(function(c) { return c.spans.length > 0; })) { return null; }
             var viewportH = window.innerHeight || document.documentElement.clientHeight || 700;
             var viewportW = viewportWidth();
             var top = state.paginated ? 0 : 18;
@@ -1103,21 +1098,22 @@ enum EPUBLocationScript {
                 }
                 return false;
             }
-            var chosenIndex = -1;
+            var chosenPath = null;
+            var chosenNode = 0;
             var offset = 0;
-            var visibleParts = [];
+            // A scroll event needs the first visible scalar for a possible resize.
+            // Only a full locator needs the rest of the visible text.
+            var visibleLimit = anchorOnly ? 1 : 600;
+            var visibleParts = anchorOnly ? null : [];
             var visibleLength = 0;
-            for (var i = 0; i < spans.length && visibleLength < 600; i++) {
-                if (!intersects(spans[i].getClientRects())) { continue; }
-                var textNode = firstTextChild(spans[i]);
-                if (!textNode) { continue; }
+            function collectText(chapterPath, node, textNode) {
                 var text = textNode.nodeValue || "";
                 var range = document.createRange();
                 var part = "";
                 // Prune invisible subranges by their real fragments, never their union box.
                 // Splits stay on scalar boundaries, so a visible surrogate pair is indivisible.
                 function visit(start, end) {
-                    if (start >= end || visibleLength >= 600) { return; }
+                    if (start >= end || visibleLength >= visibleLimit) { return; }
                     range.setStart(textNode, start);
                     range.setEnd(textNode, end);
                     if (!intersects(range.getClientRects())) { return; }
@@ -1126,8 +1122,8 @@ enum EPUBLocationScript {
                     if (mid > start && code >= 0xDC00 && code <= 0xDFFF) { mid -= 1; }
                     if (mid <= start) { mid = start + (text.codePointAt(start) > 0xFFFF ? 2 : 1); }
                     if (mid >= end) {
-                        if (chosenIndex < 0) { chosenIndex = i; offset = start; }
-                        part += text.substring(start, end);
+                        if (chosenPath === null) { chosenPath = chapterPath; chosenNode = node; offset = start; }
+                        if (!anchorOnly) { part += text.substring(start, end); }
                         visibleLength += end - start;
                         return;
                     }
@@ -1137,9 +1133,15 @@ enum EPUBLocationScript {
                 visit(0, text.length);
                 if (part.length > 0) { visibleParts.push(part); }
             }
+            for (var i = 0; i < chapters.length && visibleLength < visibleLimit; i++) {
+                var spans = chapters[i].spans;
+                for (var node = 0; node < spans.length && visibleLength < visibleLimit; node++) {
+                    if (!intersects(spans[node].getClientRects())) { continue; }
+                    var textNode = firstTextChild(spans[node]);
+                    if (textNode) { collectText(chapters[i].path, node, textNode); }
+                }
+            }
             // A visible image can precede the first visible text (including an adjacent chapter).
-            var chosenPath = chosenIndex >= 0 ? entries[chosenIndex].path : null;
-            var chosenNode = chosenIndex >= 0 ? entries[chosenIndex].node : 0;
             for (var c = 0; c < chapters.length; c++) {
                 var chapter = chapters[c];
                 if (chapter.path === chosenPath) { break; }
@@ -1155,23 +1157,30 @@ enum EPUBLocationScript {
                     chosenNode = state.lastAnchor.node; offset = state.lastAnchor.utf16Offset;
                 }
             }
+            var scrollY = window.scrollY || window.pageYOffset || 0;
+            var scrollX = window.scrollX || window.pageXOffset || 0;
+            var contentHeight = Math.max(document.documentElement.scrollHeight || 0, document.body.scrollHeight || 0);
+            diagnosticTrace.remaining = Math.max(0, contentHeight - scrollY - viewportH);
+            if (anchorOnly) {
+                finishSample(sampleStarted);
+                return {path: chosenPath, node: chosenNode, utf16Offset: offset, scrollX: scrollX, scrollY: scrollY};
+            }
             var result = {
                 sessionID: state.sessionID,
                 epoch: state.epoch,
                 path: chosenPath,
                 node: chosenNode,
                 utf16Offset: offset,
-                scrollY: window.scrollY || window.pageYOffset || 0,
+                scrollY: scrollY,
                 viewportHeight: viewportH,
-                contentHeight: Math.max(document.documentElement.scrollHeight || 0, document.body.scrollHeight || 0),
-                scrollX: window.scrollX || window.pageXOffset || 0,
+                contentHeight: contentHeight,
+                scrollX: scrollX,
                 viewportWidth: viewportW,
                 contentWidth: contentWidth(),
                 viewportOffset: positionViewportOffset(chosenPath, chosenNode, offset),
                 visibleText: visibleParts.join(" ")
             };
             finishSample(sampleStarted);
-            diagnosticTrace.remaining = Math.max(0, result.contentHeight - result.scrollY - viewportH);
             return result;
         }
 
@@ -1817,10 +1826,7 @@ enum EPUBLocationScript {
             });
         }
 
-        function sampleScrollPayload() {
-            if (!state.ready || state.suppressingReflow || state.syncing) { return null; }
-            var sample = sampleVisible();
-            if (!sample) { return null; }
+        function updateScrollAnchor(sample) {
             var movement = state.paginated ? sample.scrollX - state.restoredScrollX : sample.scrollY - state.restoredScrollY;
             if (Math.abs(movement) > 2 || sample.path !== state.targetPath) {
                 state.preserveTargetAnchor = false;
@@ -1828,22 +1834,30 @@ enum EPUBLocationScript {
             var activeNode = (state.preserveTargetAnchor && state.targetNode >= 0) ? state.targetNode : sample.node;
             var activeOffset = (state.preserveTargetAnchor && state.targetNode >= 0) ? state.targetOffset : sample.utf16Offset;
             state.lastAnchor = {path: sample.path, node: activeNode, utf16Offset: activeOffset};
+            return state.lastAnchor;
+        }
+
+        function sampleScrollPayload() {
+            if (!state.ready || state.suppressingReflow || state.syncing) { return null; }
+            var sample = sampleVisible();
+            if (!sample) { return null; }
+            var anchor = updateScrollAnchor(sample);
             var payload = {
                 kind: "scroll",
                 sessionID: sample.sessionID,
                 epoch: sample.epoch,
                 path: sample.path,
-                node: activeNode,
-                utf16Offset: activeOffset,
-                restoredNode: activeNode,
-                restoredOffset: activeOffset,
+                node: anchor.node,
+                utf16Offset: anchor.utf16Offset,
+                restoredNode: anchor.node,
+                restoredOffset: anchor.utf16Offset,
                 scrollY: sample.scrollY,
                 viewportHeight: sample.viewportHeight,
                 contentHeight: sample.contentHeight,
                 scrollX: sample.scrollX,
                 viewportWidth: sample.viewportWidth,
                 contentWidth: sample.contentWidth,
-                viewportOffset: persistentViewportOffset(sample.path, activeNode, activeOffset),
+                viewportOffset: persistentViewportOffset(sample.path, anchor.node, anchor.utf16Offset),
                 visibleText: sample.visibleText
             };
             if (currentChapterAuthorFallback(sample.path)) { payload.authorStyleFallback = true; }
@@ -1864,7 +1878,8 @@ enum EPUBLocationScript {
             if (x === state.observedScrollX && y === state.observedScrollY) { return; }
             state.observedScrollX = x; state.observedScrollY = y;
             // Cache the current real anchor before a subsequent resize can reflow the DOM.
-            sampleScrollPayload();
+            var sample = sampleVisible(null, true);
+            if (sample) { updateScrollAnchor(sample); }
             // Throttle, not debounce: continuous dragging must advance native
             // chapter authority/preload before reaching the installed window edge.
             if (state.scrollTimer !== null) { return; }

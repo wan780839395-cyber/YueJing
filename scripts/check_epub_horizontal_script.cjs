@@ -1,7 +1,6 @@
 'use strict';
 // Runs the actual Swift-embedded production JS in a synthetic DOM. No browser/layout claims.
 // Usage (repository root): node scripts/check_epub_horizontal_script.cjs
-console.log('Scope: production JavaScript in synthetic DOM + static Swift checks only; no native/Swift/WebKit validation.');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -126,6 +125,12 @@ function harness(texts = ['a'.repeat(100) + '😀' + 'b'.repeat(98) + 'c'.repeat
         get rangeCalls() { return rangeCalls; }, get boundingCalls() { return boundingCalls; } };
 }
 
+if (require.main !== module) {
+    module.exports = { harness };
+    return;
+}
+
+console.log('Scope: production JavaScript in synthetic DOM + static Swift checks only; no native/Swift/WebKit validation.');
 let passed = 0;
 function test(name, body) { body(); passed++; console.log('PASS ' + name); }
 

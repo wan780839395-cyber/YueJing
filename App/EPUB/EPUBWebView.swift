@@ -306,11 +306,9 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
     }
     private var autoPage = AutoPage.idle
     private var frozenAutoX: CGFloat?
-    private var dragOrigin: (token: EPUBNavigationToken, offset: CGFloat)?
     private var pagePan: UIPanGestureRecognizer?
     private var pagePanToken: EPUBNavigationToken?
     private var interactionGeneration = UUID()
-    private var scrollDirection: EPUBPageDirection?
     private var transitionSnapshot: UIView?
     private let restorationCover = UIView()
     var isRestorationCovered: Bool { !restorationCover.isHidden }
@@ -387,7 +385,6 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
             if oldValue != interactionEnabled {
                 interactionGeneration = UUID()
                 pagePanToken = nil
-                dragOrigin = nil
                 if interactionEnabled, activeRequest?.preserveViewport == true,
                    let token = readyToken { reportVisiblePosition(for: token) }
             }
@@ -678,9 +675,7 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         parkDiagnostics = EPUBReopenDiagnostics() // A new document/session attempt starts a new controller trace.
         readyToken = nil
         pageAnimationToken = nil
-        dragOrigin = nil
         pagePanToken = nil
-        scrollDirection = nil
         applyReadingGesturePolicy()
         readinessTask?.cancel()
         let expectedToken = request.token
@@ -915,7 +910,6 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         readyToken = nil
         pendingPresentationToken = nil
         pageAnimationToken = nil
-        dragOrigin = nil
         pagePanToken = nil
         if windowInFlight { runtimeTrace.record(.windowCancelled) }
         windowTask?.cancel()
@@ -930,7 +924,6 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         if isViewLoaded { coverUnconfirmedContent() }
         transitionSnapshot?.removeFromSuperview()
         transitionSnapshot = nil
-        scrollDirection = nil
         loadingNavigation = nil
         onLocatorEvent = nil
         onLoadFailure = nil
@@ -1653,8 +1646,6 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
                 contentWidth: scroll.contentSize.width, viewportWidth: scroll.bounds.width)
             : pageGeometry.destination(direction)
         if let destination {
-            dragOrigin = nil
-            scrollDirection = nil
             onToolsInteraction?(.scrollingBegan)
             let animate = animated && !UIAccessibility.isReduceMotionEnabled
             pageAnimationToken = animate ? token : nil
@@ -1737,26 +1728,7 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         setNativeScrollActive(true)
         interactionGeneration = UUID() // Revoke an asynchronous tap hit-test before dragging.
         pageAnimationToken = nil
-        scrollDirection = nil
-        if interactionEnabled, activeRequest?.readingMode == .scroll,
-           let token = readyToken, token == activeRequest?.token {
-            dragOrigin = (token, scrollView.contentOffset.y)
-        } else {
-            dragOrigin = nil
-        }
         onToolsInteraction?(.scrollingBegan)
-    }
-
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard let origin = dragOrigin, interactionEnabled,
-              activeRequest?.readingMode == .scroll,
-              origin.token == readyToken, origin.token == activeRequest?.token else { return }
-        let delta = scrollView.contentOffset.y - origin.offset
-        if abs(delta) > 0.5 {
-            scrollDirection = delta > 0 ? .next : .previous
-            dragOrigin = (origin.token, scrollView.contentOffset.y)
-        }
-        // Native scrolling stays in one DOM across chapter boundaries.
     }
 
     private func setNativeScrollActive(_ active: Bool) {
@@ -1778,16 +1750,12 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         // Finger-up is not idle while UIScrollView is still decelerating.
         if !decelerate {
             continueUserScroll()
-            dragOrigin = nil
-            scrollDirection = nil
             if let token = readyToken { reportVisiblePosition(for: token) }
         }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         continueUserScroll()
-        dragOrigin = nil
-        scrollDirection = nil
         if let token = readyToken { reportVisiblePosition(for: token) }
     }
 

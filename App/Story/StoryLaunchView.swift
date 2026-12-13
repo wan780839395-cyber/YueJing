@@ -9,7 +9,8 @@ struct StoryLaunchView: View {
     private enum Route: Equatable {
         case hub
         case setup
-        case session(StorySession)
+        // Keep the full session out of every inactive branch and modifier value.
+        indirect case session(StorySession)
     }
 
     private enum FocusField: Hashable {
@@ -70,15 +71,18 @@ struct StoryLaunchView: View {
     @State private var openingStatusMessage: String?
     @State private var activeOpeningRequestID: UUID?
     @State private var openingTask: Task<Void, Never>?
-    @State private var modelConfig: StoryModelConfiguration?
+    @State private var hasConfiguredModel: Bool?
     @State private var isPresentingConfigCenter = false
     @State private var isPresentingFreeStory = false
-    @State private var isPresentingChatImport = false
     @State private var isPresentingModelConfig = false
     @State private var isStartingStory = false
     @State private var startErrorMessage: String?
     @State private var importStatusBanner: String?
-    @State private var pendingDeleteSession: StorySession?
+    private struct DeleteRequest {
+        let id: UUID
+        let message: String
+    }
+    @State private var pendingDeleteSession: DeleteRequest?
     @State private var deletingSessionID: UUID?
     @State private var deleteErrorMessage: String?
 
@@ -90,7 +94,6 @@ struct StoryLaunchView: View {
     @State private var startTask: Task<Void, Never>?
     @State private var activeDeleteRequestID: UUID?
     @State private var deleteTask: Task<Void, Never>?
-    @State private var hubAtmospherePulse = 0
     @State private var navigationTheme: StoryWorldTheme?
     @State private var latestSequences: [UUID: Int] = [:]
     @State private var shelfThemes: [UUID: StoryWorldTheme] = [:]
@@ -204,6 +207,14 @@ struct StoryLaunchView: View {
             && !model.importing && !model.deletingBook && model.canPresentLibraryFeedback
     }
 
+    private var interactionPage: InteractionPage {
+        switch route {
+        case .hub: return .lobby
+        case .setup: return .wizard
+        case .session: return .theater
+        }
+    }
+
     private var navigationTitleText: String {
         switch route {
         case .hub:
@@ -227,16 +238,14 @@ struct StoryLaunchView: View {
         selectedBook != nil && !trimmedRoleName.isEmpty && !model.importing
     }
 
-    private var isHubAtmospherePaused: Bool {
-        !isViewActive
-            || !isRouteActive
-            || isPresentingConfigCenter
-            || isPresentingFreeStory
-            || isPresentingChatImport
-            || isPresentingModelConfig
-            || isPresentingCardTemplatePicker
-            || isChoosingBook
-            || pendingDeleteSession != nil
+    private var needsModelStatus: Bool {
+        isRouteActive && !isSessionRoute && !isPresentingModelConfig && !isPresentingConfigCenter
+    }
+
+    // Keychain reads can block while iOS opens the vault. The lobby needs
+    // only the presence flag, not the entire configuration or any credential.
+    nonisolated private static func readModelStatus() async -> Bool {
+        (try? StoryModelVault.load()) != nil
     }
 
     private var wizardBottomHint: String? {
@@ -264,43 +273,28 @@ struct StoryLaunchView: View {
         return StoryResolvedStyle.resolve(world: navigationTheme ?? StoryWorldTheme.resolve(session: active), base: appearance)
     }
 
-    private var navigationBarBackgroundColor: Color {
-        if let theaterStyle = activeTheaterStyle {
-            return theaterStyle.pageBackground
-        }
-        return appearance.page
-    }
-
-    private var navigationBarColorScheme: ColorScheme {
-        if let theaterStyle = activeTheaterStyle {
-            return theaterStyle.isDark ? .dark : .light
-        }
-        return appearance.controlColorScheme
-    }
-
     var body: some View {
+        let style = activeTheaterStyle
+        let background = style?.pageBackground ?? appearance.page
+        let scheme: ColorScheme = style.map { $0.isDark ? .dark : .light } ?? appearance.controlColorScheme
         ZStack {
-            (activeTheaterStyle?.pageBackground ?? appearance.page).ignoresSafeArea()
+            background.ignoresSafeArea()
 
-            if case .session = route {
-                EmptyView()
-            } else {
-                StoryAtmosphereCanvas(
-                    appearance: appearance,
-                    pulseToken: hubAtmospherePulse,
-                    isPaused: isHubAtmospherePaused
-                )
-                .ignoresSafeArea()
+            if !isSessionRoute {
+                StoryPaperSurface(dark: appearance.isDarkSurface, tint: appearance.accent)
+                    .ignoresSafeArea()
             }
 
+            // iOS 16 resolves both sides of a generic conditional even when
+            // inactive. Keep each destination's layout behind its own boundary.
             Group {
                 switch route {
                 case .hub:
                     hubContent
                 case .setup:
-                    setupContent
+                    AnyView(setupContent)
                 case .session(let activeSession):
-                    sessionContent(activeSession)
+                    AnyView(sessionContent(activeSession))
                 }
             }
             .transition(reduceMotion ? .opacity : .asymmetric(
@@ -318,15 +312,15 @@ struct StoryLaunchView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(activeTheaterStyle?.foreground ?? appearance.foreground)
-        .tint(activeTheaterStyle?.accent ?? appearance.accent)
+        .foregroundStyle(style?.foreground ?? appearance.foreground)
+        .tint(style?.accent ?? appearance.accent)
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(route != .hub)
         .toolbar((isSessionRoute || isSetupRoute) ? .hidden : .visible, for: .navigationBar)
-        .toolbarBackground(navigationBarBackgroundColor, for: .navigationBar)
+        .toolbarBackground(background, for: .navigationBar)
         .toolbarBackground((isSessionRoute || isSetupRoute) ? .hidden : .visible, for: .navigationBar)
-        .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
+        .toolbarColorScheme(scheme, for: .navigationBar)
         .toolbar {
             if route == .hub {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -355,14 +349,12 @@ struct StoryLaunchView: View {
                 }
             }
         }
-        .sheet(isPresented: $isPresentingConfigCenter, onDismiss: {
-            refreshHubRoleStatus()
-        }) {
+        .sheet(isPresented: $isPresentingConfigCenter) {
             StoryConfigCenterView(
                 model: model,
                 appearance: appearance,
                 onModelConfigUpdated: { updated in
-                    modelConfig = updated
+                    hasConfiguredModel = updated != nil
                 },
                 onSessionCreated: { created in
                     isPresentingConfigCenter = false
@@ -372,7 +364,7 @@ struct StoryLaunchView: View {
         }
         .sheet(isPresented: $isPresentingModelConfig) {
             StoryModelConfigSheet(appearance: appearance) { updated in
-                modelConfig = updated
+                hasConfiguredModel = updated != nil
             }
         }
         .sheet(isPresented: $isPresentingCardTemplatePicker) {
@@ -409,21 +401,28 @@ struct StoryLaunchView: View {
             }
             .accessibilityIdentifier("story.delete.cancel")
         } message: { target in
-            let forkSuffix = StorySessionTheaterView.forkBadgeLabel(for: target.forkSequence).map { " · \($0)" } ?? ""
-            Text("《\(target.bookTitle)》 · \(conversationSubtitle(target))\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合。书架原书、阅读书签和卡库原件会保留。")
+            Text(target.message)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.screen")
+        .onChange(of: interactionPage) { InteractionFrameRecorder.shared.showStory($0) }
         .onAppear {
+            InteractionFrameRecorder.shared.showStory(interactionPage)
             isViewActive = true
-            refreshHubRoleStatus()
             handleStoryImport(model.lastStoryImport)
         }
         .task {
             isViewActive = true
             await loadSessions()
         }
+        .task(id: needsModelStatus) {
+            guard needsModelStatus else { return }
+            let configured = await Self.readModelStatus()
+            guard !Task.isCancelled, needsModelStatus else { return }
+            hasConfiguredModel = configured
+        }
         .onDisappear {
+            InteractionFrameRecorder.shared.showStory(.lobby)
             handleDisappear()
         }
         .onChange(of: isRouteActive) { active in
@@ -455,7 +454,20 @@ struct StoryLaunchView: View {
 
     // MARK: - Hub View
 
-    private var hubContent: some View { shelfScroll }
+    private var hubContent: StoryHubView {
+        StoryHubView(
+            service: model.service, appearance: appearance, sessions: sessions,
+            isLoadingSessions: isLoadingSessions, hasLoadedSessions: hasLoadedSessions,
+            loadErrorMessage: loadErrorMessage, deleteErrorMessage: deleteErrorMessage,
+            deletingSessionID: deletingSessionID, latestSequences: latestSequences,
+            shelfThemes: shelfThemes, hasConfiguredModel: hasConfiguredModel,
+            hasPreset: enabledPresetID != nil, globalPresetDisabled: globalPresetDisabled,
+            onFreeStory: { isPresentingFreeStory = true }, onNewStory: { openSetup() },
+            onConfigure: { isPresentingConfigCenter = true }, triggerReloadSessions: triggerReloadSessions,
+            dismissDeleteError: { deleteErrorMessage = nil }, openSession: openSession,
+            requestDeleteSession: requestDeleteSession, receiveNewConversation: receiveNewConversation
+        )
+    }
 
     private func receiveNewConversation(_ session: StorySession) {
         guard isViewActive, isRouteActive else { return }
@@ -467,405 +479,6 @@ struct StoryLaunchView: View {
         hasLoadedSessions = true
         loadErrorMessage = nil
         openSession(session)
-    }
-
-    private var conversationActions: some View {
-        StoryFittingRow(spacing: 10, stackedSpacing: 10) {
-            StoryLaunchChoice(appearance: appearance, title: "角色卡或空白开局",
-                              detail: "自由对话与群聊", symbol: "person.2") {
-                isPresentingFreeStory = true
-            }
-            .accessibilityIdentifier("story.action.tavern")
-            StoryLaunchChoice(appearance: appearance, title: "导入聊天",
-                              detail: "JSONL 文件", symbol: "square.and.arrow.down") {
-                isPresentingChatImport = true
-            }
-            .accessibilityIdentifier("story.action.importChat")
-        }
-        .disabled(deletingSessionID != nil)
-        .sheet(isPresented: $isPresentingChatImport) {
-            if let service = model.service {
-                StoryChatImportView(service: service) { created in
-                    isPresentingChatImport = false
-                    receiveNewConversation(created)
-                }
-                .tint(appearance.accent)
-            }
-        }
-    }
-
-    private var shelfScroll: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if model.service == nil {
-                    serviceUnavailableCard
-                } else if isLoadingSessions && sessions.isEmpty {
-                    loadingCard
-                } else {
-                    if let loadErrorMessage {
-                        loadErrorCard(message: loadErrorMessage)
-                    }
-
-                    if let deleteErrorMessage {
-                        deleteErrorBanner(message: deleteErrorMessage)
-                    }
-
-                    if sessions.isEmpty && loadErrorMessage == nil {
-                        emptySessionsCard
-                        conversationActions
-                    } else {
-                        newStoryActionRow
-                        conversationActions
-                        if let latest = sessions.first {
-                            VStack(alignment: .leading, spacing: 10) {
-                                sectionHeader(title: "继续游玩", badge: nil)
-                                sessionItemContainer(latest, isLatest: true).id(latest.id)
-                            }
-                        }
-                    }
-                }
-
-                hubStatusRow
-                if model.service != nil && !sessions.isEmpty {
-                    sessionsSection
-                }
-            }
-            .padding(.horizontal, LibraryAppearance.horizontalInset)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
-        }
-    }
-
-    private func refreshHubRoleStatus() {
-        modelConfig = try? StoryModelVault.load()
-    }
-
-    private var hubStatusRow: some View {
-        let hasPreset = enabledPresetID != nil
-        let modelStatus = modelConfig == nil ? "主对话未配置" : "主对话已配置"
-        let presetStatus = hasPreset ? "预设已启用" : globalPresetDisabled ? "预设已关闭" : "默认预设"
-        return Button {
-            isPresentingConfigCenter = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: StorySafeSymbol.resolved("dial.medium", fallback: "slider.horizontal.3"))
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("\(modelStatus) · \(presetStatus)")
-                    .foregroundStyle(appearance.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(appearance.secondary)
-                    .accessibilityHidden(true)
-            }
-            .font(.footnote.weight(.medium))
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("查看模型与预设状态，打开故事配置中心")
-        .accessibilityValue("\(modelStatus)，\(presetStatus)")
-    }
-
-    private var loadingCard: some View {
-        HStack(spacing: 12) {
-            ProgressView()
-                .tint(appearance.accent)
-            Text("正在读取本地故事记录…")
-                .font(.subheadline)
-                .foregroundStyle(appearance.secondary)
-            Spacer(minLength: 0)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            cardBorder(appearance.edge.opacity(0.8))
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("story.sessions.loading")
-    }
-
-    private var serviceUnavailableCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("书架服务尚未就绪")
-                .font(.headline)
-                .foregroundStyle(appearance.foreground)
-            Text("请等待书架初始化完成后再进入本地故事开局。")
-                .font(.subheadline)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            cardBorder(appearance.edge.opacity(0.8))
-        }
-    }
-
-    private func loadErrorCard(message: String) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(appearance.sealAccent)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("未能读取本地故事记录")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Button {
-                triggerReloadSessions()
-            } label: {
-                Label("重新读取", systemImage: "arrow.clockwise")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: LibraryAppearance.minimumControlHeight)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: appearance.accent,
-                surface: appearance.accentSoft,
-                border: appearance.accent.opacity(0.28),
-                cornerRadius: 16
-            ))
-            .disabled(isLoadingSessions)
-            .accessibilityIdentifier("story.sessions.retry")
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay {
-            cardBorder(appearance.sealAccent.opacity(0.45))
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("story.sessions.error")
-    }
-
-    private var emptySessionsCard: some View {
-        VStack(alignment: .center, spacing: 16) {
-            StoryWorldEmptyState(motif: .plain, tint: appearance.accent,
-                                 title: "第一卷，等你落笔",
-                                 subtitle: "从小说、角色卡或空白对话开始。也可以导入已有聊天。")
-
-            Button {
-                openSetup()
-            } label: {
-                Label("选择小说开始", systemImage: "plus.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 22)
-                    .frame(minHeight: 48)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: appearance.accent,
-                cornerRadius: 24
-            ))
-            .accessibilityHint("选择书架小说或导入新书，设定角色并开启故事")
-            .accessibilityIdentifier("story.action.new")
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 26)
-        .frame(maxWidth: .infinity)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.8), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: appearance.cardShadow, radius: 10, x: 0, y: 4)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("story.sessions.empty")
-    }
-
-    private var newStoryActionRow: some View {
-        StoryLaunchChoice(appearance: appearance, title: "从小说新建故事",
-                          detail: "从书架选书，设定主角与开场", symbol: "book", featured: true) {
-            openSetup()
-        }
-        .accessibilityHint("选择小说与角色，开启一段新故事")
-        .accessibilityIdentifier("story.action.new")
-    }
-
-    private var sessionsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if sessions.count > 1 {
-                sectionHeader(title: "其他故事", badge: "\(sessions.count - 1)")
-                ForEach(Array(sessions.dropFirst())) { item in
-                    sessionItemContainer(item, isLatest: false).id(item.id)
-                }
-            }
-
-            Text("删除书架原书会清除绑定该书的故事。未绑定小说的对话不受影响。")
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
-        }
-    }
-
-    private func deleteErrorBanner(message: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.subheadline)
-                .foregroundStyle(appearance.sealAccent)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("未能删除故事")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 4)
-            Button {
-                deleteErrorMessage = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.secondary)
-                    .frame(minWidth: 28, minHeight: 28)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭删除错误提示")
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(appearance.sealAccent.opacity(0.42), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .accessibilityIdentifier("story.delete.error")
-    }
-
-    private func sessionItemContainer(_ item: StorySession, isLatest: Bool) -> some View {
-        let isDeletingThis = deletingSessionID == item.id
-        let world = shelfThemes[item.id] ?? StoryWorldTheme.resolve(session: item)
-        let style = StoryResolvedStyle.resolve(world: world, base: appearance)
-        return ZStack(alignment: .topTrailing) {
-            Button {
-                openSession(item)
-            } label: {
-                sessionRowCard(item, style: style, isLatest: isLatest, isDeleting: isDeletingThis)
-            }
-            .buttonStyle(StoryShelfPressStyle())
-            .disabled(deletingSessionID != nil)
-            .accessibilityLabel(
-                "继续故事，\(item.bookTitle)，\(conversationSubtitle(item))"
-                + (StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence).map { "，\($0)" } ?? "")
-            )
-            .accessibilityValue(latestSequences[item.id].map { $0 == 0 ? "序幕" : "第 \($0) 幕" } ?? "")
-            .accessibilityHint("打开已保存的故事")
-            .accessibilityIdentifier("story.session.item.\(item.id.uuidString)")
-            .contextMenu {
-                Button(role: .destructive) {
-                    requestDeleteSession(item)
-                } label: {
-                    Label("删除此故事", systemImage: "trash")
-                }
-                .disabled(deletingSessionID != nil)
-            }
-
-            Menu {
-                Button(role: .destructive) {
-                    requestDeleteSession(item)
-                } label: {
-                    Label("删除此故事", systemImage: "trash")
-                }
-            } label: {
-                Group {
-                    if isDeletingThis {
-                        ProgressView()
-                            .tint(appearance.sealAccent)
-                            .scaleEffect(0.8)
-                    } else {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(style.secondary)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-            }
-            .disabled(deletingSessionID != nil)
-            .padding(.top, 10)
-            .padding(.trailing, 10)
-            .accessibilityLabel("更多操作，\(item.bookTitle)，\(item.roleName)")
-            .accessibilityIdentifier("story.session.menu.\(item.id.uuidString)")
-        }
-    }
-
-    private struct StoryShelfPressStyle: ButtonStyle {
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .offset(y: configuration.isPressed && !reduceMotion ? -2 : 0)
-                .opacity(configuration.isPressed ? 0.88 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
-        }
-    }
-
-    private func sessionRowCard(_ item: StorySession, style: StoryResolvedStyle, isLatest: Bool, isDeleting: Bool) -> some View {
-        let sequence = latestSequences[item.id]
-        return HStack(spacing: 16) {
-            VStack(spacing: 5) {
-                Text(String(item.roleName.prefix(1)))
-                    .font(.system(size: 24, weight: .semibold, design: .serif)).lineLimit(1)
-                Image(systemName: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed"))
-                    .font(.system(size: 10, weight: .medium))
-            }
-            .foregroundStyle(style.accent)
-            .frame(width: 48, height: 66)
-            .background(style.accent.opacity(style.isDark ? 0.09 : 0.055), in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 5).strokeBorder(style.accent.opacity(0.38), lineWidth: 0.5).padding(3)
-            }
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(item.bookTitle)
-                    .font(.system(isLatest ? .title3 : .headline, design: .serif).weight(.semibold))
-                    .foregroundStyle(style.foreground).lineLimit(2)
-                Text(conversationSubtitle(item)).font(.subheadline).foregroundStyle(style.secondary)
-                HStack(spacing: 8) {
-                    let branch = StorySessionTheaterView.forkBadgeLabel(for: item.forkSequence)
-                    let act = sequence.map { $0 == 0 ? "序幕" : "第 \($0) 幕" }
-                    Text([branch, act].compactMap { $0 }.joined(separator: " · "))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .font(.caption.monospacedDigit()).foregroundStyle(style.accent)
-                if sequence == 0, let text = item.displayOpening ?? (item.opening.isEmpty ? nil : item.opening) {
-                    Text(String(text.prefix(80))).font(.footnote).foregroundStyle(style.secondary).lineLimit(2)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.leading, 18).padding(.trailing, 42).padding(.vertical, isLatest ? 20 : 14)
-        .background(style.surface)
-        .overlay(alignment: .leading) { Rectangle().fill(style.accent).frame(width: isLatest ? 5 : 3) }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .contentShape(Rectangle())
-        .opacity(isDeleting ? 0.55 : 1.0)
-    }
-
-    private func conversationSubtitle(_ item: StorySession) -> String {
-        guard item.profile?.cast != nil || item.isStandalone else { return "\(Self.roleKindTitle(item.roleKind)) · \(item.roleName)" }
-        if let count = item.profile?.cast?.presentMembers.count, count > 1 {
-            return "\(item.interactionMode.title) · \(item.playerName) 与 \(count) 位角色"
-        }
-        return "\(item.interactionMode.title) · \(item.playerName) 与 \(item.characterName)"
     }
 
     // MARK: - Setup 4-Page Immersive Wizard
@@ -921,19 +534,19 @@ struct StoryLaunchView: View {
             ZStack {
                 switch wizardPage {
                 case .bookAndIdentity:
-                    wizardPage1Content
+                    AnyView(wizardPage1Content)
                         .id(StorySetupWizardPage.bookAndIdentity)
                         .transition(wizardPageTransition)
                 case .personality:
-                    wizardPage2Content
+                    AnyView(wizardPage2Content)
                         .id(StorySetupWizardPage.personality)
                         .transition(wizardPageTransition)
                 case .raceAndOrigin:
-                    wizardPage3Content
+                    AnyView(wizardPage3Content)
                         .id(StorySetupWizardPage.raceAndOrigin)
                         .transition(wizardPageTransition)
                 case .buildAndLaunch:
-                    wizardPage4Content
+                    AnyView(wizardPage4Content)
                         .id(StorySetupWizardPage.buildAndLaunch)
                         .transition(wizardPageTransition)
                 }
@@ -970,8 +583,8 @@ struct StoryLaunchView: View {
     private var wizardPage1Content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                bookSelectionSection
-                roleSetupSection
+                AnyView(bookSelectionSection)
+                AnyView(roleSetupSection)
             }
             .padding(.horizontal, LibraryAppearance.horizontalInset)
             .padding(.top, 12)
@@ -1195,7 +808,7 @@ struct StoryLaunchView: View {
     }
 
     private var bookSelectionSection: some View {
-        let titleCounts = Dictionary(grouping: model.books, by: \.title).mapValues(\.count)
+        let titleCounts = model.shelf.titleCounts
         return VStack(alignment: .leading, spacing: 12) {
             StoryFittingRow(stackedSpacing: 4) {
                 sectionHeader(title: selectedBook == nil ? "选择小说" : "已选小说", badge: nil)
@@ -1738,7 +1351,7 @@ struct StoryLaunchView: View {
         StoryOpeningPreviewCard(
             appearance: appearance,
             primaryButtonForeground: primaryButtonForeground,
-            hasConfiguredModel: modelConfig != nil,
+            hasConfiguredModel: hasConfiguredModel == true,
             canGenerate: canGenerateOpening,
             isGenerating: isGeneratingOpening,
             isStartingStory: isStartingStory,
@@ -1949,7 +1562,6 @@ struct StoryLaunchView: View {
         focusedField = nil
         cancelActiveStart()
         cancelActiveOpeningGeneration()
-        modelConfig = try? StoryModelVault.load()
         creation = StoryCreationDraft()
         expandedBuildSections = [.attributes]
         roleKind = .canon
@@ -2101,10 +1713,9 @@ struct StoryLaunchView: View {
         focusedField = nil
         cancelActiveStart()
         pendingImportTicket = nil
-        hubAtmospherePulse &+= 1
         StorySessionPreferences.markPlayed(session.id)
         sessions = StorySessionPreferences.resumeFirst(sessions)
-        navigationTheme = StoryWorldTheme.resolve(session: session)
+        navigationTheme = shelfThemes[session.id] ?? StoryWorldTheme.resolve(session: session)
         if reduceMotion {
             route = .session(session)
         } else {
@@ -2245,7 +1856,7 @@ struct StoryLaunchView: View {
         }
 
         let latestConfig = try? StoryModelVault.load()
-        modelConfig = latestConfig
+        hasConfiguredModel = latestConfig != nil
         let useOnline = !offlineOnly && latestConfig != nil
 
         let requestID = UUID()
@@ -2427,10 +2038,12 @@ struct StoryLaunchView: View {
     private func requestDeleteSession(_ target: StorySession) {
         guard isRouteActive, isViewActive, deletingSessionID == nil, model.service != nil else { return }
         deleteErrorMessage = nil
-        pendingDeleteSession = target
+        let forkSuffix = StorySessionTheaterView.forkBadgeLabel(for: target.forkSequence).map { " · \($0)" } ?? ""
+        let message = "《\(target.bookTitle)》 · \(target.lobbySubtitle)\(forkSuffix)\n创建时间：\(target.createdAt.formatted(date: .numeric, time: .shortened))\n\n将永久删除这段故事及其中所有已保存回合。书架原书、阅读书签和卡库原件会保留。"
+        pendingDeleteSession = DeleteRequest(id: target.id, message: message)
     }
 
-    private func confirmDeleteSession(_ target: StorySession) {
+    private func confirmDeleteSession(_ target: DeleteRequest) {
         guard isRouteActive, isViewActive, deletingSessionID == nil, let store = model.service?.store else {
             pendingDeleteSession = nil
             return
@@ -2477,7 +2090,6 @@ struct StoryLaunchView: View {
                     route = .hub
                 }
                 StoryHaptics.success()
-                hubAtmospherePulse &+= 1
                 triggerReloadSessions()
             } catch is CancellationError {
                 return
@@ -2524,7 +2136,7 @@ struct StoryLaunchView: View {
         }
     }
 
-    private static func roleKindTitle(_ kind: StoryRoleKind) -> String {
+    static func roleKindTitle(_ kind: StoryRoleKind) -> String {
         switch kind {
         case .canon:
             return "原著角色"

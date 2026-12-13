@@ -11,7 +11,8 @@ struct StoryImportEvent: Equatable {
 @MainActor
 final class LibraryViewModel: ObservableObject {
     @Published private(set) var service: LibraryService?
-    @Published private(set) var books: [LibraryBook] = []
+    @Published private(set) var shelf = LibraryShelfIndex(books: [])
+    var books: [LibraryBook] { shelf.books }
     @Published private var heroPosition: (book: LibraryBook, fraction: Double)?
 
     func heroShelfFraction(for book: LibraryBook) -> Double? {
@@ -57,8 +58,9 @@ final class LibraryViewModel: ObservableObject {
         do {
             let result = try await service.store.books()
             guard generation == reloadGeneration else { return }
-            heroPosition = nil
-            books = result
+            let replacement = await LibraryShelfIndex.replacement(for: books, with: result)
+            guard generation == reloadGeneration else { return }
+            if let replacement { shelf = replacement }
             await updateHeroPosition(generation: generation, service: service)
         } catch {
             guard generation == reloadGeneration else { return }
@@ -68,10 +70,17 @@ final class LibraryViewModel: ObservableObject {
     }
 
     private func updateHeroPosition(generation: UUID, service: LibraryService) async {
-        guard let lead = books.first, lead.lastReadAt != nil else { return }
+        guard let lead = books.first, lead.lastReadAt != nil else {
+            if heroPosition != nil { heroPosition = nil }
+            return
+        }
         let fraction = try? await service.store.shelfReadingFraction(for: lead)
-        guard generation == reloadGeneration, books.first == lead, let fraction else { return }
-        heroPosition = (lead, fraction)
+        guard generation == reloadGeneration, books.first == lead else { return }
+        if let fraction {
+            if heroShelfFraction(for: lead) != fraction { heroPosition = (lead, fraction) }
+        } else if heroPosition != nil {
+            heroPosition = nil
+        }
     }
 
     var canPresentLibraryFeedback: Bool { fileSelection?.dismissalConfirmed ?? true }
@@ -88,8 +97,7 @@ final class LibraryViewModel: ObservableObject {
                 ReadingTimeLedger.shared.forget(book: book.id)
                 // Discard any older shelf snapshot still in flight.
                 reloadGeneration = UUID()
-                books.removeAll { $0.id == book.id }
-                heroPosition = nil
+                shelf = LibraryShelfIndex(books: books.filter { $0.id != book.id })
                 await updateHeroPosition(generation: reloadGeneration, service: service)
                 EPUBUserFontPreference.set(nil, bookID: book.format == .txt ? "txt." + book.id : book.id)
                 notice = nil

@@ -150,15 +150,9 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
         .frame(maxWidth: 420)
         .background {
             ZStack {
-                if reduceTransparency {
-                    Capsule()
-                        .fill(appearance.elevatedSurface)
-                } else {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                    Capsule()
-                        .fill(appearance.elevatedSurface.opacity(appearance.isDarkSurface ? 0.66 : 0.74))
-                }
+                // Keep the tinted rim without resampling everything scrolling behind the dock.
+                Capsule()
+                    .fill(appearance.elevatedSurface.opacity(reduceTransparency ? 1 : 0.96))
                 Capsule()
                     .fill(
                         LinearGradient(

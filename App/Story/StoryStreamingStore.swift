@@ -1,0 +1,110 @@
+import Combine
+import Foundation
+import ReaderDomain
+
+/// The display projection is independent of the raw text used for recovery.
+struct StoryStreamingPreview: Sendable, Equatable {
+    let thinking: String?
+    let isStreamingThinking: Bool
+    let formatted: StorySessionTheaterView.FormattedProse?
+
+    static func prepare(_ raw: String) async -> StoryStreamingPreview? {
+        guard !raw.isEmpty, !Task.isCancelled else { return nil }
+        let split = StoryThinkingExtractor.extract(from: raw, allowUnclosed: true)
+        let prose = sanitizeStreamingDisplayText(split.prose)
+        guard !Task.isCancelled else { return nil }
+        return Self(thinking: split.thinking, isStreamingThinking: split.isStreamingThinking,
+                    formatted: prose.isEmpty ? nil : StorySessionTheaterView.formatProse(prose))
+    }
+
+    private static let completedPatterns = [
+        #"(?is)<small\b[^>]*>.*?</small>"#,
+        #"(?is)<YJ_MEMORY_V1\b[^>]*>.*?</YJ_MEMORY_V1>"#,
+        #"(?is)<YJ_RECALL_V1\b[^>]*>.*?</YJ_RECALL_V1>"#,
+        #"(?is)\[img:[^\]]*\]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static func sanitizeStreamingDisplayText(_ raw: String) -> String {
+        guard raw.contains("<") || raw.contains("[") else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var text = raw
+        for regex in completedPatterns {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        }
+
+        // Work in the original string's indices even if case folding changes its length.
+        let openers = ["<small", "[img:", "<yj_memory_v1", "<yj_recall_v1"]
+        if let cut = openers.compactMap({ text.range(of: $0, options: [.backwards, .caseInsensitive])?.lowerBound }).min() {
+            text.removeSubrange(cut...)
+        }
+        // Hide a split tag until the following network event resolves it.
+        let tags = ["<small", "[img:", "<yj_memory_v1>", "<yj_recall_v1>"]
+        let tail = text.suffix(tags.map(\.count).max() ?? 0)
+        if let start = tail.firstIndex(where: { $0 == "<" || $0 == "[" }) {
+            for index in tail[start...].indices where tail[index] == "<" || tail[index] == "[" {
+                let prefix = tail[index...].lowercased()
+                if tags.contains(where: { $0.hasPrefix(prefix) }) {
+                    text.removeSubrange(index...)
+                    break
+                }
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// A single worker samples the newest cumulative text at the existing 60 ms
+/// cadence. The first fragment starts immediately. End or replace the session
+/// without waiting for text parsing and never let its late result publish.
+@MainActor
+final class StoryStreamingStore: ObservableObject {
+    @Published private(set) var actionText = ""
+    @Published private(set) var preview: StoryStreamingPreview?
+    @Published private(set) var startedAt: Date?
+    private(set) var latestNarration = ""
+    private var refreshTask: Task<Void, Never>?
+    private var nextRefresh: ContinuousClock.Instant?
+
+    func begin(actionText: String) {
+        reset()
+        self.actionText = actionText
+        startedAt = Date()
+    }
+
+    func update(narration: String) {
+        guard startedAt != nil, latestNarration != narration else { return }
+        latestNarration = narration
+        guard refreshTask == nil else { return }
+        refreshTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                if let deadline = self?.nextRefresh, clock.now < deadline {
+                    do { try await clock.sleep(until: deadline) } catch { return }
+                }
+                guard let self, !Task.isCancelled else { return }
+                let raw = latestNarration
+                let next = clock.now.advanced(by: .milliseconds(60))
+                let projected = await StoryStreamingPreview.prepare(raw)
+                guard !Task.isCancelled else { return }
+                nextRefresh = next
+                preview = projected
+                if raw == latestNarration {
+                    refreshTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func reset() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        nextRefresh = nil
+        latestNarration = ""
+        if preview != nil { preview = nil }
+        if !actionText.isEmpty { actionText = "" }
+        if startedAt != nil { startedAt = nil }
+    }
+}
