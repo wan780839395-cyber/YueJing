@@ -332,13 +332,37 @@ struct EPUBAutoReadHostTests {
         window.isHidden = false
         defer { controller.detachCallbacks(); window.isHidden = true; window.rootViewController = nil }
         controller.view.layoutIfNeeded()
+        // This fixture measures motion on a mounted reader. Start the real content
+        // process on its initial empty document before making the book request.
+        // Do not navigate, change script permissions or manufacture a ready event.
+        let label = "EPUB_MOTION layout=\(layout.rawValue) mode=\(mode.rawValue)"
+        let start = ContinuousClock.now
+        print("\(label) stage=webContent")
+        let mounted = try #require(controller.webView, sourceLocation: sourceLocation)
+        try #require(mounted.window === window, sourceLocation: sourceLocation)
+        let documentReady = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Bool, Error>) in
+            mounted.evaluateJavaScript("typeof document === 'object' && document.nodeType === 9") { value, error in
+                if let error { reply.resume(throwing: error) }
+                else { reply.resume(returning: (value as? Bool) == true) }
+            }
+        }
+        try #require(documentReady && controller.documentLoadCount == 0, sourceLocation: sourceLocation)
+        try #require(model.presentationToken == nil && controller.renderedChapterPaths.isEmpty, sourceLocation: sourceLocation)
+        let opening = ContinuousClock.now
+        print("\(label) stage=open webContent=\(start.duration(to: opening))")
         await model.load()
         do {
             try await until("withReader.ready", sourceLocation: sourceLocation) {
                 model.presentationToken != nil && controller.renderedChapterPaths.count == model.spine.count
             }
+            print("\(label) stage=ready open=\(opening.duration(to: ContinuousClock.now)) chapters=\(controller.renderedChapterPaths.count)")
             try await body(model, controller)
         } catch {
+            #if DEBUG
+            print("\(label) stage=error phase=\(controller.debugReadinessPhase) navigation=\(controller.debugNavigationOutcome) " +
+                  "configure=\(controller.debugConfigureOutcome) locator=\(controller.debugLastLocatorKind) " +
+                  "loads=\(controller.documentLoadCount) chapters=\(controller.renderedChapterPaths.count)/\(model.spine.count)")
+            #endif
             if model.reader != nil { _ = await model.close() }
             throw error
         }

@@ -190,6 +190,44 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Unproven'):
                 proof.source_proof('a','b','YueJingUI',[],[])
 
+    def test_private_motion_fixture_requires_separate_live_motion_and_cold_opening(self):
+        path = proof._MOTION_TEST
+        old, new = proof._MOTION_SETUP
+        host = [s for s in self.groups if s['kind'] == 'host']
+        motion, = [s for s in host if s['pairs'][0][0] == path.removeprefix('Tests/')]
+        cold, = [s for s in host if s['pairs'][0][0].endswith('/EPUBReaderHostTests.swift')]
+        other = next(s for s in host if s not in (motion, cold))
+        shared = {'Tests/'+f:'same' for s in (other, cold) for f, _ in s['pairs']}
+
+        def check(live=(motion, cold), prior=(other,), change=None, caller=False):
+            inputs = [{**shared, path:old}, {**shared, path:new, **(change or {})}]
+
+            def git(*args):
+                if args[0] == 'merge-base':
+                    return b''
+                self.assertEqual(args[:4], ('grep', '-l', '-F', 'EPUBAutoReadHostTests'))
+                hits = [args[4]+':'+path]
+                if caller and args[4] == 'b':
+                    hits.append('b:Tests/YueJingHostTests/Other.swift')
+                return '\n'.join(hits).encode()
+
+            with patch.object(proof, 'git', side_effect=git), patch.object(proof, 'source_at', side_effect=inputs):
+                return proof.source_proof('a', 'b', 'YueJingUI', prior, live)['reviewed_changes']
+
+        self.assertEqual(check(), [path])
+        for suite in (motion, cold):
+            with self.assertRaises(ValueError):
+                check(live=(suite,))
+            with self.assertRaises(ValueError):
+                check(prior=(suite,))
+            with self.assertRaises(ValueError):
+                check(live=[dict(s, pairs=s['pairs'][:-1]) if s == suite else s for s in (motion, cold)])
+        for changed in (path, 'App/EPUB/EPUBWebView.swift', 'Tests/'+other['pairs'][0][0]):
+            with self.assertRaises(ValueError):
+                check(change={changed:'other'})
+        with self.assertRaises(ValueError):
+            check(caller=True)
+
     def test_failed_group_cannot_supply_a_single_case(self):
         for result in ({'status':'failed'}, {'status':'passed','invocation_started':True,
                       'target':self.old['target'], 'exit_code':0, 'timed_out':True}):

@@ -457,6 +457,34 @@ def same_execution_functions(old, new, path):
     return contract(old) == contract(new)
 
 
+# The only edit in this reviewed file is inside the private withReader helper.
+# The five test bodies, their registration and all production inputs are unchanged.
+# This rule only covers other groups executed by separate xcodebuild invocations.
+_MOTION_TEST = 'Tests/YueJingHostTests/EPUBAutoReadHostTests.swift'
+_MOTION_SETUP = ('1e5f85405ae46f386eac46c38726837d95723d5b6102d6ddf6903f389db50986',
+                 'bdb58ddfc66e5938d61b05dc42e7c246d355fc5f223225ed0921eaf77d62a200')
+
+
+def check_motion_setup(old, new, before, after, specs, fresh):
+    require((before.get(_MOTION_TEST), after.get(_MOTION_TEST)) == _MOTION_SETUP,
+            'Unreviewed motion fixture change')
+    for revision in (old, new):
+        hits = git('grep', '-l', '-F', 'EPUBAutoReadHostTests', revision,
+                   '--', 'App', 'Sources', 'Tests').decode().splitlines()
+        require(hits == [revision + ':' + _MOTION_TEST], 'Additional motion fixture references')
+    # Retain cold opening and the production readiness deadline in their own
+    # unprimed suite. Neither control nor the changed group can use old evidence.
+    for suite in ('EPUBAutoReadHostTests', 'EPUBReaderHostTests'):
+        path = 'YueJingHostTests/' + suite + '.swift'
+        expected = [(path, name) for name in dev.inventory.FILES[path].split()]
+        require(all(f != path for s in specs for f, _ in s['pairs']),
+                'Cannot reuse motion or cold opening controls')
+        live = [s for s in fresh if any(f == path for f, _ in s['pairs'])]
+        require(len(live) == 1 and live[0]['target'] == 'YueJingHostTests'
+                and list(map(tuple, live[0]['pairs'])) == expected,
+                'Full motion and independent cold opening groups must run live')
+
+
 def source_proof(old, new, target, specs, fresh):
     require(old != new and scheme(target) == target, 'Expected older source and canonical scheme')
     git('merge-base', '--is-ancestor', old, new)
@@ -464,6 +492,9 @@ def source_proof(old, new, target, specs, fresh):
     before, after = ({k: v for k, v in table.items() if relevant(k, target)} for table in inputs)
     changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
     exceptions = set()
+    if target == 'YueJingUI' and changed == {_MOTION_TEST}:
+        check_motion_setup(old, new, before, after, specs, fresh)
+        exceptions.add(_MOTION_TEST)
     # Only the exact reviewed transitions are compatible. The latter adds
     # one literal WebKit idle-exit diagnostic to the host decoder. Every old
     # passing receipt must still replay identically from the raw archive.
