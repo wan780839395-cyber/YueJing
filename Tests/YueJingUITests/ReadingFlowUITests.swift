@@ -226,7 +226,8 @@ final class ReadingFlowUITests: XCTestCase {
                                                       "story.session.item.", "合成归舟人")).firstMatch
         revealSetting(story, app, in: shelf)
         story.tap()
-        let scroll = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+        // A long transcript may have recycled the opening role heading.
+        let scroll = app.scrollViews["story.turns.list"].firstMatch
         XCTAssertTrue(scroll.waitForExistence(timeout: 10))
         waitHittable(scroll.buttons["story.session.backToHub"])
         return scroll
@@ -279,6 +280,14 @@ final class ReadingFlowUITests: XCTestCase {
             let again = scroll.buttons["story.turn.regenerate.7"]
             self.revealForTap(again, in: scroll)
             XCTAssertTrue(old.exists)
+            XCTAssertEqual(again.label, "重新生成")
+            let footer = scroll.buttons["story.session.backToHub"]
+            if footer.exists {
+                // Both controls can be mounted without both fitting on screen.
+                // The list return action must never cover the last act.
+                XCTAssertLessThanOrEqual(old.frame.maxY, footer.frame.minY)
+                XCTAssertLessThanOrEqual(again.frame.maxY, footer.frame.minY)
+            }
             again.tap()
             let more = app.buttons["ui.turn.more"]
             self.waitHittable(more)
@@ -440,8 +449,8 @@ final class ReadingFlowUITests: XCTestCase {
             let proseScroll = theater.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
             let proseOpen = proseScroll.buttons["story.illustration.open"]
             let close = app.buttons["story.illustration.close"]
-            // The opening is in a non-lazy VStack. Wait for the cached image's button
-            // to enter the AX tree before swiping; absence isn't a scroll direction.
+            // The opening is the first item in this empty transcript. Wait for
+            // its cached image before swiping; absence isn't a scroll direction.
             XCTAssertTrue(proseOpen.waitForExistence(timeout: 10), "Missing cached illustration: \(theater.debugDescription)")
             self.revealSetting(proseOpen, app, in: proseScroll)
             let card = proseScroll.descendants(matching: .any)["story.inlineImage.card"].firstMatch
@@ -614,6 +623,8 @@ final class ReadingFlowUITests: XCTestCase {
             XCTContext.runActivity(named: "翻面按钮和背面双击可用，无立绘的角色双击仍可翻面") { _ in
                 waitHittable(flip); flip.tap()
                 waitHittable(back)
+                XCTAssertTrue(back.label.contains("合成旅人"))
+                waitHittable(app.buttons["story.handDeck.fullProfile"])
                 XCTAssertEqual(flip.label, "正面")
                 XCTAssertFalse(front.exists)
                 back.doubleTap()
@@ -622,6 +633,8 @@ final class ReadingFlowUITests: XCTestCase {
                 checkFront("绘制")
                 front.doubleTap()
                 waitHittable(back)
+                XCTAssertTrue(back.label.contains("留白访客"))
+                waitHittable(app.buttons["story.handDeck.fullProfile"])
                 XCTAssertFalse(closeImage.exists)
                 XCTAssertEqual(flip.label, "正面")
                 XCTAssertEqual(deckScheme.value as? String, "dark")

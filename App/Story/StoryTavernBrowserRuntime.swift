@@ -692,7 +692,9 @@ enum StoryTavernBrowserRuntime {
         Object.defineProperty(scriptPrototype,'src',{...srcProperty,set(value){
           const local=typeof value==='string' && embedded.get(value);
           const classic=local && ['', 'text/javascript', 'application/javascript'].includes(this.type.trim().toLowerCase());
-          srcProperty.set.call(this,classic && !this.hasAttribute('integrity') ? local : value);
+          const selected=classic && !this.hasAttribute('integrity')
+            ? (window.__yjLocalClassicURL?.(local) ?? local) : value;
+          srcProperty.set.call(this,selected);
         }});
       }
       const getContext = window.SillyTavern.getContext.bind(window.SillyTavern);

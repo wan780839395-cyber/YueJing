@@ -10,24 +10,30 @@ enum StoryTavernBuiltins {
         "YueJingTavernCore", "YueJingTavernLib", "YueJingTavernHL", "YueJingTavernUI"
     ]
     nonisolated static let tokenizerResource = "YueJingTavernTokens"
+    nonisolated static let classicResource = "YueJingTavernClassicScripts"
     static let startupIssue = "__yjBuiltins"
     static let unavailable = "内置网页组件未能完整读取，部分扩展功能暂不可用。重新打开时会重试。"
     private static let common = Group(names: resources)
     private static let tokens = Group(names: [tokenizerResource])
+    private static let classic = Group(names: [classicResource])
     private static var frameRead: Task<[String: Data]?, Never>?
 
-    /// Only documents with a projected resource URL need these bytes. A child
-    /// must have its own jQuery bound to its document and its own Vue instance.
+    /// A package frame must have its own jQuery bound to its document and
+    /// its own Vue instance. The standalone loader uses the same immutable bytes.
     static func frameResource(_ name: String) async -> Data? {
         guard StoryTavernFrameLibrary.names.contains(name) else { return nil }
-        if let frameRead { return await frameRead.value?[name] }
+        return await frameAssets()?[name]
+    }
+
+    private static func frameAssets() async -> [String: Data]? {
+        if let frameRead { return await frameRead.value }
         let task = Task { await readFrameSources() }
         frameRead = task
         guard let assets = await task.value else {
             frameRead = nil
             return nil
         }
-        return assets[name]
+        return assets
     }
 
     nonisolated private static func readFrameSources() async -> [String: Data]? {
@@ -70,10 +76,49 @@ enum StoryTavernBuiltins {
         "// YueJing built-in \(name)\n"
     }
 
+    // A standalone panel keeps its HTTPS origin (including download ownership).
+    // Loading a custom-scheme script there can fail before WebKit even asks
+    // the scheme handler. Materialize only the requested script in this realm.
+    nonisolated private static func classicLoader() async -> String? {
+        guard let assets = await frameAssets() else { return nil }
+        var sources = [String: String]()
+        for address in Set(StoryTavernFrameLibrary.scriptAddresses.values) {
+            guard let url = URL(string: address), let name = StoryTavernFrameLibrary.name(for: url),
+                  let bytes = assets[name], let text = String(data: bytes, encoding: .utf8) else { return nil }
+            sources[address] = text
+        }
+        guard let data = try? JSONEncoder().encode(sources) else { return nil }
+        return """
+        (() => {
+          const sources = \(String(decoding: data, as: UTF8.self));
+          const urls = new Map();
+          Object.defineProperty(window, '__yjLocalClassicURL', { value: address => {
+            if (location.protocol === 'yuejing-st:' || document.baseURI.startsWith('yuejing-st:')) return address;
+            if (!Object.prototype.hasOwnProperty.call(sources, address)) return address;
+            if (!urls.has(address)) {
+              const script = new Blob([sources[address]], {type: 'application/javascript'});
+              urls.set(address, URL.createObjectURL(script));
+            }
+            return urls.get(address);
+          }});
+          addEventListener('pagehide', event => {
+            if (event.persisted) return;
+            for (const url of urls.values()) URL.revokeObjectURL(url);
+            urls.clear();
+          });
+        })();
+        """
+    }
+
     /// File IO and UTF-8 decoding never run on the presentation actor.
     nonisolated private static func readSources(_ names: [String], bundle: Bundle) async -> [String]? {
         var result: [String] = []
         for name in names {
+            if name == classicResource {
+                guard bundle.bundleURL == Bundle.main.bundleURL, let source = await classicLoader() else { return nil }
+                result.append(header(name) + source)
+                continue
+            }
             guard let url = bundle.url(forResource: name, withExtension: "js"),
                   let source = try? String(contentsOf: url, encoding: .utf8), !source.isEmpty else { return nil }
             result.append(header(name) + source)
@@ -83,7 +128,10 @@ enum StoryTavernBuiltins {
 
     static func prepare(inline: Bool = false) async {
         await common.prepare()
-        if !inline { await tokens.prepare() }
+        if !inline {
+            await tokens.prepare()
+            await classic.prepare()
+        }
     }
 
     /// Only a new panel presentation retries a degraded warm document.
@@ -91,7 +139,7 @@ enum StoryTavernBuiltins {
     static func shouldReloadOnOpen(startupErrors: [String: String]) async -> Bool {
         guard startupErrors[startupIssue] != nil else { return false }
         await prepare()
-        return !common.scripts.isEmpty && !tokens.scripts.isEmpty
+        return !common.scripts.isEmpty && !tokens.scripts.isEmpty && !classic.scripts.isEmpty
     }
 
     /// A controller can host multiple successive documents. The inline pool
@@ -101,7 +149,10 @@ enum StoryTavernBuiltins {
         guard !common.scripts.isEmpty else { return false }
         let existing = controller.userScripts
         var required = Array(zip(common.names, common.scripts))
-        if !inline { required.append(contentsOf: zip(tokens.names, tokens.scripts)) }
+        if !inline {
+            required.append(contentsOf: zip(tokens.names, tokens.scripts))
+            required.append(contentsOf: zip(classic.names, classic.scripts))
+        }
         var missing = required.filter { item in !existing.contains(where: { $0 === item.1 }) }
         for script in existing where !missing.isEmpty && script.isForMainFrameOnly && script.injectionTime == .atDocumentStart {
             if required.contains(where: { $0.1 === script }) { continue }
@@ -109,6 +160,6 @@ enum StoryTavernBuiltins {
             missing.removeAll { bytes.starts(with: header($0.0).utf8) }
         }
         for (_, script) in missing { controller.addUserScript(script) }
-        return inline || !tokens.scripts.isEmpty
+        return inline || (!tokens.scripts.isEmpty && !classic.scripts.isEmpty)
     }
 }

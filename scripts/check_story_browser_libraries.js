@@ -59,7 +59,7 @@
     } else {
       check(Object.keys(lib).sort().join(',')===window.__libNames.sort().join(','),'exact library inventory');
       const vueURL='https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js';
-      const localVue=URL.createObjectURL(new Blob([window.__fixtureAssets['vue.js']],{type:'application/javascript'}));
+      const localVue='yuejing-st://builtin/v1/vue.js';
       const mounted=mountTestTavern({config:{builtinScripts:{[vueURL]:localVue}}}),c=mounted.context;
       mounted.runtime.setPanelPresented(true);
       await mounted.runtime.boot();
@@ -73,7 +73,15 @@
       const classic=document.createElement('script');
       classic.type='text/javascript';
       classic.src=vueURL;
-      check(classic.src===localVue,'dynamic classic dependency selected');
+      check(classic.src.startsWith('blob:') && classic.src===window.__yjLocalClassicURL(localVue),
+        'dynamic classic dependency selected');
+      const repeated=document.createElement('script');
+      repeated.src=vueURL;
+      check(repeated.src===classic.src,'document reuses the same dynamic dependency URL');
+      for(const other of ['unknown.js','jquery-ui.css','vue.js?rev=1']) {
+        const address='yuejing-st://builtin/v1/'+other;
+        check(window.__yjLocalClassicURL(address)===address,'exact approved scripts only');
+      }
       for (const [type,integrity,url] of [['module','',vueURL],['text/javascript','sha384-anything',vueURL],
         ['','','https://cdn.example.invalid/other.js'],['','',vueURL+'?hash']]) {
         const other=document.createElement('script');
@@ -86,7 +94,7 @@
       document.head.appendChild(classic);
       await loaded;
       check(window.Vue?.version==='3.5.47','panel dynamically loaded runtime');
-      URL.revokeObjectURL(localVue);
+      // The host owns this address until the document goes away.
       const bank=window.SillyTavern.libs;
       const mod=window.__stLibModule;
       mod.initLibraryShims();

@@ -168,7 +168,17 @@ window.webkit = {messageHandlers: {yjSTscript: {postMessage(message) {
             gp = (APP / "StoryGameplayEnhancementSheets.swift").read_text(encoding="utf8")
             literal = gp.split("static func jQueryShimJS() -> String {", 1)[1].split('"""')[1]
             shim = re.sub(r'\\\\|\\n|\\r|\\t|\\"', lambda m: json.loads('"' + m[0] + '"'), literal)
-            for name, src in (("jquery-shim", shim), ("runtime", runtime)):
+            # Exercise the production standalone loader. A prepared blob in
+            # this fixture would bypass the HTTPS panel's URL selection.
+            builtins = (APP / "StoryTavernBuiltins.swift").read_text(encoding="utf8")
+            loader = builtins.split("func classicLoader()", 1)[1].split('"""', 2)[1]
+            placeholder = r"\(String(decoding: data, as: UTF8.self))"
+            if loader.count(placeholder) != 1:
+                raise ValueError("Missing standalone classic script table")
+            frames = json.loads((RESOURCES / FRAMES).read_bytes())
+            manifest = {"yuejing-st://builtin/v1/" + name: text for name, text in frames.items() if name.endswith(".js")}
+            loader = loader.replace(placeholder, json.dumps(manifest))
+            for name, src in (("classic-loader", loader), ("jquery-shim", shim), ("runtime", runtime)):
                 js = directory / (name + ".js")
                 js.write_text(src, encoding="utf8")
                 modules.append(js)

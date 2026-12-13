@@ -491,7 +491,11 @@ struct StoryTavernBrowserTests {
             let installed = StoryTavernBuiltins.install(into: controller)
             try #require(installed)
             StoryTavernBuiltins.install(into: controller)
-            #expect(controller.userScripts.count == StoryTavernBuiltins.resources.count + 1)
+            let extras = [StoryTavernBuiltins.tokenizerResource, StoryTavernBuiltins.classicResource]
+            #expect(controller.userScripts.count == StoryTavernBuiltins.resources.count + extras.count)
+            for name in extras {
+                #expect(controller.userScripts.filter { $0.source.hasPrefix("// YueJing built-in " + name + "\n") }.count == 1)
+            }
         }
         controller.add(probe, name: "testReceipt")
         let web = WKWebView(frame: window.bounds, configuration: configuration)
@@ -541,8 +545,9 @@ struct StoryTavernBrowserTests {
             \(scenario)
             check(calls===0 && !receipts.some(row=>row.type==='composeInput'), 'no native writes or proposed drafts');
             window.webkit.messageHandlers.testReceipt.postMessage('ok');
-          } catch (_) {
-            window.webkit.messageHandlers.testReceipt.postMessage('failed at ' + step);
+          } catch (error) {
+            const kind = error instanceof Event ? error.type : error?.name;
+            window.webkit.messageHandlers.testReceipt.postMessage('failed at ' + step + ' (' + (kind || 'unknown') + ')');
           }
         })();
         </script></body></html>
@@ -588,13 +593,45 @@ struct StoryTavernBrowserTests {
     }
 
     @Test func webKitEmbeddedPagesLoadOnlyBundledFrameAssetsOffline() async throws {
+        // Also exercise an HTTPS document with no installed package. Its
+        // dynamic dependencies must work without a scheme request or network.
+        let plain = try await exercise(#"""
+        step='standalone installation';
+        const ref='https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js';
+        install({builtinScripts:{[ref]:'yuejing-st://builtin/v1/vue.js'}},[],[]);
+        const script=document.createElement('script');
+        script.src=ref;
+        check(script.src.startsWith('blob:https://localhost/'),'standalone document origin');
+        const second=document.createElement('script');
+        second.src=ref;
+        check(second.src===script.src,'page-local reuse');
+        for(const [type,integrity,url] of [['module','',ref],['','sha384-example',ref],['','',ref+'?v=1']]) {
+          const untouched=document.createElement('script');
+          untouched.type=type;
+          if(integrity)untouched.integrity=integrity;
+          untouched.src=url;
+          check(untouched.src===url,'preserve module, integrity and pinned URLs');
+        }
+        step='standalone loading';
+        const ready=new Promise((ok,no)=>{script.onload=ok;script.onerror=no;});
+        document.head.appendChild(script);
+        await ready;
+        check(window.Vue?.version==='3.5.47','standalone Vue');
+        """#, builtins: true)
+        #expect(plain.isEmpty)
+
+        // URL/ZIP extensions use the mounted origin. Exercise the actual
+        // handler for every projected asset, including both child page kinds.
         let paths = try await exercise(#"""
+        step='package installation';
         const root='yuejing-st://builtin/v1/';
         const ref='https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js';
         install({builtinScripts:{[ref]:root+'vue.js'}},[],[]);
         const script=document.createElement('script');
         script.type='text/javascript';
         script.src=ref;
+        check(script.src===root+'vue.js','mounted script address');
+        step='mounted script loading';
         const loaded=new Promise((ok,no)=>{script.onload=ok;script.onerror=no;});
         document.head.appendChild(script);
         await loaded;
@@ -627,7 +664,7 @@ struct StoryTavernBrowserTests {
           if(kind==='blob')URL.revokeObjectURL(frame.src);
           frame.remove();
         }
-        """#, builtins: true)
+        """#, mountClassic: true, builtins: true)
         let expected = Set(StoryTavernFrameLibrary.names.map { "/v1/" + $0 })
         #expect(Set(paths) == expected)
     }

@@ -712,6 +712,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 pendingJump = turn
                 panel = nil
             }
+            .foregroundStyle(appearance.foreground)
         case .portrait(let subject):
             StoryPortraitStudioSheet(sessionID: session.id, sheet: subject.sheet, protagonistName: session.playerName,
                                      profile: subject.sheet.isProtagonist ? session.profile : nil,
@@ -795,7 +796,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
     private var deckGestureHint: String {
         guard let card = drawnCard else { return "轻扫选牌 · 上抽细看" }
-        if isDrawnCardFlipped { return "从顶部下滑归位" }
+        if isDrawnCardFlipped { return "双击翻回 · 从顶部下滑归位" }
         return card.imagePath?.isEmpty == false ? "双击看大图 · 下滑归位" : "双击翻面 · 下滑归位"
     }
 
@@ -1035,13 +1036,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 drawnCardFront(card, tint: tint)
             } back: {
                 drawnCardBack(card, tint: tint)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("story.handDeck.back")
             }
             .id(card.id)
             .frame(width: cardWidth)
             .matchedGeometryEffect(id: card.id, in: cardMotion, properties: reduceMotion ? [] : .frame)
             .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+                guard drawnCardID == card.id else { return }
                 // Reserve vertical drags on the back for the scrollable dossier.
                 if deckCards.count > 1,
                    abs(value.translation.width) > 64,
@@ -1132,17 +1132,55 @@ struct StoryHandFanCharacterDeckOverlay: View {
         .background(cardBackdropGradient)
     }
 
+    // Keep the fixed heading separate from the scrollable controls. The card
+    // already owns the physical double tap on either face.
+    private func backHeading(_ card: DeckCard, tint: Color) -> some View {
+        let relation = cardBadgeTitle(for: card)
+        let mention = latestMention[card.id] ?? 0
+        let detail = mention > 0 ? "\(relation)，第 \(mention) 幕提及" : relation
+        return StoryPortraitHeader(name: card.displayName, relation: relation, sheet: card.visualSheet,
+                                   turns: [], tint: isProtagonistCard(card) ? tint : appearance.foreground,
+                                   motif: style.worldMotif, knownMention: mention)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(card.displayName)，\(detail)，角色卡背面")
+            .accessibilityAddTraits([.isHeader, .isButton])
+            .accessibilityHint("翻回正面")
+            .accessibilityAction(.default) {
+                guard drawnCardID == card.id, isDrawnCardFlipped else { return }
+                StoryHaptics.cardTick()
+                isDrawnCardFlipped = false
+            }
+            .accessibilityIdentifier("story.handDeck.back")
+    }
+
+    private func dossierHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(appearance.foreground)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+
     @ViewBuilder
     private func drawnCardBack(_ card: DeckCard, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            StoryPortraitHeader(name: card.displayName, relation: cardBadgeTitle(for: card), sheet: card.visualSheet,
-                                turns: [], tint: tint, motif: style.worldMotif, knownMention: latestMention[card.id])
+            backHeading(card, tint: tint)
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 9) {
                     if let sheet = card.visualSheet {
-                        Button("完整档案与经历") { panel = .roster(sheet.id) }
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("story.handDeck.fullProfile")
+                        Button { panel = .roster(sheet.id) } label: {
+                            Label("完整档案与经历", systemImage: "person.text.rectangle")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(goldAccent)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.handDeck.fullProfile")
                         StoryPortraitStatusLine(sessionID: session.id, sheet: sheet, appearance: appearance)
                         dossierRow(label: "身份", value: sheet.dossier.identityDescription)
                         dossierRow(label: "来历", value: sheet.dossier.describe([.faction, .realm, .identity]))
@@ -1173,7 +1211,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                                 }
                             }
                         }
-                        DisclosureGroup("人物小传与档案") {
+                        DisclosureGroup {
                             if let polished = profile?.polishedDossier { dossierRow(label: "小传", value: polished) }
                             if let realm = profile?.realm, !realm.name.isEmpty {
                                 dossierRow(label: "境界", value: realm.summary.isEmpty ? realm.name : "\(realm.name)（\(realm.summary)）")
@@ -1183,19 +1221,22 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             dossierRow(label: "出身来历", value: sheet?.dossier.past ?? "")
                             dossierRow(label: "入场契机", value: profile?.entryHook ?? "")
                             if let anchor = sheet?.appearanceAnchor { dossierRow(label: "外貌锚点", value: anchor) }
-                        }.font(.caption)
+                        } label: {
+                            dossierHeading("人物小传与档案")
+                        }
                     case .supporting(let person):
                         let sheet = person.sheet
                         dossierRow(label: "当前羁绊", value: "\(sheet.favorabilityTier.displayTitle) · \(sheet.favorabilityTier.promptDescription)")
                         dossierRow(label: "最新印象", value: sheet.favorabilityImpression)
                         dossierRow(label: "变动原因", value: sheet.favorabilityReason)
                         dossierRow(label: "最近变化", value: sheet.lastChangeNote)
-                        DisclosureGroup("更多形象设定") {
+                        DisclosureGroup {
                             dossierRow(label: "外貌锚点", value: sheet.appearanceTokens)
                             dossierRow(label: "常驻装束", value: sheet.outfitTokens)
                             dossierRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
+                        } label: {
+                            dossierHeading("更多形象设定")
                         }
-                        .font(.caption).frame(minHeight: 44)
                     }
                 }
             }
@@ -1204,6 +1245,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
         }
         .padding(19)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .foregroundStyle(appearance.foreground)
+        .tint(goldAccent)
         .background(cardBackdropGradient)
     }
 

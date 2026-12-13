@@ -802,51 +802,18 @@ struct StorySessionTheaterView: View {
         let bottomSpacerHeight = theaterBottomInset
         return ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    bookMasthead
-                    AnyView(stateAnchorAndTransitionStrip(style: style))
-                    if xiaoBaiXVariablePanelEnabled && !branchVariables.isEmpty && isBranchVariablesExpanded {
-                        AnyView(branchVariablesCard(style: style))
-                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                    }
-                    StoryTheaterRenderPreferences { prefs in AnyView(openingReadingSection(prefs)) }
-                    StoryTheaterRenderPreferences { prefs in AnyView(turnsSection(prefs)) }
-                    if let suggestionState = visibleActionSuggestions {
-                        StoryActionSuggestionsDraftWrapper(
-                            draftStore: actionDraftHolder.store,
-                            actLabel: suggestionState.scope.turnSequence > 0
-                                ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
-                                : "开篇后 · 行动参考",
-                            choices: suggestionState.choices,
-                            tips: currentSuggestionTips,
-                            blockedChoice: visibleBlockedSuggestionChoice,
-                            isDisabled: isBusyWithTurn,
-                            style: style,
-                            reduceMotion: reduceMotion,
-                            onSelectChoice: { choice in
-                                handleSuggestionSelected(choice, scope: suggestionState.scope)
-                            },
-                            onAppendBlockedChoice: { choice in
-                                appendSuggestionToDraft(choice, scope: suggestionState.scope)
-                            },
-                            onDismissBlockedChoice: {
-                                clearBlockedSuggestion()
-                            }
-                        )
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if !isImmersiveReading {
-                        footerActionsRow
-                    }
-                    Color.clear
-                        .frame(height: bottomSpacerHeight)
-                        .id("story.theater.bottom")
+                // A single scroll-aware stack owns the header, turns and end.
+                // An estimated inner stack can otherwise leave the footer on
+                // top of the penultimate turn and cut off the actual last one.
+                StoryTheaterRenderPreferences { prefs in
+                    AnyView(theaterTimeline(prefs, style: style, bottomInset: bottomSpacerHeight))
                 }
                 .padding(.horizontal, style.proseHorizontalInset)
                 .padding(.top, theaterTopInset)
                 .padding(.bottom, 16)
                 .background(StoryTheaterScrollMarker(owner: scrollAnchorHolder.tail))
             }
+            .accessibilityIdentifier(turns.isEmpty ? "story.theater.transcript" : "story.turns.list")
             .clipped()
             .contentShape(Rectangle())
             .onTapGesture {
@@ -918,9 +885,7 @@ struct StorySessionTheaterView: View {
                         proxy.scrollTo(target, anchor: .top)
                     } else {
                         scrollAnchorHolder.store.setWithoutPersisting("bottom")
-                        if !scrollAnchorHolder.tail.jumpToEnd() {
-                            proxy.scrollTo("story.theater.bottom", anchor: .bottom)
-                        }
+                        locateTimelineEnd(proxy: proxy)
                         persistLastAnchor("bottom")
                     }
                     hasRestoredInitialAnchor = true
@@ -2489,8 +2454,41 @@ struct StorySessionTheaterView: View {
         return isPreparingDraft ? preparingReplacementID : nil
     }
 
-    private func turnsSection(_ prefs: StoryTurnRenderPreferences) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+    private func theaterTimeline(_ prefs: StoryTurnRenderPreferences, style: StoryResolvedStyle,
+                                 bottomInset: CGFloat) -> some View {
+        let depths = displayRegexPipeline.hasDisplayDepthFilter ? StoryRegexPipeline.visibleMessageDepths(in: turns) : nil
+        let pending = pendingMemoryTurnIDs
+        return StoryTheaterTurnsSectionView(
+            turns: turns, appearance: appearance, expanded: $expandedTurnIDs,
+            topInset: isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 12,
+            header: { AnyView(timelineOpening(prefs, style: style)) },
+            footer: { AnyView(timelineEnd(prefs, style: style, bottomInset: bottomInset)) },
+            onRowAppear: { turn in
+                if hasRestoredInitialAnchor && anchorSettleTask == nil && locatedTurnID == nil &&
+                    !scrollAnchorHolder.tail.follow.pinned {
+                    persistLastAnchor(turn.id.uuidString)
+                }
+            }, allowReview: canReviewTurn, review: reviewTurn, foldedAction: { turn in
+                displayRegexPipeline.foldedPlayerText(turn,
+                    depth: max(0, (turns.last?.sequence ?? turn.sequence) - turn.sequence),
+                    visibleMessageDepth: depths?[turn.sequence].action)
+            }, row: { turn in
+                turnRow(turn, prefs: prefs, messageDepth: depths?[turn.sequence], isMemoryPending: pending.contains(turn.id))
+            }
+        )
+        .id(session.id)
+    }
+
+    private func timelineOpening(_ prefs: StoryTurnRenderPreferences, style: StoryResolvedStyle) -> some View {
+        VStack(alignment: .leading, spacing: 22) {
+            bookMasthead
+            AnyView(stateAnchorAndTransitionStrip(style: style))
+            if xiaoBaiXVariablePanelEnabled && !branchVariables.isEmpty && isBranchVariablesExpanded {
+                AnyView(branchVariablesCard(style: style))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+            }
+            AnyView(openingReadingSection(prefs))
+
             if isLoadingTurns && turns.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -2541,28 +2539,12 @@ struct StorySessionTheaterView: View {
                 }
                 .accessibilityIdentifier("story.turns.error")
             }
+        }
+    }
 
-            if !turns.isEmpty {
-                let depths = displayRegexPipeline.hasDisplayDepthFilter ? StoryRegexPipeline.visibleMessageDepths(in: turns) : nil
-                let pending = pendingMemoryTurnIDs
-                StoryTheaterTurnsSectionView(turns: turns, appearance: appearance, expanded: $expandedTurnIDs,
-                                            topInset: isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 12,
-                                            onRowAppear: { turn in
-                    if hasRestoredInitialAnchor && anchorSettleTask == nil && locatedTurnID == nil &&
-                        !scrollAnchorHolder.tail.follow.pinned {
-                        persistLastAnchor(turn.id.uuidString)
-                    }
-                }, allowReview: canReviewTurn, review: reviewTurn, foldedAction: { turn in
-                    displayRegexPipeline.foldedPlayerText(turn,
-                        depth: max(0, (turns.last?.sequence ?? turn.sequence) - turn.sequence),
-                        visibleMessageDepth: depths?[turn.sequence].action)
-                }, row: { turn in
-                    turnRow(turn, prefs: prefs, messageDepth: depths?[turn.sequence], isMemoryPending: pending.contains(turn.id))
-                })
-                .id(session.id)
-                .accessibilityIdentifier("story.turns.list")
-            }
-
+    private func timelineEnd(_ prefs: StoryTurnRenderPreferences, style: StoryResolvedStyle,
+                             bottomInset: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 22) {
             if isGeneratingRemote && streamingReplacementID == nil {
                 StoryStreamingDraftCard(
                     store: streamingHolder.store,
@@ -2572,6 +2554,35 @@ struct StorySessionTheaterView: View {
                 )
                 .transition(.opacity)
             }
+            if let suggestionState = visibleActionSuggestions {
+                StoryActionSuggestionsDraftWrapper(
+                    draftStore: actionDraftHolder.store,
+                    actLabel: suggestionState.scope.turnSequence > 0
+                        ? "第 \(suggestionState.scope.turnSequence) 幕后 · 行动参考"
+                        : "开篇后 · 行动参考",
+                    choices: suggestionState.choices,
+                    tips: currentSuggestionTips,
+                    blockedChoice: visibleBlockedSuggestionChoice,
+                    isDisabled: isBusyWithTurn,
+                    style: style,
+                    reduceMotion: reduceMotion,
+                    onSelectChoice: { choice in
+                        handleSuggestionSelected(choice, scope: suggestionState.scope)
+                    },
+                    onAppendBlockedChoice: { choice in
+                        appendSuggestionToDraft(choice, scope: suggestionState.scope)
+                    },
+                    onDismissBlockedChoice: {
+                        clearBlockedSuggestion()
+                    }
+                )
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+            if !isImmersiveReading {
+                footerActionsRow
+            }
+            Color.clear
+                .frame(height: bottomInset)
         }
     }
 
@@ -2634,7 +2645,7 @@ struct StorySessionTheaterView: View {
                     style: style, showThinkingChain: prefs.showThinking,
                     isReplacement: true, preparing: !isGeneratingRemote
                 )
-                .accessibilityIdentifier("story.turn.replacing.\(turn.sequence)")
+                .accessibilityLabel("正在重新生成第 \(turn.sequence) 幕")
             } else if let cached {
                 AnyView(savedTurnBody(turn, cached: cached, prefs: prefs, messageDepth: messageDepth,
                                       isMemoryPending: isMemoryPending, style: style))
@@ -2674,6 +2685,9 @@ struct StorySessionTheaterView: View {
                         Text(isRemoteModel ? "\(artist) · \(remoteModel ?? "")" : artist)
                             .font(.caption2.weight(.medium))
                             .lineLimit(1)
+                            // On a bare stack this ID would replace the IDs of
+                            // the speech, regenerate and candidate actions.
+                            .accessibilityIdentifier("story.turn.narration.\(turn.sequence)")
                     }
                     .foregroundStyle(style.secondary)
                     Spacer(minLength: 4)
@@ -2749,7 +2763,6 @@ struct StorySessionTheaterView: View {
             }
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("story.turn.narration.\(turn.sequence)")
         }
     }
 
@@ -4154,7 +4167,16 @@ struct StorySessionTheaterView: View {
         anchorSettleTask = nil
         locatedTurnID = nil
         hasRestoredInitialAnchor = true
-        if !scrollAnchorHolder.tail.jumpToEnd() {
+        locateTimelineEnd(proxy: proxy)
+    }
+
+    private func locateTimelineEnd(proxy: ScrollViewProxy) {
+        let tail = scrollAnchorHolder.tail
+        guard isRouteActive, !tail.follow.dragging else { return }
+        tail.jumpToEnd()
+        // Resolve the actual lazy child once, before tracking changes to its
+        // measured height. Subsequent updates never repeat the ID jump.
+        if tail.follow.pinned {
             proxy.scrollTo("story.theater.bottom", anchor: .bottom)
         }
     }
@@ -8685,6 +8707,7 @@ private struct StoryTurnProgressStrip: View {
                 }
                 .disabled(!hasDetails)
                 .foregroundStyle(style.foreground)
+                .accessibilityIdentifier("story.theater.progressStrip")
                 if generating {
                     if let start = store.startedAt {
                         TimelineView(.periodic(from: start, by: 1)) { context in
@@ -8709,7 +8732,6 @@ private struct StoryTurnProgressStrip: View {
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
             .background(style.accentSoft, in: Capsule())
-            .accessibilityIdentifier("story.theater.progressStrip")
         }
     }
 }
@@ -8778,6 +8800,7 @@ private struct StoryStreamingDraftCard: View {
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.streaming.card")
     }
 
@@ -8853,6 +8876,8 @@ struct StoryIndexedTurns: RandomAccessCollection {
 
 @MainActor private struct StoryTheaterTurnsSectionView<Row: View>: View {
     let turns: [StoryTurn], appearance: LibraryAppearance
+    let header: () -> AnyView
+    let footer: () -> AnyView
     let onRowAppear: (StoryTurn) -> Void
     let allowReview: Bool
     let review: (StoryTurn, StoryTurnReview.Intent) -> Void
@@ -8864,10 +8889,13 @@ struct StoryIndexedTurns: RandomAccessCollection {
     let topInset: CGFloat
 
     init(turns: [StoryTurn], appearance: LibraryAppearance, expanded: Binding<Set<UUID>>, topInset: CGFloat,
+         header: @escaping () -> AnyView, footer: @escaping () -> AnyView,
          onRowAppear: @escaping (StoryTurn) -> Void,
          allowReview: Bool, review: @escaping (StoryTurn, StoryTurnReview.Intent) -> Void,
          foldedAction: @escaping (StoryTurn) -> String?, @ViewBuilder row: @escaping (StoryTurn) -> Row) {
         self.turns = turns; self.appearance = appearance; self.onRowAppear = onRowAppear; self.row = row
+        self.header = header
+        self.footer = footer
         self.allowReview = allowReview
         self.review = review
         self.foldedAction = foldedAction
@@ -8908,6 +8936,7 @@ struct StoryIndexedTurns: RandomAccessCollection {
         let limit = StoryTurnFoldPolicy.normalizedLimit(foldRecentLimit)
         let oldCount = limit == 0 ? 0 : max(0, turns.count - limit)
         LazyVStack(alignment: .leading, spacing: 20) {
+            header()
             if oldCount > 0 {
                 let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
                 VStack(alignment: .leading, spacing: 6) {
@@ -8919,7 +8948,8 @@ struct StoryIndexedTurns: RandomAccessCollection {
                 }.font(.footnote).foregroundStyle(appearance.secondary)
             }
             ForEach(StoryIndexedTurns(turns: turns), id: \.element.id) { index, turn in
-                Group {
+                // A stable layout child per ID, including fold and regeneration changes.
+                VStack(alignment: .leading, spacing: 0) {
                     if StoryTurnFoldPolicy.shouldFold(turnPosition: index, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)) {
                         foldedRow(turn)
                     } else { row(turn) }
@@ -8930,6 +8960,7 @@ struct StoryIndexedTurns: RandomAccessCollection {
                 .padding(.top, -topInset)
                 .onAppear { onRowAppear(turn) }
             }
+            footer().id("story.theater.bottom")
         }
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: manuallyExpandedTurnIDs)
         .onChange(of: foldRecentLimit) { _ in manuallyExpandedTurnIDs.removeAll() }

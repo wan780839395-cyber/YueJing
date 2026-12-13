@@ -314,62 +314,72 @@
   ],
   "expanded_sha256": "18f8055343e6b90a6439745874f86b4901e857cba0e6f3f8b91cc664784c9d1f",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "e17dabcad15cd705bcf49d3d0f83fc190eefaed7",
+        "run_id": "49152768711",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "011a18a9ff79510e92b139d1d4929192ca41118e29d6d7f6cb399bc99ec0dc17",
+        "evidence_sha256": "90e7c345c4ec448c5313f9feb6b0886de0078e686e03c0be91935cfe637acd59",
+        "groups": {
+          "1": "34b2e1c6a08b6f9eda5b885e25230d0b4b98c3f0376c1ac6e3f779e46acc7c7a",
+          "2": "28427121fe843554a81def2be317493e5a083a38ee68268deb83b125929b753d",
+          "4": "21cc20dc1271a4c587a1ff932a937e2f8cce74c65025f6d98c24463ed607ef8e",
+          "5": "6f1b4836c9ab7ef2b2b2729d5b77cf32925600debad53ffc3a7eccd216d36092",
+          "6": "f6c1673f4ffbe00368853feca525912ff605cb0e219fd4b12cf39aea7950f103",
+          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        12,
-        14,
-        15,
-        16,
-        17
+        3
       ],
       "YueJingUI": [
+        8,
+        10,
         13,
-        19,
-        21,
+        23,
         24,
-        26,
-        29,
-        32,
-        36,
-        37,
+        27,
+        28,
         38,
-        41,
-        45
+        39,
+        42,
+        43
       ],
       "YueJingUI-2": [
-        8,
-        18,
+        11,
         20,
-        22,
-        23,
+        21,
         25,
-        27,
-        30,
+        26,
+        32,
         33,
-        34,
-        35,
-        44
+        36,
+        37,
+        40,
+        41,
+        47
       ],
       "YueJingUI-3": [
         9,
-        10,
-        11,
-        28,
+        18,
+        19,
+        22,
+        29,
+        30,
         31,
-        39,
-        40,
-        42,
-        43,
-        46,
-        47
+        34,
+        35,
+        44,
+        45,
+        46
       ]
     }
   }

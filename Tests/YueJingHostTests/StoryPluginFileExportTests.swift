@@ -73,7 +73,11 @@ struct StoryPluginFileExportTests {
         let files: StoryPluginFileExport
         let packagePage: Bool
         var active = true
-        var receivedDownload = false
+        var pageReady = false
+        var clicked = false
+        var failure: String?
+        var decisions: [WKNavigationActionPolicy] = []
+        var downloads = 0
         var childSource = false
         var rejectedNavigation = false
         var localPackageBlob = false
@@ -84,14 +88,41 @@ struct StoryPluginFileExportTests {
             super.init()
         }
 
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !pageReady else { return }
+            pageReady = true
+            webView.evaluateJavaScript("window.requestDownload()") { [weak self] result, error in
+                guard error == nil, result as? Bool == true else {
+                    self?.failure = "anchor script"
+                    return
+                }
+                self?.clicked = true
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+            guard !pageReady else { return } // A later anchor is decided as a download or cancellation.
+            failure = "provisional navigation \((error as NSError).code)"
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+            guard !pageReady else { return }
+            failure = "navigation \((error as NSError).code)"
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            failure = "web content process terminated"
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             if action.shouldPerformDownload {
-                receivedDownload = true
                 childSource = !action.sourceFrame.isMainFrame
                 let origin = action.sourceFrame.securityOrigin
                 localPackageBlob = origin.protocol == "yuejing-st" && origin.host == "localhost"
                     && action.request.url?.absoluteString.hasPrefix("blob:yuejing-st://localhost/") == true
-                return files.policy(for: action, in: webView, packagePage: packagePage) { [weak self] in self?.active == true }
+                let policy = files.policy(for: action, in: webView, packagePage: packagePage) { [weak self] in self?.active == true }
+                decisions.append(policy)
+                return policy
             }
             let base = StoryTavernBrowserRuntime.pageAddress(hasBundles: packagePage)
             if let url = action.request.url, ["about:blank", "about:srcdoc", base].contains(url.absoluteString),
@@ -101,6 +132,7 @@ struct StoryPluginFileExportTests {
         }
 
         func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            downloads += 1
             files.adopt(download, from: navigationAction, in: webView)
         }
     }
@@ -143,7 +175,8 @@ struct StoryPluginFileExportTests {
     private func exercise(source: Source, name: String, mime: String, data: Data, active: Bool = true,
                           mode: StoryPluginFileExport.Mode = .panel, rejectsContent: Bool = false,
                           packagePage: Bool = false) async throws {
-        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
         let window = UIWindow(windowScene: scene)
         let root = UIViewController()
         window.rootViewController = root
@@ -166,36 +199,46 @@ struct StoryPluginFileExportTests {
             window.isHidden = true
             window.rootViewController = nil
         }
+        // Finish loading the document and any child before clicking once. A click
+        // during the initial parse can race the first navigation and frame setup.
+        let child = source == .main ? "" : "<iframe></iframe>"
         let script = """
         <!doctype html><html><head>
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; frame-src 'self' about:; connect-src 'none'">
-        </head><body><script>
-        const frame = document.createElement('iframe');
-        document.body.appendChild(frame);
-        const source = \(source == .main ? "window" : "frame.contentWindow");
-        const owner = \(source == .child ? "source.document" : "document");
-        const bytes = Uint8Array.from(atob('\(data.base64EncodedString())'), c=>c.charCodeAt(0));
-        const link = owner.createElement('a');
-        const url = source.URL.createObjectURL(new source.Blob([bytes], {type:'\(mime)'}));
-        link.href = url;
-        link.download = '\(name)';
-        owner.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(()=>source.URL.revokeObjectURL(url), 4000);
+        </head><body>\(child)<script>
+        window.requestDownload = function () {
+            const source = \(source == .main ? "window" : "window.frames[0]");
+            const owner = \(source == .child ? "source.document" : "document");
+            const bytes = Uint8Array.from(atob('\(data.base64EncodedString())'), c=>c.charCodeAt(0));
+            const link = owner.createElement('a');
+            const url = source.URL.createObjectURL(new source.Blob([bytes], {type:'\(mime)'}));
+            link.href = url;
+            link.download = '\(name)';
+            owner.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(()=>source.URL.revokeObjectURL(url), 4000);
+            return true;
+        };
         </script></body></html>
         """
         let address = StoryTavernBrowserRuntime.pageAddress(hasBundles: packagePage)
         web.loadHTMLString(script, baseURL: URL(string: address))
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         let permitted = active && (mode == .panel || source == .main) && (!packagePage || source == .main)
-        while ContinuousClock.now < deadline && delegate.files.offer == nil && delegate.files.notice == nil
-                && !delegate.rejectedNavigation && (permitted || !delegate.receivedDownload) {
+        while ContinuousClock.now < deadline && !delegate.rejectedNavigation && delegate.failure == nil {
+            if delegate.clicked && !delegate.decisions.isEmpty &&
+                (!permitted || delegate.files.offer != nil || delegate.files.notice != nil) { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(delegate.receivedDownload && !delegate.rejectedNavigation)
+        let stage = "\(name), \(source), active=\(active), ready=\(delegate.pageReady), click=\(delegate.clicked)"
+            + ", policy=\(delegate.decisions), downloads=\(delegate.downloads), failure=\(delegate.failure ?? "none")"
+        try #require(delegate.failure == nil && delegate.clicked && !delegate.rejectedNavigation, "\(stage)")
+        let expected: WKNavigationActionPolicy = permitted ? .download : .cancel
+        try #require(delegate.decisions == [expected], "\(stage)")
+        #expect(delegate.downloads == (permitted ? 1 : 0), "\(stage)")
+        #expect(delegate.childSource == (source == .child), "\(stage)")
         if packagePage {
-            #expect(delegate.childSource == (source == .child))
             if source == .main { #expect(delegate.localPackageBlob) }
         }
         guard permitted else {
@@ -207,12 +250,11 @@ struct StoryPluginFileExportTests {
             #expect(delegate.files.attempt == nil && delegate.files.offer == nil)
             return
         }
-        let offer = try #require(delegate.files.offer)
+        let offer = try #require(delegate.files.offer, "\(stage), notice=\(delegate.files.notice ?? "none")")
         #expect(delegate.files.maySave(offer.id))
         #expect(offer.size == data.count)
         #expect(offer.url.pathExtension == (name as NSString).pathExtension)
         #expect(try Data(contentsOf: offer.url) == data)
-        if source == .child { #expect(delegate.childSource) }
         delegate.files.resolve(UUID(), saved: false)
         #expect(delegate.files.offer?.id == offer.id)
         delegate.active = false
