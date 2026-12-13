@@ -123,7 +123,7 @@ final class ReadingFlowUITests: XCTestCase {
             let toggle = app.buttons["diagnostics.frames.toggle"]
             let back = app.navigationBars["流畅度与导入诊断"].buttons.firstMatch
             let sample = app.descendants(matching: .any)["diagnostics.frames.书架"]
-            func openReport() {
+            @MainActor func openReport() {
                 self.revealSetting(entry, app, in: app.scrollViews.firstMatch)
                 entry.tap()
                 self.waitHittable(toggle)

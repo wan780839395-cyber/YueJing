@@ -659,7 +659,7 @@ final class ReaderViewController: UIViewController, UITableViewDataSource, UITab
     private func actualVisibleAnchor() -> ReadingAnchor? {
         guard let window else { return nil }
         let top = table.contentOffset.y + table.adjustedContentInset.top
-        func anchor(in path: IndexPath) -> ReadingAnchor? {
+        @MainActor func anchor(in path: IndexPath) -> ReadingAnchor? {
             guard window.slices.indices.contains(path.row) else { return nil }
             let slice = window.slices[path.row]
             let relative = max(0, Double(top - table.rectForRow(at: path).minY))
