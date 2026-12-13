@@ -6,6 +6,8 @@ import ReaderDomain
 struct StoryStreamingPreview: Sendable, Equatable {
     let thinking: String?
     let isStreamingThinking: Bool
+    /// The prologue preserves the original line breaks; the theater renders individual paragraphs.
+    let prose: String
     let formatted: StorySessionTheaterView.FormattedProse?
 
     static func prepare(_ raw: String) async -> StoryStreamingPreview? {
@@ -13,7 +15,7 @@ struct StoryStreamingPreview: Sendable, Equatable {
         let split = StoryThinkingExtractor.extract(from: raw, allowUnclosed: true)
         let prose = sanitizeStreamingDisplayText(split.prose)
         guard !Task.isCancelled else { return nil }
-        return Self(thinking: split.thinking, isStreamingThinking: split.isStreamingThinking,
+        return Self(thinking: split.thinking, isStreamingThinking: split.isStreamingThinking, prose: prose,
                     formatted: prose.isEmpty ? nil : StorySessionTheaterView.formatProse(prose))
     }
 

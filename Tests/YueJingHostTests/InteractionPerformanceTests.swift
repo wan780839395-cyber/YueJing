@@ -124,6 +124,7 @@ struct InteractionPerformanceTests {
         let projected = await StoryStreamingPreview.prepare(content)
         let display = try #require(projected)
         #expect(display.thinking == "想法" && !display.isStreamingThinking)
+        #expect(display.prose == "第六章 归途\r\n雨停了。\n到家了。")
         #expect(display.formatted?.chapterHeading == "第六章 归途")
         #expect(display.formatted?.paragraphs == ["雨停了。", "到家了。"])
         let media = await StoryStreamingPreview.prepare("İ · 🌙 [img:unfinished")
@@ -145,6 +146,7 @@ struct InteractionPerformanceTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(store.preview?.formatted?.paragraphs == ["第一段。", "第120段。"])
+        #expect(store.preview?.prose == "第一段。\n第120段。")
         #expect(store.actionText == "新故事")
         store.update(narration: "不应回填")
         store.reset()

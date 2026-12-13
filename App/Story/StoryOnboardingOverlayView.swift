@@ -16,7 +16,7 @@ struct StoryOnboardingOverlayView: View {
 
     @State private var isGeneratingOpening = false
     @State private var hasAttemptedAutoOpening = false
-    @State private var streamingPreview: String = ""
+    @StateObject private var openingStream = StoryStreamingStore()
     @State private var errorMessage: String?
     @State private var activeTask: Task<Void, Never>?
     @State private var atmospherePulse = 0
@@ -71,6 +71,7 @@ struct StoryOnboardingOverlayView: View {
         .onDisappear {
             activeTask?.cancel()
             activeTask = nil
+            openingStream.reset()
         }
         .accessibilityIdentifier("story.theater.onboarding.card")
     }
@@ -136,7 +137,8 @@ struct StoryOnboardingOverlayView: View {
     // MARK: - Stages
 
     private var generatingOpeningStage: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let streamingPreview = openingStream.preview?.prose ?? ""
+        return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 ProgressView()
                     .tint(style.accent)
@@ -151,22 +153,7 @@ struct StoryOnboardingOverlayView: View {
             }
 
             if !streamingPreview.isEmpty {
-                Text(StorySessionTheaterView.sanitizeStreamingDisplayText(streamingPreview))
-                    .font(style.proseFont)
-                    .lineSpacing(style.proseLineSpacing)
-                    .foregroundStyle(style.foreground.opacity(0.92))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        style.surface.opacity(style.isDark ? 0.75 : 0.9),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(style.accent.opacity(0.45), lineWidth: 0.9)
-                            .allowsHitTesting(false)
-                    }
+                openingPreviewText(streamingPreview)
             }
         }
         .padding(20)
@@ -181,6 +168,25 @@ struct StoryOnboardingOverlayView: View {
                 .allowsHitTesting(false)
         }
         .shadow(color: style.accent.opacity(style.isDark ? 0.24 : 0.14), radius: 18, x: 0, y: 6)
+    }
+
+    private func openingPreviewText(_ text: String) -> some View {
+        Text(text)
+            .font(style.proseFont)
+            .lineSpacing(style.proseLineSpacing)
+            .foregroundStyle(style.foreground.opacity(0.92))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                style.surface.opacity(style.isDark ? 0.75 : 0.9),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(style.accent.opacity(0.45), lineWidth: 0.9)
+                    .allowsHitTesting(false)
+            }
     }
 
     private var retryOpeningStage: some View {
@@ -268,8 +274,8 @@ struct StoryOnboardingOverlayView: View {
         guard let service = model.service else { return }
         isGeneratingOpening = true
         errorMessage = nil
-        streamingPreview = ""
         activeTask?.cancel()
+        openingStream.begin(actionText: "")
 
         let trimmedPremise = session.premise.trimmingCharacters(in: .whitespacesAndNewlines)
         let profile = session.profile
@@ -279,7 +285,10 @@ struct StoryOnboardingOverlayView: View {
             let startedAt = ProcessInfo.processInfo.systemUptime
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
-                isGeneratingOpening = false
+                if !Task.isCancelled {
+                    openingStream.reset()
+                    isGeneratingOpening = false
+                }
             }
             do {
                 let generatedText: String
@@ -313,8 +322,8 @@ struct StoryOnboardingOverlayView: View {
                     try Task.checkCancellation()
                     let openingResult = try await StoryImmersiveOpeningGenerator.generateOpeningWithDossier(draft) { partial in
                         await MainActor.run {
-                            if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                streamingPreview = partial
+                            if !Task.isCancelled && !partial.isEmpty {
+                                openingStream.update(narration: partial)
                             }
                         }
                     }
