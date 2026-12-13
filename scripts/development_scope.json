@@ -1,19 +1,254 @@
 {
-  "schema": 1,
+  "schema": 2,
+  "scheme_partitions": [
+    "ReaderDomain",
+    "YueJingUI"
+  ],
   "scope": "development-targeted",
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
-      "name": "webKitCanDispatchStoryDialogsAndBuilderPermissionPolicies"
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
     },
     {
-      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
-      "name": "residentPageDialogsWaitForTheRightSessionAndReturnTheSelectedValues"
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryCachedIllustrationOpensFromProseAndGallery"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1ShelfRoutesAndStoryDraftWithoutSending"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDraftEditorPreservesUnsentChangesOnReopen"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testReaderThemeDoesNotChangeShelfEnvironment"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testDirectoryPagingCurrentChapterAndReentryAfterSettings"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testAccessibilityFontLeavesExitAndPanelControlsReachable"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testBookmarksPersistIsolateAndJumpAfterRelaunch"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testAutoReadingToolbarStartsChangesPaceAndPauses"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBShelfCoverAndDirectoryCrossChapterNavigation"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testTXTSearchResultJumpsToMatchingText"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBSearchResultJumpsToMatchingText"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testShelfTitleSearchPreservesFilterAcrossReadCancelAndDelete"
     }
   ],
   "build_timeout_seconds": 900,
   "test_timeout_seconds": 480,
   "case_timeout_seconds": 180,
-  "total_timeout_seconds": 3000
+  "total_timeout_seconds": 3000,
+  "swift_groups": [
+    [
+      "ReaderDomainTests/StoryCardExtensionAccessTests.swift",
+      "ReaderDomainTests/StoryExtensionPromptEditsTests.swift",
+      "ReaderDomainTests/StoryHostAgentRequestTests.swift",
+      "ReaderDomainTests/StoryHostGenerationRequestTests.swift",
+      "ReaderDomainTests/StoryPluginGalleryImageTests.swift",
+      "ReaderDomainTests/StoryPluginPersonaGrantTests.swift",
+      "ReaderDomainTests/StoryPluginPreferencesTests.swift",
+      "ReaderDomainTests/StoryPluginTranscriptTests.swift",
+      "ReaderDomainTests/StoryTavernBuildManifestTests.swift",
+      "ReaderDomainTests/StoryTavernBundleMountTests.swift",
+      "ReaderDomainTests/StoryTavernCompatibilityAlignmentTests.swift",
+      "ReaderDomainTests/StoryTavernCoreTests.swift",
+      "ReaderDomainTests/StoryTavernHelperGzipTests.swift",
+      "ReaderDomainTests/StoryTavernHelperImportTests.swift",
+      "ReaderDomainTests/StoryTavernHostPlanTests.swift",
+      "ReaderDomainTests/StoryTavernLiveImportTests.swift",
+      "ReaderDomainTests/StoryTavernPackageTests.swift",
+      "ReaderDomainTests/StoryTavernServiceTests.swift",
+      "ReaderDomainTests/StoryTavernWorldbookAPITests.swift",
+      "ReaderDomainTests/StoryVirtualStreamTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryPresetDependencyTests.swift",
+      "ReaderDomainTests/StoryPresetDirectiveTests.swift",
+      "ReaderDomainTests/StoryPresetDisplayTests.swift",
+      "ReaderDomainTests/StoryPresetImportTests.swift",
+      "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "ReaderDomainTests/StoryPresetSwitchTests.swift",
+      "ReaderDomainTests/StoryPresetTemplateTests.swift",
+      "ReaderDomainTests/StoryQuickReplyGenerationTests.swift",
+      "ReaderDomainTests/StoryQuickReplySetTests.swift",
+      "ReaderDomainTests/StoryRegexSpeakerTests.swift",
+      "ReaderDomainTests/StoryWorldBookAccessTests.swift",
+      "ReaderDomainTests/StoryWorldBookExportTests.swift",
+      "ReaderDomainTests/StoryWorldBookOwnershipTests.swift",
+      "ReaderDomainTests/StoryWorldBookTimingTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryTimelineTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryAdvancedTavernTests.swift",
+      "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "ReaderDomainTests/StoryExperienceRepairTests.swift",
+      "ReaderDomainTests/StoryImmersiveTests.swift",
+      "ReaderDomainTests/StoryReunionTests.swift",
+      "ReaderDomainTests/StoryWorldProfileAndTypographyTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "ReaderDomainTests/StoryEmbeddingModelTests.swift",
+      "ReaderDomainTests/StoryGeminiToolTests.swift",
+      "ReaderDomainTests/StoryGenerationTests.swift",
+      "ReaderDomainTests/StoryImageGalleryTests.swift",
+      "ReaderDomainTests/StoryMemoryTests.swift",
+      "ReaderDomainTests/StoryModelProtocolTests.swift",
+      "ReaderDomainTests/StoryRelayTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryBookConnectionTests.swift",
+      "ReaderDomainTests/StoryBranchAccessTests.swift",
+      "ReaderDomainTests/StoryCastTests.swift",
+      "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "ReaderDomainTests/StoryCharacterCardExportTests.swift",
+      "ReaderDomainTests/StoryCharacterCardPackTests.swift",
+      "ReaderDomainTests/StoryCharacterRegexEditTests.swift",
+      "ReaderDomainTests/StoryChatDependencyTests.swift",
+      "ReaderDomainTests/StoryChatHearingArchiveTests.swift",
+      "ReaderDomainTests/StoryDataBankTests.swift",
+      "ReaderDomainTests/StoryHearingTests.swift",
+      "ReaderDomainTests/StoryLaunchTests.swift",
+      "ReaderDomainTests/StoryRewindVariableTests.swift"
+    ],
+    [
+      "ReaderDomainTests/StoryModelExecutionTests.swift"
+    ],
+    [
+      "YueJingHostTests/StoryTavernBrowserTests.swift"
+    ],
+    [
+      "YueJingHostTests/StoryOfflineBuilderTests.swift"
+    ],
+    [
+      "YueJingHostTests/BookSearchExcerptTests.swift",
+      "YueJingHostTests/LibraryShelfNavigationTests.swift",
+      "YueJingHostTests/StoryPluginOriginTests.swift",
+      "YueJingHostTests/StoryPluginTurnTests.swift",
+      "YueJingHostTests/StoryRecapTests.swift",
+      "YueJingHostTests/StorySessionDraftTests.swift",
+      "YueJingHostTests/StoryTurnSpeechTests.swift"
+    ],
+    [
+      "YueJingHostTests/StoryPluginFileExportTests.swift"
+    ],
+    [
+      "ReaderDomainTests/DecodeTimingSummaryTests.swift",
+      "ReaderDomainTests/DerivedBookFormatTests.swift",
+      "ReaderDomainTests/DerivedBookPublicationTests.swift",
+      "ReaderDomainTests/DerivedReadingIntegrationTests.swift",
+      "ReaderDomainTests/ImportAdmissionTests.swift",
+      "ReaderDomainTests/ImportDiagnosticsTests.swift",
+      "ReaderDomainTests/ImportPickerRouteTests.swift",
+      "ReaderDomainTests/LibraryDeletionTests.swift",
+      "ReaderDomainTests/LibraryPresentationTests.swift",
+      "ReaderDomainTests/LibraryWorkflowTests.swift",
+      "ReaderDomainTests/ProcessingReuseTests.swift",
+      "ReaderDomainTests/ReaderSessionLifecycleTests.swift",
+      "ReaderDomainTests/ReaderTypographyPresetTests.swift",
+      "ReaderDomainTests/ReadingBookmarkTests.swift",
+      "ReaderDomainTests/ReadingDirectoryPresentationTests.swift",
+      "ReaderDomainTests/ReadingToolsPresentationTests.swift",
+      "ReaderDomainTests/TXTBookSearchTests.swift",
+      "ReaderDomainTests/TXTSpeechCursorTests.swift"
+    ],
+    [
+      "ReaderDomainTests/EPUBArchiveTests.swift",
+      "ReaderDomainTests/EPUBAuthorStyleMigrationTests.swift",
+      "ReaderDomainTests/EPUBAuthorStylesTests.swift",
+      "ReaderDomainTests/EPUBBookSearchTests.swift",
+      "ReaderDomainTests/EPUBCompatibilityTests.swift",
+      "ReaderDomainTests/EPUBContentPoolTests.swift",
+      "ReaderDomainTests/EPUBDegradationTests.swift",
+      "ReaderDomainTests/EPUBP2CompatibilityTests.swift",
+      "ReaderDomainTests/EPUBPackageTests.swift",
+      "ReaderDomainTests/EPUBProgressTests.swift",
+      "ReaderDomainTests/EPUBReadyTests.swift",
+      "ReaderDomainTests/EPUBStyleCompatibilityTests.swift"
+    ],
+    [
+      "ReaderDomainTests/EPUBLibraryTests.swift"
+    ],
+    [
+      "ReaderDomainTests/EPUBAdobeObfuscationTests.swift",
+      "ReaderDomainTests/EPUBFontCompletionTests.swift",
+      "ReaderDomainTests/EPUBFontIdentityTests.swift",
+      "ReaderDomainTests/EPUBUnicodeRangeTests.swift",
+      "ReaderDomainTests/EPUBUserFontStoreTests.swift",
+      "ReaderDomainTests/EPUBWOFF2ReadyMigrationTests.swift",
+      "ReaderDomainTests/EPUBWOFF2ResourceTests.swift",
+      "ReaderDomainTests/EPUBWOFFDecoderTests.swift"
+    ],
+    [
+      "ReaderDomainTests/LongBookAcceptanceTests.swift"
+    ],
+    [
+      "YueJingHostTests/ReaderBookmarkTests.swift",
+      "YueJingHostTests/ReaderInteractionInterruptionTests.swift",
+      "YueJingHostTests/ReaderSceneAuthorityTests.swift",
+      "YueJingHostTests/ReaderViewportLifecycleTests.swift",
+      "YueJingHostTests/ReadingTimeLedgerTests.swift",
+      "YueJingHostTests/SearchReturnTests.swift"
+    ],
+    [
+      "YueJingHostTests/AutoReadCadenceTests.swift",
+      "YueJingHostTests/EPUBContentsNavigationTests.swift",
+      "YueJingHostTests/EPUBFontFilePickerTests.swift",
+      "YueJingHostTests/EPUBReaderChromeTests.swift",
+      "YueJingHostTests/EPUBWarningStateTests.swift",
+      "YueJingHostTests/ReaderSpeechSessionTests.swift",
+      "YueJingHostTests/ReaderThemeUpdateTests.swift",
+      "YueJingHostTests/TXTBodyFontHostTests.swift",
+      "YueJingHostTests/TXTSpeechFollowHostTests.swift"
+    ],
+    [
+      "YueJingHostTests/EPUBReaderHostTests.swift"
+    ],
+    [
+      "YueJingHostTests/EPUBFontLoadingHostTests.swift"
+    ],
+    [
+      "YueJingHostTests/ReaderLockRecoveryHostTests.swift"
+    ],
+    [
+      "YueJingHostTests/TXTAutoReadingTests.swift"
+    ],
+    [
+      "YueJingHostTests/EPUBAutoReadHostTests.swift"
+    ]
+  ],
+  "expanded_sha256": "66dea2fa7dbead92b1b6f47560a015fdc91b8c0a452078e86c85981f505df989"
 }
