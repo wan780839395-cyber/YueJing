@@ -36,12 +36,9 @@ struct ReaderFloatingToolsView: View {
     var chapterContext: String? = nil
     var returnFromSearch: (@MainActor () -> Void)? = nil
     @ObservedObject var autoRead: AutoReadSession
-    let speech: ReaderSpeechSession
     let autoReadMode: AutoReadMode
     let autoReadAvailable: Bool
-    let speechAvailable: Bool
     let startAutoRead: @MainActor () -> Void
-    let startSpeech: @MainActor () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var measuredContentHeight: CGFloat = 0
@@ -158,15 +155,12 @@ struct ReaderFloatingToolsView: View {
             }
             // Keep the same playback controls and their speed selector mounted
             // while a start or pause changes the surrounding chapter tools.
-            ReaderToolsPlaybackSection(
-                autoRead: autoRead,
-                speech: speech,
-                autoReadMode: autoReadMode,
-                autoReadAvailable: autoReadAvailable,
-                speechAvailable: speechAvailable,
+            AutoReadControl(
+                session: autoRead,
+                mode: autoReadMode,
+                available: autoReadAvailable,
                 appearance: appearance,
-                startAutoRead: startAutoRead,
-                startSpeech: startSpeech
+                start: startAutoRead
             )
             .padding(.horizontal, autoRead.isRunning ? 5 : 0)
         }
@@ -329,52 +323,3 @@ private struct ToolContentHeightKey: PreferenceKey {
         value = max(value, nextValue())
     }
 }
-
-@MainActor
-private struct ReaderToolsPlaybackSection: View {
-    @ObservedObject var autoRead: AutoReadSession
-    @ObservedObject var speech: ReaderSpeechSession
-    let autoReadMode: AutoReadMode
-    let autoReadAvailable: Bool
-    let speechAvailable: Bool
-    let appearance: ReaderToolAppearance
-    let startAutoRead: @MainActor () -> Void
-    let startSpeech: @MainActor () -> Void
-
-    var body: some View {
-        if speech.isActive {
-            VStack(spacing: 2) {
-                speechControl
-                if autoReadAvailable {
-                    Button(action: startAutoRead) {
-                        Label("切换为自动阅读", systemImage: "play.circle")
-                            .font(.footnote.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: ReaderVisualStyle.minimumControlHeight)
-                    }
-                    .buttonStyle(ReaderCompactButtonStyle(tint: appearance.secondary))
-                    .accessibilityHint("结束听书并启动自动阅读")
-                    .accessibilityIdentifier("reader.speech.switchToAutoRead")
-                }
-            }
-            .padding(.vertical, 6)
-        } else {
-            AdaptiveSpeechTransportLayout(horizontalSpacing: 2, verticalSpacing: 4) {
-                AutoReadControl(
-                    session: autoRead,
-                    mode: autoReadMode,
-                    available: autoReadAvailable,
-                    appearance: appearance,
-                    start: startAutoRead
-                )
-                speechControl
-            }
-        }
-    }
-
-    private var speechControl: some View {
-        ReaderSpeechControl(session: speech, available: speechAvailable, start: startSpeech,
-                            appearance: appearance)
-    }
-}
-

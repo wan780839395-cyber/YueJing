@@ -283,15 +283,6 @@ enum EPUBLocationScript {
         return "window.__yjEpub && window.__yjEpub.configure(\(json));"
     }
 
-    static func inspectSpeechPositionScript(path: String, node: Int, offset: Int) -> String? {
-        let payload: [String: Any] = ["path": path, "node": node, "offset": offset]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return nil }
-        let json = String(decoding: data, as: UTF8.self)
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        return "window.__yjEpub && window.__yjEpub.inspectSpeechPosition ? window.__yjEpub.inspectSpeechPosition(\(json)) : null;"
-    }
-
     static func parseMessage(_ body: Any) -> EPUBLocatorPayload? {
         guard let dict = body as? [String: Any],
               let kindRaw = dict["kind"] as? String,
@@ -1090,7 +1081,7 @@ enum EPUBLocationScript {
             return true;
         }
 
-        function sampleVisible(path, requireVisible) {
+        function sampleVisible(path) {
             var sampleStarted = diagnosticNow();
             var chapters = path ? state.chapters.filter(function(c) { return c.path === path; }) : state.chapters;
             var entries = [];
@@ -1152,16 +1143,12 @@ enum EPUBLocationScript {
             for (var c = 0; c < chapters.length; c++) {
                 var chapter = chapters[c];
                 if (chapter.path === chosenPath) { break; }
-                // Only an image-only chapter has a meaningful synthetic node 0. In a
-                // mixed chapter don't turn an image above the fold into invented prose.
-                if (requireVisible && !(chapter.spans.length === 1 && chapter.spans[0].textContent === "图片页")) { continue; }
                 var images = chapter.element.querySelectorAll("img");
                 if (Array.prototype.some.call(images, function(img) { return intersects(img.getClientRects()); })) {
                     chosenPath = chapter.path; chosenNode = 0; offset = 0; break;
                 }
             }
             if (!chosenPath) {
-                if (requireVisible) { return null; }
                 var visibleChapter = chapters.find(function(c) { return intersects(c.element.getClientRects()); });
                 chosenPath = visibleChapter ? visibleChapter.path : state.path;
                 if (state.lastAnchor && state.lastAnchor.path === chosenPath) {
@@ -2007,49 +1994,6 @@ enum EPUBLocationScript {
             },
             windowPaths: function() { return state.chapters.map(function(c) { return c.path; }); },
             sampleNow: sampleScrollPayload,
-            sampleSpeechStart: function() {
-                if (!state.ready || state.suppressingReflow || state.syncing) { return {transient: true}; }
-                var sample = sampleVisible(null, true);
-                if (!sample) { return null; }
-                // Do not substitute preserveTargetAnchor or lastAnchor for the visible text.
-                sample.kind = "scroll";
-                sample.restoredNode = sample.node;
-                sample.restoredOffset = sample.utf16Offset;
-                return sample;
-            },
-            inspectSpeechPosition: function(target) {
-                if (!state.ready || state.suppressingReflow || state.syncing) { return {status: "transient"}; }
-                if (state.scrollActive) { return {status: "busy"}; }
-                if (!target || typeof target.path !== "string" || typeof target.node !== "number" ||
-                    target.node < 0 || typeof target.offset !== "number" || target.offset < 0) {
-                    return {status: "missing"};
-                }
-                var chapter = chapterFor(target.path);
-                if (!chapter) { return {status: "missing"}; }
-                var rect = textAnchorRect(target.path, target.node, target.offset);
-                if (!rect || !(rect.width > 0 && rect.height > 0)) { return {status: "missing"}; }
-                var viewportW = viewportWidth();
-                var viewportH = window.innerHeight || document.documentElement.clientHeight || 700;
-                var scrollX = window.scrollX || window.pageXOffset || 0;
-                var scrollY = window.scrollY || window.pageYOffset || 0;
-                if (state.paginated) {
-                    var targetPage = Math.floor(Math.max(0, scrollX + rect.left + rect.width * 0.5) / viewportW);
-                    var targetX = targetPage * viewportW;
-                    var onCurrentPage = Math.abs(scrollX - targetX) <= 1 &&
-                        rect.left >= -1 && rect.left < viewportW &&
-                        rect.bottom > 0 && rect.top < viewportH;
-                    if (onCurrentPage) {
-                        return {status: "visible", sessionID: state.sessionID, epoch: state.epoch};
-                    }
-                    return {status: "reveal", sessionID: state.sessionID, epoch: state.epoch, x: targetX, y: 0};
-                }
-                var visible = rect.right > 0 && rect.left < viewportW &&
-                    rect.top >= -0.5 && (rect.bottom <= viewportH + 0.5 || (rect.height > viewportH && rect.top < 36));
-                if (visible) {
-                    return {status: "visible", sessionID: state.sessionID, epoch: state.epoch};
-                }
-                return {status: "reveal", sessionID: state.sessionID, epoch: state.epoch, x: 0, y: Math.max(0, scrollY + rect.top - 18)};
-            },
             sampleStatus: function() {
                 return {ready: state.ready, reflow: state.suppressingReflow, syncing: state.syncing,
                     chapters: state.chapters.length, revision: state.reflowRevision, scrollActive: state.scrollActive,

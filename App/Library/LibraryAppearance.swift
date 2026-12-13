@@ -21,10 +21,8 @@ struct LibraryAppearance {
     static let heroCoverWidth: CGFloat = 82
     static let heroCoverHeight: CGFloat = 116
     static let cardCornerRadius: CGFloat = 20
-    static let entryCornerRadius: CGFloat = 16
     static let contentBottomSpacing: CGFloat = 16
 
-    static var titleFont: Font { AppVisualStyle.pageTitleFont }
     static var sectionTitleFont: Font { AppVisualStyle.sectionTitleFont }
     static var bookTitleFont: Font { AppVisualStyle.bookTitleFont }
     static var heroBookTitleFont: Font { AppVisualStyle.heroBookTitleFont }
@@ -43,8 +41,6 @@ struct LibraryAppearance {
     var sealAccent: Color { style.sealAccent }
     var sealSoft: Color { style.sealSoft }
     var coverSurface: Color { style.coverSurface }
-    var groupSurface: Color { style.surface }
-    var softSelection: Color { style.accentSoft }
     var shadow: Color { style.shadow }
     var cardShadow: Color { style.cardShadow }
 }

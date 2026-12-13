@@ -49,6 +49,8 @@ final class EPUBFlowUITests: XCTestCase {
                 object: nil
             )
             XCTAssertEqual(waitForPredicates([coverLoaded], timeout: 10), .completed)
+            XCTAssertFalse(app.buttons["library.shelf.startStory"].exists)
+            XCTAssertFalse(app.buttons["从这本书开局"].exists)
 
             openEPUB("EPUBTest-Illustrated-A", expectedMarker: "EPUB_CH1_START", stage: "open", app)
             // One stationary tap in the old excluded bottom band must reveal tools.
@@ -62,6 +64,9 @@ final class EPUBFlowUITests: XCTestCase {
             XCTAssertEqual(waitForPredicates([hidden], timeout: max(0, hideDeadline.timeIntervalSinceNow)), .completed)
             bottom.tap()
             waitHittable(exit, expectedID: "reader.exit", timeout: 5, stage: "bottom-band-reveal")
+            waitHittable(app.buttons["reader.autoRead.play"], expectedID: "reader.autoRead.play", timeout: 5, stage: "auto-read-ready")
+            XCTAssertFalse(app.buttons["reader.speech.start"].exists)
+            XCTAssertFalse(app.buttons["听书"].exists)
             openDirectory(app)
             XCTAssertTrue(app.staticTexts["reader.directory.total"].label.contains("4"))
             XCTAssertFalse(app.buttons["reader.contents.bookmarks"].exists)
@@ -488,7 +493,10 @@ final class EPUBFlowUITests: XCTestCase {
             for action in ["取消", "删除"] {
                 row.press(forDuration: 1)
                 let menu = app.buttons.matching(NSPredicate(format: "label == %@ AND enabled == YES", "删除书籍")).firstMatch
-                XCTAssertTrue(menu.waitForExistence(timeout: 10)); XCTAssertTrue(menu.isHittable); menu.tap()
+                XCTAssertTrue(menu.waitForExistence(timeout: 10))
+                XCTAssertTrue(menu.isHittable)
+                XCTAssertFalse(app.buttons["从这本书开局"].exists)
+                menu.tap()
                 let alert = app.alerts.firstMatch
                 XCTAssertTrue(alert.staticTexts["删除《\(title)》？"].waitForExistence(timeout: 5))
                 alert.buttons[action].tap()

@@ -120,8 +120,7 @@ struct ContentView: View {
                     StoryLaunchView(
                         model: model,
                         appearance: appearance,
-                        isRouteActive: plannedNavigation.activeRoute?.feature == .aiStory,
-                        preselectedBookID: plannedNavigation.activeRoute?.bookID
+                        isRouteActive: plannedNavigation.activeRoute?.feature == .aiStory
                     )
                 default:
                     LibraryPlannedFeatureView(feature: plannedNavigation.displayedFeature, appearance: appearance)
@@ -189,13 +188,6 @@ struct ContentView: View {
             },
             onOpenBook: { book in
                 openBookFromShelf(book)
-            },
-            onStartStory: { book in
-                guard selectedSection == .shelf, canChangeManagement,
-                      model.books.contains(where: { current in
-                          current.id == book.id && current.versionID == book.versionID && current.addedAt == book.addedAt
-                      }) else { return }
-                _ = plannedNavigation.begin(.aiStory, allowed: canOpenPlannedFeatures, bookID: book.id)
             },
             onDismissNotice: { model.notice = nil },
             onCancelImport: { Task { await model.cancelImport() } },

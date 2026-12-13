@@ -9,7 +9,7 @@ import workflow_development as dev
 
 
 def checked_plan():
-    config = json.loads((dev.ROOT/dev.PLAN).read_bytes())
+    config = dev.schedule.baseline(json.loads((dev.ROOT/dev.PLAN).read_bytes()))
     if config['schema'] == 2:
         return config
     # Exercises also work while the repository is temporarily on a focused plan.

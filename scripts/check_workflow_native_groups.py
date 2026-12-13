@@ -13,7 +13,7 @@ import workflow_native_groups as groups
 import run_epub_freeze_validation as freeze
 import workflow_case_layers
 
-PLAN = json.loads((dev.ROOT / dev.PLAN).read_bytes())
+PLAN = dev.schedule.baseline(json.loads((dev.ROOT / dev.PLAN).read_bytes()))
 SPECS = dev.select(PLAN)
 
 
@@ -179,9 +179,9 @@ class GroupedChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed during linkage'):
                 dev.app_linkage(products, hashes)
 
-    def exercises(self, corrupt, *, failed_build=False, bad_link=False, partition=None):
+    def exercises(self, corrupt, *, failed_build=False, bad_link=False, partition=None, plan=PLAN):
         blocked = failed_build or bad_link
-        selected = dev.partition_specs(PLAN, partition)
+        selected = dev.partition_specs(plan, partition)
         scheduled = [s for s in selected if not blocked or s['scheme'] != 'YueJingUI']
         builds, tests = [], []
 
@@ -217,12 +217,12 @@ class GroupedChecks(unittest.TestCase):
                 dev.write_json(path.parent/'xcresult-summary.json', summary)
             return 0, False
 
-        with TemporaryDirectory() as temp, patch.object(dev, 'preflight', return_value=PLAN), \
+        with TemporaryDirectory() as temp, patch.object(dev, 'preflight', return_value=plan), \
                 patch.object(dev, 'prepare_runtime', return_value='simulator-fixture'):
             output = Path(temp)/'evidence'
-            data = dev.execute(PLAN, output, root=Path(temp), runner=run, identity_factory=lambda s: {'scheme': s},
+            data = dev.execute(plan, output, root=Path(temp), runner=run, identity_factory=lambda s: {'scheme': s},
                                exporter=lambda *a, **kw: None, partition=partition)
-            self.assertEqual(builds, [partition] if partition else ['ReaderDomain', 'YueJingUI'])
+            self.assertEqual(builds, [dev.schedule.scheme(partition)] if partition else ['ReaderDomain', 'YueJingUI'])
             self.assertEqual(len(tests), len(scheduled))
             if 'YueJingUI' in builds:
                 ui = data['builds'][-1]

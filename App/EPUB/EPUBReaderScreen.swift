@@ -28,7 +28,6 @@ struct EPUBReaderScreen: View {
     @ObservedObject var model: EPUBReaderViewModel
     let routeID: UUID
     let onExit: @MainActor () -> Void
-    @State private var autoAfterSpeech: UUID?
     @State private var tools = ReadingToolsPresentation()
     @State private var lastPanelControl: String?
     @State private var selectedDetent: PresentationDetent = .large
@@ -44,7 +43,10 @@ struct EPUBReaderScreen: View {
 
     private var searchReturnAction: (@MainActor () -> Void)? {
         guard model.canReturnFromSearch else { return nil }
-        return { autoAfterSpeech = nil; stopAutoRead(); model.revokeSpeech(); _ = Task { await model.returnFromSearch() } }
+        return {
+            stopAutoRead()
+            Task { await model.returnFromSearch() }
+        }
     }
 
     private var isSceneActive: Bool {
@@ -56,29 +58,12 @@ struct EPUBReaderScreen: View {
             model.presentationToken != nil && model.autoReadOwner != nil
     }
 
-    private var speechAvailable: Bool {
-        isSceneActive && tools.canInteract && tools.panel == nil &&
-            model.presentationToken != nil && model.autoReadOwner != nil
-    }
-
-    private func startSpeech() {
-        guard !model.speech.isActive, speechAvailable else { return }
-        autoAfterSpeech = nil
-        stopAutoRead()
-        model.startSpeech()
-    }
-
     private func stopAutoRead() {
         model.stopAutoRead()
     }
 
     private func startAutoRead() {
-        guard canStartAutoRead else { return }
-        if model.speech.isActive {
-            model.speech.stop()
-            if model.loading { autoAfterSpeech = model.speechRestoreID; return }
-        }
-        guard canStartAutoRead, !model.speech.isActive, model.startAutoRead() else { return }
+        guard canStartAutoRead, model.startAutoRead() else { return }
         mutateTools { $0.scrollingBegan() }
     }
 
@@ -89,12 +74,9 @@ struct EPUBReaderScreen: View {
             open: openPanel, focusedControl: $focusedControl, chapterContext: chapterContextText,
             returnFromSearch: searchReturnAction,
             autoRead: model.autoRead,
-            speech: model.speech,
             autoReadMode: model.readingMode == .scroll ? .scroll : .paged,
             autoReadAvailable: canStartAutoRead,
-            speechAvailable: speechAvailable,
-            startAutoRead: startAutoRead,
-            startSpeech: startSpeech)
+            startAutoRead: startAutoRead)
     }
 
     var body: some View {
@@ -287,30 +269,20 @@ struct EPUBReaderScreen: View {
             panelHost(session: session)
         }
         .task(id: routeID) {
-            autoAfterSpeech = nil
             stopAutoRead()
-            model.revokeSpeech()
             await model.load()
         }
         .modifier(ReadingTimeTracking(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
             model.acceptsCanvasTouch && model.message == nil))
-        .onDisappear { autoAfterSpeech = nil; stopAutoRead() } // Route owner, not disappearance, closes speech.
+        .onDisappear { stopAutoRead() }
         // Covers every stop source, including the shared control and its wait watchdog.
         .onReceive(model.autoRead.$isRunning) { running in
             if !running { model.webView.controller?.cancelAutoPage() }
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active, !model.webView.isNativeSceneForegroundActive {
-                autoAfterSpeech = nil
                 stopAutoRead()
-                model.suspendSpeechFollowing()
             }
-        }
-        .task(id: model.presentationToken) {
-            guard let pending = autoAfterSpeech, model.presentationToken != nil else { return }
-            autoAfterSpeech = nil
-            guard canStartAutoRead, !model.speech.isActive else { return }
-            if pending == model.speechRestoreID, !Task.isCancelled { startAutoRead() }
         }
         .onChange(of: model.autoReadOwner) { _ in if model.autoRead.isRunning { stopAutoRead() } }
         .task(id: model.loading) {
@@ -343,7 +315,6 @@ struct EPUBReaderScreen: View {
             if failed { mutateTools { $0.forceCompact() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            autoAfterSpeech = nil
             stopAutoRead()
             Task { await model.releaseReaderMemory() }
         }
@@ -503,7 +474,10 @@ struct EPUBReaderScreen: View {
     private func handleNativeScene(_ event: EPUBSceneEvent) {
         guard model.webView.isCurrent(event, routeID: routeID) else { return }
         if event.active { mutateTools { $0.resume() } }
-        else { autoAfterSpeech = nil; stopAutoRead(); model.suspendSpeechFollowing(); mutateTools { $0.suspend() } }
+        else {
+            stopAutoRead()
+            mutateTools { $0.suspend() }
+        }
         model.noteViewportReadiness()
         model.webView.scheduleModelSceneTransition(event, routeID: routeID) { active in
             if active { await model.resume() } else { await model.suspend() }
@@ -661,9 +635,7 @@ struct EPUBReaderScreen: View {
 
     private func openPanel(_ panel: ReadingToolPanel) {
         guard !model.exitSaveFailed, model.ready else { return }
-        autoAfterSpeech = nil
         stopAutoRead()
-        model.revokeSpeech()
         lastPanelControl = panel == .directory ? "directory" : "settings"
         mutateTools { $0.open(panel) }
     }
@@ -708,9 +680,7 @@ struct EPUBReaderScreen: View {
     }
 
     @discardableResult private func manualPage(_ direction: EPUBPageDirection) -> Bool {
-        autoAfterSpeech = nil
         if model.autoRead.isRunning { stopAutoRead(); return false }
-        model.detachSpeechFollow()
         return model.webView.controller?.turnPage(direction) ?? false
     }
 
@@ -721,8 +691,6 @@ struct EPUBReaderScreen: View {
         case .exitAccessibility:
             exitReader()
         case .scrollingBegan:
-            autoAfterSpeech = nil
-            model.detachSpeechFollow()
             guard model.ready, !model.loading, tools.panel == nil else { return }
             mutateTools { $0.scrollingBegan() }
         case .tap(let expected, let decision):
@@ -732,12 +700,10 @@ struct EPUBReaderScreen: View {
     }
 
     private func exitReader(keepingSavedPosition: Bool = false) {
-        autoAfterSpeech = nil
         stopAutoRead()
         var request: UUID?
         mutateTools { request = $0.beginExit() }
         guard let request else { return }
-        model.revokeSpeech()
         Task {
             let succeeded: Bool
             if keepingSavedPosition {

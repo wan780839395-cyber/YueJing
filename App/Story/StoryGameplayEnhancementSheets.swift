@@ -1819,39 +1819,6 @@ struct StoryCharacterProfileSheet: View {
     }
 
     @ViewBuilder
-    private func characterPortraitAvatar(name: String, imagePath: String?, size: CGFloat) -> some View {
-        let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
-        let maxPixels = Int(max(size, 64) * UIScreen.main.scale)
-        StoryCachedLocalImageView(
-            path: imagePath,
-            maxPixelSize: maxPixels,
-            alignment: .center
-        ) {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [goldAccent.opacity(0.28), appearance.subtleSurface],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Text(monogram.isEmpty ? "角" : monogram)
-                    .font(.system(size: size * 0.42, weight: .bold, design: .serif))
-                    .foregroundStyle(goldAccent)
-            }
-            .accessibilityHidden(true)
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                .strokeBorder(goldAccent.opacity(0.6), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-    }
-
-    @ViewBuilder
     private func dossierDetailRow(label: String, value: String) -> some View {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {

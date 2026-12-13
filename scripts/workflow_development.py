@@ -14,6 +14,7 @@ import time
 
 import task3_test_inventory as inventory
 import workflow_native_groups as groups
+import development_schedule as schedule
 
 ROOT = Path(__file__).resolve().parents[1]
 SCOPE = 'development-targeted'
@@ -52,6 +53,9 @@ def git(root, *args):
 
 
 def select(plan):
+    if type(plan.get('schema')) is int and plan['schema'] == 3:
+        jobs = schedule.assignment(plan, select(schedule.baseline(plan)))
+        return [spec for job in jobs.values() for spec in job]
     require(type(plan.get('schema')) is int and plan['schema'] in (1, 2)
             and plan.get('scope') == SCOPE, 'Unknown development scope/schema')
     fields = {'schema', 'scope', 'branch', 'cases', 'build_timeout_seconds',
@@ -87,6 +91,8 @@ def select(plan):
 
 
 def plan_partitions(plan):
+    if plan.get('schema') == 3:
+        return list(schedule.assignment(plan, select(schedule.baseline(plan))))
     specs = select(plan)
     partitions = plan.get('scheme_partitions', ['all'])
     if partitions != ['all']:
@@ -98,6 +104,8 @@ def partition_specs(plan, partition):
     if partition is None:
         return select(plan)  # Whole-plan inventory or an offline schedule.
     require(partition in plan_partitions(plan), 'Missing or foreign development partition')
+    if plan.get('schema') == 3:
+        return schedule.assignment(plan, select(schedule.baseline(plan)))[partition]
     return [s for s in select(plan) if partition == 'all' or s['scheme'] == partition]
 
 
@@ -137,7 +145,8 @@ def verify_partition_reports(plan, reports, *, source, run_id, digest):
         require(doc['status'] == 'passed' and not doc.get('stopped_reason') and
                 doc['native_executions'] == doc['observed_passed_executions'] == selection['planned_executions'],
                 'Unverified partition')
-        require(len(doc['builds']) == 1 and doc['builds'][0]['scheme'] == partition and
+        scheme = schedule.scheme(partition) if plan['schema'] == 3 else partition
+        require(len(doc['builds']) == 1 and doc['builds'][0]['scheme'] == scheme and
                 doc['builds'][0]['status'] == 'passed', 'Wrong or failed build')
         specs = partition_specs(plan, partition)
         require(len(doc['invocations']) == len(specs), 'Invocation count differs')
@@ -380,7 +389,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
     runner = runner or run_logged
     exporter = exporter or export_results
     specs = partition_specs(plan, partition)
-    grouped = plan['schema'] == 2
+    grouped = plan['schema'] in (2, 3)
     prefix = 'group' if grouped else 'case'
 
     def label(index):

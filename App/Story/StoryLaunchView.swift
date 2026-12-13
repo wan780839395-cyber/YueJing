@@ -25,10 +25,8 @@ struct StoryLaunchView: View {
     @ObservedObject var model: LibraryViewModel
     let appearance: LibraryAppearance
     var isRouteActive: Bool = true
-    var preselectedBookID: String? = nil
 
     @State private var route: Route = .hub
-    @State private var consumedPreselectedBookID: String?
     @State private var sessions: [StorySession] = []
     @State private var isLoadingSessions = false
     @State private var hasLoadedSessions = false
@@ -280,13 +278,6 @@ struct StoryLaunchView: View {
         return appearance.controlColorScheme
     }
 
-    private var navigationLeadingAccent: Color {
-        if let theaterStyle = activeTheaterStyle {
-            return theaterStyle.accent
-        }
-        return appearance.accent
-    }
-
     var body: some View {
         ZStack {
             (activeTheaterStyle?.pageBackground ?? appearance.page).ignoresSafeArea()
@@ -427,7 +418,6 @@ struct StoryLaunchView: View {
             isViewActive = true
             refreshHubRoleStatus()
             handleStoryImport(model.lastStoryImport)
-            applyPreselectedBookIfNeeded()
         }
         .task {
             isViewActive = true
@@ -456,9 +446,6 @@ struct StoryLaunchView: View {
         }
         .onChange(of: model.importDiagnostics) { diagnostics in
             clearPendingImportIfTerminated(diagnostics)
-        }
-        .onChange(of: preselectedBookID) { _ in
-            applyPreselectedBookIfNeeded()
         }
         .onChange(of: autoAnalyzeBook) { _ in
             guard route == .setup, selectedBook != nil else { return }
@@ -671,7 +658,7 @@ struct StoryLaunchView: View {
                                  subtitle: "从小说、角色卡或空白对话开始。也可以导入已有聊天。")
 
             Button {
-                openSetup(preselectedBookID: nil)
+                openSetup()
             } label: {
                 Label("选择小说开始", systemImage: "plus.circle.fill")
                     .font(.subheadline.weight(.semibold))
@@ -703,7 +690,7 @@ struct StoryLaunchView: View {
     private var newStoryActionRow: some View {
         StoryLaunchChoice(appearance: appearance, title: "从小说新建故事",
                           detail: "从书架选书，设定主角与开场", symbol: "book", featured: true) {
-            openSetup(preselectedBookID: nil)
+            openSetup()
         }
         .accessibilityHint("选择小说与角色，开启一段新故事")
         .accessibilityIdentifier("story.action.new")
@@ -1858,44 +1845,6 @@ struct StoryLaunchView: View {
         .accessibilityIdentifier("story.setup.error")
     }
 
-    private var startActionSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                beginStartStory()
-            } label: {
-                HStack(spacing: 8) {
-                    if isStartingStory {
-                        ProgressView()
-                            .tint(primaryButtonForeground)
-                        Text("正在读取书内开篇…")
-                            .font(.subheadline.weight(.semibold))
-                    } else {
-                        Image(systemName: "book.closed")
-                            .font(.subheadline.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text("进入故事剧场")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 50)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: appearance.accent,
-                cornerRadius: 18
-            ))
-            .disabled(!canSubmitStory)
-            .accessibilityHint("读取书内真实开篇并在本地创建故事存档，进入剧场后再按需发起模型生成")
-            .accessibilityIdentifier("story.setup.start")
-
-            Text(setupSubmitHint)
-                .font(.caption)
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
-        }
-    }
-
     private var setupSubmitHint: String {
         if model.importing {
             return "正在导入书籍，请等待导入完成后再进入故事。"
@@ -1932,9 +1881,8 @@ struct StoryLaunchView: View {
                 returnToHub()
             },
             onNewStory: { bookID in
-                let matchingBook = model.books.contains { $0.id == bookID } ? bookID : nil
                 if active.isStandalone { isPresentingFreeStory = true }
-                else { openSetup(preselectedBookID: matchingBook) }
+                else { openSetup(for: model.books.first { $0.id == bookID }) }
             },
             onRequestDelete: {
                 requestDeleteSession(active)
@@ -1989,20 +1937,6 @@ struct StoryLaunchView: View {
             .background(isCanon ? appearance.accentSoft : appearance.sealSoft, in: Capsule())
     }
 
-    private func forkBadge(_ label: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.caption2.weight(.semibold))
-                .accessibilityHidden(true)
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(appearance.accent)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(appearance.accentSoft, in: Capsule())
-    }
     private func cardBorder(_ color: Color) -> some View {
         RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
             .strokeBorder(color, lineWidth: 0.75)
@@ -2011,21 +1945,7 @@ struct StoryLaunchView: View {
 
     // MARK: - Actions & Async Lifecycle
 
-    private func applyPreselectedBookIfNeeded() {
-        guard let targetBookID = preselectedBookID else {
-            consumedPreselectedBookID = nil
-            return
-        }
-        guard isRouteActive,
-              consumedPreselectedBookID != targetBookID,
-              model.books.contains(where: { $0.id == targetBookID }) else {
-            return
-        }
-        consumedPreselectedBookID = targetBookID
-        openSetup(preselectedBookID: targetBookID)
-    }
-
-    private func openSetup(preselectedBookID: String?) {
+    private func openSetup(for book: LibraryBook? = nil) {
         focusedField = nil
         cancelActiveStart()
         cancelActiveOpeningGeneration()
@@ -2059,9 +1979,7 @@ struct StoryLaunchView: View {
         pendingImportTicket = nil
         navigationTheme = nil
         route = .setup
-        if let preselectedBookID {
-            selectSetupBook(model.books.first { $0.id == preselectedBookID })
-        }
+        if let book { selectSetupBook(book) }
     }
 
     private func applyCardTemplateInSetup(_ template: StoryCharacterCardTemplate) {
@@ -2601,7 +2519,6 @@ struct StoryLaunchView: View {
         cancelActiveStart()
         cancelActiveDelete()
         stopBookAnalysis()
-        consumedPreselectedBookID = nil
         if clearPendingImport {
             pendingImportTicket = nil
         }

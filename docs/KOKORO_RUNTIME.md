@@ -1,3 +1,5 @@
+> 历史记录。当前版本已移除书内听书，旧入口和验收项见[产品决策](PRODUCT_DECISIONS.md)。
+
 # Chinese Kokoro: build input vs installed data
 
 ## Build host (never the phone)

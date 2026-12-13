@@ -869,6 +869,8 @@ final class ReadingFlowUITests: XCTestCase {
             open("UITest-Long-A", app)
             let play = app.buttons["reader.autoRead.play"], pace = app.buttons["reader.autoRead.pace"]
             waitHittable(play); XCTAssertEqual(play.label, "自动阅读")
+            XCTAssertFalse(app.buttons["reader.speech.start"].exists)
+            XCTAssertFalse(app.buttons["听书"].exists)
             waitHittable(pace)
             guard let original = pace.value as? String, !original.isEmpty else {
                 XCTFail("The current pace must be exposed before starting")

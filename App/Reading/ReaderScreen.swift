@@ -8,7 +8,6 @@ struct ReaderScreen: View {
     @ObservedObject var model: ReaderViewModel
     let routeID: UUID
     let onExit: @MainActor () -> Void
-    @State private var autoAfterSpeech: UUID?
     @State private var tools = ReadingToolsPresentation()
     @State private var lastPanelControl: String?
     @State private var confirmedChapter: ConfirmedTXTChapter?
@@ -76,41 +75,8 @@ struct ReaderScreen: View {
         tools.canInteract && tools.panel == nil && isSceneActive && model.autoReadingAvailable
     }
 
-    private var speechAvailable: Bool {
-        tools.canInteract && tools.panel == nil && isSceneActive && model.speechAvailable
-    }
-
-    private func startSpeech() {
-        guard speechAvailable else { return }
-        autoAfterSpeech = nil
-        model.autoRead.stop()
-        model.startSpeech()
-    }
-
     private func startAutoReading() {
         guard autoReadAvailable else { return }
-        if model.speech.isActive {
-            model.speech.stop() // locate synchronously admits the jump; layout is asynchronous.
-            if let navigation = model.speechNavigation { autoAfterSpeech = navigation; return }
-        }
-        beginAutoReading()
-    }
-
-    private func windowApplied(_ id: UUID) {
-        let navigation = model.speechNavigation
-        model.windowApplied(id)
-        guard let navigation, autoAfterSpeech == navigation, model.speechNavigation == nil else { return }
-        Task { @MainActor in
-            guard autoAfterSpeech == navigation else { return }
-            autoAfterSpeech = nil
-            guard autoReadAvailable, !model.speech.isActive,
-                  model.window?.id == id, model.viewport.controller?.navigationTargetVisible == true else { return }
-            beginAutoReading()
-        }
-    }
-
-    private func beginAutoReading() {
-        guard autoReadAvailable, !model.speech.isActive else { return }
         model.startAutoReading()
     }
 
@@ -121,12 +87,9 @@ struct ReaderScreen: View {
             open: openPanel, focusedControl: $focusedControl, chapterContext: chapterContextText,
             returnFromSearch: searchReturnAction,
             autoRead: model.autoRead,
-            speech: model.speech,
             autoReadMode: .scroll,
             autoReadAvailable: autoReadAvailable,
-            speechAvailable: speechAvailable,
-            startAutoRead: startAutoReading,
-            startSpeech: startSpeech)
+            startAutoRead: startAutoReading)
     }
 
     var body: some View {
@@ -144,7 +107,7 @@ struct ReaderScreen: View {
                     diagnosticSaveFailed: model.exitSaveFailed, diagnosticScene: scenePhase,
                     // END READER DIAGNOSTICS viewport facts
                     onAnchor: model.visibleChanged, onExtend: model.extendWindow, onWidth: model.resized,
-                    onSettled: model.scrollingEnded, onApplied: windowApplied,
+                    onSettled: model.scrollingEnded, onApplied: model.windowApplied,
                     toolIntent: { tools.intent }, onToolsInteraction: handleToolsInteraction, autoRead: model.autoRead)
                     .allowsHitTesting(!model.exitSaveFailed && tools.exitRequest == nil && tools.panel == nil)
                     .accessibilityHidden(tools.panel != nil || tools.exitRequest != nil)
@@ -277,7 +240,7 @@ struct ReaderScreen: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active, !model.viewport.isNativeSceneForegroundActive {
-                autoAfterSpeech = nil; model.autoRead.stop(); model.suspendSpeechFollowing()
+                model.autoRead.stop()
             }
             // BEGIN READER DIAGNOSTICS screen scene
             model.viewport.observeDiagnosticScene(phase)
@@ -286,8 +249,8 @@ struct ReaderScreen: View {
         }
         .modifier(ReadingTimeTracking(owner: routeID, readable: tools.canInteract && tools.panel == nil &&
             model.window != nil && !model.loading && model.message == nil && !model.exitSaveFailed))
-        .onDisappear { autoAfterSpeech = nil; model.autoRead.stop() } // Route owner, not disappearance, closes speech.
-        .onChange(of: routeID) { _ in autoAfterSpeech = nil; model.autoRead.stop(); model.speech.stop(restorePosition: false) }
+        .onDisappear { model.autoRead.stop() }
+        .onChange(of: routeID) { _ in model.autoRead.stop() }
         .onChange(of: model.autoReadingAvailable) { if !$0 { model.autoRead.stop() } }
         .onChange(of: model.loading) { loading in if loading { mutateTools { $0.forceCompact() } } }
         .onChange(of: model.exitSaveFailed) { failed in if failed { mutateTools { $0.forceCompact() } } }
@@ -309,14 +272,12 @@ struct ReaderScreen: View {
     private func handleNativeScene(_ event: ReaderSceneEvent) {
         guard model.viewport.isCurrent(event, routeID: routeID) else { return }
         if event.active { mutateTools { $0.resume() } }
-        else { autoAfterSpeech = nil; model.autoRead.stop(); model.suspendSpeechFollowing(); mutateTools { $0.suspend() } }
+        else { model.autoRead.stop(); mutateTools { $0.suspend() } }
         model.noteViewportReadiness()
         // BEGIN READER DIAGNOSTICS scene tools completion
         model.viewport.controller?.interactionDiagnostics.sceneTools(tools)
         // END READER DIAGNOSTICS scene tools completion
-        model.viewport.scheduleModelSceneTransition(event, routeID: routeID, onSettled: { active in
-            if active { model.restoreSpeechFollowingIfReady() }
-        }) { active in
+        model.viewport.scheduleModelSceneTransition(event, routeID: routeID) { active in
             if active { await model.resume() } else { await model.suspend() }
         }
     }
@@ -478,7 +439,6 @@ struct ReaderScreen: View {
         }
     }
     private func openPanel(_ panel: ReadingToolPanel) {
-        autoAfterSpeech = nil
         model.autoRead.stop()
         guard !model.exitSaveFailed else { return }
         if panel == .directory, model.window == nil { return }
@@ -510,8 +470,6 @@ struct ReaderScreen: View {
         case .showAccessibility: mutateTools { $0.show() }
         case .exitAccessibility: exitReader()
         case .scrollingBegan:
-            autoAfterSpeech = nil
-            model.beginManualNavigation()
             if model.autoRead.isRunning { model.autoRead.stop(); return }
             // BEGIN READER DIAGNOSTICS scrolling observation
             model.viewport.controller?.interactionDiagnostics.scrolling()
@@ -532,11 +490,9 @@ struct ReaderScreen: View {
     }
     private func exitReader(keepingSavedPosition: Bool = false) {
         model.autoRead.stop()
-        autoAfterSpeech = nil
         var request: UUID?
         mutateTools { request = $0.beginExit() }
         guard let request else { return }
-        model.speech.stop(restorePosition: !keepingSavedPosition)
         Task {
             let succeeded: Bool
             if keepingSavedPosition { await model.leaveKeepingSavedPosition(); succeeded = true }

@@ -32,11 +32,12 @@ def _spec(pairs):
     return dict(target=target, scheme=scheme, kind=kind, cases=names, pairs=pairs)
 
 
-def expand(plan):
+def expand(plan, *, reviewed_files=None):
     """Only include known suites. File order, parameter signatures and UI selectors are signed by the plan hash."""
+    declarations = inventory.FILES if reviewed_files is None else reviewed_files
     groups = plan['swift_groups']
     require(isinstance(groups, list) and groups, 'Missing Swift groups')
-    expected = {rel for rel in inventory.FILES if rel.split('/')[0] in SWIFT_TARGETS}
+    expected = {rel for rel in declarations if rel.split('/')[0] in SWIFT_TARGETS}
     remaining = set(expected)
     specs = []
     for files in groups:
@@ -45,7 +46,7 @@ def expand(plan):
         for rel in files:
             require(isinstance(rel, str) and rel in remaining, 'Unknown or duplicate Swift suite')
             remaining.remove(rel)
-            pairs.extend((rel, name) for name in inventory.FILES[rel].split())
+            pairs.extend((rel, name) for name in declarations[rel].split())
         specs.append(_spec(pairs))
     require(not remaining, 'Missing Domain or Host suite')
     require(isinstance(plan['cases'], list) and plan['cases'], 'Missing UI selection')
@@ -54,7 +55,7 @@ def expand(plan):
         require(isinstance(row, dict) and set(row) == {'file', 'name'}, 'Malformed UI selection')
         rel, name = row['file'], row['name']
         require(isinstance(rel, str) and isinstance(name, str) and rel.split('/')[0] in UI_TARGETS
-                and name in inventory.FILES.get(rel, '').split() and (rel, name) not in seen,
+                and name in declarations.get(rel, '').split() and (rel, name) not in seen,
                 'Unknown or duplicate UI declaration')
         seen.add((rel, name))
         specs.append(_spec([(rel, name)]))

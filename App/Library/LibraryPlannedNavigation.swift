@@ -5,7 +5,6 @@ struct LibraryPlannedNavigation: Equatable, Sendable {
     struct Route: Identifiable, Equatable, Sendable {
         let id: UUID
         let feature: LibraryPlannedFeature
-        let bookID: String?
     }
 
     private(set) var activeRoute: Route?
@@ -15,9 +14,9 @@ struct LibraryPlannedNavigation: Equatable, Sendable {
 
     /// Accepts only an idle -> active transition while allowed; competing requests are ignored.
     @discardableResult
-    mutating func begin(_ feature: LibraryPlannedFeature, allowed: Bool = true, bookID: String? = nil) -> Bool {
-        guard allowed, activeRoute == nil, bookID == nil || feature == .aiStory else { return false }
-        activeRoute = Route(id: UUID(), feature: feature, bookID: bookID)
+    mutating func begin(_ feature: LibraryPlannedFeature, allowed: Bool = true) -> Bool {
+        guard allowed, activeRoute == nil else { return false }
+        activeRoute = Route(id: UUID(), feature: feature)
         displayedFeature = feature
         return true
     }

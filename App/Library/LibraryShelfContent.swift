@@ -22,7 +22,6 @@ struct LibraryShelfContent: View {
     let canManageBooks: Bool
     let onDeleteBook: (LibraryBook) -> Void
     let onOpenBook: (LibraryBook) -> Void
-    let onStartStory: (LibraryBook) -> Void
     let onDismissNotice: () -> Void
     let onCancelImport: () -> Void
     let onRetry: () -> Void
@@ -84,17 +83,14 @@ struct LibraryShelfContent: View {
                     }
 
                     if showsLead, let leadBook = visibleBooks.first {
-                        VStack(alignment: .leading, spacing: 6) {
-                            bookButton(leadBook) {
-                                LibraryHeroBookCard(
-                                    book: leadBook,
-                                    appearance: appearance,
-                                    coverLoader: coverLoader,
-                                    showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
-                                    heroFraction: heroShelfFraction?(leadBook)
-                                )
-                            }
-                            startStoryButton(leadBook)
+                        bookButton(leadBook) {
+                            LibraryHeroBookCard(
+                                book: leadBook,
+                                appearance: appearance,
+                                coverLoader: coverLoader,
+                                showsEditionDetails: (titleCounts[leadBook.title] ?? 0) > 1,
+                                heroFraction: heroShelfFraction?(leadBook)
+                            )
                         }
                         .id(leadBook.id + ":" + leadBook.versionID)
                         .yueRevealTransition()
@@ -195,45 +191,6 @@ struct LibraryShelfContent: View {
         .accessibilityLabel("书架排序")
         .accessibilityValue(query.order.title)
         .accessibilityIdentifier("library.shelf.order")
-    }
-
-    private func startStoryButton(_ book: LibraryBook) -> some View {
-        Button {
-            startStory(from: book)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "sparkles")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                Text("从这本书开局")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(appearance.foreground)
-                Spacer(minLength: 0)
-                if !dynamicType.isAccessibilitySize {
-                    Text("故事剧场").font(.footnote).foregroundStyle(appearance.secondary)
-                }
-                Image(systemName: "arrow.up.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, minHeight: LibraryAppearance.minimumControlHeight)
-            .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(YuePressStyle())
-        .disabled(!canManageBooks)
-        .accessibilityLabel("从这本书开局")
-        .accessibilityHint("用《\(book.title)》打开故事设置，保留阅读进度")
-        .accessibilityIdentifier("library.shelf.startStory")
-    }
-
-    private func startStory(from book: LibraryBook) {
-        guard canManageBooks, pendingDeletion == nil else { return }
-        searching = false
-        StoryHaptics.selection()
-        onStartStory(book)
     }
 
     private var titleSearch: some View {
@@ -430,14 +387,10 @@ struct LibraryShelfContent: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("打开正文，恢复已保存的阅读位置")
         .contextMenu {
-            Button { startStory(from: book) } label: {
-                SwiftUI.Label("从这本书开局", systemImage: "sparkles")
-            }
             Button(role: .destructive) { requestDeletion(book) } label: {
                 SwiftUI.Label("删除书籍", systemImage: "trash")
             }
         }
-        .accessibilityAction(named: Text("从这本书开局")) { startStory(from: book) }
         .accessibilityAction(named: Text("删除书籍")) { requestDeletion(book) }
         .disabled(!canManageBooks)
     }

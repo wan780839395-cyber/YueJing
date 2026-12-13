@@ -31,21 +31,23 @@ struct LibraryShelfNavigationTests {
         #expect(books[0].lastReadAt == 100 && books[1].lastReadAt == nil)
     }
 
-    @Test func storyRouteKeepsSelectedBookAcrossCompetingTapsButNotAfterDismiss() throws {
+    @Test func storyLobbyRejectsCompetingTapsAndObsoleteDismissAfterReopening() throws {
         var navigation = LibraryPlannedNavigation()
-        let wrong = navigation.begin(.comics, bookID: "alpha")
-        let busy = navigation.begin(.aiStory, allowed: false, bookID: "alpha")
-        let started = navigation.begin(.aiStory, bookID: "alpha")
-        #expect(!wrong && !busy && started)
+        let busy = navigation.begin(.aiStory, allowed: false)
+        #expect(!busy && !navigation.isActive)
+        let started = navigation.begin(.aiStory)
+        #expect(started && navigation.displayedFeature == .aiStory)
         let route = try #require(navigation.activeRoute)
-        let second = navigation.begin(.aiStory, bookID: "beta")
+        let second = navigation.begin(.aiStory)
+        let competing = navigation.begin(.comics)
         let stale = navigation.end(id: UUID())
-        #expect(!second && !stale)
-        #expect(navigation.activeRoute?.bookID == "alpha")
+        #expect(!second && !competing && !stale)
+        #expect(navigation.activeRoute == route && route.feature == .aiStory)
         let ended = navigation.end(id: route.id)
         let launched = navigation.begin(.aiStory)
-        #expect(ended && launched && navigation.activeRoute?.bookID == nil)
+        let reopened = try #require(navigation.activeRoute)
+        #expect(ended && launched && reopened.id != route.id && reopened.feature == .aiStory)
         let obsolete = navigation.end(id: route.id)
-        #expect(!obsolete && navigation.isActive)
+        #expect(!obsolete && navigation.activeRoute == reopened)
     }
 }

@@ -22,7 +22,6 @@ final class ReaderViewportHandle {
     private var acceptedSceneActive: Bool?
     private struct ModelSceneRequest {
         let event: ReaderSceneEvent
-        let onSettled: (@MainActor (Bool) -> Void)?
         let apply: @MainActor (Bool) async -> Void
     }
     private struct ModelSceneTransition {
@@ -92,10 +91,9 @@ final class ReaderViewportHandle {
         interactionActive && controller?.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
     }
     func scheduleModelSceneTransition(_ event: ReaderSceneEvent, routeID: UUID,
-                                     onSettled: (@MainActor (Bool) -> Void)? = nil,
                                      apply: @escaping @MainActor (Bool) async -> Void) {
         guard isCurrent(event, routeID: routeID) else { return }
-        pendingModelScene = ModelSceneRequest(event: event, onSettled: onSettled, apply: apply)
+        pendingModelScene = ModelSceneRequest(event: event, apply: apply)
         if let running = modelSceneTransition {
             // Same-route/phase rebinding adopts the in-flight work; it must not cancel load().
             if running.request.event.routeID != routeID || running.request.event.active != event.active {
@@ -110,10 +108,7 @@ final class ReaderViewportHandle {
         pendingModelScene = nil
         let event = request.event
         guard isCurrent(event, routeID: event.routeID) else { return }
-        if completedModelPhase == event.active {
-            request.onSettled?(event.active)
-            return
-        }
+        guard completedModelPhase != event.active else { return }
         let id = UUID()
         modelSceneTransition = ModelSceneTransition(id: id, request: request)
         modelSceneTask = Task { [weak self] in
@@ -134,8 +129,6 @@ final class ReaderViewportHandle {
         modelSceneTask = nil; modelSceneTransition = nil
         if pendingModelScene != nil {
             startModelSceneTransition() // Latest current owner takes over only after the old await settles.
-        } else if completed, isCurrent(running.request.event, routeID: running.request.event.routeID) {
-            running.request.onSettled?(running.request.event.active)
         }
     }
     // BEGIN READER DIAGNOSTICS scene bridge
@@ -173,9 +166,6 @@ final class ReaderViewportHandle {
         controller?.setInteractionActive(active)
     }
     var onNextRestoreIsNavigation = false
-    var onUserScrollBegan: (@MainActor () -> Void)? {
-        didSet { controller?.onUserScrollBegan = onUserScrollBegan }
-    }
     func anchor() -> ReadingAnchor? { controller?.restorableAnchor() ?? restoration?.anchor }
     var interacting: Bool { controller?.interacting ?? false }
     func attach(_ value: ReaderViewController) {
@@ -194,7 +184,6 @@ final class ReaderViewportHandle {
             pendingModelScene = nil
         }
         controller = value
-        value.onUserScrollBegan = onUserScrollBegan
         // BEGIN READER DIAGNOSTICS attach
         value.diagnosticHandle = self
         value.interactionDiagnostics.attach(scene: diagnosticScene, replacing: diagnosticReplacement)

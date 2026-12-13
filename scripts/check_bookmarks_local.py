@@ -56,8 +56,8 @@ def bookmark_lifecycle(model):
     ordered('windowApplied', 'guard !closing, !suspended, window?.id == id else { return }',
             'guard viewport.controller?.window?.id == id else {',
             'if let context = bookmarkContext, let presentation = context.presentation, !bookmarkViewportIsCurrent(context) {',
-            'endBookmarkPanel(presentation, notify: false, resumeSpeechFollow: false) } return }',
-            'if pendingSpeechFollow?.window == id', '!bookmarkOwnerIsCurrent(context)',
+            'endBookmarkPanel(presentation, notify: false) } return }',
+            'if let context = bookmarkContext, !bookmarkOwnerIsCurrent(context)',
             'endBookmarkPanel(context.presentation, notify: false)', 'navigationGate.applied(window: id)')
     ordered('endBookmarkPanel', 'if let presentation, bookmarkContext?.presentation != presentation { return }',
             'bookmarks.dismiss(presentation: presentation)', 'bookmarkContext = nil', 'preparedJump = nil')
@@ -289,7 +289,7 @@ def negative_contracts(text):
         (APP + 'ReaderViewModel.swift', 'guard bookmarkPositionIsCurrent(context) else { throw BookmarkJumpError.stateChanged }', 'guard true else { throw BookmarkJumpError.stateChanged }'),
         (APP + 'ReaderViewModel.swift', '!bookmarkViewportIsCurrent(context)', 'true'),
         (APP + 'ReaderViewModel.swift', 'viewport.controller?.sceneBindingID == context.binding', 'true'),
-        (APP + 'ReaderViewModel.swift', 'endBookmarkPanel(presentation, notify: false, resumeSpeechFollow: false)', ''),
+        (APP + 'ReaderViewModel.swift', 'endBookmarkPanel(presentation, notify: false)', ''),
         (APP + 'ReaderViewModel.swift', 'guard viewport.controller?.window?.id == id else {', 'guard true else {'),
         (APP + 'ReaderContentsSheet.swift', 'activeTab: ContentsTab = .directory', 'activeTab: ContentsTab = .bookmarks'),
         (APP + 'ReaderViewModel.swift', 'if anchor != value', 'if true'),

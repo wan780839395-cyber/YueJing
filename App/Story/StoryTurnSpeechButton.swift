@@ -109,6 +109,20 @@ final class StorySpeechPlayback: ObservableObject {
     }
 }
 
+enum StorySpeechVoice {
+    /// Only installed mainland Mandarin voices compete. Keep the system choice on quality ties.
+    static func mandarinVoiceID(_ voices: [(id: String, language: String, quality: Int)],
+                                 systemID: String?) -> String? {
+        voices.filter {
+            ["zh-cn", "zh-hans-cn", "cmn-cn", "cmn-hans-cn"].contains($0.language.lowercased().replacingOccurrences(of: "_", with: "-"))
+        }.sorted {
+            if $0.quality != $1.quality { return $0.quality > $1.quality }
+            if ($0.id == systemID) != ($1.id == systemID) { return $0.id == systemID }
+            return $0.id < $1.id
+        }.first?.id ?? systemID
+    }
+}
+
 @MainActor
 private final class StorySystemSpeech: StorySpeechOutput {
     private var synthesizer: AVSpeechSynthesizer?
@@ -118,7 +132,7 @@ private final class StorySystemSpeech: StorySpeechOutput {
               finished: @escaping @MainActor @Sendable () -> Void) {
         stop()
         let speech = AVSpeechSynthesizer()
-        // The book reader owns the application's AVAudioSession. Never change or deactivate it.
+        // Let the system manage audio for foreground theater speech.
         speech.usesApplicationAudioSession = false
         let callback = StorySpeechCompletion(finished, cancelled: cancelled)
         speech.delegate = callback
@@ -130,7 +144,7 @@ private final class StorySystemSpeech: StorySpeechOutput {
             line.voice = selected
         } else {
             let fallback = AVSpeechSynthesisVoice(language: "zh-CN")
-            let best = SystemReaderSpeechAudio.mandarinVoiceID(
+            let best = StorySpeechVoice.mandarinVoiceID(
                 voices.map { ($0.identifier, $0.language, Int($0.quality.rawValue)) }, systemID: fallback?.identifier
             )
             line.voice = voices.first { $0.identifier == best } ?? fallback

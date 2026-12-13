@@ -69,7 +69,6 @@ enum StoryXiaoBaiXRuntimeSettings {
     static let recurringAnalysisEnabledKey = StoryRecurringAnalysisSettings.enabledKey
     static let recurringAnalysisIntervalKey = StoryRecurringAnalysisSettings.intervalKey
     static let customAnalysisPromptKey = StoryRecurringAnalysisSettings.customPromptKey
-    static let toolModeEnabledKey = StoryTavernToolModeSettings.enabledKey
     static let scheduledTasksEnabledKey = StoryCustomScheduledTaskStore.masterEnabledKey
 
     // MARK: Options & Defaults
@@ -400,11 +399,6 @@ struct StoryTavernWorkshopView: View {
     @State private var worldBookImportTask: Task<Void, Never>?
     @State private var privateWorldBookImport: StoryWorldBookPrivateImport?
     @State private var groupToggleTask: Task<Void, Never>?
-    @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
-    @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
-    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
-    @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
-    @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1823,13 +1817,7 @@ struct StoryPluginListView: View {
     var sessionID: UUID? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
-    @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
-    @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var blockRenderEnabled = true
-    @AppStorage(StoryXiaoBaiXRuntimeSettings.variableSystemEnabledKey) private var variableSystemEnabled = true
-    @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
-    @AppStorage(StoryVectorMemorySettings.topKKey) private var vectorMemoryTopK = StoryVectorMemorySettings.defaultTopK
     private enum FeedbackTone {
         case success
         case notice
@@ -1859,32 +1847,6 @@ struct StoryPluginListView: View {
     @State private var importErrorMessage: String?
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsNotice = false
-    private var xiaoBaiXStatusBadge: (title: String, isHighlighted: Bool) {
-        var activeParts: [String] = []
-        if blockRenderEnabled { activeParts.append("渲染") }
-        if variableSystemEnabled { activeParts.append("变量") }
-        if recurringAnalysisEnabled {
-            let interval = StoryRecurringAnalysisSettings.normalizedInterval(recurringAnalysisInterval)
-            activeParts.append("每 \(interval) 幕")
-        }
-        if toolModeEnabled { activeParts.append("工具") }
-        if activeParts.isEmpty {
-            return ("未开启", false)
-        }
-        if activeParts.count <= 2 {
-            return (activeParts.joined(separator: " · "), true)
-        }
-        return ("已开 \(activeParts.count) 项", true)
-    }
-
-    private var vectorMemoryStatusBadge: (title: String, isHighlighted: Bool) {
-        guard vectorMemoryEnabled else {
-            return ("未开启", false)
-        }
-        let topK = StoryVectorMemorySettings.normalizedTopK(vectorMemoryTopK)
-        return ("召回 \(topK) 条", true)
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -3044,59 +3006,6 @@ struct StoryPluginListView: View {
         importErrorMessage = nil
         importFeedbackMessage = nil
         importFeedbackIsNotice = false
-    }
-
-    private func pluginRow(
-        icon: String,
-        iconForeground: Color,
-        iconBackground: Color,
-        title: String,
-        subtitle: String,
-        badgeText: String,
-        badgeForeground: Color,
-        badgeBackground: Color,
-        showsChevron: Bool
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: StorySafeSymbol.resolved(icon, fallback: "square.grid.2x2"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(iconForeground)
-                .frame(width: 32, height: 32)
-                .background(
-                    iconBackground,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(appearance.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            Text(badgeText)
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(badgeForeground)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(badgeBackground, in: Capsule())
-
-            if showsChevron {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.secondary.opacity(0.65))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 }
 

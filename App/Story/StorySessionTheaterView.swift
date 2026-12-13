@@ -31,13 +31,6 @@ struct StorySessionTheaterView: View {
         let turnSequence: Int
     }
 
-    private struct ForkTarget: Identifiable, Equatable {
-        let id = UUID()
-        let sessionID: UUID
-        let afterSequence: Int
-        let expectedCount: Int
-    }
-
     static func forkBadgeLabel(for forkSequence: Int?) -> String? {
         guard let forkSequence else { return nil }
         if forkSequence == 0 { return "开篇分支" }
@@ -243,8 +236,6 @@ struct StorySessionTheaterView: View {
     @State private var currentSuggestionScope: ActionSuggestionScope?
     @State private var blockedSuggestionChoice: String?
     @State private var blockedSuggestionScope: ActionSuggestionScope?
-    @State private var pendingForkTarget: ForkTarget?
-    @State private var isForkingSession = false
     @State private var isViewActive = false
     @State private var loadGeneration = UUID()
     @State private var memoryPendingGeneration = UUID()
@@ -252,14 +243,12 @@ struct StorySessionTheaterView: View {
     @State private var activeGenerateID: UUID?
     @State private var activeMemoryPrepareID: UUID?
     @State private var activeMemoryRepairID: UUID?
-    @State private var activeForkID: UUID?
     @State private var loadTask: Task<Void, Never>?
     @State private var memoryPendingTask: Task<Void, Never>?
     @State private var prepareTask: Task<Void, Never>?
     @State private var generateTask: Task<Void, Never>?
     @State private var memoryPrepareTask: Task<Void, Never>?
     @State private var memoryRepairTask: Task<Void, Never>?
-    @State private var forkTask: Task<Void, Never>?
     @State private var branchVariables: [String: String] = [:]
     @State private var isVariablesExpanded = false
     @State private var displayRegexPipeline = StoryRegexPipeline()
@@ -368,10 +357,8 @@ struct StorySessionTheaterView: View {
     private var isOtherNetworkBusyForMemory: Bool {
         isPreparingDraft
             || isGeneratingRemote
-            || isForkingSession
             || isDeletingSession
             || pendingDraft != nil
-            || pendingForkTarget != nil
     }
 
     private var pendingMemoryTurnIDs: Set<UUID> {
@@ -379,7 +366,7 @@ struct StorySessionTheaterView: View {
     }
 
     private var isBusyWithTurn: Bool {
-        isPreparingDraft || isGeneratingRemote || isForkingSession || isDeletingSession || isMemoryWorkBusy
+        isPreparingDraft || isGeneratingRemote || isDeletingSession || isMemoryWorkBusy
             || isRegeneratingTurn || localTurnTask != nil || quickActionVarTask != nil
     }
 
@@ -394,7 +381,6 @@ struct StorySessionTheaterView: View {
             && !isBusyWithTurn
             && pendingDraft == nil
             && pendingMemoryDraft == nil
-            && pendingForkTarget == nil
     }
 
     private var canDeleteInTheater: Bool {
@@ -402,10 +388,8 @@ struct StorySessionTheaterView: View {
             && !isPreparingDraft
             && !isGeneratingRemote
             && !isMemoryWorkBusy
-            && !isForkingSession
             && localTurnTask == nil && quickActionVarTask == nil
             && pendingDraft == nil
-            && pendingForkTarget == nil
             && !isDeletingSession
             && isRouteActive
     }
@@ -451,7 +435,6 @@ struct StorySessionTheaterView: View {
             || isPresentingActionTemplates || isPresentingDraftEditor
             || isPresentingExtensionsHub
             || pendingDraft != nil
-            || pendingForkTarget != nil
             || editingTurn != nil || tracingTurn != nil || stateTurn != nil
             || creativeSheet != nil || proposal != nil || quickReview != nil || isExportingChat
             || isEditingStateAnchor
@@ -1787,39 +1770,11 @@ struct StorySessionTheaterView: View {
         }
     }
     private func withDialogsAndLifecycle<Content: View>(_ content: Content) -> some View {
-        withObservers(withHostOverlayAndLifecycle(withForkAndToolAlerts(content)))
+        withObservers(withHostOverlayAndLifecycle(withToolAlerts(content)))
     }
 
-    private func withForkAndToolAlerts<Content: View>(_ content: Content) -> some View {
+    private func withToolAlerts<Content: View>(_ content: Content) -> some View {
         content
-        .confirmationDialog(
-            pendingForkTarget.map { target in
-                target.afterSequence == 0 ? "从开篇后另走一路？" : "从第 \(target.afterSequence) 幕后另走一路？"
-            } ?? "从此处另走一路？",
-            isPresented: Binding<Bool>(
-                get: { pendingForkTarget != nil },
-                set: { presented in
-                    if !presented { pendingForkTarget = nil }
-                }
-            ),
-            titleVisibility: .visible,
-            presenting: pendingForkTarget
-        ) { target in
-            Button("创建分支并切入") {
-                confirmForkStory(target)
-            }
-            .accessibilityIdentifier("story.fork.confirm")
-            Button("取消", role: .cancel) {
-                pendingForkTarget = nil
-            }
-            .accessibilityIdentifier("story.fork.cancel")
-        } message: { target in
-            if target.afterSequence == 0 {
-                Text("将基于当前开篇创建一条新分支，不包含已有回合。\n\n当前原路与已保存内容会完整保留不变；本操作仅在本地保存，不会发起网络请求，也不会带入未发送草稿。")
-            } else {
-                Text("将保留第 1 至第 \(target.afterSequence) 幕并创建一条新分支。\n\n当前原路及后续回合会完整保留不变；本操作仅在本地保存，不会发起网络请求，也不会带入未发送草稿。")
-            }
-        }
         .alert(
             "当前渠道不支持工具调用",
             isPresented: Binding<Bool>(
@@ -2156,22 +2111,6 @@ struct StorySessionTheaterView: View {
                 .padding(.vertical, 8)
                 .background(resolvedStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityIdentifier("story.memory.repairingBanner")
-            }
-
-            if isForkingSession {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(resolvedStyle.accent)
-                        .scaleEffect(0.85)
-                    Text("正在本地创建新分支，当前原路保持不变…")
-                        .font(.caption)
-                        .foregroundStyle(resolvedStyle.secondary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(resolvedStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .accessibilityIdentifier("story.fork.progressBanner")
             }
         }
         .padding(.vertical, 6)
@@ -3192,44 +3131,6 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func forkAnchorActionRow(afterSequence: Int, style: StoryResolvedStyle) -> some View {
-        VStack(spacing: 8) {
-            Rectangle()
-                .fill(style.edge.opacity(0.45))
-                .frame(height: 0.5)
-                .accessibilityHidden(true)
-
-            HStack {
-                Spacer(minLength: 0)
-                Button {
-                    requestForkStory(afterSequence: afterSequence)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text("从此处另走一路")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(canForkStory ? style.accent : style.secondary.opacity(0.45))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .frame(minHeight: 30)
-                    .background(
-                        (canForkStory ? style.accentSoft.opacity(0.7) : style.subtleSurface.opacity(0.5)),
-                        in: Capsule()
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canForkStory)
-                .accessibilityLabel(afterSequence == 0 ? "从开篇后另走一路" : "从第 \(afterSequence) 幕后另走一路")
-                .accessibilityHint("保留当前原路不变，在本地创建新分支并切入")
-                .accessibilityIdentifier(afterSequence == 0 ? "story.fork.opening" : "story.fork.turn.\(afterSequence)")
-            }
-        }
-        .padding(.top, 4)
-    }
     private func playerActionBlock(text: String, subtitle: String) -> some View {
         let style = resolvedStyle
         let cornerRadius = max(10, style.cardCornerRadius - 4)
@@ -4234,7 +4135,6 @@ struct StorySessionTheaterView: View {
         batchMemoryProgressText = nil
         currentSuggestionScope = nil
         clearBlockedSuggestion()
-        pendingForkTarget = nil
         syncedSession = nil
         restoreRecipeForCurrentSession()
         isImmersiveReading = false
@@ -4297,7 +4197,6 @@ struct StorySessionTheaterView: View {
         activeGenerateID = nil
         activeMemoryPrepareID = nil
         activeMemoryRepairID = nil
-        activeForkID = nil
         activeStageSummaryID = nil
         activeBatchMemoryID = nil
         loadTask?.cancel()
@@ -4316,8 +4215,6 @@ struct StorySessionTheaterView: View {
         stageSummaryTask = nil
         batchMemoryTask?.cancel()
         batchMemoryTask = nil
-        forkTask?.cancel()
-        forkTask = nil
         quickActionVarTask?.cancel()
         quickActionVarTask = nil
         settingsBadgeTask?.cancel()
@@ -4354,7 +4251,6 @@ struct StorySessionTheaterView: View {
         isCheckingCommit = false
         discardPreview()
         pendingMemoryDraft = nil
-        pendingForkTarget = nil
         streamingHolder.store.reset()
         isLoadingTurns = false
         isLoadingPendingMemory = false
@@ -4366,7 +4262,6 @@ struct StorySessionTheaterView: View {
         isRunningStageSummary = false
         isBatchRepairingMemory = false
         batchMemoryProgressText = nil
-        isForkingSession = false
         clearBlockedSuggestion()
     }
 
@@ -4412,93 +4307,6 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func requestForkStory(afterSequence: Int) {
-        guard canForkStory else { return }
-        isActionFocused = false
-        StoryHaptics.selection()
-        pendingForkTarget = ForkTarget(
-            sessionID: session.id,
-            afterSequence: afterSequence,
-            expectedCount: turns.count
-        )
-    }
-
-    private func confirmForkStory(_ target: ForkTarget) {
-        pendingForkTarget = nil
-        guard isViewActive,
-              isRouteActive,
-              target.sessionID == session.id,
-              target.expectedCount == turns.count,
-              canForkStory,
-              let service = model.service else {
-            if target.sessionID == session.id && target.expectedCount != turns.count {
-                submitBannerMessage = "当前回合数已变化，未创建分支，原路已保留。"
-            }
-            return
-        }
-
-        let reqID = UUID()
-        activeForkID = reqID
-        isForkingSession = true
-        submitBannerMessage = nil
-        isActionFocused = false
-        clearBlockedSuggestion()
-        forkTask?.cancel()
-
-        forkTask = Task { @MainActor in
-            defer {
-                if activeForkID == reqID {
-                    isForkingSession = false
-                    activeForkID = nil
-                    forkTask = nil
-                }
-            }
-            do {
-                let forked = try await service.forkStory(
-                    sessionID: target.sessionID,
-                    after: target.afterSequence,
-                    expectedCount: target.expectedCount
-                )
-                guard !Task.isCancelled,
-                      activeForkID == reqID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == target.sessionID else { return }
-                isForkingSession = false
-                activeForkID = nil
-                forkTask = nil
-                StoryHaptics.success()
-                onForkedSession?(forked)
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled,
-                      activeForkID == reqID,
-                      isViewActive,
-                      isRouteActive,
-                      session.id == target.sessionID else { return }
-                if let store = model.service?.store {
-                    let refreshed = try? await store.storyTurns(sessionID: target.sessionID)
-                    guard !Task.isCancelled,
-                          activeForkID == reqID,
-                          isViewActive,
-                          isRouteActive,
-                          session.id == target.sessionID else { return }
-                    if let refreshed {
-                        let sorted = refreshed.sorted { $0.sequence < $1.sequence }
-                        if sorted.count != turns.count {
-                            turns = sorted
-                            refreshActionSuggestions()
-                            triggerLoadPendingMemory()
-                            submitBannerMessage = "存档已更新，已同步最新回合；原路已保留，请重新选择分支起点。"
-                            return
-                        }
-                    }
-                }
-                submitBannerMessage = "未能创建新分支（已保留当前原路与草稿）：\(error.localizedDescription)"
-            }
-        }
-    }
     private func openMemorySheet(highlighting turnID: UUID?) {
         isActionFocused = false
         highlightedMemoryTurnID = turnID

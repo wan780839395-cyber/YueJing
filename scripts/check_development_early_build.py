@@ -19,7 +19,7 @@ HOST, UI, DOMAIN = 'YueJingHost', 'YueJingEPUBUI', 'ReaderDomain'
 
 def exercise(fault, schemes):
     # Retain the original one-case-per-invocation scheduling and fault probes.
-    plan = json.loads((dev.ROOT/dev.PLAN).read_text())
+    plan = dev.schedule.baseline(json.loads((dev.ROOT/dev.PLAN).read_text()))
     plan['schema'] = 1
     plan.pop('swift_groups', None)
     plan.pop('scheme_partitions', None)

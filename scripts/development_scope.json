@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "scheme_partitions": [
     "ReaderDomain",
     "YueJingUI"
@@ -9,15 +9,23 @@
   "cases": [
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testAutoReadingToolbarStartsChangesPaceAndPauses"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBShelfCoverAndDirectoryCrossChapterNavigation"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testV1ShelfRoutesAndStoryDraftWithoutSending"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryCachedIllustrationOpensFromProseAndGallery"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testV1ShelfRoutesAndStoryDraftWithoutSending"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -44,14 +52,6 @@
       "name": "testBookmarksPersistIsolateAndJumpAfterRelaunch"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testAutoReadingToolbarStartsChangesPaceAndPauses"
-    },
-    {
-      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
-      "name": "testEPUBShelfCoverAndDirectoryCrossChapterNavigation"
-    },
-    {
       "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
       "name": "testTXTSearchResultJumpsToMatchingText"
     },
@@ -62,6 +62,22 @@
     {
       "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
       "name": "testShelfTitleSearchPreservesFilterAcrossReadCancelAndDelete"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testOtherAppRoundTripRestoresCentralTapAndWindowUpdates"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBProgressSurvivesExitAndProcessRelaunch"
+    },
+    {
+      "file": "YueJingEPUBUITests/EPUBFlowUITests.swift",
+      "name": "testEPUBDirectoryControlsRecoverAfterCancelReopenAndForeground"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testFullViewportStaysStableAndLongAndShortBookLastLinesFit"
     }
   ],
   "build_timeout_seconds": 900,
@@ -148,10 +164,13 @@
       "ReaderDomainTests/StoryModelExecutionTests.swift"
     ],
     [
-      "YueJingHostTests/StoryTavernBrowserTests.swift"
+      "YueJingHostTests/TXTAutoReadingTests.swift"
     ],
     [
-      "YueJingHostTests/StoryOfflineBuilderTests.swift"
+      "YueJingHostTests/EPUBAutoReadHostTests.swift"
+    ],
+    [
+      "YueJingHostTests/ReaderLockRecoveryHostTests.swift"
     ],
     [
       "YueJingHostTests/BookSearchExcerptTests.swift",
@@ -161,9 +180,6 @@
       "YueJingHostTests/StoryRecapTests.swift",
       "YueJingHostTests/StorySessionDraftTests.swift",
       "YueJingHostTests/StoryTurnSpeechTests.swift"
-    ],
-    [
-      "YueJingHostTests/StoryPluginFileExportTests.swift"
     ],
     [
       "ReaderDomainTests/DecodeTimingSummaryTests.swift",
@@ -183,7 +199,7 @@
       "ReaderDomainTests/ReadingDirectoryPresentationTests.swift",
       "ReaderDomainTests/ReadingToolsPresentationTests.swift",
       "ReaderDomainTests/TXTBookSearchTests.swift",
-      "ReaderDomainTests/TXTSpeechCursorTests.swift"
+      "ReaderDomainTests/DerivedTextWindowTests.swift"
     ],
     [
       "ReaderDomainTests/EPUBArchiveTests.swift",
@@ -216,6 +232,15 @@
       "ReaderDomainTests/LongBookAcceptanceTests.swift"
     ],
     [
+      "YueJingHostTests/StoryTavernBrowserTests.swift"
+    ],
+    [
+      "YueJingHostTests/StoryOfflineBuilderTests.swift"
+    ],
+    [
+      "YueJingHostTests/StoryPluginFileExportTests.swift"
+    ],
+    [
       "YueJingHostTests/ReaderBookmarkTests.swift",
       "YueJingHostTests/ReaderInteractionInterruptionTests.swift",
       "YueJingHostTests/ReaderSceneAuthorityTests.swift",
@@ -229,26 +254,77 @@
       "YueJingHostTests/EPUBFontFilePickerTests.swift",
       "YueJingHostTests/EPUBReaderChromeTests.swift",
       "YueJingHostTests/EPUBWarningStateTests.swift",
-      "YueJingHostTests/ReaderSpeechSessionTests.swift",
       "YueJingHostTests/ReaderThemeUpdateTests.swift",
-      "YueJingHostTests/TXTBodyFontHostTests.swift",
-      "YueJingHostTests/TXTSpeechFollowHostTests.swift"
+      "YueJingHostTests/TXTBodyFontHostTests.swift"
     ],
     [
       "YueJingHostTests/EPUBReaderHostTests.swift"
     ],
     [
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
-    ],
-    [
-      "YueJingHostTests/ReaderLockRecoveryHostTests.swift"
-    ],
-    [
-      "YueJingHostTests/TXTAutoReadingTests.swift"
-    ],
-    [
-      "YueJingHostTests/EPUBAutoReadHostTests.swift"
     ]
   ],
-  "expanded_sha256": "66dea2fa7dbead92b1b6f47560a015fdc91b8c0a452078e86c85981f505df989"
+  "expanded_sha256": "7f389a6835d8465dced8a4244754900531ea195a21906d83b2b78dae61eb9909",
+  "schedule": {
+    "history": [
+      {
+        "source": "32c23677e31f51ab4b37b3f46b6e3eaec939d8e8",
+        "run_id": "49056098035",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "2a6b43db9d0e3cea9863d74da090692542544e2d3efd9c0bd8d28e9c8c08683b",
+        "evidence_sha256": "45650f619e1351deb68723145cc92b51def450b1de0129b2facca710ffca4117",
+        "groups": {
+          "1": "45170e7d2bfbc3960edd46fe695a2746d921fc2ebf939a15be7b54771d58c0e3",
+          "2": "f48670648af5639e971f0b9c84bfb2143aea627570d6caf9a7ee499dc77510fb",
+          "3": "81a1722faea7651e96f87dc8a660437477ed6109ec9b36fcd7e5fc8998d75372",
+          "4": "3cde4ad4bae69d1122674dff6939dba7666b408b1e2a847277b8373368083835",
+          "5": "7468890e957b2087426471f6a2820456fd7836e9a7a1f14b944bdfd48e85e6b3",
+          "6": "e906972a5f47877d81ae7b0120c7febb7ea76e8d7748c24f9fa08808a3eed3d1",
+          "7": "96f056246163e8997190f545b083b9dbabf0a47a0c6f34e28f9faf786a485e45",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      }
+    ],
+    "jobs": {
+      "ReaderDomain": [
+        12
+      ],
+      "YueJingUI": [
+        8,
+        17,
+        21,
+        24,
+        27,
+        28,
+        29,
+        31,
+        33,
+        35,
+        36,
+        37,
+        38,
+        39
+      ],
+      "YueJingUI-2": [
+        9,
+        10,
+        11,
+        18,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        30,
+        32,
+        34,
+        40,
+        41
+      ]
+    }
+  }
 }

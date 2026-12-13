@@ -5,6 +5,16 @@ import Testing
 
 @MainActor
 struct StoryTurnSpeechTests {
+    @Test func installedMandarinVoicePrefersQualityWithoutSwitchingDialect() {
+        let voices = [(id: "standard", language: "zh-CN", quality: 1),
+                      (id: "better", language: "zh_Hans_CN", quality: 2),
+                      (id: "hk", language: "zh-HK", quality: 3)]
+        #expect(StorySpeechVoice.mandarinVoiceID(voices, systemID: "standard") == "better")
+        #expect(StorySpeechVoice.mandarinVoiceID(voices + [("another", "zh-CN", 2)], systemID: "better") == "better")
+        #expect(StorySpeechVoice.mandarinVoiceID([], systemID: "standard") == "standard")
+        #expect(StorySpeechVoice.mandarinVoiceID([], systemID: nil) == nil)
+    }
+
     @MainActor
     private final class Audio: StorySpeechOutput {
         var spoken: [String] = []

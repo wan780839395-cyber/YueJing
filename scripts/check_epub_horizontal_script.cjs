@@ -145,20 +145,25 @@ test('Swift compatibility defaults, horizontal payload decoding, paged-only CSS 
     }
 });
 
-test('speech visibility inspection is read-only and reveals offscreen text in either mode', () => {
+test('sampling follows a manual turn without moving the viewport or keeping a stale anchor in either mode', () => {
     for (const mode of ['scroll', 'paged']) {
-        const h = harness(['a'.repeat(300)], mode); h.configure();
+        const h = harness(undefined, mode);
+        h.configure({ targetNode: 0, targetOffset: 12, preserveTargetAnchor: true });
+        assert.equal(h.api.sampleNow().utf16Offset, 12);
+        const [x, y] = mode === 'paged' ? [320, 0] : [0, 240];
+        h.window.scrollTo(x, y);
         const count = h.calls.length;
-        const inspect = offset => h.api.inspectSpeechPosition({path: 'chapter.xhtml', node: 0, offset});
-        assert.equal(inspect(12).status, 'visible');
-        const target = inspect(120);
-        assert.equal(target.status, 'reveal');
-        assert.equal(target.epoch, 'epoch-1');
-        if (mode === 'paged') assert.equal(target.x, 320); else assert.ok(target.y > 0);
-        assert.equal(h.calls.length, count, 'probe must never itself move the reading viewport');
-        h.window.scrollTo(target.x, target.y);
-        assert.equal(inspect(120).status, 'visible');
-        assert.equal(h.api.inspectSpeechPosition({path:'absent.xhtml',node:0,offset:1}).status, 'missing');
+        for (let i = 0; i < 2; i++) {
+            const sample = h.api.sampleNow();
+            assert.equal(sample.epoch, 'epoch-1');
+            assert.equal(sample.path, 'chapter.xhtml');
+            assert.equal(sample.utf16Offset, 100);
+            assert.equal(sample.visibleText, '😀' + 'b'.repeat(98));
+            assert.deepEqual([sample.scrollX, sample.scrollY], [x, y]);
+            assert.equal(h.calls.length, count);
+        }
+        h.window.scrollTo(0, 0);
+        assert.equal(h.api.sampleNow().utf16Offset, 0);
     }
 });
 

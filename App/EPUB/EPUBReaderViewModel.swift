@@ -107,7 +107,6 @@ final class EPUBReaderViewModel: ObservableObject {
 
     let webView: EPUBWebViewHandle
     let autoRead: AutoReadSession
-    let speech: ReaderSpeechSession
     private let rendererCache: EPUBWarmRendererCache?
     private let rendererGeneration: UUID
     private let bookID: String
@@ -128,19 +127,6 @@ final class EPUBReaderViewModel: ObservableObject {
     private var generation = UUID() {
         didSet { searchReturn.cancelPending() }
     }
-    // A playback belongs to the route/reader, not to a WK epoch (resume mints a new one).
-    private var speechID: UUID?
-    private var onSpeechRevoked: (@MainActor () -> Void)?
-    private var pendingSpeechLocation: EPUBReadingPosition?
-    private struct DeferredSpeechFollow {
-        let owner: UUID
-        let reader: OpenedEPUBReader
-        let position: EPUBReadingPosition
-        let stillCurrent: @MainActor () -> Bool
-    }
-    private var deferredSpeechFollow: DeferredSpeechFollow?
-    private var speechFollowAttemptID: UUID?
-    private var speechFollowTask: Task<Void, Never>?
     private var resumeAfterSettling = false
     @Published private(set) var suspending = false
     @Published private(set) var closing = false
@@ -174,9 +160,7 @@ final class EPUBReaderViewModel: ObservableObject {
         return documentOrigin
     }
 
-    private(set) var speechRestoreID: UUID?
 #if DEBUG
-    private(set) var debugSpeechCaptureOutcome = "none"
     private(set) var debugFirstBackgroundFailure: String?
     private(set) var debugResumeBranch = "none"
     private(set) var debugReadyTaskOutcome = "none"
@@ -189,7 +173,6 @@ final class EPUBReaderViewModel: ObservableObject {
     var debugCurrentPathIndex: Int? {
         currentPath.flatMap { spine.firstIndex(of: $0) }
     }
-    var debugHasPendingSpeechLocation: Bool { pendingSpeechLocation != nil }
 
     var debugMessageCode: String {
         guard let message else { return "none" }
@@ -206,16 +189,6 @@ final class EPUBReaderViewModel: ObservableObject {
         case "旧位置与当前章节版本不匹配，已从开头显示；未覆盖旧记录。": return "incompatible_progress"
         case "这本书没有可显示的章节内容。": return "empty_spine"
         case "跨章位置交接未完成，已保存记录保留。请重试打开。": return "chapter_handoff_failed"
-        default: return "other"
-        }
-    }
-
-    var debugSpeechNoticeCode: String {
-        guard let notice = speech.notice else { return "none" }
-        switch notice {
-        case "声音暂不可用，请检查音频输出后继续。": return "audio_unavailable"
-        case "未能读取下一段正文。": return "next_passage_failed"
-        case "当前位置没有可朗读的正文。": return "no_speakable_text"
         default: return "other"
         }
     }
@@ -247,52 +220,14 @@ final class EPUBReaderViewModel: ObservableObject {
     }
 #endif
 
-    func revokeSpeech() {
-        speechFollowTask?.cancel()
-        speechFollowTask = nil
-        speechFollowAttemptID = nil
-        deferredSpeechFollow = nil
-        speechRestoreID = nil
-        let stop = onSpeechRevoked
-        speechID = nil
-        pendingSpeechLocation = nil
-        onSpeechRevoked = nil
-        stop?()
-    }
-
-    func detachSpeechFollow() {
-        speechFollowTask?.cancel()
-        speechFollowTask = nil
-        speechFollowAttemptID = nil
-        deferredSpeechFollow = nil
-        speech.detachFollow()
-    }
-
-    func suspendSpeechFollowing() {
-        speechFollowTask?.cancel()
-        speechFollowTask = nil
-        speechFollowAttemptID = nil
-        deferredSpeechFollow = nil
-        speech.suspendFollowing()
-    }
-
     func noteViewportReadiness() {
         sceneReadyRevision &+= 1
-    }
-
-    func startSpeech() {
-        stopAutoRead()
-        guard let source = speechSource(onRevoke: { [weak self] in
-            self?.speech.stop(restorePosition: false)
-        }) else { return }
-        speech.start(next: source)
     }
 
     func startAutoRead() -> Bool {
         guard !suspending, !suspended, !closing, closeTask == nil, !exitSaveFailed,
               let owner = autoReadOwner, let token = presentationToken,
               webView.controller?.beginAutoRead(for: token) == true else { return false }
-        revokeSpeech()
         autoRead.start(mode: readingMode == .scroll ? .scroll : .paged) { [weak self] distance in
             self?.autoReadStep(from: owner, distance: distance) ?? .stop
         }
@@ -302,235 +237,6 @@ final class EPUBReaderViewModel: ObservableObject {
     func stopAutoRead() {
         webView.controller?.cancelAutoPage()
         autoRead.stop()
-    }
-
-    func speechSource(onRevoke: @escaping @MainActor () -> Void) -> ReaderSpeechSession.Source? {
-        guard acceptsSearch, message == nil, let token = presentationToken, let reader,
-              reader.reading.session.id == token.sessionID else {
-            #if DEBUG
-            debugSpeechCaptureOutcome = "source_rejected"
-            #endif
-            return nil
-        }
-        if autoRead.isRunning { stopAutoRead() }
-        revokeSpeech()
-        let owner = UUID()
-        speechID = owner
-        onSpeechRevoked = onRevoke
-        var cursor: EPUBSpeechCursor?
-        return { [weak self] in
-            guard let self, self.speechID == owner, self.reader === reader else {
-                #if DEBUG
-                self?.debugSpeechCaptureOutcome = "revoked_before_capture"
-                #endif
-                throw CancellationError()
-            }
-            if cursor == nil {
-                guard self.presentationToken == token, let controller = self.webView.controller else {
-                    #if DEBUG
-                    self.debugSpeechCaptureOutcome = "sample_invalid_token"
-                    #endif
-                    throw EPUBError.invalidPosition
-                }
-                guard let sample = await controller.sampleSpeechStart(for: token) else {
-                    #if DEBUG
-                    self.debugSpeechCaptureOutcome = "sample_nil"
-                    #endif
-                    throw EPUBError.invalidPosition
-                }
-                guard self.speechID == owner, self.acceptsSearch, self.presentationToken == token,
-                      self.webView.controller === controller else {
-                    #if DEBUG
-                    self.debugSpeechCaptureOutcome = "sample_invalid_token"
-                    #endif
-                    throw EPUBError.invalidPosition
-                }
-                guard sample.path == token.path else {
-                    #if DEBUG
-                    self.debugSpeechCaptureOutcome = "sample_wrong_path"
-                    #endif
-                    throw EPUBError.invalidPosition
-                }
-                do {
-                    cursor = try EPUBSpeechCursor(package: reader.publication.package, path: sample.path,
-                                                  node: sample.node, rawOffset: sample.utf16Offset)
-                } catch {
-                    #if DEBUG
-                    self.debugSpeechCaptureOutcome = "cursor_init_failed"
-                    #endif
-                    throw error
-                }
-            }
-            let passage: EPUBSpeechCursor.Passage?
-            do {
-                passage = try await cursor?.next()
-            } catch {
-                #if DEBUG
-                if !(error is CancellationError) {
-                    self.debugSpeechCaptureOutcome = "cursor_failed"
-                }
-                #endif
-                throw error
-            }
-            try Task.checkCancellation()
-            guard self.speechID == owner, self.reader === reader else {
-                #if DEBUG
-                self.debugSpeechCaptureOutcome = "revoked_after_cursor"
-                #endif
-                throw CancellationError()
-            }
-            guard let passage else {
-                #if DEBUG
-                self.debugSpeechCaptureOutcome = "cursor_empty"
-                #endif
-                return nil
-            }
-            #if DEBUG
-            self.debugSpeechCaptureOutcome = "captured"
-            #endif
-            return ReaderSpeechChunk(
-                text: passage.text,
-                follow: { [weak self] stillCurrent in
-                    self?.followSpeechPosition(passage.position, owner: owner, reader: reader, stillCurrent: stillCurrent)
-                },
-                locate: { [weak self] in
-                    guard let self, self.speechID == owner, self.reader === reader,
-                          !self.closing, self.closeTask == nil, !self.exitSaveFailed else { return }
-                    // Single-use. Navigation must not re-enter stop() during its own locate callback.
-                    self.speechFollowTask?.cancel()
-                    self.speechFollowTask = nil
-                    self.speechFollowAttemptID = nil
-                    self.deferredSpeechFollow = nil
-                    self.onSpeechRevoked = nil
-                    self.speechID = nil
-                    if self.suspending || self.suspended {
-                        self.pendingSpeechLocation = passage.position
-                    } else {
-                        self.navigateExplicitly(path: passage.position.path, fragment: nil, target: passage.position)
-                        self.speechRestoreID = owner
-                    }
-                }
-            )
-        }
-    }
-
-    private func followSpeechPosition(
-        _ position: EPUBReadingPosition,
-        owner: UUID,
-        reader: OpenedEPUBReader,
-        stillCurrent: @escaping @MainActor () -> Bool,
-        allowTokenRetry: Bool = true
-    ) {
-        guard speechID == owner, self.reader === reader,
-              !closing, closeTask == nil, !exitSaveFailed,
-              !autoRead.isRunning, stillCurrent() else {
-            return
-        }
-        speechFollowTask?.cancel()
-        speechFollowTask = nil
-        speechFollowAttemptID = nil
-        deferredSpeechFollow = nil
-        guard !suspending, !suspended, webView.interactionActive,
-              let token = presentationToken, let controller = webView.controller else {
-            deferredSpeechFollow = DeferredSpeechFollow(
-                owner: owner,
-                reader: reader,
-                position: position,
-                stillCurrent: stillCurrent
-            )
-            return
-        }
-        guard controller.renderedChapterPaths.contains(position.path) else {
-            navigateForSpeechFollow(to: position, owner: owner, reader: reader)
-            return
-        }
-        let attempt = UUID()
-        speechFollowAttemptID = attempt
-        speechFollowTask = Task { @MainActor [weak self] in
-            let outcome = await controller.inspectSpeechPosition(position, for: token, stillCurrent: stillCurrent)
-            guard let self, self.speechFollowAttemptID == attempt else { return }
-            self.speechFollowTask = nil
-            self.speechFollowAttemptID = nil
-            guard !Task.isCancelled, self.speechID == owner, self.reader === reader,
-                  !self.closing, self.closeTask == nil, !self.exitSaveFailed,
-                  !self.suspending, !self.suspended, !self.autoRead.isRunning,
-                  self.webView.interactionActive, stillCurrent() else {
-                return
-            }
-            guard self.presentationToken == token, self.webView.controller === controller else {
-                if self.presentationToken == nil {
-                    self.deferredSpeechFollow = DeferredSpeechFollow(
-                        owner: owner,
-                        reader: reader,
-                        position: position,
-                        stillCurrent: stillCurrent
-                    )
-                } else if allowTokenRetry {
-                    self.followSpeechPosition(
-                        position,
-                        owner: owner,
-                        reader: reader,
-                        stillCurrent: stillCurrent,
-                        allowTokenRetry: false
-                    )
-                }
-                return
-            }
-            switch outcome {
-            case .visible, .busy:
-                return
-            case .reveal(let point):
-                _ = controller.applySpeechReveal(to: point, for: token)
-            case .missing:
-                self.navigateForSpeechFollow(to: position, owner: owner, reader: reader)
-            case .unavailable:
-                if self.presentationToken == nil {
-                    self.deferredSpeechFollow = DeferredSpeechFollow(
-                        owner: owner,
-                        reader: reader,
-                        position: position,
-                        stillCurrent: stillCurrent
-                    )
-                }
-            }
-        }
-    }
-
-    private func navigateForSpeechFollow(
-        to position: EPUBReadingPosition,
-        owner: UUID,
-        reader: OpenedEPUBReader
-    ) {
-        guard speechID == owner, self.reader === reader,
-              !closing, closeTask == nil, !exitSaveFailed,
-              !suspending, !suspended, !autoRead.isRunning,
-              webView.interactionActive else {
-            return
-        }
-        navigateExplicitly(
-            path: position.path,
-            fragment: nil,
-            target: position,
-            searchCompletion: nil,
-            revokesSpeech: false
-        )
-    }
-
-    private func resumeSpeechFollowingIfReady() {
-        guard presentationToken != nil, webView.interactionActive else { return }
-        let deferred = deferredSpeechFollow
-        deferredSpeechFollow = nil
-        speech.restoreWhenVisible()
-        guard speechFollowTask == nil, presentationToken != nil,
-              let deferred, deferred.stillCurrent() else {
-            return
-        }
-        followSpeechPosition(
-            deferred.position,
-            owner: deferred.owner,
-            reader: deferred.reader,
-            stillCurrent: deferred.stillCurrent
-        )
     }
 
     func autoReadStep(from owner: EPUBNavigationToken, distance: CGFloat) -> AutoReadStep {
@@ -555,11 +261,10 @@ final class EPUBReaderViewModel: ObservableObject {
     init(bookID: String, service: LibraryService, readingMode: EPUBReadingMode? = nil,
          rendererCache: EPUBWarmRendererCache? = nil, openingIntent: ContinuousClock.Instant? = nil,
          processOpenOrdinal: Int? = nil, openingTitle: String? = nil, layoutMode: EPUBLayoutMode? = nil,
-         autoRead: AutoReadSession? = nil, speech: ReaderSpeechSession? = nil) {
+         autoRead: AutoReadSession? = nil) {
         self.bookID = bookID
         self.service = service
         self.autoRead = autoRead ?? AutoReadSession()
-        self.speech = speech ?? ReaderSpeechSession()
         self.rendererCache = rendererCache
         let retained = rendererCache?.take(bookID: bookID, service: service)
         rendererGeneration = retained?.generation ?? UUID()
@@ -625,7 +330,6 @@ final class EPUBReaderViewModel: ObservableObject {
         let selectionValue = id.map { EPUBUserFontPreference.selectionValue($0) }
         guard (id != userFontID || removedFromPresentation), id.map(EPUBUserFontPreference.validID) != false,
               let reader, let token = currentToken, ready, !closing, !suspended, !exitSaveFailed else { return }
-        revokeSpeech()
         let life = lifecycle
         navigationTask?.cancel()
         navigationTask = Task { @MainActor [weak self] in
@@ -761,7 +465,6 @@ final class EPUBReaderViewModel: ObservableObject {
 
     func retry() async {
         guard !closing, !exitSaveFailed else { return }
-        revokeSpeech()
         openingObservation.interrupt(.retry)
         openingPresentationSummary = openingObservation.summary
         if reader == nil {
@@ -793,7 +496,6 @@ final class EPUBReaderViewModel: ObservableObject {
         let nextIndex = index + direction.rawValue
         let paths = reader.publication.package.spine
         guard paths.indices.contains(nextIndex) else { return false }
-        detachSpeechFollow()
         // Close the old epoch's UI admission synchronously, before the task can suspend.
         ready = false
         currentToken = nil
@@ -853,21 +555,13 @@ final class EPUBReaderViewModel: ObservableObject {
     }
 
     private func navigateExplicitly(path: String, fragment: String?, target: EPUBReadingPosition?,
-                                    searchCompletion: SearchCompletion?, revokesSpeech: Bool = true) {
+                                    searchCompletion: SearchCompletion?) {
         guard let reader, !closing, !suspended, !exitSaveFailed,
               reader.publication.package.spine.contains(path) else {
             return
         }
         // Revoke old observations before scheduling: a queued scroll promotion must not
         // cancel this explicit user destination or overwrite its pending fragment.
-        if revokesSpeech {
-            revokeSpeech()
-        } else {
-            speechFollowTask?.cancel()
-            speechFollowTask = nil
-            speechFollowAttemptID = nil
-            deferredSpeechFollow = nil
-        }
         webView.controller?.cancelAutoPage()
         ready = false
         loading = true
@@ -906,7 +600,6 @@ final class EPUBReaderViewModel: ObservableObject {
                 navigationRequest?.layoutMode != layoutMode else { return }
         let targetPath = currentPath ?? currentPosition?.path ?? reader.publication.package.spine.first
         guard let path = targetPath else { return }
-        revokeSpeech()
         let preserved = currentPosition?.path == path ? currentPosition : nil
 
         settingsTask?.cancel()
@@ -967,9 +660,6 @@ final class EPUBReaderViewModel: ObservableObject {
     ) async {
         guard !Task.isCancelled, let reader, !closing, !suspended, !exitSaveFailed else { return }
         webView.controller?.cancelAutoPage()
-        speechFollowTask?.cancel()
-        speechFollowTask = nil
-        speechFollowAttemptID = nil
         promotionTask?.cancel()
         promotionTask = nil
         saveTask?.cancel()
@@ -1055,7 +745,6 @@ final class EPUBReaderViewModel: ObservableObject {
                 loading = false
                 recordRuntimeFontFallback(payload.authorStyleFallback, token: token)
                 userFontUnavailable = userFontID != nil && payload.userFontUnavailable
-                resumeSpeechFollowingIfReady()
                 return
             }
             let node = payload.restoredNode
@@ -1140,7 +829,6 @@ final class EPUBReaderViewModel: ObservableObject {
                     }
                     self.recordRuntimeFontFallback(payload.authorStyleFallback, token: expectedToken)
                     self.userFontUnavailable = self.userFontID != nil && payload.userFontUnavailable
-                    self.resumeSpeechFollowingIfReady()
                     if let started = self.openingStarted {
                         self.openingObservation.becameReady(expectedToken)
                         self.openingPresentationSummary = self.openingObservation.summary
@@ -1396,7 +1084,6 @@ final class EPUBReaderViewModel: ObservableObject {
     func suspend() async {
         guard !closing, !suspended, !suspending else { return }
         stopAutoRead()
-        suspendSpeechFollowing()
         suspending = true
         openingObservation.interrupt(.background)
         openingPresentationSummary = openingObservation.summary
@@ -1442,19 +1129,8 @@ final class EPUBReaderViewModel: ObservableObject {
             #endif
             return
         }
-        if !speech.isActive {
-            speech.restoreWhenVisible()
-        }
         suspended = false
         lifecycle = UUID()
-        if let target = pendingSpeechLocation {
-            #if DEBUG
-            debugResumeBranch = "speech_loc"
-            #endif
-            pendingSpeechLocation = nil
-            navigateExplicitly(path: target.path, fragment: nil, target: target)
-            return
-        }
         if reader == nil {
             #if DEBUG
             debugResumeBranch = "cold_load"
@@ -1484,7 +1160,6 @@ final class EPUBReaderViewModel: ObservableObject {
     func close() async -> Bool {
         if let closeTask { return await closeTask.value }
         stopAutoRead()
-        revokeSpeech()
         let task = Task { @MainActor in await self.performClose() }
         closeTask = task
         sceneReadyRevision &+= 1
@@ -1583,7 +1258,6 @@ final class EPUBReaderViewModel: ObservableObject {
 
     func leaveKeepingSavedPosition() async {
         stopAutoRead()
-        revokeSpeech()
         recordReopenReason(.abandoned)
         closing = true
         lifecycle = UUID()
