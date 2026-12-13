@@ -14,13 +14,19 @@ struct ReaderThemeUpdateTests {
         // The same UIColor objects created for the UI must accept trait
         // changes on a renderer thread. Resolving on the main actor alone
         // cannot reproduce the executor trap seen while searching an EPUB.
-        let result = await Task.detached { @Sendable in
-            let normal = UITraitCollection(accessibilityContrast: .normal)
-            let high = UITraitCollection(accessibilityContrast: .high)
-            let standard = edges.map { $0.resolvedColor(with: normal) }
-            let increased = edges.map { $0.resolvedColor(with: high) }
-            return (Thread.isMainThread, standard, increased, edges.map { $0.resolvedColor(with: normal) })
-        }.value
+        typealias Samples = (Bool, [UIColor], [UIColor], [UIColor])
+        let result: Samples = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { @Sendable in
+                // One synchronous callback keeps the thread check and all
+                // resolutions on the same worker without suspension.
+                let normal = UITraitCollection(accessibilityContrast: .normal)
+                let high = UITraitCollection(accessibilityContrast: .high)
+                let standard = edges.map { $0.resolvedColor(with: normal) }
+                let increased = edges.map { $0.resolvedColor(with: high) }
+                let restored = edges.map { $0.resolvedColor(with: normal) }
+                continuation.resume(returning: (Thread.isMainThread, standard, increased, restored))
+            }
+        }
         let (onMain, standard, increased, restored) = result
         #expect(!onMain)
         #expect(standard == restored)
