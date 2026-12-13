@@ -89,7 +89,17 @@ struct ContentView: View {
             Task { await model.releaseProcessingCache() }
         }
         .onChange(of: readerRoutes.presentation?.id) { id in
-            if id == nil { Task { await model.reload() } }
+            if id == nil {
+                #if DEBUG
+                ReaderHitProbeStore.traceExit(.shelfObserved)
+                #endif
+                Task {
+                    await model.reload()
+                    #if DEBUG
+                    ReaderHitProbeStore.traceExit(.shelfReloadFinished)
+                    #endif
+                }
+            }
         }
         .background {
             if let session = model.fileSelection {
@@ -224,6 +234,9 @@ struct ContentView: View {
     private func handleSavedReaderExit(routeID: UUID) {
         guard readerRoutes.presentation?.id == routeID else { return }
         readerRoutes.finishExit(routeID)
+        #if DEBUG
+        if readerRoutes.presentation == nil { ReaderHitProbeStore.traceExit(.routeReleased) }
+        #endif
     }
 
     private func managementOptions() -> some View {

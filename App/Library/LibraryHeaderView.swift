@@ -24,6 +24,7 @@ struct LibraryHeaderView: View {
     var canImport: Bool = false
     var onImport: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicType
     @Namespace private var filterNamespace
 
     private var showsInteractiveFilter: Bool {
@@ -31,27 +32,30 @@ struct LibraryHeaderView: View {
     }
 
     var body: some View {
+        let largeText = dynamicType.isAccessibilitySize
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
-                YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 43, animated: true)
+                if !largeText {
+                    YueJingBrandMark(tint: appearance.accent, sealTint: appearance.sealAccent, size: 43, animated: true)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("书架")
                         .font(.system(.title, design: .serif).weight(.bold))
                         .foregroundStyle(appearance.foreground)
                         .accessibilityAddTraits(.isHeader)
-                    Text(subtitle)
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !largeText { shelfSummary }
                 }
                 Spacer(minLength: 0)
                 if let onImport {
                     Button(action: onImport) {
-                        Label("导入", systemImage: "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
-                            .fixedSize(horizontal: true, vertical: true)
+                        Group {
+                            if largeText { Text("导入") }
+                            else { Label("导入", systemImage: "plus") }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .frame(minWidth: 44, minHeight: LibraryAppearance.minimumControlHeight)
+                        .fixedSize(horizontal: true, vertical: true)
                     }
                     .buttonStyle(AppControlButtonStyle(foreground: appearance.page, surface: appearance.accent))
                     .accessibilityLabel("导入书籍")
@@ -59,6 +63,9 @@ struct LibraryHeaderView: View {
                     .accessibilityHint("支持导入 TXT 与本地非 DRM 可重排 EPUB")
                 }
             }
+
+            // Keep the count out of the narrow gap between the emblem and import action.
+            if largeText { shelfSummary }
 
             if showsInteractiveFilter {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -72,6 +79,13 @@ struct LibraryHeaderView: View {
         }
         .padding(.top, 10)
         .padding(.bottom, 4)
+    }
+
+    private var shelfSummary: some View {
+        Text(subtitle)
+            .font(.caption.weight(.medium).monospacedDigit())
+            .foregroundStyle(appearance.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var subtitle: String {

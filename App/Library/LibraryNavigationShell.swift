@@ -98,14 +98,9 @@ struct LibraryNavigationShell<Shelf: View, Explore: View, Settings: View>: View 
                 } label: {
                     Group {
                         if dynamicType.isAccessibilitySize {
-                            VStack(spacing: 2) {
-                                Image(systemName: iconName)
-                                    .font(.body.weight(selected ? .semibold : .regular))
-                                    .accessibilityHidden(true)
-                                Text(item.title)
-                                    .font(.caption.weight(selected ? .semibold : .medium))
-                                    .lineLimit(1)
-                            }
+                            Text(item.title)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
                         } else {
                             HStack(spacing: 6) {
                                 Image(systemName: iconName)

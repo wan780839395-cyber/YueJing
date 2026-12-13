@@ -122,6 +122,10 @@
     {
       "name": "testEPUBTypographyNoCoverFallbackAndTXTIsolation",
       "file": "YueJingEPUBUITests/EPUBFlowUITests.swift"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testExistingBookmarkCancellationAndConfirmedDeletion"
     }
   ],
   "build_timeout_seconds": 900,
@@ -312,7 +316,7 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "60b392e54d9989391fa29d9e7f0d9736059b04a3303ab5ddb026192f386760a6",
+  "expanded_sha256": "5262e1ef5fcc28d965ec5d3723dbc8b48217e13078efca8534e1d6780817fd6c",
   "schedule": {
     "history": [
       {
@@ -341,50 +345,53 @@
         12
       ],
       "YueJingUI": [
-        9,
+        30,
+        25,
+        38,
         10,
-        13,
-        21,
-        23,
-        24,
-        26,
-        35,
-        46,
-        47,
-        49,
-        52
+        31,
+        34,
+        40,
+        42,
+        45,
+        50
       ],
       "YueJingUI-2": [
-        20,
-        22,
-        25,
-        28,
-        31,
-        32,
-        34,
-        36,
-        39,
-        41,
-        42,
-        43,
-        48,
-        51
-      ],
-      "YueJingUI-3": [
+        27,
+        26,
         8,
         11,
-        18,
-        19,
-        27,
-        29,
-        30,
+        21,
+        24,
+        32,
         33,
         37,
-        38,
-        40,
+        47,
+        49
+      ],
+      "YueJingUI-3": [
+        52,
+        9,
+        19,
+        20,
+        23,
+        35,
+        36,
+        41,
         44,
-        45,
-        50,
+        48
+      ],
+      "YueJingUI-4": [
+        29,
+        54,
+        13,
+        18,
+        22,
+        28,
+        39,
+        43,
+        46,
+        51,
         53
       ]
     }

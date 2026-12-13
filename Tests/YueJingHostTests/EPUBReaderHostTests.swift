@@ -956,6 +956,79 @@ struct EPUBReaderHostTests {
                 #expect(cold !== controller && cold.documentLoadCount == 0)
                 cold.detachCallbacks()
             }
+            try await verifyWarmRouteTransfer(fixture: fixture, bookID: receipt.book.id)
+        }
+    }
+
+    private func verifyWarmRouteTransfer(fixture: HostFixture, bookID: String) async throws {
+        let cache = EPUBWarmRendererCache()
+        defer { cache.discard() }
+        @MainActor
+        func route() -> (EPUBReaderViewModel, EPUBWebView, EPUBWebView.Mount) {
+            let model = EPUBReaderViewModel(bookID: bookID, service: fixture.service,
+                                            readingMode: .scroll, rendererCache: cache)
+            let id = UUID()
+            let bridge = EPUBWebView(
+                request: nil, preferences: model.preferences, handle: model.webView, routeID: id,
+                onSceneInteraction: { _ in }, onLocatorEvent: model.handleLocatorEvent,
+                onLoadFailure: model.handleLoadFailure, onInternalLink: model.navigateToInternalLink,
+                onChapterBoundary: model.turnChapter, onPreloadFailure: model.handlePreloadFailure,
+                interactionEnabled: false, toolIntent: { id }, onToolsInteraction: { _ in }
+            )
+            let mount = EPUBWebView.Mount()
+            mount.install(model.webView.makeController())
+            bridge.bind(mount)
+            return (model, bridge, mount)
+        }
+
+        let (first, oldBridge, oldMount) = route()
+        let renderer = try #require(oldMount.renderer)
+        defer { EPUBWebView.dismantleUIViewController(oldMount, coordinator: oldBridge.makeCoordinator()) }
+        try await fixture.withHostedController(oldMount) {
+            await first.load()
+            let initial = try #require(first.currentToken)
+            try await waitUntilReady(model: first, expectedToken: initial)
+            try await waitForChapterWindow(renderer, count: 3)
+            first.go(to: try #require(first.navigationItems.last))
+            try await waitForNewToken(model: first, previous: initial)
+            let destination = try #require(first.currentToken)
+            try await waitUntilReady(model: first, expectedToken: destination)
+            let before = try #require(await renderer.sampleVisibleNow())
+            try #require(before.visibleText.contains("EPUB_CH3_START"))
+            _ = try await renderer.evaluateLocatorJavaScriptForTesting("window.__routeDocument = document; true;")
+            try #require(await first.close())
+            #expect(oldMount.renderer == nil && renderer.parent == nil)
+            #expect(renderer.view.window == nil && renderer.hasParkedDocument)
+
+            // Hold the old route on screen until its replacement owns the same WebView.
+            let (second, newBridge, newMount) = route()
+            defer { EPUBWebView.dismantleUIViewController(newMount, coordinator: newBridge.makeCoordinator()) }
+            try #require(newMount.renderer === renderer)
+            try await fixture.withHostedController(newMount) {
+                try #require(oldMount.view.window != nil && newMount.view.window != nil)
+                #expect(renderer.parent === newMount && renderer.webView.window === newMount.view.window)
+                #expect(renderer.view.frame == newMount.view.bounds)
+                await second.load()
+                let fresh = try #require(second.currentToken)
+                #expect(fresh.sessionID != initial.sessionID && fresh.path == destination.path)
+                #expect(oldBridge.bind(oldMount) == nil)
+                #expect(oldBridge.bind(newMount) == nil)
+                let stale = oldBridge.makeCoordinator()
+                EPUBWebView.dismantleUIViewController(oldMount, coordinator: stale)
+                EPUBWebView.dismantleUIViewController(newMount, coordinator: stale)
+                let intent = renderer.toolIntent?()
+                #expect(intent == newBridge.routeID)
+                #expect(renderer.activeRequest?.token == fresh && renderer.parent === newMount)
+                try await waitUntilReady(model: second, expectedToken: fresh)
+                let after = try #require(await renderer.sampleVisibleNow())
+                #expect(after.visibleText.contains("EPUB_CH3_START") && after.path == before.path)
+                #expect(after.node == before.node && after.utf16Offset == before.utf16Offset)
+                let sameDOM = try await renderer.evaluateLocatorJavaScriptForTesting("document === window.__routeDocument;") as? Bool
+                #expect(sameDOM == true && renderer.documentLoadCount == 1 && renderer.closedDocumentReuseCount == 1)
+                #expect(await second.close())
+                #expect(renderer.parent == nil && renderer.webView.window == nil)
+                #expect(renderer.hasParkedDocument)
+            }
         }
     }
 

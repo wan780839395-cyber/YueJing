@@ -575,7 +575,17 @@ final class ReadingFlowUITests: XCTestCase {
             let probe = app.staticTexts["ui.fixture.shelf.scheme"]
             XCTAssertTrue(probe.waitForExistence(timeout: 15))
             XCTAssertTrue((probe.value as? String)?.contains("accessibility") == true)
-            open("UITest-Short-B", app, revealShelfRow: true)
+            XCTContext.runActivity(named: "大字书架 · 可滚动找到导入、搜索和目标书籍") { _ in
+                let shelf = app.scrollViews.firstMatch
+                let search = app.textFields["library.shelf.search"]
+                let importButton = app.buttons["导入书籍"]
+                revealSetting(importButton, app, in: shelf)
+                XCTAssertGreaterThanOrEqual(importButton.frame.height, 44)
+                revealSetting(search, app, in: shelf)
+                XCTAssertTrue(search.isHittable)
+                Self.captureEvidence(app, testName: name, stage: "large-text-shelf")
+                open("UITest-Short-B", app)
+            }
             XCTAssertGreaterThanOrEqual(app.buttons["reader.exit"].frame.height, 44)
             let dockDeadline = Date().addingTimeInterval(10)
             let directory = app.buttons["reader.tools.directory"]
@@ -866,47 +876,141 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    // Use a fresh library with one saved record. This path needs neither the name
+    // editor nor the jump button to work before it can test the confirmation dialog.
+    @MainActor func testExistingBookmarkCancellationAndConfirmedDeletion() {
+        withFixture(v1Fixture: "savedBookmark") { app in
+            let identifier = XCTContext.runActivity(named: "前置 · 打开预存短文书签") { _ in
+                open("UITest-Short-B", app)
+                openBookmarkPanel(app)
+                return namedBookmark("预存短文", app)
+            }
+            checkBookmarkDeletion(identifier, named: "预存短文", app)
+            closePanel(app); exitReader(app, shelfBook: "UITest-Short-B")
+            XCTContext.runActivity(named: "重启 · 原数据库中确认删除的书签不再出现") { _ in
+                app.terminate()
+                app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+                app.launch()
+                open("UITest-Short-B", app)
+                openBookmarkPanel(app)
+                XCTAssertTrue(app.staticTexts["reader.bookmarks.empty"].waitForExistence(timeout: 10))
+                XCTAssertEqual(bookmarkRows(app).count, 0)
+                XCTAssertFalse(app.buttons[identifier].exists)
+            }
+            closePanel(app); exitReader(app, shelfBook: "UITest-Short-B")
+        }
+    }
+
     @MainActor func testBookmarksAccessibilityCloseAndConfirmedDeletion() {
         withFixture(largeText: true) { app in
-            open("UITest-Short-B", app); openDirectory(app)
-            let section = app.buttons["reader.contents.bookmarks"]
-            waitHittable(section); section.tap()
-            let add = app.buttons["reader.bookmarks.add"]
-            let enabled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                add.exists && add.isHittable && add.isEnabled
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
-            add.tap()
-            saveBookmarkNameEditor("添加书签", name: "创建时短文", app)
-            let rows = app.buttons.matching(NSPredicate(format:
-                "identifier BEGINSWITH %@ AND NOT (identifier BEGINSWITH %@)",
-                "reader.bookmark.", "reader.bookmark.delete."))
-            XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
-            let identifier = rows.firstMatch.identifier
-            XCTAssertTrue(rows.firstMatch.label.contains("创建时短文"))
-            renameBookmark(identifier, to: "短文标记", app)
-            waitHittable(app.buttons["reader.panel.close"]); closePanel(app)
-            openDirectory(app); waitHittable(section); section.tap()
-            let saved = app.buttons[identifier]
-            XCTAssertTrue(saved.waitForExistence(timeout: 10))
-            XCTAssertTrue(saved.label.contains("短文标记"))
-            scrollTo(saved, in: bookmarkList(app)); saved.tap()
-            XCTAssertTrue(endMarker("UI-END-B", app).waitForExistence(timeout: 10))
-            showTools(app); openDirectory(app); waitHittable(section); section.tap()
-            let id = String(identifier.dropFirst("reader.bookmark.".count))
-            let delete = app.buttons["reader.bookmark.delete." + id]
-            scrollTo(delete, in: bookmarkList(app)); delete.tap()
-            let cancel = app.buttons["取消"]
-            waitHittable(cancel); cancel.tap()
-            XCTAssertTrue(saved.exists)
-            waitHittable(delete); delete.tap()
-            let confirm = app.buttons["reader.bookmarks.confirmDelete"]
-            waitHittable(confirm); confirm.tap()
-            XCTAssertTrue(app.staticTexts["reader.bookmarks.empty"].waitForExistence(timeout: 10))
-            XCTAssertEqual(rows.count, 0)
+            XCTContext.runActivity(named: "前置 · 大字书架找到短文并进入正文") { _ in
+                let probe = app.staticTexts["ui.fixture.shelf.scheme"]
+                XCTAssertTrue(probe.waitForExistence(timeout: 15))
+                XCTAssertTrue((probe.value as? String)?.contains("accessibility") == true)
+                open("UITest-Short-B", app)
+            }
+            XCTContext.runActivity(named: "前置 · 从目录打开书签") { _ in
+                openBookmarkPanel(app)
+            }
+            let identifier = XCTContext.runActivity(named: "创建 · 新书签显示输入的名称") { _ in
+                let add = app.buttons["reader.bookmarks.add"]
+                let enabled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    add.exists && add.isHittable && add.isEnabled
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
+                add.tap()
+                saveBookmarkNameEditor("添加书签", name: "创建时短文", app)
+                return namedBookmark("创建时短文", app)
+            }
+            XCTContext.runActivity(named: "重命名 · 关闭后重开仍是同一条书签") { _ in
+                renameBookmark(identifier, to: "短文标记", app)
+                waitHittable(app.buttons["reader.panel.close"]); closePanel(app)
+                openBookmarkPanel(app)
+                XCTAssertEqual(namedBookmark("短文标记", app), identifier)
+            }
+            XCTContext.runActivity(named: "跳转 · 返回短文正文并找到原书签") { _ in
+                let saved = app.buttons[identifier]
+                scrollTo(saved, in: bookmarkList(app)); saved.tap()
+                XCTAssertTrue(endMarker("UI-END-B", app).waitForExistence(timeout: 10))
+                let closed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    !app.buttons["reader.panel.close"].exists
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 10), .completed)
+                showTools(app); openBookmarkPanel(app)
+            }
+            checkBookmarkDeletion(identifier, named: "短文标记", app)
             Self.captureEvidence(app, testName: name, stage: "bookmarks-accessibility-deleted")
             closePanel(app); exitReader(app, shelfBook: "UITest-Short-B")
         }
+    }
+
+    @MainActor private func openBookmarkPanel(_ app: XCUIApplication) {
+        openDirectory(app)
+        let section = app.buttons["reader.contents.bookmarks"]
+        waitHittable(section); section.tap()
+    }
+
+    @MainActor private func bookmarkRows(_ app: XCUIApplication) -> XCUIElementQuery {
+        app.buttons.matching(NSPredicate(format:
+            "identifier BEGINSWITH %@ AND NOT (identifier BEGINSWITH %@)",
+            "reader.bookmark.", "reader.bookmark.delete."))
+    }
+
+    @MainActor private func namedBookmark(_ expected: String, _ app: XCUIApplication) -> String {
+        let rows = bookmarkRows(app)
+        let saved = rows.firstMatch
+        let lists = app.descendants(matching: .any).matching(identifier: "reader.bookmarks.list")
+        revealForTap(saved, in: lists.firstMatch)
+        XCTAssertEqual(lists.count, 1)
+        XCTAssertTrue(saved.exists)
+        XCTAssertTrue(saved.label.contains(expected))
+        XCTAssertEqual(rows.count, 1)
+        return saved.identifier
+    }
+
+    @MainActor private func checkBookmarkDeletion(_ identifier: String, named expected: String, _ app: XCUIApplication) {
+        let saved = app.buttons[identifier]
+        let id = String(identifier.dropFirst("reader.bookmark.".count))
+        let delete = app.buttons["reader.bookmark.delete." + id]
+        let confirm = app.buttons["reader.bookmarks.confirmDelete"]
+        XCTContext.runActivity(named: "取消删除 · 原书签及名称保留") { _ in
+            revealForTap(delete, in: bookmarkList(app)); delete.tap()
+            let cancel = app.buttons["取消"]
+            waitHittable(cancel)
+            XCTAssertTrue(confirm.exists)
+            cancel.tap()
+            waitHittable(delete)
+            XCTAssertFalse(confirm.exists)
+            revealForTap(saved, in: bookmarkList(app))
+            XCTAssertTrue(saved.exists)
+            XCTAssertTrue(saved.label.contains(expected))
+        }
+        XCTContext.runActivity(named: "确认删除 · 原条目消失，列表为空") { _ in
+            revealForTap(delete, in: bookmarkList(app)); delete.tap()
+            waitHittable(confirm); confirm.tap()
+            XCTAssertTrue(app.staticTexts["reader.bookmarks.empty"].waitForExistence(timeout: 10))
+            XCTAssertEqual(bookmarkRows(app).count, 0)
+            XCTAssertFalse(saved.exists)
+        }
+    }
+
+    // A lazy shelf or bookmark row may first materialize during scrolling.
+    // A gesture, lookup and the final hit test all use the same deadline.
+    @MainActor private func revealForTap(_ element: XCUIElement, in scroll: XCUIElement,
+                                         timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(timeout)
+        if element.exists && element.isHittable { return }
+        if scroll.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)) {
+            while Date() < deadline {
+                if element.exists && element.isHittable { return }
+                if element.exists && element.frame.midY < scroll.frame.midY {
+                    scroll.swipeDown(velocity: .slow)
+                } else {
+                    scroll.swipeUp(velocity: .slow)
+                }
+            }
+        }
+        waitHittable(element, timeout: max(0, deadline.timeIntervalSinceNow), file: file, line: line)
     }
 
     @MainActor private func renameBookmark(_ identifier: String, to name: String, _ app: XCUIApplication) {
@@ -979,7 +1083,7 @@ final class ReadingFlowUITests: XCTestCase {
             play.tap(); waitHittable(play); XCTAssertEqual(play.label, "暂停自动阅读")
             waitHittable(pace); pace.tap()
             let name = original == "快速" ? "适中" : "快速"
-            let choice = app.buttons[name].firstMatch; waitHittable(choice); choice.tap()
+            selectPace(name, control: pace, in: app)
             XCTAssertEqual(pace.value as? String, name)
             XCTAssertEqual(play.label, "暂停自动阅读")
             play.tap(); waitHittable(play); XCTAssertEqual(play.label, "自动阅读")
@@ -991,13 +1095,25 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertTrue(pausedPace.isEnabled)
             XCTAssertEqual(pausedPace.value as? String, name)
             pausedPace.tap()
-            let old = app.buttons[original].firstMatch
-            waitHittable(old)
-            old.tap()
+            selectPace(original, control: pausedPace, in: app)
             XCTAssertEqual(pace.value as? String, original)
             XCTAssertEqual(play.label, "自动阅读")
             exitReader(app)
         }
+    }
+
+    @MainActor private func selectPace(_ title: String, control: XCUIElement, in app: XCUIApplication) {
+        // The option label becomes the toolbar's value while the sheet dismisses.
+        // Share the original option deadline across discovery, one tap and the result.
+        let deadline = Date().addingTimeInterval(10)
+        let option = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
+        waitHittable(option, timeout: max(0, deadline.timeIntervalSinceNow))
+        option.tap()
+        let applied = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !option.exists && control.exists && control.isHittable && control.isEnabled && (control.value as? String) == title
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [applied], timeout: max(0, deadline.timeIntervalSinceNow)), .completed,
+                       "单次选速后应关闭选项并显示所选速度 \(title)")
     }
 
     @MainActor private func openDeveloperSwitch(_ app: XCUIApplication) -> XCUIElement {
@@ -1067,18 +1183,11 @@ final class ReadingFlowUITests: XCTestCase {
         }
         app.launch(); run(app)
     }
-    @MainActor private func open(_ title: String, _ app: XCUIApplication, revealShelfRow: Bool = false) {
+    @MainActor private func open(_ title: String, _ app: XCUIApplication) {
         let book = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
-        let shelfDeadline = Date().addingTimeInterval(20)
-        if revealShelfRow {
-            let shelf = app.scrollViews.containing(.textField, identifier: "library.shelf.search").firstMatch
-            for _ in 0..<4 where Date() < shelfDeadline {
-                if book.exists && book.isHittable { break }
-                guard shelf.exists else { break }
-                shelf.swipeUp(velocity: .slow)
-            }
-        }
-        waitHittable(book, timeout: max(0.01, shelfDeadline.timeIntervalSinceNow)); book.tap()
+        let shelf = app.scrollViews.containing(.textField, identifier: "library.shelf.search").firstMatch
+        revealForTap(book, in: shelf, timeout: 20)
+        book.tap()
         // Content and tools share the original 20-second post-tap budget.
         let deadline = Date().addingTimeInterval(20)
         let marker = title == "UITest-Long-A" ? "UI_A_C" : "UI-END-B"
@@ -1130,7 +1239,10 @@ final class ReadingFlowUITests: XCTestCase {
         if includeExitReadiness, hitProbeSessions[key] != nil, state == .runningForeground {
             captureHitProbe(app, key: key, prefix: prefix, deadline: probeDeadline)
         }
-        if includeExitReadiness, state != .notRunning, state != .unknown {
+        // In the timed path we already have the screenshot, app hit probe,
+        // hierarchy and live control checks. Reserve the extra sequential
+        // accessibility queries for failures outside the interaction budget.
+        if includeExitReadiness, probeDeadline == nil, state != .notRunning, state != .unknown {
             // Each query has its own interval. These observations are not an atomic snapshot.
             @MainActor func sample(_ label: String, _ read: @MainActor () -> String) -> String {
                 let startedAt = Date().timeIntervalSince1970
@@ -1299,32 +1411,56 @@ final class ReadingFlowUITests: XCTestCase {
         app.buttons["reader.panel.close"].tap()
         revealDockControl("reader.tools.settings", app, deadline: Date().addingTimeInterval(10))
     }
+    @MainActor private func exitCondition(_ predicate: NSPredicate, until deadline: Date) -> Bool {
+        guard deadline.timeIntervalSinceNow > 0 else { return false }
+        // Do not spend a polling interval waiting for an already reachable control.
+        if predicate.evaluate(with: nil) { return Date() <= deadline }
+        let pending = XCTNSPredicateExpectation(predicate: predicate, object: nil)
+        let result = XCTWaiter.wait(for: [pending], timeout: max(0, deadline.timeIntervalSinceNow))
+        return result == .completed && Date() <= deadline
+    }
+
     @MainActor private func exitReader(_ app: XCUIApplication, shelfBook title: String = "UITest-Long-A") {
         // Readiness and return-to-shelf share the original ten-second shelf-wait budget.
         let deadline = Date().addingTimeInterval(10)
         let key = Self.evidenceCase(name)
         Self.pendingExitEvidenceCases.insert(key)
-        if Self.hitProbeSessions[key] != nil {
+        let trace = Self.hitProbeSessions[key] != nil
+        if trace {
             Self.captureEvidence(app, testName: key, stage: "probe-after-show", includeExitReadiness: true, probeDeadline: deadline)
         }
         let exit = app.buttons["reader.exit"], settings = app.buttons["reader.tools.settings"]
         revealDockControl("reader.tools.settings", app, deadline: deadline)
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            exit.exists && exit.isHittable && settings.exists && settings.isHittable
-        }, object: nil)
-        let result = XCTWaiter.wait(for: [ready], timeout: max(0, deadline.timeIntervalSinceNow))
-        guard result == .completed else {
+        let ready = NSPredicate { _, _ in
+            let start = ProcessInfo.processInfo.systemUptime
+            let ok = exit.exists && exit.isHittable && settings.exists && settings.isHittable
+            if trace { print("EXIT_QUERY controls \(start) \(ProcessInfo.processInfo.systemUptime) ready=\(ok)") }
+            return ok
+        }
+        guard exitCondition(ready, until: deadline) else {
             Self.captureEvidence(app, testName: key, stage: "exit-not-hittable", includeExitReadiness: true)
-            XCTAssertEqual(result, .completed, "Both reading controls, including the exit target itself, must be hittable within the shared budget")
+            XCTFail("Both reading controls, including the exit target itself, must be hittable within the shared budget")
             return
         }
-        if Self.hitProbeSessions[key] != nil {
+        if trace {
             Self.captureEvidence(app, testName: key, stage: "exit-hittable", includeExitReadiness: true, probeDeadline: deadline)
         }
-        app.buttons["reader.exit"].tap()
-        // Verify the expected visible row, not a fixed book that can be offscreen at large text sizes.
-        waitHittable(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch,
-                     timeout: max(0, deadline.timeIntervalSinceNow))
+        if trace { print("EXIT_TAP start \(ProcessInfo.processInfo.systemUptime)") }
+        exit.tap()
+        if trace { print("EXIT_TAP returned \(ProcessInfo.processInfo.systemUptime)") }
+        let book = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        let returned = NSPredicate { _, _ in
+            let start = ProcessInfo.processInfo.systemUptime
+            let ok = book.exists && book.isHittable && book.isEnabled
+            if trace { print("EXIT_QUERY shelf \(start) \(ProcessInfo.processInfo.systemUptime) ready=\(ok)") }
+            return ok
+        }
+        guard exitCondition(returned, until: deadline) else {
+            Self.captureEvidence(app, testName: key, stage: "exit-shelf-not-ready", expectedBook: title,
+                                 includeExitReadiness: true)
+            XCTFail("退出后未在原共享时限内找到可点击的目标书籍 \(title)")
+            return
+        }
         XCTAssertFalse(app.staticTexts["暂时无法显示正文"].exists)
         Self.pendingExitEvidenceCases.remove(key)
         Self.hitProbeSequences.removeValue(forKey: key)
@@ -1386,13 +1522,14 @@ final class ReadingFlowUITests: XCTestCase {
         waitHittable(element)
     }
     @MainActor private func waitHittable(_ element: XCUIElement, timeout: TimeInterval = 10,
-                                       onFailure: (@MainActor () -> Void)? = nil) {
+                                         file: StaticString = #filePath, line: UInt = #line,
+                                         onFailure: (@MainActor () -> Void)? = nil) {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             element.exists && element.isHittable
         }, object: nil)
         let result = XCTWaiter.wait(for: [ready], timeout: timeout)
         if result != .completed { onFailure?() }
-        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(result, .completed, "目标控件未出现或无法点击", file: file, line: line)
     }
     private func assertSameFrame(_ actual: CGRect, _ expected: CGRect) {
         XCTAssertEqual(actual.minX, expected.minX, accuracy: 0.5); XCTAssertEqual(actual.minY, expected.minY, accuracy: 0.5)

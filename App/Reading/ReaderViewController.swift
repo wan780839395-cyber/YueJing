@@ -909,6 +909,15 @@ private final class ReadingTableView: UITableView {
 #if DEBUG
 @MainActor
 final class ReaderHitProbeStore {
+    enum ExitStage: String { case accepted, saved, saveFailed, routeReleased, shelfObserved, shelfReloadFinished }
+
+    // Correlate fixture-only native work with the runner's monotonic query times.
+    // No content, identifiers or storage paths are included.
+    static func traceExit(_ stage: ExitStage) {
+        guard legacyEnabled else { return }
+        NSLog("YUEJING_FIXTURE_EXIT %@ uptime=%.6f", stage.rawValue, ProcessInfo.processInfo.systemUptime)
+    }
+
     static var enabled: Bool { legacyEnabled || ReaderEntryProbe.enabled }
     static var legacyEnabled: Bool {
         ReadingUITestFixture.isRequested && ProcessInfo.processInfo.environment["YUEJING_READER_HIT_PROBE"] == "1"

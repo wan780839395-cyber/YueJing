@@ -493,10 +493,16 @@ struct ReaderScreen: View {
         var request: UUID?
         mutateTools { request = $0.beginExit() }
         guard let request else { return }
+        #if DEBUG
+        ReaderHitProbeStore.traceExit(.accepted)
+        #endif
         Task {
             let succeeded: Bool
             if keepingSavedPosition { await model.leaveKeepingSavedPosition(); succeeded = true }
             else { succeeded = await model.close() }
+            #if DEBUG
+            if !keepingSavedPosition { ReaderHitProbeStore.traceExit(succeeded ? .saved : .saveFailed) }
+            #endif
             var accepted = false
             mutateTools { accepted = $0.finishExit(request, succeeded: succeeded) }
             if accepted, succeeded { onExit() }

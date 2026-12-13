@@ -203,40 +203,14 @@ struct LibraryHeroBookCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 5) {
-                    Image(systemName: hasBeenRead ? "bookmark.fill" : "sparkles")
-                        .font(.caption2.weight(.semibold))
-                    Text(hasBeenRead ? "案头正读" : "新卷登阁")
-                        .font(.caption2.weight(.bold))
-                }
-                .foregroundStyle(hasBeenRead ? appearance.sealAccent : appearance.accent)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    (hasBeenRead ? appearance.sealSoft : appearance.accentSoft),
-                    in: Capsule()
-                )
-
-                Spacer(minLength: 8)
-
-                if let moonTier {
-                    LibraryArmillaryMoonView(tier: moonTier, appearance: appearance, size: 30)
-                        .padding(.vertical, -2)
-                }
-            }
-            .accessibilityHidden(true)
-            Group {
-                if dynamicType.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 14) {
-                        coverStageView
-                        detailsColumn
-                    }
-                } else {
-                    HStack(alignment: .center, spacing: 20) {
-                        coverStageView
-                        detailsColumn
-                    }
+            if dynamicType.isAccessibilitySize {
+                // Give the book title the full first line, above any artwork.
+                detailsColumn
+            } else {
+                statusRow
+                HStack(alignment: .center, spacing: 20) {
+                    coverStageView
+                    detailsColumn
                 }
             }
         }
@@ -277,6 +251,32 @@ struct LibraryHeroBookCard: View {
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
+    private var statusRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: hasBeenRead ? "bookmark.fill" : "sparkles")
+                    .font(.caption2.weight(.semibold))
+                Text(hasBeenRead ? "案头正读" : "新卷登阁")
+                    .font(.caption2.weight(.bold))
+            }
+            .foregroundStyle(hasBeenRead ? appearance.sealAccent : appearance.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                (hasBeenRead ? appearance.sealSoft : appearance.accentSoft),
+                in: Capsule()
+            )
+
+            Spacer(minLength: 8)
+
+            if let moonTier {
+                LibraryArmillaryMoonView(tier: moonTier, appearance: appearance, size: 30)
+                    .padding(.vertical, -2)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
     private var coverStageView: some View {
         ZStack(alignment: .bottom) {
             Ellipse()
@@ -306,6 +306,10 @@ struct LibraryHeroBookCard: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 6) {
+                if dynamicType.isAccessibilitySize {
+                    LibraryBookCoverView(book: book, appearance: appearance,
+                                         coverLoader: coverLoader, resolvedCoverKey: $resolvedCoverKey)
+                }
                 Text(LibraryBookMetrics.formatBadge(for: book, resolvedCoverKey: resolvedCoverKey))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(book.format == .epub ? appearance.accent : appearance.secondary)
@@ -315,6 +319,11 @@ struct LibraryHeroBookCard: View {
                         book.format == .epub ? appearance.accentSoft : appearance.subtleSurface,
                         in: Capsule()
                     )
+                if dynamicType.isAccessibilitySize, let moonTier {
+                    Spacer(minLength: 0)
+                    LibraryArmillaryMoonView(tier: moonTier, appearance: appearance, size: 30)
+                        .accessibilityHidden(true)
+                }
             }
 
             if showsEditionDetails {
@@ -334,7 +343,10 @@ struct LibraryHeroBookCard: View {
             }
 
             if let date = book.lastReadAt {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                let dateLayout = dynamicType.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 5))
+                dateLayout {
                     Text("最近阅读")
                     Text(Date(timeIntervalSince1970: date), style: .date)
                 }

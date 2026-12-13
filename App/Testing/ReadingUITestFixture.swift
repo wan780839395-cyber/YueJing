@@ -47,6 +47,23 @@ enum ReadingUITestFixture {
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
         #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "savedBookmark",
+           ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
+            // Exercise deletion without relying on the add/rename UI or any prior test.
+            guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
+                throw FixtureError.missingBook
+            }
+            let reader = try await service.openReader(id: book.id, budget: ReaderStoragePolicy.budget())
+            do {
+                let anchor = ReadingAnchor(bookID: book.id, versionID: book.versionID,
+                                           rawByteOffset: reader.source.metadata.bomByteCount)
+                _ = try await reader.addBookmark(at: anchor, name: "预存短文", request: BookmarkRequest())
+            } catch {
+                try? await reader.close()
+                throw error
+            }
+            try await reader.close()
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "imagePreview" {
             guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else { throw FixtureError.missingBook }
             let scene = try await service.startStory(book: book, roleKind: .original, roleName: "合成画师", premise: "", profile: nil, customOpening: "窗边。\n[img: fixture-window]")

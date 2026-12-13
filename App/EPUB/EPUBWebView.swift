@@ -203,6 +203,9 @@ final class EPUBWebViewHandle {
         pendingModelScene = nil
         controller = nil // Old SwiftUI dismantle must not invalidate a transferred renderer.
         latestPayload = nil
+        // SwiftUI can retain the outgoing route until after a quick reopen. Finish
+        // UIKit containment before the parked renderer becomes available to take.
+        (value.parent as? EPUBWebView.Mount)?.unmount()
     }
 
     func attach(_ value: EPUBWebViewController) {
@@ -777,7 +780,8 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         lastReadinessFailure = "就绪截止阶段：\(readinessPhase.rawValue)；邻章任务：\(windowInFlight)；运动中：\(nativeScrollActive)。预算未延长，原记录保留。"
         #if DEBUG && targetEnvironment(simulator)
         if EPUBUITestFixture.isRequested {
-            print("EPUB_FIXTURE_DEADLINE phase=\(debugReadinessPhase) nav=\(debugNavigationOutcome) configure=\(debugConfigureOutcome) locator=\(debugLastLocatorKind) pending=\(pendingPresentationToken == token)")
+            print("EPUB_FIXTURE_DEADLINE phase=\(debugReadinessPhase) nav=\(debugNavigationOutcome) configure=\(debugConfigureOutcome) locator=\(debugLastLocatorKind) pending=\(pendingPresentationToken == token)" +
+                  " apply=\(debugApplyPath) rebase=\(debugRebaseOutcome) mounted=\(webView?.window != nil) hidden=\(webView?.isHidden == true)")
         }
         #endif
         failReadiness(for: token, error: URLError(.timedOut))
@@ -1828,6 +1832,33 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
 /// SwiftUI bridge for EPUBWebViewController.
 @MainActor
 struct EPUBWebView: UIViewControllerRepresentable {
+    /// SwiftUI owns this route's container. Only its rendering child (including the
+    /// verified WKWebView and DOM) can move to a subsequent route.
+    @MainActor
+    final class Mount: UIViewController {
+        var renderer: EPUBWebViewController? { children.first as? EPUBWebViewController }
+
+        func activeRenderer(for handle: EPUBWebViewHandle) -> EPUBWebViewController? {
+            guard let renderer, handle.controller === renderer else { return nil }
+            return renderer
+        }
+
+        func install(_ controller: EPUBWebViewController) {
+            addChild(controller)
+            controller.view.frame = view.bounds
+            controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(controller.view)
+            controller.didMove(toParent: self)
+        }
+
+        func unmount() {
+            guard let renderer else { return }
+            renderer.willMove(toParent: nil)
+            renderer.viewIfLoaded?.removeFromSuperview()
+            renderer.removeFromParent()
+        }
+    }
+
     @MainActor
     final class Coordinator {
         let handle: EPUBWebViewHandle
@@ -1854,8 +1885,17 @@ struct EPUBWebView: UIViewControllerRepresentable {
         Coordinator(handle: handle)
     }
 
-    func makeUIViewController(context: Context) -> EPUBWebViewController {
-        let controller = handle.makeController()
+    func makeUIViewController(context: Context) -> Mount {
+        let mount = Mount()
+        mount.install(handle.makeController())
+        bind(mount)
+        return mount
+    }
+
+    @discardableResult
+    func bind(_ mount: Mount) -> EPUBWebViewController? {
+        guard let controller = mount.activeRenderer(for: handle) else { return nil }
+        handle.configureSceneAuthority(controller, routeID: routeID, onChange: onSceneInteraction)
         controller.onLocatorEvent = onLocatorEvent
         controller.onLoadFailure = onLoadFailure
         controller.onInternalLink = onInternalLink
@@ -1865,28 +1905,18 @@ struct EPUBWebView: UIViewControllerRepresentable {
         controller.toolIntent = toolIntent
         controller.onToolsInteraction = onToolsInteraction
         controller.applyTheme(preferences.theme)
-        handle.configureSceneAuthority(controller, routeID: routeID, onChange: onSceneInteraction)
         return controller
     }
 
-    func updateUIViewController(_ controller: EPUBWebViewController, context: Context) {
-        guard handle.controller === controller else { return }
-        handle.configureSceneAuthority(controller, routeID: routeID, onChange: onSceneInteraction)
-        controller.onLocatorEvent = onLocatorEvent
-        controller.onLoadFailure = onLoadFailure
-        controller.onInternalLink = onInternalLink
-        controller.onChapterBoundary = onChapterBoundary
-        controller.onPreloadFailure = onPreloadFailure
-        controller.interactionEnabled = interactionEnabled
-        controller.toolIntent = toolIntent
-        controller.onToolsInteraction = onToolsInteraction
-        controller.applyTheme(preferences.theme)
-        if let request {
+    func updateUIViewController(_ mount: Mount, context: Context) {
+        if let controller = bind(mount), let request {
             controller.apply(request)
         }
     }
 
-    static func dismantleUIViewController(_ controller: EPUBWebViewController, coordinator: Coordinator) {
+    static func dismantleUIViewController(_ mount: Mount, coordinator: Coordinator) {
+        guard let controller = mount.activeRenderer(for: coordinator.handle) else { return }
         coordinator.handle.detach(controller)
+        mount.unmount()
     }
 }
