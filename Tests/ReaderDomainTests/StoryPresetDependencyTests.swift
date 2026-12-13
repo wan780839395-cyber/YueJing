@@ -125,6 +125,17 @@ struct StoryPresetDependencyTests {
         #expect(!String(describing: scan).contains("fixture.invalid"))
         #expect(StoryPresetScriptScan.analyze("/* no close").hasIncompleteSyntax)
         #expect(StoryPresetScriptScan.analyze("const sample = 'fetch(url)'; // document.body").dependencies.isEmpty)
+        let projected = StoryPresetScriptScan.analyze("""
+            const active = SillyTavern.getContext();
+            active.loadWorldInfo(name); active.renameChat(newName); active.sendStreamingRequest(value);
+            active.openThirdPartyExtensionMenu(); active.getTokenCount(message);
+            active.eventSource.on(tavern_events.MESSAGE_SWIPE_DELETED, update);
+            active.unknownAction(); _.debounce(fn); Popper.createPopper(); element.css('color', null);
+            """)
+        #expect(projected.unmappedCalls == ["getContext().unknownAction"])
+        #expect(projected.dependencies.isSuperset(of: [.worldBook, .chat, .model, .events]))
+        #expect(projected.libraryNames == ["lodash / _", "Popper"])
+        #expect(projected.eventNames == ["MESSAGE_SWIPE_DELETED"])
         let writes = StoryPresetScriptScan.analyze("""
             TavernHelper.savePreset('current', body);
             TavernHelper.saveMetadata();

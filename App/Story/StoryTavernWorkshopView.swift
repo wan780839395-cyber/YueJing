@@ -3,38 +3,6 @@ import ReaderDomain
 import SwiftUI
 import UIKit
 
-/// Persisted user preference for background recurring story analysis (`StoryRecurringTaskPlugin`).
-/// Defaults to disabled so no extra model request is ever sent without explicit opt-in.
-enum StoryRecurringAnalysisSettings {
-    static let enabledKey = "story.recurringAnalysis.enabled"
-    static let intervalKey = "story.recurringAnalysis.interval"
-    static let customPromptKey = "story.recurringAnalysis.customPrompt"
-    static let intervalOptions = [3, 5, 10]
-    static let defaultInterval = 5
-
-    static func normalizedInterval(_ value: Int) -> Int {
-        intervalOptions.contains(value) ? value : defaultInterval
-    }
-
-    static func customPrompt(defaults: UserDefaults = .standard) -> String? {
-        let raw = defaults.string(forKey: customPromptKey) ?? ""
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    static func makePlugin(defaults: UserDefaults = .standard) -> StoryRecurringTaskPlugin {
-        let enabled = defaults.bool(forKey: enabledKey)
-        let storedInterval = defaults.integer(forKey: intervalKey)
-        let interval = normalizedInterval(storedInterval)
-        let customTemplate = customPrompt(defaults: defaults)
-        return StoryRecurringTaskPlugin(
-            every: interval,
-            enabled: enabled,
-            customPromptTemplate: customTemplate
-        )
-    }
-}
-
 /// Persisted user preference for story Function Calling (`StoryTavernConfiguration.toolModeEnabled`).
 /// Defaults to disabled so tool definitions are only sent when explicitly opted in.
 enum StoryTavernToolModeSettings {
@@ -488,7 +456,7 @@ struct StoryTavernWorkshopView: View {
                 switch destination {
                 case .plugins:
                     StoryPluginListView(
-                        model: model,
+                        service: model.service,
                         appearance: appearance,
                         sessionID: sessionID
                     )
@@ -998,7 +966,7 @@ struct StoryTavernWorkshopView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text(entry.content)
+            Text(verbatim: StoryLongTextDisclosure.excerpt(entry.content))
                 .font(.footnote)
                 .foregroundStyle(entry.enabled ? appearance.foreground.opacity(0.9) : appearance.secondary)
                 .lineLimit(4)
@@ -1311,7 +1279,7 @@ struct StoryTavernWorkshopView: View {
             if let source = action.quickReply {
                 DisclosureGroup(source.setName.isEmpty ? "原始动作与触发条件" : "来自 \(source.setName)") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(source.message).font(.caption.monospaced()).textSelection(.enabled)
+                        StorySelectablePassage(title: "原始快捷动作", text: source.message, monospaced: true)
                         Toggle("在输入框上方显示", isOn: Binding(
                             get: { action.isVisible },
                             set: { changeQuickReply(action.id, visible: $0) }
@@ -1818,9 +1786,10 @@ struct StoryTavernWorkshopView: View {
 /// Structured so additional native plugins can be mounted with dedicated settings views.
 @MainActor
 struct StoryPluginListView: View {
-    @ObservedObject var model: LibraryViewModel
+    let service: LibraryService?
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
+    var workshopOffer: StoryPluginWorkshopOffer? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
@@ -1950,7 +1919,7 @@ struct StoryPluginListView: View {
             switch destination {
             case .xiaoBaiXSettings:
                 StoryXiaoBaiXSettingsView(
-                    model: model,
+                    service: service,
                     appearance: appearance,
                     sessionID: sessionID
                 )
@@ -1959,6 +1928,25 @@ struct StoryPluginListView: View {
     }
 
     var body: some View {
+        if let workshopOffer {
+            // Present just the existing URL form. The plugin cannot open a
+            // second host, enable itself, or skip the storage/rollback path.
+            remoteForm(offer: workshopOffer)
+        } else {
+            AnyView(pluginSheets)
+        }
+    }
+
+    private func remoteForm(offer: StoryPluginWorkshopOffer? = nil) -> some View {
+        StoryRemotePluginInstallSheet(appearance: appearance, offer: offer) { results in
+            try handleRemoteInstallResults(results)
+            if let receipt = results.first?.repositoryReceipt, let summary = importFeedbackMessage {
+                importFeedbackMessage = summary + receipt
+            }
+        }
+    }
+
+    private var pluginSheets: some View {
         AnyView(pluginPage)
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
@@ -1970,7 +1958,7 @@ struct StoryPluginListView: View {
         }
         .sheet(item: $activeScriptWebViewPlugin) { plugin in
             StoryInstalledPluginPanel(
-                sessionID: sessionID, plugin: plugin, service: model.service, appearance: appearance,
+                sessionID: sessionID, plugin: plugin, service: service, appearance: appearance,
                 buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? []
             )
         }
@@ -1998,17 +1986,12 @@ struct StoryPluginListView: View {
             }
         }
         .sheet(isPresented: $isPresentingRemoteInstallSheet) {
-            StoryRemotePluginInstallSheet(appearance: appearance) { results in
-                try handleRemoteInstallResults(results)
-                if let receipt = results.first?.repositoryReceipt, let summary = importFeedbackMessage {
-                    importFeedbackMessage = summary + receipt
-                }
-            }
+            remoteForm()
         }
         .sheet(isPresented: $isPresentingUniversalHost) {
             if let sessionID {
                 StoryUniversalExtensionsHostSheet(
-                    sessionID: sessionID, service: model.service, appearance: appearance
+                    sessionID: sessionID, service: service, appearance: appearance
                 )
             } else {
                 Text("请进入剧场，再打开当前会话的扩展宿主。").padding()
@@ -2132,7 +2115,7 @@ struct StoryPluginListView: View {
                 }
             }
         } label: {
-            StoryWorkshopInstallLabel(title: "导入共享库", detail: "扩展依赖的单文件库 · JS 或 MJS", symbol: "shippingbox",
+            StoryWorkshopInstallLabel(title: "导入共享库", detail: "已内置 Lodash 等酒馆基础库 · 可用 JS 或 MJS 补充或替换", symbol: "shippingbox",
                                       appearance: appearance, fullWidth: true)
         }
         .buttonStyle(YuePressStyle())
@@ -2340,7 +2323,7 @@ struct StoryPluginListView: View {
 
                 let scriptButtons = metadata?.scriptButtons ?? []
                 if hasScriptSource && StoryTavernLibrary.isLibrary(plugin.id) {
-                    Text("启用后可读写常驻网页内容。手动的独立脚本面板不会加载共享库。")
+                    Text("自选库启用后可读写常驻网页，并优先于同名内置库。手动的独立脚本面板只加载内置库。")
                         .font(.caption2).foregroundStyle(appearance.secondary)
                 } else if hasScriptSource {
                     Text(StoryDeclarativePluginSettings.scriptNotice)
@@ -2478,7 +2461,7 @@ struct StoryPluginListView: View {
             return
         }
         if let sessionID,
-           let service = model.service,
+           let service,
            (!result.variableUpdates.isEmpty || !result.removedVariables.isEmpty) {
             do {
                 var merged = currentVariables
@@ -2849,6 +2832,21 @@ struct StoryPluginListView: View {
             return raw
         }()
 
+        // A source reference can be optional or bundled. Offer guidance only,
+        // without changing library order, enabling plugins or fetching code.
+        defer {
+            let missing = result.referencedLibraries.filter { name in
+                guard !StoryTavernLibrary.bundled.contains(name),
+                      let library = try? StoryTavernLibrary(name: name, style: .classic) else { return false }
+                return !importedPlugins.contains(where: { $0.id == library.id && $0.enabled })
+            }
+            if !missing.isEmpty, let message = importFeedbackMessage {
+                let names = missing.joined(separator: "、")
+                importFeedbackIsNotice = true
+                importFeedbackMessage = message + " 入口引用了 \(names)。若扩展没有自带，请用「导入共享库」添加并在本局先启用这些库。"
+            }
+        }
+
         if let suite = normalizedSuite {
             pluginSuiteMap[spec.id] = suite
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
@@ -2940,8 +2938,11 @@ struct StoryPluginListView: View {
         // the current display data and grants when backing up the outgoing copy.
         let light = StoryDeclarativePluginSettings.loadLight()
         let wasEnabled = light.first { $0.id == incoming.id }?.enabled == true
-        if pluginLoadTask != nil || reviewedInstallations != StoryDeclarativePluginSettings.installationIDs
-            || Set(light.map(\.id)) != Set(importedPlugins.map(\.id)) {
+        // The panel's compact URL form never displays or edits the plugin
+        // list. Do not read every installed script or inspect every rollback.
+        if workshopOffer == nil && (pluginLoadTask != nil ||
+            reviewedInstallations != StoryDeclarativePluginSettings.installationIDs ||
+            Set(light.map(\.id)) != Set(importedPlugins.map(\.id))) {
             importedPlugins = StoryDeclarativePluginSettings.loadAll()
             reviewedInstallations = StoryDeclarativePluginSettings.installationIDs
             rollbackIDs = Set(importedPlugins.compactMap {
@@ -2959,6 +2960,7 @@ struct StoryPluginListView: View {
         else { rollbackIDs.remove(spec.id) }
         if !spec.enabled { StoryDeclarativePluginSettings.installationIDs[spec.id] = UUID() }
         reviewedInstallations[spec.id] = StoryDeclarativePluginSettings.installationIDs[spec.id]
+        workshopOffer?.recordSave()
         if wasEnabled && !spec.enabled { StoryPersistentWebHostPool.shared.revokeLoadedScripts() }
         if let existingIndex = importedPlugins.firstIndex(where: { $0.id == spec.id }) {
             importedPlugins[existingIndex] = spec
@@ -3034,7 +3036,7 @@ struct StoryXiaoBaiXSettingsView: View {
         var id: String { rawValue }
     }
 
-    @ObservedObject var model: LibraryViewModel
+    let service: LibraryService?
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
 
@@ -3110,20 +3112,13 @@ struct StoryXiaoBaiXSettingsView: View {
                             scheduledTasksEnabled: $scheduledTasksEnabled,
                             recurringAnalysisEnabled: $recurringAnalysisEnabled,
                             recurringAnalysisInterval: $recurringAnalysisInterval,
-                            customAnalysisPrompt: $customAnalysisPrompt,
-                            onDisableRecurring: {
-                                if let sessionID, let service = model.service {
-                                    Task {
-                                        await service.cancelStoryAnalyses(sessionID: sessionID)
-                                    }
-                                }
-                            }
+                            customAnalysisPrompt: $customAnalysisPrompt
                         )
 
                         StoryPresetScheduledTasksSheet(
                             sessionID: sessionID ?? UUID(),
                             presetID: effectiveGlobalPresetID,
-                            service: model.service,
+                            service: service,
                             appearance: appearance,
                             embedded: true,
                             hasActiveSession: sessionID != nil
@@ -3174,7 +3169,7 @@ struct StoryXiaoBaiXSettingsView: View {
         .accessibilityIdentifier("story.tavern.plugins.xiaobaix.settings")
         .sheet(item: $activeScriptPlugin) { plugin in
             StoryInstalledPluginPanel(
-                sessionID: sessionID, plugin: plugin, service: model.service, appearance: appearance,
+                sessionID: sessionID, plugin: plugin, service: service, appearance: appearance,
                 buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? []
             )
         }
@@ -3193,7 +3188,7 @@ struct StoryXiaoBaiXSettingsView: View {
             pluginMetadataMap = localSnapshot.1
             activeSummaryModelName = localSnapshot.2
             savedTextProfileCount = localSnapshot.3
-            if let service = model.service {
+            if let service {
                 regexRules = (try? await service.storyRegexRules(sessionID: sessionID)) ?? []
                 if let sessionID,
                    let sessions = try? await service.store.storySessions(),
@@ -3799,7 +3794,6 @@ private struct StoryXiaoBaiXRecurringSectionCard: View {
     @Binding var recurringAnalysisEnabled: Bool
     @Binding var recurringAnalysisInterval: Int
     @Binding var customAnalysisPrompt: String
-    let onDisableRecurring: () -> Void
 
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
@@ -3920,11 +3914,6 @@ private struct StoryXiaoBaiXRecurringSectionCard: View {
                 RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous)
                     .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.5)
                     .allowsHitTesting(false)
-            }
-            .onChange(of: recurringAnalysisEnabled) { enabled in
-                if !enabled {
-                    onDisableRecurring()
-                }
             }
         }
         .accessibilityIdentifier("story.tavern.recurringAnalysis.card")
@@ -4484,8 +4473,18 @@ private struct StoryQuickActionEditorSheet: View {
 @MainActor
 private struct StoryRemotePluginInstallSheet: View {
     let appearance: LibraryAppearance
+    let offer: StoryPluginWorkshopOffer?
     let onInstalled: ([StoryRemotePluginInstallResult]) throws -> Void
-    @State private var urlText = ""
+    @State private var urlText: String
+
+    init(appearance: LibraryAppearance, offer: StoryPluginWorkshopOffer? = nil,
+         onInstalled: @escaping ([StoryRemotePluginInstallResult]) throws -> Void) {
+        self.appearance = appearance
+        self.offer = offer
+        self.onInstalled = onInstalled
+        _urlText = State(initialValue: offer?.suggestion ?? "")
+    }
+
     @FocusState private var editingAddress: Bool
     @State private var isInstalling = false
     @State private var errorMessage: String?
@@ -4510,6 +4509,13 @@ private struct StoryRemotePluginInstallSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if offer != nil {
+                        Label("链接由当前扩展建议。请核对来源，点安装后才会下载。新插件需在工坊手动启用。",
+                              systemImage: "link")
+                            .font(.callout)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         StoryFittingRow {
                             HStack(spacing: 10) {
@@ -4729,10 +4735,16 @@ private struct StoryRemotePluginInstallSheet: View {
                 }
             }
             do {
+                try Task.checkCancellation()
+                try offer?.authorize()
                 let results = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: targetURL)
                 guard !Task.isCancelled, installGeneration == generation else { return }
+                try offer?.authorize()
+                guard !results.isEmpty else { throw URLError(.cannotDecodeContentData) }
                 try onInstalled(results)
-                dismiss()
+                if let offer { offer.complete(true) } else { dismiss() }
+            } catch is StoryPluginCommandIssue {
+                errorMessage = "原故事面板已关闭或正在处理其他操作，未安装。请重新打开安装页。"
             } catch is CancellationError {
                 return
             } catch let urlError as URLError where urlError.code == .cancelled {

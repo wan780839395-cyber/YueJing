@@ -61,45 +61,28 @@ struct StoryConfigActionRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let isHighlighted: Bool
 
-    private var copy: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.callout.weight(.medium)).foregroundStyle(appearance.foreground)
-            Text(subtitle).font(.footnote).foregroundStyle(appearance.secondary)
-        }
-        .multilineTextAlignment(.leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private var value: some View {
         Text(badgeText).font(.footnote.monospacedDigit())
             .foregroundStyle(isHighlighted ? appearance.accent : appearance.secondary)
             .accessibilityLabel(badgeText)
     }
 
-    private var stackedCopy: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            copy
-            value.fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
-        }
-    }
-
     var body: some View {
+        let inlineBadge = !badgeText.isEmpty && typeSize <= .large && badgeText.dropFirst(5).isEmpty
         HStack(alignment: .center, spacing: 12) {
             StorySettingIcon(name: icon, appearance: appearance)
-            if badgeText.isEmpty {
-                copy
-            } else if typeSize > .large || badgeText.count > 5 {
-                stackedCopy
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        copy.frame(minWidth: 136, idealWidth: 136, maxWidth: .infinity, alignment: .leading)
-                        value.fixedSize(horizontal: true, vertical: false)
-                    }
-                    stackedCopy
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(title).font(.callout.weight(.medium)).foregroundStyle(appearance.foreground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if inlineBadge { value }
                 }
+                Text(subtitle).font(.footnote).foregroundStyle(appearance.secondary)
+                if !inlineBadge && !badgeText.isEmpty { value }
             }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right")
                 .font(.caption2.weight(.semibold)).foregroundStyle(appearance.secondary.opacity(0.6))
                 .fixedSize().accessibilityHidden(true)
@@ -234,6 +217,41 @@ struct StoryConfigCardQuickStartBar: View {
 
 // MARK: - Shared Level-2 Subpage: 正文生图与导演规则
 
+/// Only display names cross back to the settings UI. Changing the follow-chat
+/// switch can then update the label without another trip through the keychain.
+struct StoryIllustrationRouteSummary: Equatable, Sendable {
+    enum Role: Equatable, Sendable { case chat, summary, director, image }
+
+    let inlineModel: String?
+    let imageModel: String?
+    private let dedicated: Bool
+    private let director: String?
+
+    func directorLabel(followChat: Bool) -> String? {
+        if dedicated { return director.map { "专用 · \($0)" } }
+        if let director { return "摘要 · \(director)" }
+        return followChat ? inlineModel.map { "主对话 · \($0)" } : nil
+    }
+
+    static func load(
+        hasDedicated: @Sendable () -> Bool = {
+            StoryFeatureModelRouting.profileID(for: .illustrationDirector) != nil
+        },
+        model: @Sendable (Role) -> String? = { role in
+            switch role {
+            case .chat: return (try? StoryModelVault.load())?.model
+            case .summary: return (try? StoryModelVault.loadSummaryConfiguration())?.model
+            case .director: return StoryModelVault.resolveFeatureConfiguration(for: .illustrationDirector)?.model
+            case .image: return (try? StoryImageModelVault.load())?.model
+            }
+        }
+    ) async -> Self {
+        let dedicated = hasDedicated()
+        return Self(inlineModel: model(.chat), imageModel: model(.image),
+                    dedicated: dedicated, director: model(dedicated ? .director : .summary))
+    }
+}
+
 @MainActor
 struct StoryIllustrationSettingsSubpage: View {
     let appearance: LibraryAppearance
@@ -246,29 +264,24 @@ struct StoryIllustrationSettingsSubpage: View {
     @AppStorage(StoryInlineImageGuidance.autoIllustrateKey) private var automaticDirection = true
     @AppStorage(StoryInlineImageGuidance.modeKey) private var mode = StoryInlineImageGuidance.mode().rawValue
     @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var followChat = false
-    @State private var inlineModel: String?
-    @State private var directorModel: String?
-    @State private var imageModel: String?
+    @State private var routes: StoryIllustrationRouteSummary?
+    @State private var routeRevision = UUID()
     @State private var isPresentingImageStylePicker = false
 
-    private func refreshRoutes() {
-        if StoryFeatureModelRouting.profileID(for: .illustrationDirector) != nil {
-            directorModel = StoryModelVault.resolveFeatureConfiguration(for: .illustrationDirector).map { "专用 · \($0.model)" }
-        } else if let summary = try? StoryModelVault.loadSummaryConfiguration() {
-            directorModel = "摘要 · \(summary.model)"
-        } else if followChat, let chat = try? StoryModelVault.load() {
-            directorModel = "主对话 · \(chat.model)"
-        } else {
-            directorModel = nil
-        }
-        inlineModel = (try? StoryModelVault.load())?.model
-        imageModel = (try? StoryImageModelVault.load())?.model
+    private var imageRoute: String {
+        guard let routes else { return "正在读取生图配置…" }
+        return routes.imageModel.map { "生图 · \($0)" } ?? "未配置生图模型"
     }
 
     private var directorRoute: String {
         switch StoryInlineImageGuidance.Mode(rawValue: mode) {
-        case .directorAPI: return directorModel ?? "未配置导演模型"
-        case .inline: return inlineModel.map { "主对话直出 · \($0)" } ?? "未配置主对话模型"
+        case .directImage: return "本地选段，直接交给生图模型构图。无需额外文字请求。"
+        case .directorAPI:
+            guard let routes else { return "正在读取导演配置…" }
+            return routes.directorLabel(followChat: followChat) ?? "未配置导演模型"
+        case .inline:
+            guard let routes else { return "正在读取主对话配置…" }
+            return routes.inlineModel.map { "主对话直出 · \($0)" } ?? "未配置主对话模型"
         case .off, nil: return "未开启镜头提炼，仍可手动配图"
         }
     }
@@ -276,17 +289,17 @@ struct StoryIllustrationSettingsSubpage: View {
     var body: some View {
         let activeStyle = imageStyleStore.selectedPreset
         return ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            LazyVStack(alignment: .leading, spacing: 24) {
                 StoryConfigGroupCard(title: "从文字到画面", appearance: appearance) {
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle(isOn: Binding(
-                            get: { mode == StoryInlineImageGuidance.Mode.directorAPI.rawValue && automaticDirection },
+                            get: { StoryInlineImageGuidance.Mode(rawValue: mode)?.usesPostProcessing == true && automaticDirection },
                             set: { automaticDirection = $0 }
                         )) {
-                            Label("① 导演提炼镜头", systemImage: "viewfinder")
+                            Label("① 自动选择镜头", systemImage: "viewfinder")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .disabled(mode != StoryInlineImageGuidance.Mode.directorAPI.rawValue)
+                        .disabled(StoryInlineImageGuidance.Mode(rawValue: mode)?.usesPostProcessing != true)
                         .accessibilityIdentifier("story.settings.inlineImageGuidance.autoIllustrate")
                         Text(directorRoute).font(.caption).foregroundStyle(appearance.secondary)
                         if let sid = currentSessionID, let reason = directorActivity.latestSkipBySession[sid] {
@@ -302,12 +315,14 @@ struct StoryIllustrationSettingsSubpage: View {
                                 .font(.subheadline.weight(.semibold))
                         }
                         .accessibilityIdentifier("story.settings.autoGenerateImages")
-                        Text(imageModel.map { "生图 · \($0)" } ?? "未配置生图模型")
+                        Text(imageRoute)
                             .font(.caption).foregroundStyle(appearance.secondary)
                         if !autoGenerateImages {
                             Text("只显示已缓存的画面；新镜头需手动生成。")
                                 .font(.caption).foregroundStyle(appearance.secondary)
                         }
+                        Divider()
+                        StoryPortraitAutoToggle()
                     }
                     .padding(14)
                 }
@@ -384,12 +399,17 @@ struct StoryIllustrationSettingsSubpage: View {
             StoryImageStylePickerSheet(appearance: appearance)
         }
         .onAppear {
-            refreshRoutes()
-            imageStyleStore.reload()
             maxConcurrentImages = StoryImageRuntimeSettings.maxConcurrent()
         }
-        .onChange(of: followChat) { _ in refreshRoutes() }
-        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in refreshRoutes() }
+        .task(id: routeRevision) {
+            let revision = routeRevision
+            let fresh = await StoryIllustrationRouteSummary.load()
+            guard !Task.isCancelled, revision == routeRevision, fresh != routes else { return }
+            routes = fresh
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in
+            routeRevision = UUID()
+        }
         .accessibilityIdentifier("story.settings.illustrationSubpage")
     }
 }
@@ -427,7 +447,7 @@ struct StoryReadingDisplaySubpage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            LazyVStack(alignment: .leading, spacing: 24) {
                 if onOpenVisualStyle != nil || (isImmersiveReading != nil && onToggleImmersive != nil) {
                     StoryConfigGroupCard(title: "画面主题与阅读模式", appearance: appearance) {
                         VStack(spacing: 0) {

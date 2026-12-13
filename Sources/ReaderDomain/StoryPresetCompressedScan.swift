@@ -12,7 +12,9 @@ public struct StoryPresetCompressedScan: Sendable, Equatable {
     private static let literal = try! NSRegularExpression(pattern: #"(["'\x60])(H4sI[A-Za-z0-9+/]*+={0,2})\1"#)
     private static let host = "getContext getVariables replaceVariables getChatMessages setChatMessages getWorldbook getLorebookEntries getTavernRegexes getRegexedString getPreset getScriptId getCharaFilename registerMacro MacroRegistry registerSlashCommand SlashCommandParser triggerSlash setExtensionPrompt generateRaw getTokenCountAsync getApiUrl doExtrasFetch Mvu"
     private static let browser = "indexedDB localStorage sessionStorage Worker SharedWorker BroadcastChannel WebSocket EventSource XMLHttpRequest fetch clipboard MutationObserver ResizeObserver"
-    private static let libraries = "DOMPurify showdown JSON5 YAML jsyaml Vue React moment jQuery lodash toastr zod localforage JSZip"
+    private static let libraries = (StoryTavernLibrary.suggestions + [
+        "YAML", "jsyaml", "diff_match_patch", "toastr", "Cropper"
+    ]).joined(separator: " ")
 
     public static func analyze(_ task: StoryPresetScheduledTask) async throws -> Self {
         try Task.checkCancellation()

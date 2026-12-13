@@ -114,8 +114,16 @@ private enum MemoryGrammar {
         "\\A(?:还)?有人(?:转述|转告|说)，(?:" + item + "|钟舌|《[\\p{Han}]{1,20}》)(?:不见了|失踪了|(?:藏在|放在|位于|在)" + place + ")。\\z")
     // Veto, never proof. Unsupported prose with a framing or retraction signal cannot
     // license other whole-manifest assertions on either side of its sentence stop.
-    private static let frameSignals = try? NSRegularExpression(pattern:
-        "说|讲述|念道|写道|问道|声称|台词|剧本|假|倘|若|要是|梦|想象|设想|其实不|不是真的|不作数|作废|收回|撤回|记错|看错|弄错|编造|虚构")
+    private static let framing = "说|讲述|念道|写道|问道|声称|台词|剧本|假|倘|若|要是|想象|设想|其实不|不是真的|不作数|作废|收回|撤回|记错|看错|弄错|编造|虚构"
+    private static let frameSignals = try? NSRegularExpression(pattern: framing + "|梦")
+    // Repair also handles names outside the closed grammar. A character
+    // named 梦璃 is not, by itself, an assertion that the scene was a dream.
+    private static let repairSignals = try? NSRegularExpression(pattern: framing + "|(?:是|场|做|个)梦|梦(?:见|里|境|中|醒|到|[。！？!?]|$)")
+
+    static func framed(_ sentence: String, repair: Bool = false) -> Bool {
+        guard let pattern = repair ? repairSignals : frameSignals else { return true }
+        return pattern.firstMatch(in:sentence,range:NSRange(sentence.startIndex...,in:sentence)) != nil
+    }
 
     // Only an entire top-level declarative sentence counts. Newlines, colons and commas are NOT
     // sentence boundaries: a wrapped report/condition cannot manufacture a new assertion.
@@ -125,7 +133,7 @@ private enum MemoryGrammar {
         // Do not infer where that scene ends or whether a later retraction applies to it.
         let uncertain = ["据说", "听说", "传言", "传闻", "谣言", "假设", "假如", "如果", "设想", "想象", "幻想", "梦见", "梦境", "谎话", "只是梦", "并非事实", "并不属实"]
         guard !uncertain.contains(where: { text.contains($0) }) else { throw MemoryError.unsupported }
-        let pairs: [Character: Character] = ["“":"”", "‘":"’", "「":"」", "『":"』", "《":"》", "〈":"〉", "（":"）", "(":")", "[":"]", "{":"}", "<":">", "\"":"\"", "'":"'", "`":"`", "【":"】", "〔":"〕", "［":"］", "«":"»"]
+        let pairs = StoryMemoryProtocol.narrativePairs
         let closers = Set(pairs.values)
         var stack: [Character] = []
         var facts: [StoryMemoryFact] = []
@@ -207,8 +215,7 @@ private enum MemoryGrammar {
                 // An old-style possession/meeting row cannot silently close an unrelated relay gap.
                 if CandidateProof.mayOmitSource(sentence) { throw MemoryError.unsupported }
                 if !unresolved {
-                    unresolved = CandidateProof.mayOmitChange(sentence) || frameSignals == nil ||
-                        frameSignals?.firstMatch(in: sentence, range: NSRange(sentence.startIndex..., in: sentence)) != nil
+                    unresolved = CandidateProof.mayOmitChange(sentence) || framed(sentence)
                 }
             }
             start = next
@@ -334,6 +341,10 @@ private enum CandidateProof {
 }
 
 public enum StoryMemoryProtocol {
+    static let narrativePairs: [Character: Character] = [
+        "“":"”", "‘":"’", "「":"」", "『":"』", "《":"》", "〈":"〉", "（":"）", "(":")", "[":"]", "{":"}", "<":">",
+        "\"":"\"", "'":"'", "\u{60}":"\u{60}", "【":"】", "〔":"〕", "［":"］", "«":"»"
+    ]
     public static let marker = "\n<YJ_MEMORY_V1>\n"
     public static var instruction: String {
         """
@@ -403,9 +414,35 @@ public enum StoryMemoryProtocol {
     }
 
     /// Read-only. Not a proposal: never pass this subset to the job completion path.
-    static func pendingFacts(_ narration: String) -> [StoryMemoryFact] {
-        if let outside = StoryBoundedDialogue.outsideFact(narration) { return [outside] }
-        return (try? MemoryGrammar.scan(narration, requireEverySentence: false, partial: true)) ?? []
+    static func pendingFacts(_ narration: String, visible: StoryMemorySource? = nil) -> [StoryMemoryFact] {
+        let source = visible ?? StoryMemorySource(narration)
+        let facts: [StoryMemoryFact]
+        if let outside = StoryBoundedDialogue.outsideFact(source.text) {
+            facts = [outside]
+        } else {
+            facts = (try? MemoryGrammar.scan(source.text, requireEverySentence: false, partial: true)) ?? []
+        }
+        guard !source.text.utf8.elementsEqual(narration.utf8) else { return facts }
+        return facts.filter { fact in
+            guard let span = source.text.range(of: fact.evidence, options: .literal) else { return false }
+            return source.containsOriginal(fact.evidence, at: NSRange(span, in: source.text), narration: narration)
+        }
+    }
+
+    /// A signal can keep an unaddressed claim open. Never use it to assert a fact.
+    static func requiresReview(_ statement: String) -> Bool {
+        CandidateProof.mayOmitChange(statement) || CandidateProof.mayOmitSource(statement)
+    }
+
+    // A repair can reuse the strict narrator grammar, but an affirmative
+    // fragment must never certify its neighbours or reset the enclosing frame.
+    static func repairFrame(_ sentence: String) -> Bool { MemoryGrammar.framed(sentence,repair:true) }
+
+    static func repairIntroduction(_ sentence: String) -> String? { CandidateProof.introduction(sentence) }
+
+    static func provesRepair(_ fact: StoryMemoryFact, clause: String, introduced: Set<String>) -> Bool {
+        let normalized = StoryMemoryFact(kind:fact.kind, subject:fact.subject, value:fact.value, evidence:clause + "。")
+        return CandidateProof.proves(normalized, introduced:introduced)
     }
 
     public static func parseChanges(_ raw: String, narration: String) throws -> [StoryMemoryFact] {

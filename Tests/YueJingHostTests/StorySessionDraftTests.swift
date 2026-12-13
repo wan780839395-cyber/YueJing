@@ -141,4 +141,96 @@ struct StorySessionDraftTests {
         let halfAccent = NSRange(location: prefix.utf16.count, length: 1)
         #expect(StoryDraftInsertion(text: text, selection: halfAccent, opening: "(", closing: ")") == nil)
     }
+
+    @Test func trustedCardChoiceReplacesOnlyItsOwnUneditedSuffix() {
+        let store = StoryActionDraftStore(cache: StorySessionDraftCache())
+        let room = UUID(), source = UUID()
+        let prefix = "  我写的🌙\r\n"
+        func choice(_ previous: String = "") -> StoryInlineDraftChoice {
+            .init(sessionID: room, sourceID: source, previousInput: previous)
+        }
+        store.open(room)
+        store.text = prefix
+        #expect(store.insertChoice("向东", from: choice()))
+        #expect(store.text.utf8.elementsEqual((prefix + "向东").utf8))
+        let unchanged = store.text
+        store.text = unchanged
+        let commandText = "“向西” | /trigger\n接着等"
+        #expect(store.insertChoice(commandText, from: choice("向东")))
+        #expect(store.text.utf8.elementsEqual((prefix + commandText).utf8))
+        store.text += "。"
+        #expect(store.insertChoice("休息", from: choice(commandText)))
+        let manual = prefix + commandText + "。\n休息"
+        #expect(store.text.utf8.elementsEqual(manual.utf8))
+        let other = StoryInlineDraftChoice(sessionID: room, sourceID: UUID(), previousInput: "")
+        #expect(store.insertChoice("明天", from: other))
+        #expect(store.text.utf8.elementsEqual((manual + "\n明天").utf8))
+        #expect(!store.insertChoice(" \n ", from: other))
+    }
+
+    @Test func cardAppendNeverReplaysSentTextOrWritesToAnotherEditor() {
+        let cache = StorySessionDraftCache(), room = UUID(), source = UUID(), sent = UUID()
+        let store = StoryActionDraftStore(cache: cache)
+        func choice(_ previous: String) -> StoryInlineDraftChoice {
+            .init(sessionID: room, sourceID: source, previousInput: previous)
+        }
+        store.open(room)
+        #expect(store.insertChoice("看海", from: choice("")))
+        #expect(store.insertChoice("看海\n拾贝", from: choice("看海")))
+        #expect(store.text == "看海\n拾贝")
+        store.sending(store.text, as: sent)
+        #expect(!store.insertChoice("停下", from: choice("")))
+        store.clearIfCommitted { $0 == sent }
+        #expect(store.insertChoice("看海\n拾贝\n回家", from: choice("看海\n拾贝")))
+        #expect(store.text == "回家")
+        let newer = StoryActionDraftStore(cache: cache)
+        newer.open(room)
+        #expect(!store.insertChoice("旧页面", from: choice("")))
+        #expect(newer.text == "回家")
+        newer.open(UUID())
+        #expect(!newer.insertChoice("别的分支", from: choice("")))
+        #expect(newer.text.isEmpty)
+    }
+
+    @Test func leavingMidReplyRestoresOnlyUncommittedProseInItsOwnSession() {
+        let cache = StorySessionDraftCache(), room = UUID(), other = UUID(), turn = UUID()
+        let draft = StoryActionDraftStore(cache: cache)
+        let fragment = "她回头，\n雨还没停"
+        draft.open(room)
+        draft.text = "等她"
+        draft.sending("等她", as: turn)
+        draft.rememberInterruption(turnID: turn, prose: fragment)
+        draft.close(room)
+
+        let next = StoryActionDraftStore(cache: cache)
+        next.open(other)
+        #expect(!next.hasInterruption)
+        #expect(next.reconcileAfterInterruption { _ in false } == nil)
+        next.open(room)
+        draft.rememberInterruption(turnID: UUID(), prose: "过时回调")
+        #expect(next.text == "等她" && next.needsCommitCheck && next.hasInterruption)
+        #expect(next.reconcileAfterInterruption { _ in false } == fragment)
+        #expect(next.text == "等她" && !next.needsCommitCheck)
+        next.discardInterruption()
+        next.close(room)
+        next.open(room)
+        #expect(!next.hasInterruption)
+
+        // A continue request can have an empty composer. Keep the partial until
+        // a fresh database read confirms whether the writer finished in time.
+        next.text = ""
+        next.rememberInterruption(turnID: turn, prose: fragment)
+        next.close(room)
+        next.open(room)
+        #expect(next.hasInterruption)
+        #expect(next.reconcileAfterInterruption { $0 == turn } == nil)
+        #expect(!next.hasInterruption)
+        next.text = "等她"
+        next.sending("等她", as: turn)
+        next.rememberInterruption(turnID: turn, prose: fragment)
+        next.close(room)
+        next.open(room)
+        #expect(next.reconcileAfterInterruption { $0 == turn } == nil)
+        #expect(next.text.isEmpty && !next.needsCommitCheck && !next.hasInterruption)
+    }
 }

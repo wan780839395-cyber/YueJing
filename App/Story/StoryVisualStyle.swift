@@ -684,13 +684,9 @@ struct StoryWorldEmptyState: View {
     }
 }
 
-/// Drop-in replacement for the old timeline-backed theater canvas.
+/// Static backdrop. Overlay transitions never need to invalidate the paper.
 struct StoryStyledAtmosphereCanvas: View {
     let style: StoryResolvedStyle
-    let pulseToken: Int
-    var isPaused: Bool = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {

@@ -77,6 +77,11 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
     }
 
     public static func json(turns: [StoryTurn], name1: String, name2: String, rangeSpec: String? = nil) -> String {
+        encode(turns: turns, name1: name1, name2: name2, rangeSpec: rangeSpec) { _, _ in }
+    }
+
+    private static func encode(turns: [StoryTurn], name1: String, name2: String, rangeSpec: String?,
+                               assistantRow: (Int, Int) -> Void) -> String {
         let count = lastMessageID(in: turns) + 1
         guard let selected = range(rangeSpec, count: count) else { return "[]" }
         var rows = [[String: Any]]()
@@ -108,6 +113,7 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
                 if !user, let speaker = envelope?.speakerID { row["original_avatar"] = speaker.uuidString + ".png" }
                 if let date = fields["send_date"], date is String || date is NSNumber { row["send_date"] = date }
                 else if let timestamp = envelope?.timestamp { row["send_date"] = formatter.string(from: timestamp) }
+                if !user { assistantRow(turn.sequence, next) }
                 rows.append(row)
             }
             append(turn.userText, name: turn.playerName ?? name1, user: true)
@@ -117,16 +123,32 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
         return String(decoding: data, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
     }
 
-    /// Called only when an interactive card mounts or its visible chat changes.
-    public func contextJSON(sequence: Int) -> String {
-        let current = turns.first(where: { $0.sequence == sequence }).flatMap {
-            Self.messageID(for: $0.id, in: turns, isUser: false)
+    /// One immutable, already filtered transcript can serve several inline
+    /// pages. Index the actual assistant rows so omitted sides consume no ID.
+    public struct PreparedContext: Sendable {
+        fileprivate let name1: String
+        fileprivate let name2: String
+        fileprivate let messages: String
+        fileprivate let assistantIDs: [Int: Int]
+
+        public func contextJSON(sequence: Int) -> String {
+            let info: [String: Any] = ["name1": name1, "name2": name2, "current": assistantIDs[sequence] ?? -1]
+            guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) else { return "{}" }
+            let metadata = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
+            return "\(metadata.dropLast()),\"chat\":\(messages)}"
         }
-        let info: [String: Any] = ["name1": name1, "name2": name2, "current": current ?? -1]
-        guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) else { return "{}" }
-        let metadata = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
-        let messages = Self.json(turns: turns, name1: name1, name2: name2)
-        return "\(metadata.dropLast()),\"chat\":\(messages)}"
+    }
+
+    public func preparedContext() -> PreparedContext {
+        var ids: [Int: Int] = [:]
+        let messages = Self.encode(turns: turns, name1: name1, name2: name2, rangeSpec: nil) { sequence, index in
+            if ids[sequence] == nil { ids[sequence] = index }
+        }
+        return PreparedContext(name1: name1, name2: name2, messages: messages, assistantIDs: ids)
+    }
+
+    public func contextJSON(sequence: Int) -> String {
+        preparedContext().contextJSON(sequence: sequence)
     }
 
     private static func range(_ spec: String?, count: Int) -> ClosedRange<Int>? {

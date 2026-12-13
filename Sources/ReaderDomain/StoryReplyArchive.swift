@@ -22,13 +22,15 @@ struct StoryReplyArchive: Codable, Sendable {
     var vector: Vector?
     var state: StoryTimelineState?
 
-    static func capture(_ turn: StoryTurn, sessionID id: UUID, includeState: Bool, in db: Database) throws -> Self {
+    static func capture(_ turn: StoryTurn, sessionID id: UUID, includeState: Bool, textOnly: Bool = false,
+                        in db: Database) throws -> Self {
         let key = turn.id.uuidString
         guard let row = try Row.fetchOne(db, sql: """
             SELECT consequence,sourceSessionID,sourceTurnID FROM storyTurns WHERE id=? AND sessionID=?
             """, arguments: [key, id.uuidString]) else { throw StoryTurnError.staleCount }
         var result = Self(turn: turn, consequence: row["consequence"], sourceSession: row["sourceSessionID"],
                           sourceTurn: row["sourceTurnID"])
+        if textOnly { return result }
         result.job = try String.fetchOne(db, sql: "SELECT state FROM storyMemoryJobs WHERE turnID=?", arguments: [key])
         result.facts = try Row.fetchAll(db, sql: """
             SELECT kind,subject,value,evidence FROM storyMemoryEvents WHERE turnID=? ORDER BY kind,subject
@@ -110,21 +112,36 @@ struct StoryReplyArchive: Codable, Sendable {
                          modelName: turn.modelName, envelope: turn.envelope)
     }
 
+    private static func sameVisibleText(_ original: String, _ updated: String) -> Bool {
+        func visible(_ source: String) -> String {
+            StoryProseControls.cleaned(StoryMemorySource(source).text).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return visible(original).utf8.elementsEqual(visible(updated).utf8)
+    }
+
     mutating func revise(action: String?, narration: String?) {
         let newAction = action ?? turn.action
         let newText = narration ?? turn.narration
         if !newText.utf8.elementsEqual(turn.narration.utf8) {
             consequence = String(newText.suffix(80))
+            let oldFacts = facts
+            let hadGaps = job != "done"
+            let sameProse = (!oldFacts.isEmpty || !clips.isEmpty) && Self.sameVisibleText(turn.narration, newText)
             facts = []
-            clips = []
+            clips = sameProse ? StoryRecallClips.carryingForward(clips, adding: [], narration: newText) : []
             if turn.modelName != nil && !turn.isSystem {
-                // A manual edit has no model-supplied sidecar. Only independently verified,
-                // exact evidence can be reattached. Otherwise retain a repairable pending job.
                 job = "pending"
-                if let local = StoryMemoryProtocol.localProposal(newText),
-                   (try? StoryMemoryFact.validate(local, narration: newText)) != nil {
-                    facts = local
-                    job = "done"
+                // Cleaning control bytes or a hidden panel need not undo a verified
+                // repair. Never transfer evidence across changes to the visible story.
+                if sameProse, !oldFacts.isEmpty,
+                   let bytes = try? JSONEncoder().encode(oldFacts),
+                   let proof = try? StoryMemoryEvidence.verify(String(decoding: bytes, as: UTF8.self),
+                                                               narration: newText, previous: []) {
+                    facts = proof.additions
+                    if !hadGaps && proof.unverified == 0 { job = "done" }
+                } else if let proof = StoryMemoryEvidence.local(newText) {
+                    facts = proof.additions
+                    if proof.unverified == 0 { job = "done" }
                 }
             }
         }

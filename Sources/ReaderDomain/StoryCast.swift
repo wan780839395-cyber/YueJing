@@ -198,6 +198,7 @@ public struct StoryCast: Codable, Equatable, Sendable {
         var copy = profile
         copy.cast = nil
         copy.tavernCard = nil
+        copy.legacyPureTavern = nil
         copy.cast = self
         return copy
     }
@@ -273,7 +274,7 @@ extension StoryCharacterProfile {
 
 public extension StorySession {
     var isStandalone: Bool { bookID.isEmpty }
-    var isPureTavern: Bool { profile?.cast?.isPureTavern ?? isStandalone }
+    var isPureTavern: Bool { profile?.pureTavernPreference ?? isStandalone }
     var interactionMode: StoryInteractionMode { profile?.cast?.mode ?? (isStandalone ? .dialogue : .roleplay) }
     var playerName: String { profile?.cast?.activePersona?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? roleName }
     /// Request-scoped projection. Keep the stored card and the branch's original cast intact.

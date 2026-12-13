@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -5,6 +6,14 @@ import UIKit
 
 private struct StoryIllustrationSourceKey: EnvironmentKey {
     static let defaultValue: StoryIllustrationSource? = nil
+}
+
+private struct StoryIllustrationOrdinalKey: EnvironmentKey {
+    static let defaultValue = 0
+}
+
+private struct StoryIllustrationCountsKey: EnvironmentKey {
+    static let defaultValue: [String: Int] = [:]
 }
 
 private struct StoryIllustrationSegmentKey: EnvironmentKey {
@@ -15,6 +24,14 @@ extension EnvironmentValues {
     var storyIllustrationSource: StoryIllustrationSource? {
         get { self[StoryIllustrationSourceKey.self] }
         set { self[StoryIllustrationSourceKey.self] = newValue }
+    }
+    var storyIllustrationOrdinal: Int {
+        get { self[StoryIllustrationOrdinalKey.self] }
+        set { self[StoryIllustrationOrdinalKey.self] = newValue }
+    }
+    var storyIllustrationCounts: [String: Int] {
+        get { self[StoryIllustrationCountsKey.self] }
+        set { self[StoryIllustrationCountsKey.self] = newValue }
     }
     var storyIllustrationSegment: Int {
         get { self[StoryIllustrationSegmentKey.self] }
@@ -30,18 +47,30 @@ private actor StoryImageGalleryIO {
         let records: [StoryImageGalleryRecord]
         let urls: [UUID: URL]
         let keys: [UUID: String]
+        let index: StoryImageGalleryIndex
     }
     private var generation = 0
+    private var displayedAnswers: (sessionID: UUID, sources: [Int: StoryIllustrationSource])?
 
     private func snapshot(_ records: [StoryImageGalleryRecord]) -> Snapshot {
         generation += 1
+        let visible: [StoryImageGalleryRecord]
+        if let displayedAnswers, records.first?.sessionID == displayedAnswers.sessionID {
+            visible = records.map { $0.presented(using: displayedAnswers.sources) }
+        } else { visible = records }
         var urls: [UUID: URL] = [:]
         var keys: [UUID: String] = [:]
-        for row in records {
+        for row in visible {
             urls[row.id] = try? StoryImageGalleryArchive.imageURL(for: row)
-            keys[row.id] = row.scene?.key
+            keys[row.id] = row.displayScene?.key
         }
-        return Snapshot(generation: generation, records: records, urls: urls, keys: keys)
+        return Snapshot(generation: generation, records: visible, urls: urls, keys: keys,
+                        index: StoryImageGalleryIndex(records, sessionID: records.first?.sessionID))
+    }
+
+    func configuration() throws -> StoryImageModelConfiguration {
+        guard let model = try StoryImageModelVault.load() else { throw StoryCinemaIssue.missingModel }
+        return model
     }
 
     func isDeleted(_ sessionID: UUID) -> Bool {
@@ -52,18 +81,42 @@ private actor StoryImageGalleryIO {
         try snapshot(StoryImageGalleryArchive.records(sessionID: sessionID))
     }
 
+    func prepareGallery(_ id: UUID, library: LibraryStore?) async throws -> Snapshot {
+        let rows = try StoryImageGalleryArchive.records(sessionID: id)
+        let relevant = Set(rows.compactMap(\.continuedSequence))
+        guard !relevant.isEmpty, let library else {
+            displayedAnswers = nil
+            return snapshot(rows)
+        }
+        let before = generation
+        let answers = try await library.currentIllustrationSources(sessionID: id, sequences: relevant)
+        try Task.checkCancellation()
+        displayedAnswers = (id, answers)
+        if before == generation { return snapshot(rows) }
+        return try load(id)
+    }
+
+    func continuation(_ prefix: StoryTurn, to saved: StoryTurn) -> StoryAutomaticIllustrations.Continuation? {
+        .init(prefix: prefix, saved: saved)
+    }
+
     func append(_ data: Data, sessionID: UUID?, scene: StoryIllustrationScene, prompt: String,
-                basePrompt: String, styleID: String, previousID: UUID?) throws -> Snapshot {
+                basePrompt: String, styleID: String, previousID: UUID?, take: StoryCinemaTake?,
+                ticket: StoryImageGalleryArchive.RenderTicket?) throws -> Snapshot {
         try Task.checkCancellation()
         guard UIImage(data: data) != nil else { throw StoryGenerationError.incomplete }
         let records = try StoryImageGalleryArchive.append(sessionID: sessionID, scene: scene, prompt: prompt,
                                                           basePrompt: basePrompt, styleID: styleID,
-                                                          image: data, previousID: previousID)
+                                                          image: data, previousID: previousID, take: take, ticket: ticket)
         return snapshot(records)
     }
 
-    func select(_ id: UUID, sessionID: UUID?) throws -> Snapshot {
-        try snapshot(StoryImageGalleryArchive.select(id, sessionID: sessionID))
+    func chooseStyleReference(_ id: UUID?, sessionID: UUID, scene: StoryIllustrationScene?) throws -> Snapshot {
+        try snapshot(StoryImageGalleryArchive.chooseStyleReference(id, sessionID: sessionID, for: scene))
+    }
+
+    func select(_ id: UUID, sessionID: UUID?, scene: StoryIllustrationScene?) throws -> Snapshot {
+        try snapshot(StoryImageGalleryArchive.select(id, sessionID: sessionID, for: scene))
     }
 }
 
@@ -77,7 +130,7 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         var id: UUID { record.id }
         var sessionID: UUID? { record.sessionID }
         var prompt: String { record.prompt }
-        var scene: StoryIllustrationScene? { record.scene }
+        var scene: StoryIllustrationScene? { record.displayScene }
         var updatedAt: Date { record.updatedAt }
 
         @MainActor func image() async -> UIImage? {
@@ -98,11 +151,18 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
     }
 
     enum GenerationStatus: Equatable {
-        case queued, generating
+        case queued, generating, cancelled
         case failed(String)
     }
 
     static let shared = StoryGeneratedImageGalleryStore()
+    weak var library: LibraryStore? {
+        didSet {
+            if library != nil, oldValue == nil {
+                for id in Array(automaticImages.keys) { automaticChanges.send(id) }
+            }
+        }
+    }
     @Published private(set) var items: [Item] = []
     @Published private(set) var batches: [GenerationKey: BatchProgress] = [:]
     @Published private(set) var generationStatuses: [GenerationKey: GenerationStatus] = [:]
@@ -110,35 +170,104 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
     @Published private(set) var errors: [UUID: String] = [:]
 
     private let io = StoryImageGalleryIO()
+    private var indexes: [UUID?: StoryImageGalleryIndex] = [:]
+    private var byID: [UUID?: [UUID: Item]] = [:]
+    private var automaticImages: [UUID: StoryAutomaticIllustrations] = [:]
+    private var editObserver: AnyCancellable?
+    let automaticChanges = PassthroughSubject<UUID, Never>()
     private var appliedVersions: [UUID?: Int] = [:]
     private var loadingSessionIDs: Set<UUID> = []
-    private var activeGenerationTasks: [GenerationKey: (id: UUID, task: Task<Void, Never>)] = [:]
+    private(set) var requestedSizes: [GenerationKey: String] = [:]
+    private typealias RenderTask = (id: UUID, task: Task<Void, Never>)
+    private var activeGenerationTasks: [GenerationKey: RenderTask] = [:]
+    // Each sequential render waits on its immediate predecessor. Keeping every preceding
+    // task in every new closure grows quadratically when many illustrations mount together.
+    private var sequentialTail: [UUID?: RenderTask] = [:]
+
+    private init() {
+        // Edits are published by the storage worker. Hop to the UI actor only
+        // after converting the notification to the immutable edit descriptor.
+        editObserver = NotificationCenter.default.publisher(for: StoryImageGalleryArchive.didReconcileEdit)
+            .compactMap { @Sendable notice in notice.object as? StoryImageGalleryArchive.Edit }
+            .sink { @Sendable [weak self] edit in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let id = edit.sessionID
+                    guard self.loadedSessionIDs.contains(id) || self.loadingSessionIDs.contains(id)
+                        || self.automaticImages[id] != nil else { return }
+                    // Apply the retained indexes before making any yet-unstarted
+                    // shots of this same reply eligible under its new digest.
+                    do {
+                        let snapshot = try await self.io.load(id)
+                        self.publish(snapshot, for: id)
+                        self.automaticImages[id]?.followEdit(edit)
+                        self.automaticChanges.send(id)
+                    } catch {
+                        self.errors[id] = "画廊更新失败，已暂停自动绘图。"
+                    }
+                }
+            }
+    }
+
+    func allowAutomaticImages(for source: StoryIllustrationSource, sessionID: UUID) {
+        guard StoryImageRuntimeSettings.autoGenerateEnabled() else { return }
+        automaticImages[sessionID, default: .init()].allow(source)
+        automaticChanges.send(sessionID)
+    }
+
+    func allowAutomaticImages(for saved: StoryTurn, draft: StoryGenerationDraft, sessionID: UUID) {
+        let source = StoryIllustrationSource(turn: saved)
+        guard draft.generationType == .continue else {
+            allowAutomaticImages(for: source, sessionID: sessionID)
+            return
+        }
+        guard StoryImageRuntimeSettings.autoGenerateEnabled(), let prefix = draft.illustrationPrefix else { return }
+        automaticImages[sessionID, default: .init()].allow(source, awaitingPrefix: true)
+        Task { [weak self] in
+            guard let self, let plan = await self.io.continuation(prefix, to: saved),
+                  self.automaticImages[sessionID]?.resume(plan) == true else { return }
+            self.automaticChanges.send(sessionID)
+        }
+    }
+
+    func prepareGallery(sessionID: UUID) async {
+        if loadedSessionIDs.contains(sessionID), errors[sessionID] == nil,
+           indexes[sessionID]?.hasSharedCards == false { return }
+        do {
+            let snapshot = try await io.prepareGallery(sessionID, library: library)
+            guard !Task.isCancelled else { return }
+            publish(snapshot, for: sessionID)
+        } catch is CancellationError {
+            return
+        } catch {
+            errors[sessionID] = "图片索引读取失败，已保留原文件并暂停自动绘图。"
+        }
+    }
+
+    func endAutomaticImages(sessionID: UUID) {
+        automaticImages[sessionID] = nil
+    }
 
     func items(for sessionID: UUID) -> [Item] {
         items.filter { $0.sessionID == sessionID }
     }
 
     func variants(sessionID: UUID?, scene: StoryIllustrationScene) -> [Item] {
-        let key = scene.key
-        return items.filter { $0.sessionID == sessionID && $0.sceneKey == key }
+        guard let match = indexes[sessionID]?.match(scene), let items = byID[sessionID] else { return [] }
+        return match.records.compactMap { row in
+            guard let item = items[row.id] else { return nil }
+            return Item(record: row, url: item.url, sceneKey: row.displayScene?.key, preview: item.preview)
+        }
     }
 
     func cachedItem(for sessionID: UUID?, scene: StoryIllustrationScene, prompt: String) -> Item? {
         if let sessionID { ensureLoaded(for: sessionID) }
-        let candidates = variants(sessionID: sessionID, scene: scene)
-        if let current = candidates.first(where: { $0.record.isSelected }) ?? candidates.first { return current }
-        let target = Self.normalizedPrompt(prompt)
-        guard !target.isEmpty else { return nil }
-        // Read legacy records using the old lookup, never mix newly located scenes.
-        return items.first {
-            guard $0.sessionID == sessionID, $0.record.isSelected,
-                  !$0.record.isPluginImageCopy, $0.scene?.source == nil else { return false }
-            return Self.normalizedPrompt($0.scene?.originalPrompt ?? $0.prompt) == target
-        }
+        guard let selected = indexes[sessionID]?.match(scene, composedPrompt: prompt).selected else { return nil }
+        return byID[sessionID]?[selected]
     }
 
-    private static func normalizedPrompt(_ raw: String) -> String {
-        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    func needsImageChoice(sessionID: UUID?, scene: StoryIllustrationScene, prompt: String) -> Bool {
+        indexes[sessionID]?.match(scene, composedPrompt: prompt).ambiguous == true
     }
 
     func ensureLoaded(for sessionID: UUID) {
@@ -158,6 +287,8 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
         guard snapshot.generation > (appliedVersions[sessionID] ?? 0) else { return }
         appliedVersions[sessionID] = snapshot.generation
         let fresh = snapshot.records.map { Item(record: $0, url: snapshot.urls[$0.id], sceneKey: snapshot.keys[$0.id]) }
+        indexes[sessionID] = snapshot.index
+        byID[sessionID] = Dictionary(uniqueKeysWithValues: fresh.map { ($0.id, $0) })
         items = fresh + items.filter { $0.sessionID != sessionID }
         if let sessionID {
             errors[sessionID] = nil
@@ -167,22 +298,33 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
 
     #if DEBUG && targetEnvironment(simulator)
     func seedPreviewFixture(sessionID: UUID, prompt: String, image: UIImage) {
-        loadedSessionIDs.insert(sessionID)
         let record = StoryImageGalleryRecord(sessionID: sessionID, prompt: prompt, fileName: "", updatedAt: Date())
-        items.append(Item(record: record, url: nil, sceneKey: nil, preview: image))
+        let item = Item(record: record, url: nil, sceneKey: nil, preview: image)
+        indexes[sessionID] = StoryImageGalleryIndex([record], sessionID: sessionID)
+        byID[sessionID] = [item.id: item]
+        items.append(item)
+        loadedSessionIDs.insert(sessionID)
     }
     #endif
 
+    func toggleStyleReference(_ item: Item) async throws {
+        guard let sessionID = item.sessionID else { throw StoryImageGalleryArchive.Failure.missingItem }
+        let id = item.record.styleReference == true ? nil : item.id
+        let snapshot = try await io.chooseStyleReference(id, sessionID: sessionID, scene: item.scene)
+        publish(snapshot, for: sessionID)
+    }
+
     func select(_ item: Item) async throws {
-        let snapshot = try await io.select(item.id, sessionID: item.sessionID)
+        let snapshot = try await io.select(item.id, sessionID: item.sessionID, scene: item.scene)
         publish(snapshot, for: item.sessionID)
     }
 
     @discardableResult
     func append(_ data: Data, sessionID: UUID?, scene: StoryIllustrationScene, prompt: String, basePrompt: String,
-                styleID: String, previousID: UUID?) async throws -> UUID {
+                styleID: String, previousID: UUID?, take: StoryCinemaTake? = nil,
+                ticket: StoryImageGalleryArchive.RenderTicket? = nil) async throws -> UUID {
         let result = try await io.append(data, sessionID: sessionID, scene: scene, prompt: prompt, basePrompt: basePrompt,
-                                         styleID: styleID, previousID: previousID)
+                                         styleID: styleID, previousID: previousID, take: take, ticket: ticket)
         publish(result, for: sessionID)
         guard let id = result.records.first?.id else { throw StoryImageGalleryArchive.Failure.missingItem }
         return id
@@ -195,64 +337,133 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
     func cancelManagedGeneration(sessionID: UUID?, scene: StoryIllustrationScene) {
         let key = GenerationKey(sessionID: sessionID, sceneKey: scene.key)
         activeGenerationTasks.removeValue(forKey: key)?.task.cancel()
-        generationStatuses.removeValue(forKey: key)
+        // An explicit cancellation survives cell recycling. Manual redraw can replace it.
+        generationStatuses[key] = .cancelled
+        requestedSizes.removeValue(forKey: key)
         batches.removeValue(forKey: key)
     }
 
+    @discardableResult
     func enqueueManagedGeneration(
-        sessionID: UUID?, scene: StoryIllustrationScene, styleID: String,
-        promptToUse: String, effectivePrompt: String, visualSheets: [StoryCharacterVisualSheet],
-        existingGalleryItemID: UUID?, configuration: StoryImageModelConfiguration,
-        forceRestart: Bool = false, count: Int = 1
-    ) {
+        sessionID: UUID?, scene: StoryIllustrationScene, style: StoryImageStylePreset,
+        genre: StoryWorldGenre, promptToUse: String, effectivePrompt: String,
+        existingGalleryItemID: UUID?,
+        retake: StoryCinemaRetake = .init(), automatic: Bool = false,
+        forceRestart: Bool = false, count: Int = 1, onSuccess: (@MainActor (UUID) -> Void)? = nil
+    ) -> Bool {
         let key = GenerationKey(sessionID: sessionID, sceneKey: scene.key)
-        guard count > 0, !Self.normalizedPrompt(promptToUse).isEmpty else { return }
-        if !forceRestart, activeGenerationTasks[key] != nil ||
-            cachedItem(for: sessionID, scene: scene, prompt: promptToUse) != nil { return }
-        if forceRestart { activeGenerationTasks.removeValue(forKey: key)?.task.cancel() }
+        guard count > 0, !promptToUse.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              activeGenerationTasks[key] == nil else { return false }
+        let match = indexes[sessionID]?.match(scene, composedPrompt: promptToUse)
+        if automatic {
+            guard let sessionID, let match, loadedSessionIDs.contains(sessionID), errors[sessionID] == nil,
+                  library != nil, !forceRestart, count == 1, StoryImageRuntimeSettings.autoGenerateEnabled(),
+                  automaticImages[sessionID]?.claim(scene, existing: match, hasJob: generationStatuses[key] != nil) == true
+            else { return false }
+        } else {
+            guard forceRestart || match?.hasPriorWork != true else { return false }
+            // A manual action, including a subsequently cancelled batch, also
+            // consumes the automatic opportunity for this frame.
+            if let sessionID, let match {
+                _ = automaticImages[sessionID]?.claim(scene, existing: match, hasJob: true)
+            }
+        }
         let runID = UUID()
-        generationStatuses[key] = .generating
+        let ticket = StoryImageGalleryArchive.RenderTicket(sessionID: sessionID, scene: scene)
+        let sequential = StoryInlineImageGuidance.batchMode() == .sequential
+        let predecessors: [Task<Void, Never>]
+        if sequential, let previous = sequentialTail[sessionID] {
+            predecessors = [previous.task]
+        } else if sequential {
+            // Switching from parallel rendering creates one join for the in-flight shots.
+            predecessors = activeGenerationTasks.compactMap { $0.key.sessionID == sessionID ? $0.value.task : nil }
+        } else {
+            sequentialTail[sessionID] = nil
+            predecessors = []
+        }
+        // Publish the actual image size before moving this job from preparation into rendering.
+        generationStatuses[key] = .queued
         batches[key] = count > 1 ? .init(completed: 0, count: count) : nil
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.sequentialTail[sessionID]?.id == runID { self.sequentialTail[sessionID] = nil }
+            }
+            for predecessor in predecessors { await predecessor.value }
+            guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else { return }
             let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.inlineImage")
             defer {
                 StoryActiveRequestLifecycle.shared.end(lifecycleToken)
                 if self.activeGenerationTasks[key]?.id == runID {
                     self.batches.removeValue(forKey: key)
+                    self.requestedSizes.removeValue(forKey: key)
                     self.activeGenerationTasks.removeValue(forKey: key)
                 }
             }
-            let references = StoryIllustrationDirector.referencePaths(forPrompt: effectivePrompt, sheets: visualSheets)
-            var refData: [Data] = []
-            if references.isEmpty, StoryInlineImageGuidance.batchMode() == .sequential,
-               StoryInlineImageGuidance.reuseSceneReference(), let sid = sessionID, let sequence = scene.source?.sequence {
-                // Reference only an earlier selected scene, never another branch or a future turn.
+            // Resolve the preceding selected setting after earlier renders have committed.
+            // Only an earlier shot of this revision or an earlier turn of this branch qualifies.
+            let library = self.library
+            let priorSetting: String?
+            let priorSource: StoryIllustrationSource?
+            if sequential, StoryInlineImageGuidance.reuseSceneReference(), let sid = sessionID,
+               let source = scene.source {
+                let sequence = source.sequence
                 let previous = self.items(for: sid).filter { item in
-                    guard let number = item.scene?.source?.sequence else { return false }
-                    return item.record.isSelected && number < sequence
-                }.max { ($0.scene?.source?.sequence ?? -1) < ($1.scene?.source?.sequence ?? -1) }
-                if let image = await previous?.image(), let data = image.jpegData(compressionQuality: 0.78) { refData = [data] }
+                    guard item.record.isSelected, !item.record.isPluginImageCopy, let other = item.record.scene, let origin = other.source else { return false }
+                    let number = origin.sequence
+                    if number < sequence { return true }
+                    guard number == sequence, origin.contentDigest == source.contentDigest,
+                          origin.speakerDigest == nil || origin.speakerDigest == source.speakerDigest,
+                          origin.candidate == nil || origin.candidate == source.candidate,
+                          let old = other.imageIndex, let current = scene.imageIndex else { return false }
+                    return old < current && (item.record.take?.offset ?? 0) <= retake.offset
+                }.max { a, b in
+                    let left = a.scene?.source?.sequence ?? -1
+                    let right = b.scene?.source?.sequence ?? -1
+                    if left != right { return left < right }
+                    return (a.scene?.imageIndex ?? -1) < (b.scene?.imageIndex ?? -1)
+                }
+                priorSource = previous?.record.scene?.source
+                if let priorSource, let library, (try? await library.isCurrentIllustrationSource(priorSource, sessionID: sid)) == true {
+                    priorSetting = previous?.url?.path
+                } else { priorSetting = nil }
+            } else {
+                priorSetting = nil
+                priorSource = nil
             }
+            let editBase = self.items.first {
+                $0.sessionID == sessionID && $0.id == existingGalleryItemID &&
+                    ($0.sceneKey == scene.key || match?.versions.contains($0.id) == true || $0.scene?.source == nil)
+            }?.url?.path
             let updateQueue: @MainActor @Sendable (Bool) -> Void = { [weak self] queued in
                 guard let self, self.activeGenerationTasks[key]?.id == runID else { return }
                 self.generationStatuses[key] = queued ? .queued : .generating
             }
             var completed = 0, started = ProcessInfo.processInfo.systemUptime
             do {
+                let configuration = try await self.io.configuration()
+                guard !Task.isCancelled, self.activeGenerationTasks[key]?.id == runID else { return }
+                self.requestedSizes[key] = StoryCinemaSettings.load().imageSize(for: effectivePrompt, action: retake.action,
+                                                                              fallback: configuration.size)
+                self.generationStatuses[key] = .generating
                 for _ in 0..<count {
                     try Task.checkCancellation()
                     if let sessionID, await self.io.isDeleted(sessionID) { throw CancellationError() }
                     guard self.activeGenerationTasks[key]?.id == runID else { return }
                     started = ProcessInfo.processInfo.systemUptime
-                    let data = try await StoryImageGenerator.generate(
-                        prompt: promptToUse, referenceImagePaths: references, referenceImageData: refData,
-                        configuration: configuration, onQueueStateChange: { queued in await updateQueue(queued) }
+                    let render = try await StoryCinemaShot.render(
+                        sessionID: sessionID, scene: scene, base: effectivePrompt, style: style, genre: genre,
+                        retake: retake, configuration: configuration, automatic: automatic,
+                        priorSetting: priorSetting, editBase: editBase, store: library, priorSource: priorSource,
+                        onQueueStateChange: { queued in await updateQueue(queued) }
                     )
                     try Task.checkCancellation()
                     guard self.activeGenerationTasks[key]?.id == runID else { return }
-                    try await self.append(data, sessionID: sessionID, scene: scene, prompt: promptToUse,
-                                          basePrompt: effectivePrompt, styleID: styleID, previousID: existingGalleryItemID)
+                    let newID = try await self.append(render.imageData, sessionID: sessionID, scene: scene, prompt: render.prompt,
+                                                       basePrompt: render.basePrompt, styleID: style.id, previousID: existingGalleryItemID,
+                                                       take: render.take, ticket: ticket)
+                    guard self.activeGenerationTasks[key]?.id == runID else { return }
+                    onSuccess?(newID)
                     completed += 1
                     if count > 1, self.activeGenerationTasks[key]?.id == runID {
                         self.batches[key] = .init(completed: completed, count: count)
@@ -275,10 +486,15 @@ final class StoryGeneratedImageGalleryStore: ObservableObject {
                     )
                 }
                 let kept = completed > 0 ? "已保留 \(completed) 张。" : ""
-                let reason = StoryAuxiliaryModelFailure.safeMessage(for: error)
+                let reason = (error as? StoryCinemaIssue)?.errorDescription
+                    ?? (error as? StoryPortraitIssue)?.errorDescription
+                    ?? (error as? StoryTaskProblem)?.errorDescription
+                    ?? StoryAuxiliaryModelFailure.safeMessage(for: error)
                 self.generationStatuses[key] = .failed(kept + "绘制或保存失败，\(reason)")
             }
         }
         activeGenerationTasks[key] = (id: runID, task: task)
+        if sequential { sequentialTail[sessionID] = (id: runID, task: task) }
+        return true
     }
 }

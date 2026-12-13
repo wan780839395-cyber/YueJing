@@ -19,6 +19,14 @@ import task3_test_inventory as inventory
 
 CASES = (
     'testStoryColdLaunchFromExploreAndReentry',
+    'testStoryHandDeckDoubleTapOpensPortraitWithoutChangingTheaterTheme',
+    'testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending',
+    'testStoryOrbDragAcrossLeadingEdgeDoesNotNavigate',
+    'testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading',
+    'testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst',
+    'testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem',
+    'testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth',
+    'testStoryCachedIllustrationOpensFromProseAndGallery',
     'testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow',
     'testFrameReportTracksShelfAndClearsWithDeveloperMode',
 )
@@ -88,7 +96,7 @@ def main():
     if args.baseline and not args.ipa:
         parser.error('--baseline requires --ipa')
     declared = inventory.validate_source()['cases']['YueJingUITests']
-    require(all(declared.count(case) == 1 for case in CASES), 'Missing cold, saved or frame-report UI test')
+    require(all(declared.count(case) == 1 for case in CASES), 'Missing entry, theater interaction or frame-report UI test')
     report = dict(scope='STATIC_ONLY', declared_ui=CASES, native_executions=0, device_fps=None)
     if args.ipa:
         current = inspect_ipa(args.ipa)

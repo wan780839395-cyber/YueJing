@@ -61,6 +61,56 @@ struct StoryPresetRoundTripTests {
         #expect(try Data(contentsOf: file) == Data(source.utf8))
     }
 
+    @Test func v5ReimportOnlyAddsMissingEmptyInputTemplate() async throws {
+        let fixture = try EPUBLibraryFixture()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("v5.json")
+        let document = #"""
+        {"name":"V5","send_if_empty":"  Next {{user}}  ",
+        "extensions":{"regex_scripts":[{"id":"A","findRegex":"/a/g","replaceString":"b","markdownOnly":true}],
+          "SPreset":{"RegexBinding":{"regexes":[{"id":"A","findRegex":"/a/g","replaceString":"b","markdownOnly":true,"disabled":true}]}},
+          "tavern_helper":{"scripts":[{"id":"helper","name":"H","enabled":true,"content":"inert"}]}},
+        "prompts":[{"identifier":"line","content":"original"},{"identifier":"other","content":"dormant"},
+                   {"identifier":"chatHistory","marker":true}],
+        "prompt_order":[{"character_id":42,"order":[{"identifier":"line","enabled":false},{"identifier":"chatHistory","enabled":true}]},
+                        {"character_id":100001,"order":[{"identifier":"line","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let bytes = Data(document.utf8)
+        try bytes.write(to: file)
+        var legacy = try StoryPresetParser.parse(bytes, fallbackName: "v5")
+        let replacement = try #require(legacy.chatFormat?.sendIfEmpty)
+        legacy.snapshotRevision = 5
+        legacy.chatFormat?.sendIfEmpty = nil
+        legacy.chatFormat?.continueNudge = "edited nudge"
+        legacy.entries[0] = .init(identifier: "line", role: "assistant", enabled: true, content: "edited", isHistory: false)
+        let original = try await fixture.store.saveStoryPreset(legacy)
+        let switched = try await fixture.service.editStoryPreset(original, replacing: original, selectingOrder: 0)
+        #expect(switched.snapshotRevision == 5 && switched.selectedOrderIndex == 0)
+        #expect(switched.chatFormat?.sendIfEmpty == nil)
+        var edited = try switched.selectingRegexBinding(true)
+        edited.removeFromOrder(identifier: "line")
+        edited.addToOrder(identifier: "other")
+        try #require(edited.entries.map(\.identifier) == ["chatHistory", "other"])
+        edited.entries.swapAt(0, 1)
+        edited.entries[0].enabled = true
+        let helper = try #require(edited.scheduledTasks.firstIndex { $0.id == "helper" })
+        edited.scheduledTasks[helper].assignedProfileID = UUID()
+        edited.scheduledTasks[helper].automaticModelCallsAllowed = true
+        let saved = try await fixture.service.editStoryPreset(edited, replacing: switched)
+        let exported = try saved.exportSillyTavernJSON()
+        var expected = saved
+        expected.snapshotRevision = 6
+        expected.chatFormat?.sendIfEmpty = replacement
+        let upgraded = try await fixture.service.importStoryPreset(from: file)
+        #expect(upgraded == expected)
+        #expect(upgraded.prefersBoundRegex && upgraded.unassignedEntries.contains { $0.identifier == "line" })
+        #expect(try upgraded.exportSillyTavernJSON() == exported)
+        #expect(try await fixture.service.importStoryPreset(from: file) == expected)
+        let reopened = try LibraryStore(root: fixture.managed)
+        #expect(try await reopened.storyPreset(id: original.summary.id) == expected)
+        #expect(try Data(contentsOf: file) == bytes)
+    }
+
     @Test func presetExtensionsRoundTripWithoutConnectionAuthority() throws {
         let fixture = #"""
         {"api_key":"PRIVATE_A","prompts":[{"identifier":"chatHistory","marker":true}],

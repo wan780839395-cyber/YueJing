@@ -196,9 +196,18 @@ assert.equal(compile("(x)", "g")("x!", "$'", []), "!!");
         self.assertIn('regex.apply(.promptHistory, to: sourcedOpening', scene)
         history = scene.split('for (offset, turn) in turns.enumerated()', 1)[1].split('var actionSlot', 1)[0]
         self.assertNotIn('.source,', history)
-        for side in ['action', 'narration']:
+        for side, source in [('action', 'action'), ('narration', 'promptSource')]:
             self.assertEqual(history.count('visibleMessageDepth: depths[turn.sequence].' + side), 1)
-            self.assertIn('regex.apply(.promptHistory, to: ' + side, history)
+            self.assertIn(f'regex.apply(.promptHistory, to: {source}, placement: .{side}, depth: depth, '
+                          f'visibleMessageDepth: depths[turn.sequence].{side})', history)
+        # A direct-image annotation belongs to this device. Keep imported tags, original saved text,
+        # and pure Tavern history intact. Apply the history regex once to the corresponding side.
+        self.assertIn('let promptSource = session.isPureTavern ? narration : StoryInlineImageGuidance.historyText(narration)', history)
+        self.assertIn('rows.append(.init(.recentNarration, narration,', history)
+        self.assertEqual(history.count('regex.apply(.promptHistory,'), 2)
+        cleaner = scene.split('static func historyText(', 1)[1].split('static func shouldInject(', 1)[0]
+        self.assertIn('directTag(for: passage)', cleaner)
+        self.assertIn('hasSuffix(passage)', cleaner)
         theater = (APP / 'StorySessionTheaterView.swift').read_text(encoding='utf8')
         self.assertIn('.editedSource(', theater)
         self.assertIn('visibleMessageDepth:', theater)
@@ -214,10 +223,14 @@ assert.equal(compile("(x)", "g")("x!", "$'", []), "!!");
         self.assertIn('messageDepth: messageDepth?.narration', row)
         self.assertIn('playerText: turn.isSystem ? nil : turn.userText', row)
         self.assertIn('playerDepth: messageDepth?.action', row)
-        self.assertIn('let displayed = cached.displayedPlayerText ?? userText', row)
-        cache = theater.split('private final class StoryTurnRenderCache {', 1)[1].split('func clear()', 1)[0]
+        self.assertIn('let displayedPlayerText = replacing ? playerText.map', row)
+        self.assertIn('authorRegex.displayAction($0, depth: depth, visibleMessageDepth: messageDepth?.action)', row)
+        self.assertIn('} : cached?.displayedPlayerText', row)
+        self.assertIn('let displayed = displayedPlayerText ?? userText', row)
+        cache = theater.split('final class StoryTurnRenderCache {', 1)[1].split('func clear()', 1)[0]
         self.assertIn('playerText: playerText,', cache)
-        self.assertIn('playerDepth: pipeline.hasDisplayDepthFilter ? playerDepth : nil', cache)
+        self.assertIn('let usesDepth = pipeline.hasDisplayDepthFilter', cache)
+        self.assertIn('playerDepth: usesDepth ? playerDepth : nil', cache)
         self.assertIn('pipeline.displayAction($0, depth: depth, visibleMessageDepth: playerDepth)', cache)
         self.assertIn('playerDepth: depths?[turn.sequence].action', theater)
         self.assertIn('playerActionBlock(text: displayed, subtitle: byline)', row)

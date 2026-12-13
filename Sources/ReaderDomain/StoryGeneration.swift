@@ -128,6 +128,7 @@ public struct StoryTavernConfiguration: Sendable {
     var worldBookAccess: StoryWorldBookAccess?
     var storedPluginValues: [String: String]?
     var projectedScene: StorySceneProjection?
+    var automaticEnvironment: StoryAutomaticEnvironment = .live
     var documentExcerpts: [StoryDataBankExcerpt] = []
     public var vectorMemory = StoryVectorMemoryConfig()
     public var regex = StoryRegexPipeline()
@@ -231,6 +232,10 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     var continuation: StoryTurn?
     var keepsPluginSwipe = false
     var continuationPostfix = ""
+    var disabledSceneTags: Set<String> = []
+    var illustrationMode: StoryInlineImageGuidance.Mode? = nil
+    var automaticEnvironment: StoryAutomaticEnvironment = .live
+    var automaticWorldSettings: StoryWorldSettings? = nil
     public var projectedPlayerMessage: Bool { hookWrite?.browserEvents == true && hookWrite?.pendingUser != nil }
     public var currentPlayerInput: String { generationType == .continue ? "" : action }
     public var writesTurn: Bool { generationType != .impersonate && generationType != .quiet }
@@ -384,7 +389,7 @@ enum StoryGenerationBuilder {
         let promptRows = tavern.projectedScene?.prompts ?? StoryHostPromptInjectionStore.load(sessionID: session.id)
         let hostItems = StoryHostPromptInjectionStore.visible(promptRows, for: session).sorted { $0.order < $1.order }
         var definitions = hostItems.map(\.content)
-        if tavern.illustrationMode == .directorAPI {
+        if tavern.illustrationMode.usesPostProcessing {
             definitions += hits.ordinary.values.flatMap { $0.map(\.content) }
             definitions += hits.atDepth.map { $0.message.content }
             definitions += hits.guarded
@@ -407,6 +412,11 @@ enum StoryGenerationBuilder {
         for function in external.compactMap({ $0["function"] as? [String: Any] }) {
             definitions += [function["name"], function["description"]].compactMap { $0 as? String }
         }
+        let worldSettings = tavern.automaticEnvironment.settings()
+        let mayUseScene = !pure && !transient && tavern.hearingFrom == nil && !turns.contains(where: \.isHearingProjection)
+        let subjectText = [turns.last(where: { !$0.isSystem })?.narration ?? "", action].joined(separator: "\n")
+        let currentPeople = mayUseScene ? StoryPeople.relevant(StoryPeople.project(session: session, sheets: visualSheets),
+            present: stateAnchor?.presentCharacters ?? [], context: subjectText) : []
         var guidance = ""
         let builtInAllowed = StoryInlineImageGuidance.shouldInject(enabled: true, definitions: definitions)
         if !pure, !transient, tavern.illustrationMode == .inline, builtInAllowed {
@@ -416,8 +426,11 @@ enum StoryGenerationBuilder {
                 excerpt: session.opening,
                 premise: session.activePremise
             )
-            let visual = StoryCharacterVisualStore.buildPromptGuidance(for: visualSheets, worldGenre: resolvedWorldGenre, worldProfile: worldVisualProfile)
-            let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(StoryInlineImageGuidance.count()) 张；即使正文包在 <game> 等容器内，也要在对应段落之后另起一行写 [img: 英文画面描述]，逐张落在各自画面的段落后，不要集中放在末尾或省略。"
+            let cinema = StoryCinemaSettings.load()
+            let visual = StoryCharacterVisualStore.buildPromptGuidance(for: cinema[.identity].enabled ? currentPeople : [],
+                worldGenre: cinema[.scene].enabled ? resolvedWorldGenre : .general,
+                worldProfile: cinema[.scene].enabled ? worldVisualProfile : nil)
+            let format = StoryInlineImageGuidance.formatGuidance()
             guidance = [StoryInlineImageGuidance.prompt(), format, visual].filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let idleDurationText: String = {
@@ -534,10 +547,16 @@ enum StoryGenerationBuilder {
             if !block.isEmpty { notes.append(StoryModelMessage(role: "system", content: block).attributed(.continuity)) }
         }
         let continuityBlock = StoryContinuityLedgerStore.buildPromptBlock(facts: continuityFacts, stateAnchor: stateAnchor)
+        let stageCues = mayUseScene ? StoryWorldProcessor.guidance(sessionID: session.id, cursor: tavern.projectedScene?.worldCursor,
+            sheets: currentPeople, anchor: stateAnchor, context: subjectText, turn: turns.count + 1,
+            settings: worldSettings) : nil
+        if let stageCues {
+            notes.append(StoryModelMessage(role: "system", content: stageCues).attributed(.continuity))
+        }
         if !pure, !continuityBlock.isEmpty {
             notes.append(StoryModelMessage(role: "system", content: continuityBlock).attributed(.continuity))
         }
-        if !pure, let block = StoryCharacterVisualStore.buildFavorabilityPromptBlock(sheets: visualSheets, presentCharacters: stateAnchor?.presentCharacters ?? [], tavernVariables: tavern.branchVariables[session.id] ?? [:]) {
+        if !pure, let block = StoryCharacterVisualStore.buildFavorabilityPromptBlock(sheets: currentPeople, presentCharacters: stateAnchor?.presentCharacters ?? [], tavernVariables: tavern.branchVariables[session.id] ?? [:]) {
             notes.append(StoryModelMessage(role: "system", content: block).attributed(.continuity))
         }
         let references: [StoryModelMessage] = pure || vectorReferences.isEmpty ? [] : [
@@ -710,9 +729,15 @@ enum StoryGenerationBuilder {
         if let diceRuling {
             injections[brief.actionIndex, default: []].append((Int.max - 1, .init(role: "system", content: diceRuling.ruling)))
         }
+        // Keep the actual in-chat boundary. Later preset slots, group nudges,
+        // assistant prefill and post-history directives are not chat history.
+        var historyEnd = historyStart + brief.chatEndIndex
         for slot in injections.keys.sorted(by: >) {
             let rows = injections[slot, default: []].sorted { $0.order < $1.order }
+            guard !rows.isEmpty else { continue }
             messages.insert(contentsOf: rows.map(\.message), at: historyStart + slot)
+            // A depth-zero injection may itself follow the card directive.
+            historyEnd = max(historyEnd, historyStart + slot) + rows.count
         }
         messages += infoAfterPreset + afterPrompt
         let runtime = config.runtime
@@ -729,7 +754,13 @@ enum StoryGenerationBuilder {
             if format?.continuePrefill == true, let sequence = lastVisible?.sequence,
                let index = messages.lastIndex(where: { $0.role == "assistant" && $0.turnSequence == sequence }) {
                 continuationPrefill = messages.remove(at: index)
+                historyEnd -= 1
             } else {
+                // A reply reserved for continuation is not its own prior reply.
+                if historyEnd > historyStart {
+                    let last = messages[historyEnd - 1]
+                    if last.turnSequence != nil || last.sources.contains(.opening) { historyEnd -= 1 }
+                }
                 try appendTemplate(format?.continueNudge ?? "从上一条回复末尾直接接着写。只输出新增内容。", role: "system")
             }
         case .impersonate:
@@ -810,33 +841,67 @@ enum StoryGenerationBuilder {
         } else { toolCost = 0 }
         var pinned = Set(brief.entries.compactMap { $0.layer == .unresolved ? $0.sequence : nil })
         if action.isEmpty, let lastVisible { pinned.insert(lastVisible.sequence) }
-        let trimmed = StoryContextBudget.trim(&messages, limit: maximum, reserved: reserved, tools: toolCost, protected: pinned)
-        if let squash = format?.chatSquash {
-            messages = StoryModelMessage.mergeAdjacentSystemMessages(messages, separator: squash.separator).map {
-                $0.role == "system" ? $0.withContent(squash.prefix + $0.content + squash.suffix) : $0
+        func assemble(_ messages: inout [StoryModelMessage], protected: Set<Int>,
+                      requiresFit: Bool = false) throws -> (report: StoryContextReport, body: Data) {
+            // Optional cues never displace a turn or an unresolved part of the player's story.
+            if let stageCues, StoryContextBudget.report(messages, limit: maximum, reserved: reserved, tools: toolCost, omissions: []).exceedsEstimate {
+                messages.removeAll { $0.content == stageCues && $0.sources.contains(.continuity) }
             }
-        } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
-            messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
+            let trimmed = StoryContextBudget.trim(&messages, limit: maximum, reserved: reserved, tools: toolCost, protected: protected)
+            if let squash = format?.chatSquash {
+                messages = StoryModelMessage.mergeAdjacentSystemMessages(messages, separator: squash.separator).map {
+                    $0.role == "system" ? $0.withContent(squash.prefix + $0.content + squash.suffix) : $0
+                }
+            } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
+                messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
+            }
+            let skipped = visible.prefix(recent.startIndex).map(\.sequence)
+            var report = StoryContextBudget.report(messages, limit: maximum, reserved: reserved, tools: toolCost,
+                                                    omissions: skipped + trimmed)
+            report.earlierThanWindow = skipped
+            report.trimmedToFit = trimmed
+            report.modelContextOverride = (runtime.contextWindow ?? 0) > 0
+            if openingCount == 0 {
+                let removed = Set(trimmed)
+                let first = recent.firstIndex { !removed.contains($0.sequence) } ?? recent.endIndex
+                report.firstIncludedMessageID = messageCount(visible[..<first])
+            }
+            if requiresFit && report.exceedsEstimate { throw StoryGenerationError.budget }
+            payload["messages"] = messages.map { ["role": $0.role, "content": $0.content] }
+            if runtime.protocolSettings.kind == .gemini, !tools.isEmpty,
+               payload["tools"] == nil || payload["tool_choice"] == nil {
+                throw StoryModelWireError.unsupportedTools
+            }
+            let body = try StoryModelWire.encode(configuration: config,
+                                                 body: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
+            guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+            return (report, body)
         }
-        let skipped = visible.prefix(recent.startIndex).map(\.sequence)
-        var report = StoryContextBudget.report(messages, limit: maximum, reserved: reserved, tools: toolCost,
-                                                omissions: skipped + trimmed)
-        report.earlierThanWindow = skipped
-        report.trimmedToFit = trimmed
-        report.modelContextOverride = (runtime.contextWindow ?? 0) > 0
-        if openingCount == 0 {
-            let removed = Set(trimmed)
-            let first = recent.firstIndex { !removed.contains($0.sequence) } ?? recent.endIndex
-            report.firstIncludedMessageID = messageCount(visible[..<first])
+
+        let request: (report: StoryContextReport, body: Data)
+        if runtime.protocolSettings.kind == .chat, raw.isEmpty, action.isEmpty,
+           let text = format?.sendIfEmpty, !text.isEmpty, text.utf8.count <= StoryBuffer.maxBytes,
+           historyEnd > historyStart, messages[historyEnd - 1].role == "assistant",
+           !messages[historyEnd - 1].sources.contains(.character) {
+            // The literal is part of this request only. Never feed it through
+            // player hooks, macros, world activation, or persisted turn state.
+            let row = StoryModelMessage(role: "user", content: text).attributed(.preset("send_if_empty", "空输入替代"))
+            var candidate = messages
+            candidate.insert(row, at: historyEnd)
+            var protected = pinned
+            if let sequence = messages[historyEnd - 1].turnSequence { protected.insert(sequence) }
+            do {
+                request = try assemble(&candidate, protected: protected, requiresFit: true)
+                messages = candidate
+            } catch StoryGenerationError.budget {
+                // Retry only the local budget and wire projection. Preserve
+                // the original history without re-running hooks or macros.
+                request = try assemble(&messages, protected: pinned)
+            }
+        } else {
+            request = try assemble(&messages, protected: pinned)
         }
-        payload["messages"] = messages.map { ["role": $0.role, "content": $0.content] }
-        if runtime.protocolSettings.kind == .gemini, !tools.isEmpty,
-           payload["tools"] == nil || payload["tool_choice"] == nil {
-            throw StoryModelWireError.unsupportedTools
-        }
-        let body = try StoryModelWire.encode(configuration: config,
-                                             body: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
-        guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        let report = request.report, body = request.body
         for key in initialLocalValues.keys where macroVariables[key] == nil {
             attempt.context.pendingVariables.removeValue(forKey: key)
             attempt.context.removedVariables.insert(key)
@@ -845,7 +910,7 @@ enum StoryGenerationBuilder {
             attempt.context.pendingVariables[k] = v
         }
         let committedAction = brief.entries.last(where: { $0.layer == .playerAction })?.text ?? action
-        let skipReason: String? = pure || transient || tavern.illustrationMode != .directorAPI ? "本轮未启用导演模式"
+        let skipReason: String? = pure || transient || !tavern.illustrationMode.usesPostProcessing ? "本轮未启用导演模式"
             : (builtInAllowed ? nil : "本轮已有配图指令，导演已避让")
         let evidenceIndices = Set(brief.entries.compactMap { entry -> Int? in
             switch entry.layer {
@@ -875,7 +940,11 @@ enum StoryGenerationBuilder {
                          inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt,
                      generationType: tavern.generationType, webHookRequestID: tavern.webHookRequestID,
                      requiresBrowserProcessing: tavern.requiresBrowserProcessing,
-                     hookWorkspace: tavern.hookWorkspace, hookWrite: tavern.hookWrite)
+                     hookWorkspace: tavern.hookWorkspace, hookWrite: tavern.hookWrite,
+                     disabledSceneTags: StorySceneRecorder.disabledTags(in: triggered, settings: worldSettings),
+                     illustrationMode: tavern.illustrationMode,
+                     automaticEnvironment: tavern.automaticEnvironment,
+                     automaticWorldSettings: mayUseScene && worldSettings.strategy != .lean ? worldSettings : nil)
     }
 }
 
@@ -1034,6 +1103,7 @@ extension LibraryService {
         if activeStoryGenerations.contains(session.id), !effective.plugins.isEmpty || effective.declarativePlugins.contains(where: \.enabled) {
             throw StoryGenerationError.busy
         }
+        effective.projectedScene = scene
         var draft = try StoryGenerationBuilder.prepare(session: session, turns: turns, preset: preset, action: action,
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references.map(\.formatted), tavernSummary: summary, bookSnippets: snippets,
@@ -1103,6 +1173,8 @@ extension LibraryService {
         try await runConfirmedStoryGeneration(draft, analysisCompletion: { config, bytes in
             // This request was not in the turn preview; recheck direct-send consent in the vault.
             try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: true) { _ in }
+        }, automaticCompletion: { config, bytes in
+            try await StoryModelTransport.structuredAnswer(configuration:config, body:bytes, requireDirectApproval:true)
         }) { config, bytes, tools in
             let forwardPartial: @Sendable (String) async -> Void = { cumulative in
                 let visible = draft.usesStorySidecars ? StoryMemoryProtocol.visiblePrefix(cumulative) : cumulative
@@ -1155,6 +1227,7 @@ extension LibraryService {
     }
 
     func runConfirmedStoryGeneration(_ draft: StoryGenerationDraft, analysisCompletion: @escaping StoryCompletion,
+        automaticCompletion: StoryCompletion? = nil,
         completion: @escaping @Sendable (StoryModelConfiguration, Data, [StoryBoundTool]) async throws -> String) async throws -> StoryTurn {
         let key = draft.session.id
         guard activeStoryGenerations.insert(key).inserted else { throw StoryGenerationError.busy }
@@ -1171,7 +1244,9 @@ extension LibraryService {
             }
         }
         let execution = StoryToolExecution(draft.initialToolState)
-        let raw = try await completion(config, draft.body, draft.boundTools(for: execution))
+        let raw = try await StoryTaskScheduler.shared.run(.story, sessionID: key, turn: draft.expectedCount + 1, automatic: false) {
+            try await completion(config, draft.body, draft.boundTools(for: execution))
+        }
         try Task.checkCancellation()
         // A malformed, oversized sidecar must not discard otherwise complete bounded prose.
         guard raw.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryGenerationError.budget }
@@ -1236,7 +1311,7 @@ extension LibraryService {
         try Task.checkCancellation()
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
-            worldBookActivations: completed.worldBookActivations)
+            worldBookActivations: completed.worldBookActivations, rawSceneText: response.narration)
         if !completed.globalVariableUpdates.isEmpty || !completed.priorGlobalVariables.isEmpty {
             StoryGlobalVariablesStore.mergeIfUnchanged(completed.globalVariableUpdates, original: completed.priorGlobalVariables)
         }
@@ -1245,31 +1320,17 @@ extension LibraryService {
             let configuration = LibraryStore.resolvedTaskConfiguration(for: task, fallback: config)
             return StoryModelTransport(configuration: configuration, fetch: analysisCompletion)
         }
-        storyPluginHost.onTurnCommitted(draft.session.heardTurn(turn), attempt: attempt) { [store] interval, template in
-            var modelName: String?
-            do {
-                // A stage summary describes the whole branch. Never silently
-                // assign that work to a speaker whose history was narrowed.
-                let fallback = draft.hearingFrom == nil ? config : nil
-                guard let summaryConfig = StoryModelVault.resolveFeatureConfiguration(for: .stageSummary, fallback: fallback) else {
-                    if fallback == nil { throw StoryGenerationError.needsSummaryProfile }
-                    throw StoryModelVaultError.configurationChanged
-                }
-                modelName = summaryConfig.model
-                return try await StoryBranchAnalysis.run(turn: turn, interval: interval, sessionID: key, store: store,
-                                                         customPromptTemplate: template, configuration: summaryConfig, completion: analysisCompletion)
-            } catch is CancellationError { return nil }
-            catch {
-                guard !Task.isCancelled else { return nil }
-                await StoryAuxiliaryModelNoticeCenter.shared.report(.init(kind: .stageSummary, sessionID: key, taskName: "阶段摘要", modelName: modelName, error: error))
-                return nil
-            }
-        }
-        // Publication is final. A failed/cancelled second transaction leaves the durable job pending.
+        let rules = storyPluginHost.onTurnCommitted(draft.session.heardTurn(turn), attempt:attempt)
+        // Publication is final. An invalid memory sidecar leaves its own repair
+        // job pending, without losing the saved prose or other eligible work.
         if let changes {
-            do { try await store.applyMemory(sessionID: key, turnID: turn.id, narration: prose, changes: changes) }
-            catch { return turn }
+            try? await store.applyMemory(sessionID:key, turnID:turn.id, narration:prose, changes:changes)
         }
+        // Never assign whole-branch material to a speaker with narrowed hearing.
+        let fullAccess = draft.hearingFrom == nil
+        await scheduleAutomaticAssistance(owner:draft.session, turn:turn, rules:rules,
+            settings:fullAccess ? draft.automaticWorldSettings : nil, fallback:fullAccess ? config : nil,
+            environment:draft.automaticEnvironment, completion:automaticCompletion ?? analysisCompletion)
         return turn
     }
 }

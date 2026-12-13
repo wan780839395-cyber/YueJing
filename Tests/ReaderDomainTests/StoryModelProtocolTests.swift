@@ -490,4 +490,110 @@ struct StoryModelProtocolTests {
             #expect(recipe.palette == "deepOrbit" && recipe.atmosphere == "rainFog")
         }
     }
+
+    @Test func automaticFallbackRechecksTheSelectedChatOrSpeakerWithoutRerouting() throws {
+        var data: Data?
+        let storage = Vault.ProfileStorage(read: { data }, write: { data = $0 })
+        var saved = try record(.init(kind: .chat))
+        saved.directStorySend = true
+        saved.embeddingBindingID = UUID()
+        let original = try saved.validated()
+        func checkChat(_ active: StoryModelConfiguration?) throws {
+            try Vault.verifyAutomaticFallback(original, fallback: original, storage: storage, currentChat: { active })
+        }
+        try checkChat(original)
+        var runtime = original.runtime
+        runtime.contextWindow = 4096
+        let reduced = try Vault.updatingRuntime(runtime, directStorySend: true, expected: original, record: saved)
+        #expect(reduced.embeddingBindingID == original.embeddingBindingID)
+        #expect(throws: StoryModelVaultError.self) { try checkChat(reduced.validated()) }
+        #expect(throws: StoryModelVaultError.self) { try checkChat(nil) }
+        saved.embeddingBindingID = UUID()
+        #expect(throws: StoryModelVaultError.self) { try checkChat(saved.validated()) }
+
+        // A speaker can use a different saved profile on the very same route.
+        // Do not look up the default chat or silently fall back to it after an edit.
+        let profile = try Vault.saveProfile(name: "讲述者", role: .chat, endpoint: root, model: model,
+            apiKey: "speaker-A", directStorySend: true, storage: storage, readChat: { nil })
+        let speaker = try #require(try Vault.loadConfiguration(forProfileID: profile.id, storage: storage))
+        func checkSpeaker() throws {
+            try Vault.verifyAutomaticFallback(speaker, fallback: speaker, storage: storage) {
+                Issue.record("Unexpected fallback to the default chat")
+                return original
+            }
+        }
+        try checkSpeaker()
+        try Vault.saveProfile(id: profile.id, name: "讲述者", role: .chat, endpoint: root, model: model,
+            apiKey: "speaker-B", directStorySend: true, storage: storage, readChat: { nil })
+        #expect(throws: StoryModelVaultError.self) { try checkSpeaker() }
+        let summary = try Vault.saveSummaryConfiguration(endpoint: root, model: model, apiKey: "summary",
+            directStorySend: true, storage: storage, readChat: { nil })
+        try Vault.verifyAutomaticFallback(summary, fallback: speaker, storage: storage) {
+            throw StoryModelVaultError.configurationChanged
+        }
+    }
+
+    @Test func staleChatSettingsCannotApproveAReplacementWithMatchingParameters() throws {
+        var old = try record(.init(kind: .chat))
+        let replacement = Vault.Record(endpoint: old.endpoint, model: old.model, apiKey: "changed",
+            approvedLANEndpoint: nil, runtime: old.runtime, embeddingBindingID: UUID())
+        let oldBindings: [UUID?] = [nil, UUID()]
+        for binding in oldBindings {
+            old.embeddingBindingID = binding
+            let expected = try old.validated()
+            let current = try replacement.validated()
+            #expect(expected == current && !current.matchesSelection(expected))
+            #expect(throws: StoryModelVaultError.self) {
+                _ = try Vault.updatingRuntime(expected.runtime, directStorySend: true, expected: expected, record: replacement)
+            }
+            let approved = try Vault.updatingRuntime(current.runtime, directStorySend: true, expected: current, record: replacement)
+            #expect(approved.directStorySend == true && approved.apiKey == replacement.apiKey)
+            #expect(approved.embeddingBindingID != current.embeddingBindingID)
+        }
+    }
+
+    @Test func directorFollowsTheApprovedRecordAndRejectsChangedKeysBeforeSending() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var data: Data?
+        let storage = Vault.ProfileStorage(read: { data }, write: { data = $0 })
+        var saved = try record(.init(kind: .chat))
+        saved.directStorySend = true
+        func selected() throws -> StoryModelConfiguration {
+            try StoryIllustrationDirector.selectedModel(summary: nil, chat: saved.validated(), follow: true)
+        }
+        func allowed(_ route: StoryModelConfiguration) throws -> Bool {
+            try Vault.readRecord(matching: route, storage: storage, defaults: defaults, readChat: { saved }) != nil
+        }
+        let legacy = try selected()
+        defaults.set(true, forKey: StoryInlineImageGuidance.directorFollowChatKey)
+        #expect(try allowed(legacy))
+        saved.embeddingBindingID = UUID()
+        let bound = try selected()
+        #expect(try !allowed(legacy))
+        #expect(try allowed(bound))
+        saved.embeddingBindingID = UUID()
+        let current = try selected()
+        #expect(try !allowed(bound))
+        #expect(throws: StoryModelVaultError.self) {
+            try StoryIllustrationDirector.validateRoute(bound, current: current, automatic: true)
+        }
+        try StoryIllustrationDirector.validateRoute(current, current: current, automatic: true)
+        defaults.set(false, forKey: StoryInlineImageGuidance.directorFollowChatKey)
+        #expect(try !allowed(current))
+
+        func summary(_ key: String) throws -> StoryModelConfiguration {
+            let configuration = try Vault.saveSummaryConfiguration(endpoint: root, model: model, apiKey: key,
+                directStorySend: true, storage: storage, readChat: { nil })
+            return try StoryIllustrationDirector.selectedModel(summary: configuration, chat: nil, follow: false)
+        }
+        let first = try summary("summary-A")
+        let next = try summary("summary-B")
+        #expect(throws: StoryModelVaultError.self) {
+            try StoryIllustrationDirector.validateRoute(first, current: next, automatic: true)
+        }
+        #expect(try !allowed(first))
+        #expect(try allowed(next))
+    }
 }

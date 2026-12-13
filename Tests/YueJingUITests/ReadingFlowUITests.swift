@@ -214,6 +214,218 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor private func openTurnHistory(_ app: XCUIApplication) -> XCUIElement {
+        let shelf = app.scrollViews.firstMatch
+        let explore = app.buttons["library.tab.explore"]
+        waitHittable(explore)
+        explore.tap()
+        let hub = app.buttons["library.planned.entry.aiStory"]
+        revealSetting(hub, app, in: shelf)
+        hub.tap()
+        let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                      "story.session.item.", "合成归舟人")).firstMatch
+        revealSetting(story, app, in: shelf)
+        story.tap()
+        let scroll = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+        waitHittable(scroll.buttons["story.session.backToHub"])
+        return scroll
+    }
+
+    @MainActor private func turnText(_ text: String, in scroll: XCUIElement) -> XCUIElement {
+        scroll.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    @MainActor private func requireGone(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 10), .completed, file: file, line: line)
+    }
+
+    @MainActor private func storyTailRemainsVisible(in scroll: XCUIElement, app: XCUIApplication,
+                                                     file: StaticString = #filePath, line: UInt = #line) {
+        let end = scroll.buttons["story.session.backToHub"]
+        waitHittable(end, file: file, line: line)
+        let jump = app.buttons["story.theater.jumpToBottom"].firstMatch
+        requireGone(jump, file: file, line: line)
+        // Sample across the live elapsed-time tick, without producing a token,
+        // tapping a shortcut, or issuing another corrective swipe.
+        let until = Date().addingTimeInterval(1.2)
+        repeat {
+            XCTAssertTrue(end.isHittable && !jump.exists, "手动到达末尾后发生回跳", file: file, line: line)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < until
+    }
+
+    @MainActor private func earlierAct(_ element: XCUIElement, in scroll: XCUIElement,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        // Earlier lazy rows can be absent from the accessibility tree. Move
+        // towards earlier acts until mounted, then use their actual geometry.
+        let deadline = Date().addingTimeInterval(22)
+        while Date() < deadline {
+            if element.exists && element.isHittable { return }
+            if element.exists && element.frame.midY > scroll.frame.midY {
+                scroll.swipeUp(velocity: .slow)
+            } else {
+                scroll.swipeDown(velocity: .slow)
+            }
+        }
+        waitHittable(element, timeout: 1, file: file, line: line)
+    }
+
+    @MainActor func testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading() {
+        withFixture(v1Fixture: "turnRecovery") { app in
+            let scroll = self.openTurnHistory(app)
+            let old = self.turnText("旧幕7的灯仍然亮着", in: scroll)
+            let again = scroll.buttons["story.turn.regenerate.7"]
+            self.revealForTap(again, in: scroll)
+            XCTAssertTrue(old.exists)
+            again.tap()
+            let more = app.buttons["ui.turn.more"]
+            self.waitHittable(more)
+            self.requireGone(old)
+            self.waitHittable(self.turnText("正在等新回复", in: scroll))
+            XCTAssertTrue(scroll.descendants(matching: .any)["story.turn.action.7"].label.contains("第7盏灯"))
+            let end = scroll.buttons["story.session.backToHub"]
+            let jump = app.buttons["story.theater.jumpToBottom"].firstMatch
+            scroll.swipeDown(velocity: .slow)
+            self.waitHittable(jump)
+            XCTAssertFalse(end.isHittable)
+            // The reported bug happens on the very first visit to the end,
+            // even while the network is still silent. No jump button here.
+            // A single fast return exceeds the preceding slow movement. Stopping
+            // when the footer first peeks in can still leave a gap under it.
+            scroll.swipeUp(velocity: .fast)
+            self.storyTailRemainsVisible(in: scroll, app: app)
+            more.tap()
+            let first = self.turnText("新段1已抵达", in: scroll)
+            self.waitHittable(first)
+            self.storyTailRemainsVisible(in: scroll, app: app)
+
+            scroll.swipeDown(velocity: .slow)
+            self.waitHittable(jump)
+            XCTAssertFalse(end.isHittable)
+            more.tap()
+            let second = self.turnText("新段2已抵达", in: scroll)
+            XCTAssertTrue(second.waitForExistence(timeout: 10))
+            XCTAssertFalse(end.isHittable)
+            XCTAssertFalse(second.isHittable)
+            self.waitHittable(jump)
+            jump.tap()
+            self.waitHittable(second)
+            app.buttons["ui.turn.finish"].tap()
+            self.requireGone(more)
+            let final = self.turnText("归舟抵岸，灯火落定", in: scroll)
+            self.waitHittable(final)
+            self.storyTailRemainsVisible(in: scroll, app: app)
+            XCTAssertFalse(scroll.buttons["story.turn.regenerate.8"].exists)
+
+            let previous = scroll.buttons["story.turn.previousCandidate"]
+            self.revealForTap(previous, in: scroll)
+            previous.tap()
+            XCTAssertTrue(old.waitForExistence(timeout: 10))
+            self.requireGone(final)
+            let next = scroll.buttons["story.turn.nextCandidate"]
+            self.revealForTap(next, in: scroll)
+            next.tap()
+            XCTAssertTrue(final.waitForExistence(timeout: 10))
+            self.requireGone(old)
+        }
+    }
+
+    @MainActor func testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst() {
+        withFixture(v1Fixture: "turnRecovery") { app in
+            let scroll = self.openTurnHistory(app)
+            let old = self.turnText("旧幕7的灯仍然亮着", in: scroll)
+            let again = scroll.buttons["story.turn.regenerate.7"]
+            let more = app.buttons["ui.turn.more"]
+            for finish in ["story.streaming.cancel", "ui.turn.fail", "ui.turn.finish"] {
+                self.revealForTap(again, in: scroll)
+                again.tap()
+                self.waitHittable(more)
+                self.requireGone(old)
+                if finish == "story.streaming.cancel" {
+                    more.tap()
+                    self.waitHittable(self.turnText("新段1已抵达", in: scroll))
+                }
+                let button = app.buttons[finish]
+                self.waitHittable(button)
+                button.tap()
+                self.requireGone(more)
+                if finish == "ui.turn.finish" {
+                    self.waitHittable(self.turnText("归舟抵岸，灯火落定", in: scroll))
+                    XCTAssertTrue(scroll.buttons["story.turn.previousCandidate"].waitForExistence(timeout: 10))
+                    XCTAssertFalse(old.exists)
+                } else {
+                    self.waitHittable(old)
+                    XCTAssertFalse(self.turnText("新段1已抵达", in: scroll).exists)
+                }
+                self.storyTailRemainsVisible(in: scroll, app: app)
+                if finish != "ui.turn.finish" {
+                    XCTAssertFalse(scroll.buttons["story.turn.previousCandidate"].exists)
+                }
+            }
+        }
+    }
+
+    @MainActor func testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem() {
+        withFixture(v1Fixture: "turnRecovery") { app in
+            let scroll = self.openTurnHistory(app)
+            let remove = scroll.buttons["story.turn.remove.5"]
+            self.earlierAct(remove, in: scroll)
+            remove.tap()
+            let one = app.buttons["story.turn.review.deleteOnly"]
+            let rest = app.buttons["story.turn.review.deleteThroughLatest"]
+            self.waitHittable(one)
+            XCTAssertTrue(one.label.contains("只删除第 5 幕"))
+            XCTAssertTrue(rest.label.contains("删除第 5 至 7 幕"))
+            app.buttons["story.turn.review.cancel"].tap()
+            self.requireGone(one)
+            self.earlierAct(remove, in: scroll)
+            remove.tap()
+            self.waitHittable(one)
+            one.tap()
+            self.requireGone(one)
+            self.waitHittable(scroll.buttons["story.turn.regenerate.6"])
+            XCTAssertFalse(scroll.buttons["story.turn.regenerate.7"].exists)
+            let sixth = scroll.descendants(matching: .any)["story.turn.action.6"]
+            self.earlierAct(sixth, in: scroll)
+            XCTAssertTrue(sixth.label.contains("第7盏灯"))
+            let fifth = scroll.descendants(matching: .any)["story.turn.action.5"]
+            self.earlierAct(fifth, in: scroll)
+            XCTAssertTrue(fifth.label.contains("第6盏灯"))
+            XCTAssertFalse(app.buttons["ui.turn.more"].exists)
+        }
+    }
+
+    @MainActor func testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth() {
+        withFixture(v1Fixture: "turnRecovery") { app in
+            let scroll = self.openTurnHistory(app)
+            let resume = scroll.buttons["story.turn.continueHere.5"]
+            self.earlierAct(resume, in: scroll)
+            resume.tap()
+            let keep = app.buttons["story.turn.review.continueFromHere"]
+            self.waitHittable(keep)
+            XCTAssertFalse(app.buttons["story.turn.review.deleteOnly"].exists)
+            keep.tap()
+            self.requireGone(keep)
+            self.waitHittable(scroll.buttons["story.turn.regenerate.5"])
+            XCTAssertFalse(scroll.buttons["story.turn.regenerate.6"].exists)
+            XCTAssertTrue(self.turnText("小舟驶过第5座桥", in: scroll).exists)
+            let remove = scroll.buttons["story.turn.remove.5"]
+            self.revealForTap(remove, in: scroll)
+            remove.tap()
+            let through = app.buttons["story.turn.review.deleteThroughLatest"]
+            self.waitHittable(through)
+            XCTAssertTrue(through.label.contains("删除第 5 幕"))
+            through.tap()
+            self.requireGone(through)
+            self.waitHittable(scroll.buttons["story.turn.regenerate.4"])
+            XCTAssertTrue(self.turnText("小舟驶过第4座桥", in: scroll).exists)
+            XCTAssertFalse(scroll.buttons["story.turn.regenerate.5"].exists)
+            XCTAssertFalse(app.buttons["ui.turn.more"].exists)
+        }
+    }
+
     @MainActor func testStoryCachedIllustrationOpensFromProseAndGallery() {
         withFixture(v1Fixture: "imagePreview") { app in
             let scroll = app.scrollViews.firstMatch
@@ -231,13 +443,24 @@ final class ReadingFlowUITests: XCTestCase {
             // The opening is in a non-lazy VStack. Wait for the cached image's button
             // to enter the AX tree before swiping; absence isn't a scroll direction.
             XCTAssertTrue(proseOpen.waitForExistence(timeout: 10), "Missing cached illustration: \(theater.debugDescription)")
-            self.revealSetting(proseOpen, app, in: proseScroll); proseOpen.tap(); self.waitHittable(close); close.tap()
+            self.revealSetting(proseOpen, app, in: proseScroll)
+            let card = proseScroll.descendants(matching: .any)["story.inlineImage.card"].firstMatch
+            XCTAssertTrue(card.exists)
+            let photo = proseOpen.frame, container = card.frame
+            // The 2:3 synthetic portrait should occupy the card's inner width.
+            // Allow adaptive margins, but catch a short, left-aligned thumbnail.
+            XCTAssertGreaterThan(photo.width, container.width * 0.8)
+            XCTAssertEqual(photo.midX, container.midX, accuracy: 3)
+            XCTAssertEqual(photo.height, photo.width * 1.5, accuracy: 3)
+            proseOpen.tap(); self.waitHittable(close); close.tap()
             let settings = app.buttons["story.session.settings"]
             self.waitHittable(settings); settings.tap()
             let entry = app.buttons["story.settings.imageGallery"]
-            XCTAssertTrue(entry.waitForExistence(timeout: 10))
-            let settingsScroll = app.scrollViews.containing(.button, identifier: "story.settings.imageGallery").firstMatch
+            // The gallery row is created as the settings list scrolls into view.
+            let settingsScroll = app.scrollViews["story.settings.scroll"]
+            XCTAssertTrue(settingsScroll.waitForExistence(timeout: 10))
             self.revealSetting(entry, app, in: settingsScroll)
+            XCTAssertTrue(entry.exists)
             XCTAssertTrue(entry.label.contains("生图画廊")); entry.tap()
             let items = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.imageGallery.item."))
             self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1); items.firstMatch.tap()
@@ -245,6 +468,390 @@ final class ReadingFlowUITests: XCTestCase {
             self.waitHittable(detailOpen); detailOpen.tap(); self.waitHittable(close); close.tap()
             let back = app.navigationBars["插画详情"].buttons["关闭"]
             self.waitHittable(back); back.tap(); self.waitHittable(items.firstMatch); XCTAssertEqual(items.count, 1)
+        }
+    }
+
+    @MainActor func testStoryWorldLocalPlanBecomesNewsWithoutInventingAScene() {
+        withFixture(v1Fixture: "seedStoryPair") { app in
+            let panel = app.descendants(matching: .any)["story.world.panel"].firstMatch
+            let add = app.buttons["story.world.schedule"]
+            let recorded = app.descendants(matching: .any)["story.world.recorded"]
+            let event = "731908"
+            XCTContext.runActivity(named: "从合成开局进入世界与场记") { _ in
+                let explore = app.buttons["library.tab.explore"]
+                waitHittable(explore); explore.tap()
+                let hub = app.buttons["library.planned.entry.aiStory"]
+                revealForTap(hub, in: app.scrollViews.firstMatch); hub.tap()
+                let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                    "story.session.item.", "合成甲")).firstMatch
+                XCTAssertTrue(story.waitForExistence(timeout: 10))
+                revealForTap(story, in: app.scrollViews.firstMatch); story.tap()
+                let settings = app.buttons["story.session.settings"]
+                waitHittable(settings); settings.tap()
+                let world = app.buttons["story.settings.world"]
+                revealForTap(world, in: app.scrollViews["story.settings.scroll"]); world.tap()
+                XCTAssertTrue(panel.waitForExistence(timeout: 10))
+                let snapshot = app.descendants(matching: .any)["story.world.time"].firstMatch
+                XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
+                XCTAssertFalse(recorded.exists)
+            }
+            let confirm = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.world.confirm.")).firstMatch
+            XCTContext.runActivity(named: "本地登记约定，等玩家确认发生") { _ in
+                revealForTap(add, in: panel); add.tap()
+                let field = app.descendants(matching: .any)["story.world.plan.title"].firstMatch
+                waitHittable(field); field.tap(); field.typeText(event)
+                let save = app.buttons["story.world.plan.save"]
+                waitHittable(save)
+                XCTAssertTrue(save.isEnabled)
+                save.tap()
+                XCTAssertTrue(panel.waitForExistence(timeout: 10))
+                revealForTap(confirm, in: panel)
+                XCTAssertTrue(app.staticTexts[event].exists)
+                XCTAssertFalse(recorded.exists)
+                confirm.tap()
+                let resolved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    panel.exists && !confirm.exists && !app.staticTexts[event].exists
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [resolved], timeout: 10), .completed)
+            }
+            XCTContext.runActivity(named: "见闻收录玩家确认的事实，尚未产生正文场记") { _ in
+                let news = app.buttons["story.world.news"]
+                revealForTap(news, in: panel)
+                XCTAssertFalse(recorded.exists)
+                news.tap()
+                let report = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
+                    "story.world.event.", event)).firstMatch
+                XCTAssertTrue(report.waitForExistence(timeout: 10))
+            }
+        }
+    }
+
+    @MainActor func testStoryHandDeckDoubleTapOpensPortraitWithoutChangingTheaterTheme() {
+        withFixture(v1Fixture: "handDeck") { app in
+            let libraryScheme = app.staticTexts["ui.fixture.shelf.scheme"]
+            let deckScheme = app.staticTexts["ui.fixture.handDeck.scheme"]
+            let style = app.buttons["story.session.styleControl"]
+            let expectedStyle = "排版字体与视觉风格，当前 宣纸青墨 · 烟岚落叶"
+            let orb = app.buttons["story.floatingOrb.button"]
+            XCTContext.runActivity(named: "从探索进入合成故事，手动选择浅色剧场") { _ in
+                let explore = app.buttons["library.tab.explore"]
+                waitHittable(explore); explore.tap()
+                let hub = app.buttons["library.planned.entry.aiStory"]
+                revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
+                let story = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                    "story.session.item.", "合成旅人")).firstMatch
+                XCTAssertTrue(story.waitForExistence(timeout: 10))
+                revealSetting(story, app, in: app.scrollViews.firstMatch); story.tap()
+                waitHittable(style); style.tap()
+                let done = app.buttons["story.style.close"]
+                waitHittable(done)
+                let light = app.buttons["story.style.preset.2"]
+                revealSetting(light, app, in: app.scrollViews.firstMatch)
+                XCTAssertTrue(light.label.contains("东方山海"))
+                light.tap(); done.tap()
+                let applied = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    style.exists && style.isHittable && style.label == expectedStyle && libraryScheme.exists
+                        && (libraryScheme.value as? String)?.hasPrefix("light|") == true
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [applied], timeout: 10), .completed)
+                XCTAssertEqual(style.label, expectedStyle)
+                XCTAssertFalse(deckScheme.exists)
+            }
+            guard let baseline = libraryScheme.value as? String, baseline.hasPrefix("light|") else {
+                XCTFail("选中的浅色剧场没有生效")
+                return
+            }
+            let draw = app.buttons["story.handDeck.drawFocused"]
+            let closeDeck = app.buttons["story.handDeck.close"]
+            let front = app.descendants(matching: .any)["story.card.front"]
+            let back = app.descendants(matching: .any)["story.handDeck.back"]
+            let flip = app.buttons["story.handDeck.flipDrawn"]
+            let redraw = app.buttons["story.handDeck.regeneratePortrait"]
+            let closeImage = app.buttons["story.illustration.close"]
+            let next = app.buttons["story.handDeck.next"]
+            let checkFront: (String) -> Void = { action in
+                // Both characters use the same card view. Check the selected character's
+                // actual portrait action before sending a gesture to its face.
+                let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    front.exists && front.isHittable && redraw.exists && redraw.label == action
+                        && flip.exists && flip.label == "翻面"
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+                XCTAssertEqual(redraw.label, action)
+                XCTAssertEqual(flip.label, "翻面")
+                XCTAssertFalse(back.exists)
+                XCTAssertFalse(closeImage.exists)
+            }
+            XCTContext.runActivity(named: "抽取有立绘的角色，深色只出现在手牌中") { _ in
+                waitHittable(orb); orb.tap()
+                let open = app.buttons["story.floatingOrb.characterDeck"]
+                waitHittable(open); open.tap()
+                waitHittable(draw)
+                XCTAssertEqual(deckScheme.value as? String, "dark")
+                XCTAssertEqual(libraryScheme.value as? String, baseline)
+                draw.tap()
+                waitHittable(next)
+                checkFront("重画")
+            }
+            XCTContext.runActivity(named: "轻点后保持正面，双击才打开完整立绘") { _ in
+                front.tap()
+                XCTAssertFalse(closeImage.waitForExistence(timeout: 1), "轻点不应打开大图")
+                XCTAssertFalse(back.exists)
+                XCTAssertEqual(flip.label, "翻面")
+                XCTAssertTrue(front.isHittable)
+                Self.captureEvidence(app, testName: name, stage: "deck-after-single-tap")
+                front.doubleTap()
+                waitHittable(closeImage)
+                let image = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "剧情插画")).firstMatch
+                XCTAssertTrue(image.waitForExistence(timeout: 10))
+                XCTAssertGreaterThan(image.frame.width, 0)
+                XCTAssertGreaterThan(image.frame.height, 0)
+                XCTAssertEqual(libraryScheme.value as? String, baseline)
+                Self.captureEvidence(app, testName: name, stage: "deck-full-portrait")
+                closeImage.tap()
+                checkFront("重画")
+            }
+            XCTContext.runActivity(named: "翻面按钮和背面双击可用，无立绘的角色双击仍可翻面") { _ in
+                waitHittable(flip); flip.tap()
+                waitHittable(back)
+                XCTAssertEqual(flip.label, "正面")
+                XCTAssertFalse(front.exists)
+                back.doubleTap()
+                checkFront("重画")
+                waitHittable(next); next.tap()
+                checkFront("绘制")
+                front.doubleTap()
+                waitHittable(back)
+                XCTAssertFalse(closeImage.exists)
+                XCTAssertEqual(flip.label, "正面")
+                XCTAssertEqual(deckScheme.value as? String, "dark")
+                XCTAssertEqual(libraryScheme.value as? String, baseline)
+            }
+            XCTContext.runActivity(named: "在场又同行只占一张手牌，故人与未公开人物均不混入手牌") { _ in
+                waitHittable(next); next.tap()
+                checkFront("重画")
+                let roster = app.buttons["story.handDeck.people"]
+                waitHittable(roster); roster.tap()
+                let count = app.staticTexts["story.people.count"]
+                let waitCount: (String) -> Void = { expected in
+                    let correct = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                        count.exists && count.label == expected
+                    }, object: nil)
+                    XCTAssertEqual(XCTWaiter.wait(for: [correct], timeout: 10), .completed)
+                }
+                waitCount("3 人")
+                let field = app.textFields["story.people.search"]
+                waitHittable(field); field.tap(); field.typeText("lantern")
+                waitCount("1 人")
+                let found = app.descendants(matching: .any).matching(NSPredicate(
+                    format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "story.people.person.", "灯前旧友"
+                )).firstMatch
+                XCTAssertTrue(found.waitForExistence(timeout: 10))
+                XCTAssertTrue(found.label.contains("确认离世"))
+                XCTAssertFalse(app.staticTexts["未曾登场"].exists)
+                let done = app.buttons["story.people.done"]
+                waitHittable(done); done.tap()
+                checkFront("重画")
+            }
+            XCTContext.runActivity(named: "归位收牌后保持原剧场风格，快捷菜单可再次打开") { _ in
+                let putBack = app.buttons["story.handDeck.returnToHand"]
+                waitHittable(putBack); putBack.tap()
+                waitHittable(draw)
+                XCTAssertFalse(back.exists)
+                waitHittable(closeDeck); closeDeck.tap()
+                waitHittable(orb)
+                XCTAssertFalse(deckScheme.exists)
+                XCTAssertFalse(draw.exists)
+                XCTAssertEqual(libraryScheme.value as? String, baseline)
+                XCTAssertEqual(style.label, expectedStyle)
+                orb.tap()
+                waitHittable(app.buttons["story.floatingOrb.extensions"])
+                orb.tap()
+                XCTAssertEqual(app.state, .runningForeground)
+            }
+        }
+    }
+
+    @MainActor func testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending() {
+        withFixture(v1Fixture: "inlineChoice") { app in
+            let explore = app.buttons["library.tab.explore"]
+            waitHittable(explore); explore.tap()
+            let hub = app.buttons["library.planned.entry.aiStory"]
+            revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                "story.session.item.", "合成守灯人")).element
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealForTap(row, in: app.scrollViews.firstMatch)
+            let originalID = row.identifier
+            XCTAssertEqual(row.value as? String, "序幕")
+            row.tap()
+
+            let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            let composer = app.descendants(matching: .any)["story.action.input"]
+            let options = app.webViews.buttons
+            waitHittable(composer)
+            XCTAssertTrue(app.buttons["story.action.configureModel"].waitForExistence(timeout: 10))
+            XCTAssertTrue(options["听潮"].waitForExistence(timeout: 10))
+            let tide = "我停在岸边听潮。"
+            let lighthouse = "我沿石阶走向灯塔。"
+            let select: (String, String) -> Void = { title, expected in
+                let button = options[title]
+                self.revealForTap(button, in: prose)
+                button.tap()
+                // The button changes only after generate() receives the native reply.
+                let receipt = options["已选" + title]
+                let updated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    receipt.exists && composer.exists && (composer.value as? String) == expected
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed, title)
+                XCTAssertEqual(composer.value as? String, expected)
+                XCTAssertTrue(composer.isHittable)
+                XCTAssertFalse(app.alerts.firstMatch.exists)
+                XCTAssertFalse(app.navigationBars["卡片提供的草稿"].exists)
+                for label in ["放入草稿", "替换草稿", "另起一行追加"] {
+                    XCTAssertFalse(app.buttons[label].exists, label)
+                }
+                XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
+                XCTAssertFalse(app.descendants(matching: .any)["story.turns.list"].exists)
+            }
+
+            XCTContext.runActivity(named: "轻点网页选项直接填写，改选只保留最新一项") { _ in
+                select("听潮", tide)
+                XCTAssertFalse(app.keyboards.firstMatch.exists)
+                select("访灯", lighthouse)
+                Self.captureEvidence(app, testName: name, stage: "story-inline-choice")
+            }
+            let edited = lighthouse + "“482”"
+            XCTContext.runActivity(named: "手写内容保留，再次改选只更新新的一行") { _ in
+                composer.tap()
+                let expand = app.buttons["story.action.expandDraft"]
+                waitHittable(expand); expand.tap()
+                let editor = app.textViews["story.action.longText"]
+                waitHittable(editor)
+                XCTAssertEqual(editor.value as? String, lighthouse)
+                let dialogue = app.buttons["“ 对白 ”"]
+                waitHittable(dialogue); dialogue.tap()
+                editor.typeText("482")
+                XCTAssertEqual(editor.value as? String, edited)
+                let close = app.navigationBars["本幕草稿"].buttons["收起"]
+                waitHittable(close); close.tap()
+                waitHittable(composer)
+                XCTAssertEqual(composer.value as? String, edited)
+                select("听潮", edited + "\n" + tide)
+                select("访灯", edited + "\n" + lighthouse)
+                Self.captureEvidence(app, testName: name, stage: "story-inline-edited")
+            }
+            let back = app.buttons["story.nav.back"]
+            waitHittable(back); back.tap()
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealForTap(row, in: app.scrollViews.firstMatch)
+            XCTAssertEqual(row.identifier, originalID)
+            XCTAssertEqual(row.value as? String, "序幕")
+            row.tap()
+            XCTAssertTrue(options["听潮"].waitForExistence(timeout: 10))
+            waitHittable(composer)
+            XCTAssertEqual(composer.value as? String, edited + "\n" + lighthouse)
+            for id in ["story.turns.loading", "story.turns.error", "story.turns.list",
+                       "story.turn.narration.1", "story.streaming.card"] {
+                XCTAssertFalse(app.descendants(matching: .any)[id].exists, id)
+            }
+        }
+    }
+
+    @MainActor func testStoryOrbDragAcrossLeadingEdgeDoesNotNavigate() {
+        withFixture(v1Fixture: "orbDrag") { app in
+            let explore = app.buttons["library.tab.explore"]
+            waitHittable(explore); explore.tap()
+            let hub = app.buttons["library.planned.entry.aiStory"]
+            revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                "story.session.item.", "合成渡客")).element
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealForTap(row, in: app.scrollViews.firstMatch)
+            let originalID = row.identifier
+            XCTAssertEqual(row.value as? String, "序幕")
+            row.tap()
+
+            let header = app.descendants(matching: .any)["story.session.role"]
+            let composer = app.descendants(matching: .any)["story.action.input"]
+            let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            let orb = app.buttons["story.floatingOrb.button"]
+            let menuItem = app.buttons["story.floatingOrb.extensions"]
+            let draft = "8031"
+            waitHittable(composer); composer.tap()
+            let expand = app.buttons["story.action.expandDraft"]
+            waitHittable(expand); expand.tap()
+            let editor = app.textViews["story.action.longText"]
+            waitHittable(editor); editor.tap(); editor.typeText(draft)
+            XCTAssertEqual(editor.value as? String, draft)
+            let close = app.navigationBars["本幕草稿"].buttons["收起"]
+            waitHittable(close); close.tap()
+            waitHittable(composer)
+            waitHittable(orb)
+
+            let screen = app.windows.firstMatch.frame
+            let travel = screen.width * 0.75
+            let assertDocked: (Bool) -> Void = { right in
+                let docked = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    guard orb.exists, orb.isHittable, !menuItem.exists else { return false }
+                    let frame = orb.frame
+                    let gap = right ? screen.maxX - frame.maxX : frame.minX - screen.minX
+                    return abs(gap) < frame.width / 2
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [docked], timeout: 10), .completed)
+                XCTAssertTrue(header.label.contains("合成渡客"))
+                XCTAssertTrue(composer.isHittable)
+                XCTAssertEqual(composer.value as? String, draft)
+                XCTAssertFalse(menuItem.exists)
+            }
+            assertDocked(false)
+            let leading = orb.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+            let origin = leading.screenPoint
+            XCTAssertTrue(orb.frame.contains(origin))
+            XCTAssertTrue(screen.contains(origin))
+            XCTAssertLessThan(origin.x - screen.minX, 28)
+            XCTContext.runActivity(named: "从左缘悬浮球拖到右侧，再拖回左侧") { _ in
+                leading.press(forDuration: 0.1, thenDragTo: leading.withOffset(CGVector(dx: travel, dy: 0)),
+                              withVelocity: .slow, thenHoldForDuration: 0.2)
+                assertDocked(true)
+                Self.captureEvidence(app, testName: name, stage: "story-orb-right")
+                let trailing = orb.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+                trailing.press(forDuration: 0.1, thenDragTo: trailing.withOffset(CGVector(dx: -travel, dy: 0)),
+                               withVelocity: .slow, thenHoldForDuration: 0.2)
+                assertDocked(false)
+                orb.tap()
+                waitHittable(menuItem)
+                waitHittable(orb); orb.tap()
+                assertDocked(false)
+                Self.captureEvidence(app, testName: name, stage: "story-orb-left")
+            }
+
+            // Repeat the same horizontal swipe from the same x, choosing the larger
+            // clear interval between the status bar, the docked orb and the composer.
+            let back = app.buttons["story.nav.back"]
+            waitHittable(back)
+            XCTAssertTrue(prose.waitForExistence(timeout: 10))
+            let viewport = prose.frame.intersection(screen)
+            let top = max(viewport.minY, back.frame.maxY)
+            let bottom = min(viewport.maxY, composer.frame.minY)
+            let tab = orb.frame
+            let y = tab.minY - top > bottom - tab.maxY ? (top + tab.minY) / 2 : (tab.maxY + bottom) / 2
+            let edge = prose.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: origin.x - prose.frame.minX, dy: y - prose.frame.minY))
+            XCTAssertTrue(viewport.contains(edge.screenPoint))
+            XCTAssertFalse(tab.contains(edge.screenPoint))
+            XCTAssertEqual(edge.screenPoint.x, origin.x, accuracy: 1)
+            XCTAssertLessThan(edge.screenPoint.x - viewport.minX, 28)
+            edge.press(forDuration: 0.1, thenDragTo: edge.withOffset(CGVector(dx: travel, dy: 0)),
+                       withVelocity: .slow, thenHoldForDuration: 0.2)
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealForTap(row, in: app.scrollViews.firstMatch)
+            XCTAssertEqual(row.identifier, originalID)
+            XCTAssertEqual(row.value as? String, "序幕")
+            XCTAssertFalse(orb.exists)
+            row.tap()
+            waitHittable(composer)
+            assertDocked(false)
         }
     }
 
@@ -486,6 +1093,36 @@ final class ReadingFlowUITests: XCTestCase {
             }
             XCTAssertLessThanOrEqual(end.frame.maxY, viewport(app).frame.maxY + 0.5)
             XCTAssertGreaterThan(end.frame.maxY, viewport(app).frame.minY + 44)
+        }
+    }
+
+    // Independent of reader panels, developer diagnostics and a second launch.
+    @MainActor func testTavernComponentNoticesExpandFromSettingsAndReturn() {
+        withFixture(v1Fixture: "appearance") { app in
+            let settings = app.buttons["library.tab.settings"]
+            waitHittable(settings)
+            settings.tap()
+            openShelfLicense(app)
+            let components = app.buttons["library.license.story"]
+            revealForTap(components, in: app.scrollViews.firstMatch)
+            components.tap()
+            let back = app.navigationBars["剧场网页组件"].buttons.firstMatch
+            waitHittable(back)
+
+            let list = app.scrollViews.firstMatch
+            let lodash = list.descendants(matching: .any)
+                .matching(NSPredicate(format: "label BEGINSWITH %@", "lodash ")).firstMatch
+            // The list loads on demand. A component can be outside the initial viewport.
+            revealForTap(lodash, in: list)
+            let notice = list.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", "OpenJS Foundation")).firstMatch
+            XCTAssertFalse(notice.exists)
+            lodash.tap()
+            XCTAssertTrue(notice.waitForExistence(timeout: 5), "展开 Lodash 后应显示它的原始许可正文")
+            waitHittable(back)
+            back.tap()
+            waitHittable(components)
+            returnFromShelfLicense(app)
         }
     }
 
@@ -1131,10 +1768,24 @@ final class ReadingFlowUITests: XCTestCase {
         revealSetting(version, app, in: scroll)
         XCTAssertTrue(version.label.contains("构建"))
         XCTAssertFalse(version.label.contains("未知"))
+        // Developer mode must not gate the library license page. Its optional
+        // component detail has a separate test, independent of the reader.
+        openShelfLicense(app)
+        returnFromShelfLicense(app)
+    }
+
+    @MainActor private func openShelfLicense(_ app: XCUIApplication) {
+        let scroll = app.scrollViews.firstMatch
         let license = scroll.buttons["library.about.license"]
-        revealSetting(license, app, in: scroll); license.tap()
-        let back = app.navigationBars["GRDB & ZIPFoundation · MIT"].buttons.firstMatch
-        waitHittable(back); back.tap()
+        revealForTap(license, in: scroll)
+        license.tap()
+        waitHittable(app.navigationBars["开源许可"].buttons.firstMatch)
+    }
+
+    @MainActor private func returnFromShelfLicense(_ app: XCUIApplication) {
+        let back = app.navigationBars["开源许可"].buttons.firstMatch
+        waitHittable(back)
+        back.tap()
         waitHittable(app.buttons["library.tab.settings"])
     }
 

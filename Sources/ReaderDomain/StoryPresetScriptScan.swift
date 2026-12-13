@@ -59,21 +59,83 @@ public struct StoryPresetScriptScan: Sendable, Equatable {
         "saveMetadataDebounced": .variables, "saveSettingsDebounced": .context,
         "renderExtensionTemplate": .dom, "renderExtensionTemplateAsync": .dom
     ]
+    // The projected context has more functions than the global script
+    // namespace. Count them only on a recognized context receiver.
+    private static let scopedMethods: [String: Dependency] = {
+        let groups: [(Dependency, String)] = [
+            (.context, "getRequestHeaders saveSettingsDebounced timestampToMoment registerHelper registerDebugFunction"),
+            (.context, "registerDataBankScraper ModuleWorkerWrapper writeExtensionField writeExtensionFieldBulk getThumbnailUrl"),
+            (.context, "selectCharacterById shouldSendOnEnter isMobile t translate getCurrentLocale addLocaleData getCharacters"),
+            (.context, "getOneCharacter getCharacterCardFields getCharacterSource importTags uuidv4 humanizedDateTime"),
+            (.context, "unshallowCharacter unshallowGroupMembers getExtensionManifest openThirdPartyExtensionMenu"),
+            (.chat, "getCurrentChatId reloadCurrentChat renameChat addOneMessage deleteLastMessage deleteMessage updateChatMetadata"),
+            (.chat, "saveChat openCharacterChat openGroupChat saveMetadata sendSystemMessage saveReply appendMediaToMessage"),
+            (.chat, "ensureMessageMediaIsArray getMediaDisplay getMediaIndex printMessages clearChat"),
+            (.variables, "saveMetadataDebounced"),
+            (.prompts, "setExtensionPrompt substituteParams substituteParamsExtended registerMacro unregisterMacro"),
+            (.model, "generate sendStreamingRequest sendGenerationRequest stopGeneration getTextTokens getTokenCount"),
+            (.model, "getTokenCountAsync getTokenizerModel generateQuietPrompt generateRaw generateRawData getTextGenServer"),
+            (.model, "extractMessageFromData getChatCompletionModel ChatCompletionService TextCompletionService"),
+            (.model, "ConnectionManagerRequestService parseReasoningFromString getReasoningTemplateByName"),
+            (.slash, "SlashCommandParser SlashCommand SlashCommandArgument SlashCommandNamedArgument SlashCommandEnumValue"),
+            (.slash, "executeSlashCommandsWithOptions registerSlashCommand executeSlashCommands"),
+            (.tools, "registerFunctionTool unregisterFunctionTool isToolCallingSupported canPerformToolCalls ToolManager"),
+            (.dom, "activateSendButtons deactivateSendButtons renderExtensionTemplate renderExtensionTemplateAsync callPopup"),
+            (.dom, "callGenericPopup showLoader hideLoader messageFormatting Popup updateMessageBlock scrollChatToBottom"),
+            (.dom, "scrollOnMediaLoad updateReasoningUI"),
+            (.network, "importFromExternalUrl"),
+            (.worldBook, "loadWorldInfo saveWorldInfo reloadWorldInfoEditor updateWorldInfoList convertCharacterBook getWorldInfoPrompt"),
+            (.worldBook, "getWorldInfoNames"),
+            (.preset, "getPresetManager"),
+        ]
+        var methods = [String: Dependency]()
+        for (kind, fields) in groups {
+            for key in fields.split(separator: " ") { methods[String(key)] = kind }
+        }
+        return methods
+    }()
+
     private static let modules: Set<String> = [
-        "__stScriptModule", "__stOpenAIModule", "__stWorldInfoModule", "__stUtilsModule",
-        "__stExtensionsModule", "__stToolsModule", "__stPowerUserModule", "__stSlashModule",
-        "__stRegexModule", "__stPopupModule", "__stMacrosModule", "__stLibModule"
+        "__stActionLoaderModule", "__stAuthorsNoteModule", "__stConstantsModule", "__stContextModule",
+        "__stExtensionsModule", "__stFormatterModule", "__stGroupModule", "__stI18nModule",
+        "__stLibModule", "__stLoaderModule", "__stMacrosModule", "__stMutexModule",
+        "__stOpenAIModule", "__stPersonaModule", "__stPopupModule", "__stPowerUserModule",
+        "__stPresetModule", "__stPromptModule", "__stReasoningModule", "__stRegexModule",
+        "__stRequestModule", "__stSSEModule", "__stScriptModule", "__stSlashModule",
+        "__stStorageModule", "__stTagsModule", "__stTemplatesModule", "__stTimeModule",
+        "__stTokenizersModule", "__stToolsModule", "__stUserModule", "__stUtilsModule",
+        "__stVariablesModule", "__stWorldInfoModule",
     ]
-    private static let libraries: Set<String> = [
-        "YAML", "yaml", "jsyaml", "React", "Vue", "Mvu", "localforage", "showdown", "lodash", "zod", "marked", "DOMPurify"
-    ]
+    private static let libraries = Set(StoryTavernLibrary.suggestions + [
+        "YAML", "jsyaml", "diff_match_patch", "Mvu", "toastr", "Cropper"
+    ])
     private static let eventTypes: Set<String> = [
-        "APP_READY", "MESSAGE_SENT", "MESSAGE_RECEIVED", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED",
-        "MESSAGE_UPDATED", "USER_MESSAGE_RENDERED", "CHARACTER_MESSAGE_RENDERED", "STREAM_TOKEN_RECEIVED",
-        "GENERATION_STARTED", "GENERATION_AFTER_COMMANDS", "GENERATION_ENDED", "GENERATION_STOPPED",
-        "CHAT_COMPLETION_PROMPT_READY", "CHAT_COMPLETION_SETTINGS_READY", "CHAT_CHANGED",
-        "OAI_PRESET_CHANGED_AFTER", "PRESET_CHANGED", "SETTINGS_UPDATED", "WORLDINFO_UPDATED",
-        "WORLDINFO_SETTINGS_UPDATED", "WORLD_INFO_ACTIVATED", "CHARACTER_EDITED", "GENERATE_BEFORE_COMBINE_PROMPTS"
+        "APP_INITIALIZED", "APP_READY", "CHARACTER_DELETED", "CHARACTER_DUPLICATED",
+        "CHARACTER_EDITED", "CHARACTER_EDITOR_OPENED", "CHARACTER_FIRST_MESSAGE_SELECTED", "CHARACTER_GROUP_OVERLAY_STATE_CHANGE_AFTER",
+        "CHARACTER_GROUP_OVERLAY_STATE_CHANGE_BEFORE", "CHARACTER_MANAGEMENT_DROPDOWN", "CHARACTER_MESSAGE_RENDERED", "CHARACTER_PAGE_LOADED",
+        "CHARACTER_RENAMED", "CHARACTER_RENAMED_IN_PAST_CHAT", "CHATCOMPLETION_MODEL_CHANGED", "CHATCOMPLETION_SOURCE_CHANGED",
+        "CHAT_CHANGED", "CHAT_COMPLETION_PROMPT_READY", "CHAT_COMPLETION_SETTINGS_READY", "CHAT_CREATED",
+        "CHAT_DELETED", "CHAT_LOADED", "CHAT_RENAMED", "CONNECTION_PROFILE_CREATED",
+        "CONNECTION_PROFILE_DELETED", "CONNECTION_PROFILE_LOADED", "CONNECTION_PROFILE_UPDATED", "EXTENSIONS_FIRST_LOAD",
+        "EXTENSION_SETTINGS_LOADED", "EXTRAS_CONNECTED", "FILE_ATTACHMENT_DELETED", "FORCE_SET_BACKGROUND",
+        "GENERATE_AFTER_COMBINE_PROMPTS", "GENERATE_AFTER_DATA", "GENERATE_BEFORE_COMBINE_PROMPTS", "GENERATION_AFTER_COMMANDS",
+        "GENERATION_ENDED", "GENERATION_STARTED", "GENERATION_STOPPED", "GROUP_CHAT_CREATED",
+        "GROUP_CHAT_DELETED", "GROUP_MEMBER_DRAFTED", "GROUP_UPDATED", "GROUP_WRAPPER_FINISHED",
+        "GROUP_WRAPPER_STARTED", "IMAGE_SWIPED", "IMPERSONATE_READY", "ITEMIZED_PROMPTS_DELETED",
+        "ITEMIZED_PROMPTS_LOADED", "ITEMIZED_PROMPTS_SAVED", "MAIN_API_CHANGED", "MEDIA_ATTACHMENT_DELETED",
+        "MESSAGE_DELETED", "MESSAGE_EDITED", "MESSAGE_FILE_EMBEDDED", "MESSAGE_REASONING_DELETED",
+        "MESSAGE_REASONING_EDITED", "MESSAGE_RECEIVED", "MESSAGE_SENT", "MESSAGE_SWIPED",
+        "MESSAGE_SWIPE_DELETED", "MESSAGE_UPDATED", "MORE_MESSAGES_LOADED", "MOVABLE_PANELS_RESET",
+        "OAI_PRESET_CHANGED_AFTER", "OAI_PRESET_CHANGED_BEFORE", "OAI_PRESET_EXPORT_READY", "OAI_PRESET_IMPORT_READY",
+        "ONLINE_STATUS_CHANGED", "OPEN_CHARACTER_LIBRARY", "PERSONA_CHANGED", "PERSONA_CREATED",
+        "PERSONA_DELETED", "PERSONA_RENAMED", "PERSONA_UPDATED", "PRESET_CHANGED",
+        "PRESET_DELETED", "PRESET_RENAMED", "PRESET_RENAMED_BEFORE", "SD_PROMPT_PROCESSING",
+        "SECRET_DELETED", "SECRET_EDITED", "SECRET_ROTATED", "SECRET_WRITTEN",
+        "SETTINGS_LOADED", "SETTINGS_LOADED_AFTER", "SETTINGS_LOADED_BEFORE", "SETTINGS_UPDATED",
+        "SMOOTH_STREAM_TOKEN_RECEIVED", "STREAM_REASONING_DONE", "STREAM_TOKEN_RECEIVED", "TEXT_COMPLETION_SETTINGS_READY",
+        "TOOL_CALLS_PERFORMED", "TOOL_CALLS_RENDERED", "TTS_AUDIO_READY", "TTS_JOB_COMPLETE",
+        "TTS_JOB_STARTED", "USER_MESSAGE_RENDERED", "WORLDINFO_ENTRIES_LOADED", "WORLDINFO_FORCE_ACTIVATE",
+        "WORLDINFO_SCAN_DONE", "WORLDINFO_SETTINGS_UPDATED", "WORLDINFO_UPDATED", "WORLD_INFO_ACTIVATED",
     ]
 
     private static let lexer = try! NSRegularExpression(pattern:
@@ -151,6 +213,7 @@ public struct StoryPresetScriptScan: Sendable, Equatable {
                 // This updater is exported only on the helper and window,
                 // unlike the explicit replacement in the shared context API.
                 else if scoped && name == "updateTavernRegexesWith" { family = nil }
+                else if scoped, let kind = Self.scopedMethods[name] { family = kind }
                 else { family = Self.context[name] ?? Self.helper[name] }
                 if let family {
                     dependencies.insert(family)
@@ -160,7 +223,7 @@ public struct StoryPresetScriptScan: Sendable, Equatable {
                 }
             }
             if Self.modules.contains(name) { dependencies.insert(.hostModule) }
-            if Self.libraries.contains(name), next == "." || call { libraryNames.insert(name); dependencies.insert(.externalLibrary) }
+            if Self.libraries.contains(name), global || owner == "libs" || owner == "__stLibModule", next == "." || call { libraryNames.insert(name); dependencies.insert(.externalLibrary) }
             if name == "_" && next == "." && global { libraryNames.insert("lodash / _"); dependencies.insert(.externalLibrary) }
             switch name {
             case "XBTasks": dependencies.insert(.tasks)

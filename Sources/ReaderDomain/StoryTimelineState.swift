@@ -12,6 +12,8 @@ struct StorySceneProjection: Codable, Equatable, Sendable {
     var divergence: StoryDivergenceProfile
     var prompts: [StoryHostPromptInjection]
     var scriptData: Data?
+    var worldCursor: StoryWorldCursor?
+    var cinemaLocations: StoryCinemaLocationStore.History?
 
     static func current(_ id: UUID, through cutoff: Int? = nil) -> Self {
         let ledger = cutoff.map { StoryContinuityLedgerStore.snapshot(sessionID: id, through: $0) }
@@ -23,7 +25,9 @@ struct StorySceneProjection: Codable, Equatable, Sendable {
             world: StoryWorldVisualStore.load(sessionID: id),
             divergence: cutoff == nil ? StoryDivergenceStore.load(sessionID: id) : .init(),
             prompts: cutoff == nil ? StoryHostPromptInjectionStore.load(sessionID: id) : [],
-            scriptData: cutoff == nil ? StoryTavernScriptState.snapshot(sessionID: id) : nil
+            scriptData: cutoff == nil ? StoryTavernScriptState.snapshot(sessionID: id) : nil,
+            worldCursor: cutoff == nil ? StoryWorldJournal.head(id) : StoryWorldJournal.latest(id, through: cutoff)?.cursor,
+            cinemaLocations: StoryCinemaLocationStore.snapshot(sessionID: id, through: cutoff)
         )
     }
 
@@ -42,11 +46,14 @@ struct StorySceneProjection: Codable, Equatable, Sendable {
         StoryDivergenceStore.save(divergence, sessionID: id)
         StoryHostPromptInjectionStore.save(prompts, sessionID: id)
         StoryTavernScriptState.restore(scriptData, sessionID: id)
+        if let cinemaLocations { StoryCinemaLocationStore.restore(cinemaLocations, sessionID: id) }
+        StoryWorldJournal.publish(worldCursor, sessionID: id)
     }
 }
 
 struct StoryTimelineState: Codable, Equatable, Sendable {
     var variables: [String: String]
+    var scheduledVariableKeys: [String]?
     var pluginValues: [String: String]
     var entries: [StoryWorldBookRecord]
     var rules: [StoryRegexRecord]
@@ -113,8 +120,9 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
                                          arguments: [key]) else { throw StoryTurnError.unavailableSession }
         let data: Data? = row["pluginState"]
         let pluginValues = try data.map { try JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        let stored = try LibraryStore.storedVariables(id, in: db)
         return .init(
-            variables: try LibraryStore.variables(id, in: db).values,
+            variables: stored.values, scheduledVariableKeys: stored.scheduledKeys,
             pluginValues: pluginValues,
             entries: try StoryWorldBookRecord.fetchAll(db, sql: "SELECT * FROM storyWorldBookEntries WHERE sessionID=? ORDER BY rowid", arguments: [key]),
             rules: try StoryRegexRecord.fetchAll(db, sql: "SELECT * FROM storyRegexRules WHERE sessionID=? ORDER BY rowid", arguments: [key]),
@@ -146,6 +154,9 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
             """, arguments: [id.uuidString, sequence]) else { return nil }
         var baseline = try JSONDecoder().decode(Self.self, from: payload)
         baseline.rewindRecordedLore(from: sequence)
+        if baseline.projection.cinemaLocations == nil {
+            baseline.projection.cinemaLocations = StoryCinemaLocationStore.snapshot(sessionID: id, through: sequence - 1)
+        }
         return baseline
     }
 
@@ -174,6 +185,9 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
             let live = try ownership ?? StoryWorldBookOwnership.LiveRows(sessionID: id, in: db)
             live.reconcile(&saved)
             saved.projection.keepPlayerChoices(from: StoryDivergenceStore.load(sessionID: id))
+            // The player may have corrected a location retroactively. Preserve the
+            // selected branch's dated revisions up to the cut, never its discarded tail.
+            saved.projection.cinemaLocations = StoryCinemaLocationStore.snapshot(sessionID: id, through: cutoff)
             return saved
         }
         // Pre-v24 had no temporal ledger for variables. Keep the user's local definitions
@@ -182,6 +196,7 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
             let live = try ownership ?? StoryWorldBookOwnership.LiveRows(sessionID: id, in: db)
             live.reconcile(&baseline)
             baseline.projection.keepPlayerChoices(from: StoryDivergenceStore.load(sessionID: id))
+            baseline.projection.cinemaLocations = StoryCinemaLocationStore.snapshot(sessionID: id, through: cutoff)
             return baseline
         }
         var legacy = try capture(id, in: db)
@@ -193,12 +208,15 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
             legacy.projection.facts = known.facts
             legacy.projection.characters = known.characters
             legacy.projection.anchor = known.anchor
+            legacy.projection.worldCursor = known.worldCursor
+            legacy.projection.cinemaLocations = known.cinemaLocations
             return legacy
         }
         // nil inherits chatHeader, which describes the imported tip, not this
         // earlier prefix. Mark the browser's unrecorded fields explicitly empty.
         legacy.browserMetadata = Data("{}".utf8)
         legacy.variables = [:]
+        legacy.scheduledVariableKeys = nil
         legacy.pluginValues = [:]
         let policy = legacy.projection.divergence
         legacy.projection = .current(id, through: cutoff)
@@ -223,6 +241,10 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
 
     func saveFrame(_ sequence: Int, sessionID id: UUID, selected: Int = 0, in db: Database) throws {
         let digest = try saveSnapshot(sessionID: id, in: db)
+        try Self.saveFrame(sequence, sessionID: id, selected: selected, digest: digest, in: db)
+    }
+
+    static func saveFrame(_ sequence: Int, sessionID id: UUID, selected: Int, digest: String, in db: Database) throws {
         let key = id.uuidString
         try db.execute(sql: """
             INSERT INTO storyTurnFrames(sessionID,sequence,beforeDigest,selected) VALUES(?,?,?,?)
@@ -238,7 +260,8 @@ struct StoryTimelineState: Codable, Equatable, Sendable {
     /// activation timers belonging to earlier turns. Shared (NULL-scope) rows are untouched.
     func restore(sessionID id: UUID, includeIdentity: Bool = false, in db: Database) throws {
         let key = id.uuidString
-        try LibraryStore.saveVariables(.init(sessionID: id, values: variables), in: db)
+        try LibraryStore.saveStoredVariables(.init(sessionID: id, values: variables,
+                                                    scheduledKeys: scheduledVariableKeys), in: db)
         try Self.writePluginValues(pluginValues, sessionID: id, in: db)
         try StoryTavernChatMetadata.store(browserMetadata, sessionID: id, in: db)
         if includeIdentity {

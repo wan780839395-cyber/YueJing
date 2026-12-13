@@ -92,16 +92,14 @@ public enum StoryFrontendBlockParser {
     }
 
     public static func split(_ text: String) -> [StoryProseSegment] {
-        classify(text, literal: false)
+        classify(text)
     }
 
     /// Parse directives only in literal prose. A displayed code example or
     /// an unclosed HTML element must not supply a state change.
     public static func literalProse(in text: String) -> [String] {
-        classify(text, literal: true).compactMap { part in
-            if case let .prose(value) = part { return value }
-            return nil
-        }
+        let source = text as NSString
+        return literalRanges(in: text).map { source.substring(with: $0) }
     }
 
     /// Spoken narration and optional embedding services see the same prose.
@@ -110,24 +108,25 @@ public enum StoryFrontendBlockParser {
     public static func narrativeProse(in raw: String) -> String {
         let literal = literalProse(in: raw).joined(separator: "\n")
         let visible = StoryThinkingExtractor.extract(from: StoryMemoryProtocol.visiblePrefix(literal), allowUnclosed: true).prose
-        return visible
+        let prose = visible
             .replacingOccurrences(
                 of: #"(?is)<(UpdateVariable|JSONPatch|json_patch|script|style|button|select|textarea|form|svg|iframe|canvas|options|choices|small|details|comment|background|summary|pre|code)\b[^>]*>.*?(?:</\1\s*>|\z)"#,
                 with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?is)<!--.*?(?:-->|\z)|\[img:\s*[^\]]*\]|</?[a-z][^>]*>"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"(?is)<!--.*?(?:-->|\z)|</?[a-z][^>]*>"#, with: "", options: .regularExpression)
+        return StoryImageTagParser.removingPrompts(from: prose).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Keep original UTF-16 offsets when extracting inline directives. This lets
     /// callers remove a choice without touching a neighboring front-end widget.
     static func literalRanges(in text: String) -> [NSRange] {
         var ranges = [NSRange]()
-        _ = classify(text, literal: true) { ranges.append($0) }
+        _ = classify(text) { ranges.append($0) }
         return ranges
     }
 
-    private static func classify(_ text: String, literal: Bool,
-                                 record: (NSRange) -> Void = { _ in }) -> [StoryProseSegment] {
+    // Range consumers (memory, transcription and choices) need offsets only.
+    // Do not copy every excluded HTML page or decode its disclosure bodies.
+    private static func classify(_ text: String, record: ((NSRange) -> Void)? = nil) -> [StoryProseSegment] {
         var segments: [StoryProseSegment] = []
         func prose(_ s: String) {
             guard !s.isEmpty else { return }
@@ -137,12 +136,11 @@ public enum StoryFrontendBlockParser {
         func standalone(_ s: String, offset: Int) {
             let source = s as NSString
             func plain(_ range: NSRange) {
-                let part = source.substring(with: range)
-                if literal {
+                if let record {
                     if range.length > 0 { record(NSRange(location: offset + range.location, length: range.length)) }
-                    prose(part)
                     return
                 }
+                let part = source.substring(with: range)
                 prose(strayClose.stringByReplacingMatches(in: part, range: NSRange(part.startIndex..., in: part), withTemplate: ""))
             }
             var cursor = 0, search = 0
@@ -161,14 +159,18 @@ public enum StoryFrontendBlockParser {
                     if depth == 0 { bodyEnd = token.range.location; end = next }
                 }
                 guard let end else {
-                    if literal {
+                    if record != nil {
                         plain(NSRange(location: cursor, length: open.range.location - cursor))
-                        segments.append(.html(source.substring(from: open.range.location)))
                         return
                     }
                     continue
                 }
                 plain(NSRange(location: cursor, length: open.range.location-cursor))
+                if record != nil {
+                    cursor = end
+                    search = end
+                    continue
+                }
                 if native {
                     let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
                     if tag == "background" { segments.append(.details(summary: "背景剧情", body: body)) }
@@ -189,8 +191,12 @@ public enum StoryFrontendBlockParser {
         var cursor = 0
         for block in opaqueBlocks(in: text) {
             standalone(source.substring(with: NSRange(location: cursor, length: block.range.location-cursor)), offset: cursor)
+            if record != nil {
+                cursor = NSMaxRange(block.range)
+                continue
+            }
             let body = source.substring(with: block.body)
-            if literal || block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
+            if block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
             else { prose(source.substring(with: block.range)) }
             cursor = NSMaxRange(block.range)
         }
@@ -246,6 +252,7 @@ public enum StoryImmersiveTemplateRenderer {
 public enum StorySTscriptCommand: Equatable, Sendable {
     case getGlobalVariable(String), setGlobalVariable(key: String, value: String), addVariable(key: String, delta: String), incVariable(String), decVariable(String)
     case addGlobalVariable(key: String, delta: String), incGlobalVariable(String), decGlobalVariable(String)
+    case deleteVariable(String), deleteGlobalVariable(String)
     case getChatMessages(String?), getLorebook(String?), getPreset(String?)
     case setInput(String), appendInput(String), send(String), sendAs(name: String, text: String), setVariable(key: String, value: String), getVariable(String), echo(String), trigger(String)
     case setLorebook(title: String, content: String), setPresetEntryEnabled(identifier: String, enabled: Bool)
@@ -391,11 +398,13 @@ public enum StorySTscriptCommandParser {
         case "/getchatmessages": return .getChatMessages(args.isEmpty ? nil : value(args))
         case "/getlorebook", "/getworldbook": return .getLorebook(args.isEmpty ? nil : value(args))
         case "/getpreset": return .getPreset(args.isEmpty ? nil : value(args))
-        case "/getvar", "/xbgetvar", "/getglobalvar", "/incvar", "/decvar", "/incglobalvar", "/decglobalvar":
+        case "/getvar", "/xbgetvar", "/getglobalvar", "/flushvar", "/flushglobalvar", "/incvar", "/decvar", "/incglobalvar", "/decglobalvar":
             let key = value(args.hasPrefix("key=") ? String(args.dropFirst(4)) : args)
             guard !key.isEmpty else { return nil }
             switch verb.lowercased() {
             case "/getglobalvar": return .getGlobalVariable(key)
+            case "/flushvar": return .deleteVariable(key)
+            case "/flushglobalvar": return .deleteGlobalVariable(key)
             case "/incvar": return .incVariable(key)
             case "/decvar": return .decVariable(key)
             case "/incglobalvar": return .incGlobalVariable(key)

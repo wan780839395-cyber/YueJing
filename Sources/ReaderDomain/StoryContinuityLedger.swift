@@ -302,6 +302,9 @@ enum StoryTurnHistory {
     static func values<T: Identifiable & Codable>(key: String, through cutoff: Int,
                                                    turn: KeyPath<T, Int>, defaults: UserDefaults) -> [T] {
         let current: [T] = read(key, defaults)
+        // The latest illustration uses only current values. Reopening a recent scene
+        // should not decode years of portrait and relationship changes.
+        guard current.contains(where: { $0[keyPath: turn] > cutoff }) else { return current }
         let history: [T] = read(key + ".history", defaults)
         let prior = Dictionary(history.filter { $0[keyPath: turn] <= cutoff }.map { ($0.id, $0) },
                                uniquingKeysWith: { $0[keyPath: turn] > $1[keyPath: turn] ? $0 : $1 })
@@ -505,6 +508,14 @@ extension StoryContinuityLedgerStore {
             let next = updatedAnchor(existing, delta: delta, turn: effectiveTurnIndex, manual: true).0
             if next != existing { record(next, sessionID: sessionID, defaults: defaults) }
             return next
+        }
+    }
+
+    static func applyScene(_ delta: StoryContinuityLedgerDelta, sessionID: UUID, turn: Int, defaults: UserDefaults) {
+        lock.withLock {
+            let previous = loadStateAnchor(sessionID: sessionID, defaults: defaults)
+            let next = updatedAnchor(previous, delta: delta, turn: turn, manual: false).0
+            if previous != next { record(next, sessionID: sessionID, defaults: defaults) }
         }
     }
 

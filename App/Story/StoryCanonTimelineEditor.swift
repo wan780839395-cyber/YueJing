@@ -215,8 +215,17 @@ struct StoryBranchComparisonView: View {
             if let parent = result.parent {
                 Section("仅一边存在或内容不同的记录") {
                     paired {
-                        details(parent, title: "原分支")
-                        details(result.branch, title: "当前分支")
+                        detailTitle(parent, title: "原分支")
+                        detailTitle(result.branch, title: "当前分支")
+                    }
+                    // One list row per comparison. Avoid laying out an entire
+                    // branch's memories and cards as one very tall cell.
+                    let count = max(parent.uniqueDetails.count, result.branch.uniqueDetails.count)
+                    ForEach(0..<count, id: \.self) { index in
+                        paired {
+                            detail(parent, at: index, title: "原分支")
+                            detail(result.branch, at: index, title: "当前分支")
+                        }
                     }
                 }
                 let total = max(result.branch.turns.count, parent.turns.count)
@@ -231,7 +240,12 @@ struct StoryBranchComparisonView: View {
                     }
                 }
             } else {
-                Section("当前分支") { details(result.branch, title: result.branch.title) }
+                Section("当前分支") {
+                    detailTitle(result.branch, title: result.branch.title)
+                    ForEach(result.branch.uniqueDetails.indices, id: \.self) { index in
+                        detail(result.branch, at: index, title: "当前分支")
+                    }
+                }
             }
         }
     }
@@ -241,25 +255,34 @@ struct StoryBranchComparisonView: View {
         else { HStack(alignment: .top, spacing: 16, content: content) }
     }
 
-    private func details(_ side: StoryBranchComparison.Side, title: String) -> some View {
+    private func detailTitle(_ side: StoryBranchComparison.Side, title: String) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
             Text("\(side.player) · \(side.turns.count) 幕").font(.caption).foregroundStyle(.secondary)
             if side.uniqueDetails.isEmpty { Text("无独有记录").font(.footnote) }
-            ForEach(Array(side.uniqueDetails.enumerated()), id: \.offset) { _, detail in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(detail.label).font(.caption.bold()).foregroundStyle(.secondary)
-                    Text(detail.text).font(.footnote).textSelection(.enabled)
-                    if let evidence = detail.evidence {
-                        Text("“\(evidence)”").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                    if let seq = detail.sequence, seq > 0, seq <= side.turns.count {
-                        Button("查看第 \(seq) 幕") { selectedSequence = seq }
-                            .buttonStyle(.borderless).font(.caption)
-                    }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func detail(_ side: StoryBranchComparison.Side, at index: Int, title: String) -> some View {
+        if side.uniqueDetails.indices.contains(index) {
+            let item = side.uniqueDetails[index]
+            VStack(alignment: .leading, spacing: 4) {
+                StorySelectablePassage(title: title + "记录名称", text: title + " · " + item.label)
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+                StorySelectablePassage(title: title + "记录", text: item.text).font(.footnote)
+                if let evidence = item.evidence {
+                    StorySelectablePassage(title: title + "原文依据", text: "“\(evidence)”")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let seq = item.sequence, seq > 0, seq <= side.turns.count {
+                    Button("查看第 \(seq) 幕") { selectedSequence = seq }
+                        .buttonStyle(.borderless).font(.caption)
                 }
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if !size.isAccessibilitySize {
+            Color.clear.frame(maxWidth: .infinity).frame(height: 1).accessibilityHidden(true)
+        }
     }
 
     private func message(_ side: StoryBranchComparison.Side, sequence: Int, title: String) -> some View {
@@ -268,11 +291,11 @@ struct StoryBranchComparisonView: View {
             if let turn = side.turns.first(where: { $0.sequence == sequence }) {
                 if let text = turn.userText {
                     Text(turn.playerName ?? side.player).font(.caption.bold())
-                    Text(text).font(.footnote).textSelection(.enabled)
+                    StorySelectablePassage(title: title + " · 第 \(sequence) 幕", text: text).font(.footnote)
                 }
                 if let text = turn.assistantText {
                     Text(turn.isSystem ? "本地注释" : (turn.speakerName ?? "叙述")).font(.caption.bold())
-                    Text(text).font(.footnote).textSelection(.enabled)
+                    StorySelectablePassage(title: title + " · 第 \(sequence) 幕", text: text).font(.footnote)
                 }
             } else { Text("尚未发生").foregroundStyle(.secondary) }
         }.frame(maxWidth: .infinity, alignment: .leading)

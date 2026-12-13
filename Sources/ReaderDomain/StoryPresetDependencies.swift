@@ -48,8 +48,10 @@ public struct StoryPresetDependencyReport: Sendable, Equatable {
         public var automaticCandidate: Bool { gates.isEmpty && !triggers.subtracting([.manual]).isEmpty }
         public var needsReview: Bool {
             !gates.subtracting([.disabled, .manualOnly, .autoOff]).isEmpty || !scan.unmappedCalls.isEmpty
-                || hasGzipWrapper || !scan.writeScopes.isEmpty || scan.hasIncompleteSyntax || !scan.dependencies.isDisjoint(with: [
-                    .unknownModule, .remoteModule, .pluginService, .externalLibrary, .dynamicCode, .parentFrame
+                || hasGzipWrapper || !scan.writeScopes.isEmpty || scan.hasIncompleteSyntax
+                || scan.libraryNames.contains { !StoryTavernLibrary.providesInHost($0) }
+                || !scan.dependencies.isDisjoint(with: [
+                    .unknownModule, .remoteModule, .pluginService, .dynamicCode, .parentFrame
                 ])
         }
     }

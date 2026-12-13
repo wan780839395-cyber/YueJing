@@ -1,0 +1,830 @@
+import Foundation
+import Testing
+@testable import ReaderDomain
+
+/// All requests stop at the injected transport. The real generation, world journal,
+/// stage publication, GRDB queue, scheduler and next-turn selection remain in use.
+struct StoryAutomaticAssistanceTests {
+    private static let arrival = """
+    林月推门走了进来，雨还没停。
+    <scene>{"present":["林月"],"elapsedMinutes":60,"people":[{"name":"林月","age":26},{"name":"秋石","isKnown":true,"presence":"away","goal":"访友"}]}</scene>
+    """
+    private static let later = """
+    林月指着远方，屋檐仍有水声。
+    <scene>{"present":["林月"]}</scene>
+    """
+
+    private actor Probe {
+        struct Request: Sendable {
+            let model: String
+            let input: String
+            let instruction: String
+            let purposes: Set<StoryTaskKind>
+            let fillIDs: [String]
+        }
+
+        enum Reply: Sendable { case valid, badStage, badPeople, firstPersonOnly, badWorld, refusal, interrupted }
+        private(set) var requests: [Request] = []
+        private(set) var main: [String] = []
+        func story(_ body: Data) { main.append(String(decoding:body, as:UTF8.self)) }
+        func respond(_ choice: Reply, config: StoryModelConfiguration, body: Data) throws -> String {
+            let payload = try #require(JSONSerialization.jsonObject(with:body) as? [String:Any])
+            #expect(payload["tools"] == nil && payload["tool_choice"] == nil)
+            let messages = try #require(payload["messages"] as? [[String:String]])
+            #expect(messages.map { $0["role"] ?? "" } == ["system","user"])
+            let instruction = try #require(messages.first?["content"])
+            let input = try #require(messages.last?["content"])
+            let object = try #require(JSONSerialization.jsonObject(with:Data(input.utf8)) as? [String:Any])
+            let scene = object["scene"] as? [String:Any] ?? object
+            let actors = scene["actors"] as? [[String:Any]] ?? []
+            let hasStage = object["turns"] != nil
+            let people = actors.filter { $0["mayFill"] as? Bool == true }.compactMap { $0["id"] as? String }
+            let hasWorld = scene["activity"] != nil
+            var purposes = Set<StoryTaskKind>()
+            if hasStage { purposes.insert(.memory) }
+            if !people.isEmpty { purposes.insert(.people) }
+            if hasWorld { purposes.insert(.world) }
+            requests.append(.init(model:config.model, input:input, instruction:instruction, purposes:purposes, fillIDs:people))
+            if choice == .refusal { throw StoryModelTransportError.http(429) }
+            if choice == .interrupted { throw StoryModelTransportError.http(503) }
+            var reply: [String:Any] = [:]
+            if hasStage {
+                let stage = choice == .badStage ? [:] : ["summary":"渡口雨声"]
+                if object["scene"] == nil { reply = stage }
+                else { reply["stage"] = stage }
+            }
+            if !people.isEmpty {
+                if choice == .badPeople { reply["people"] = "malformed" }
+                else {
+                    let answered = choice == .firstPersonOnly ? Array(people.prefix(1)) : people
+                    reply["people"] = answered.map { ["id":$0, "fields":["likes":"桃花酥"]] as [String:Any] }
+                }
+            }
+            if hasWorld {
+                if choice == .badWorld { reply["events"] = [NSNull()] }
+                else { reply["events"] = [String]() }
+            }
+            return String(decoding:try JSONSerialization.data(withJSONObject:reply), as:UTF8.self)
+        }
+    }
+
+    private static func configuration(_ name: String) throws -> StoryModelConfiguration {
+        let endpoint = try #require(URL(string:"https://fixture.invalid/v1/chat/completions"))
+        return .init(endpoint:endpoint, model:name, directStorySend:true)
+    }
+
+    private func clearFixtures(_ id: UUID) {
+        StoryWorldJournal.clear(id)
+        StoryCharacterVisualStore.clear(sessionID:id)
+        StoryContinuityLedgerStore.clear(sessionID:id)
+    }
+
+    private func room(_ fixture: EPUBLibraryFixture, pure: Bool = false) async throws -> StorySession {
+        let cast = StoryCast(playerName:"访客", characterName:"守门人", isPureTavern:pure)
+        return try await fixture.service.startStory(book:nil, roleKind:.original, roleName:"访客", premise:"",
+            profile:cast.applying(to:.init()), title:"夜雨")
+    }
+
+    private func policy(_ budget: Int, enabled: Bool = true, retries: Int = 0) -> StoryTaskPolicy {
+        var value = StoryTaskPolicy()
+        value.textBudget = budget
+        value.automaticText = enabled
+        value.retries = retries
+        return value
+    }
+
+    private func environment(_ policy: StoryTaskPolicy, separate: Bool = false, strategy: StoryWorldStrategy = .balanced,
+                             template: String = "") -> StoryAutomaticEnvironment {
+        var rules = StoryWorldSettings()
+        rules.strategy = strategy
+        rules.activity = .dynamic
+        rules.automaticPeople = true
+        rules.automaticWorld = true
+        rules.peoplePrompt = template
+        let fixed = rules
+        return .init(scheduler:StoryTaskScheduler(policy:policy), settings:{ fixed }) { kind, _, _ in
+            var model = try Self.configuration(separate && kind == .memory ? "other" : "helper")
+            model.credentialScope = kind == .memory ? .directorSummary : .summary
+            return model
+        }
+    }
+
+    @discardableResult
+    private func play(_ service: LibraryService, _ session: StorySession, count: Int,
+                      text: String, probe: Probe, environment: StoryAutomaticEnvironment,
+                      every interval: Int? = 1, reply: Probe.Reply = .valid, replacing: UUID? = nil,
+                      wait: Bool = true) async throws -> StoryTurn {
+        var tavern = StoryTavernConfiguration()
+        tavern.illustrationMode = .off
+        if let interval { tavern.plugins = [StoryRecurringTaskPlugin(every:interval, enabled:true)] }
+        tavern.automaticEnvironment = environment
+        let draft = try await service.prepareStoryGeneration(session:session, expectedCount:count, action:"看向门外。",
+            configuration:Self.configuration("author"), preset:nil, tavern:tavern, replacingLatestTurnID:replacing)
+        if session.isPureTavern || environment.settings().strategy == .lean {
+            #expect(draft.automaticWorldSettings == nil)
+        } else {
+            #expect(draft.automaticWorldSettings == environment.settings())
+        }
+        let turn = try await service.runConfirmedStoryGeneration(draft, analysisCompletion:{ _, _ in
+            Issue.record("The automatic packet was sent through a preset worker.")
+            throw CancellationError()
+        }, automaticCompletion:{ config, body in
+            try await probe.respond(reply, config:config, body:body)
+        }) { config, body, _ in
+            #expect(config.model == "author")
+            await probe.story(body)
+            return text
+        }
+        if wait { _ = await service.storySummaryDrafts(sessionID:session.id) }
+        return turn
+    }
+
+    private func queued(_ scheduler: StoryTaskScheduler, _ sessionID: UUID) async throws -> UUID {
+        let until = ContinuousClock.now.advanced(by:.seconds(5))
+        while ContinuousClock.now < until {
+            let state = await scheduler.snapshot(sessionID:sessionID, turn:1)
+            if let row = state.entries.first(where: { $0.phase == .waiting }) { return row.id }
+            await Task.yield()
+        }
+        throw StoryTaskProblem.timeout
+    }
+
+    @Test func oneSavedTurnOneCombinedRequestAndThreeSeparateReceipts() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        let turn = try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env)
+        let prose = await probe.main
+        #expect(prose.count == 1 && !prose[0].contains("总输出协议"))
+        let calls = await probe.requests
+        #expect(calls.count == 1)
+        let call = try #require(calls.first)
+        #expect(call.model == "helper" && call.purposes == [.memory,.people,.world])
+        #expect(call.input.contains("林月") && call.input.contains("秋石"))
+        #expect(call.input.components(separatedBy:"雨还没停").count == 2)
+        #expect(call.instruction.contains("stage") && call.instruction.contains("events"))
+        let state = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(state.textAttempts == 1 && state.imageAttempts == 0 && state.entries.count == 1)
+        let job = try #require(state.entries.first)
+        #expect(job.attempts == 1 && job.phase == .succeeded && Set(job.purposes) == call.purposes)
+        #expect(job.title.contains("阶段整理") && job.title.contains("人物补全") && job.title.contains("世界推演"))
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+        #expect(try await f.service.savedStorySummaries(sessionID:session.id).map(\.turnID) == [turn.id])
+        let cast = StoryCharacterVisualStore.load(sessionID:session.id)
+        #expect(cast.first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+        let frame = try #require(StoryWorldJournal.latest(session.id))
+        #expect(frame.state.lastInferredTurn == 1 && Set(frame.assists) == [.world,.people])
+    }
+
+    @Test func failedIntroductionSurvivesReopenAndOnlyTheMissingPurposeRunsAgain() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, reply:.badPeople)
+        let first = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(first.entries.first?.phase == .partial && first.textAttempts == 1)
+        let reopened = LibraryService(store:try LibraryStore(root:f.managed))
+        let pending = try await reopened.pendingStoryAssistance(sessionID:session.id)
+        #expect(pending.map(\.kind) == [.people] && pending.first?.sinceTurn == 1)
+        #expect(try await reopened.failedStoryAssistance(sessionID:session.id) == pending)
+        #expect(try await reopened.savedStorySummaries(sessionID:session.id).map(\.text) == ["渡口雨声"])
+        #expect(StoryWorldJournal.latest(session.id)?.state.lastInferredTurn == 1)
+        #expect(await probe.requests.count == 1)
+        try await play(reopened, session, count:1, text:Self.later, probe:probe, environment:env, every:nil)
+        try await play(reopened, session, count:2, text:Self.later, probe:probe, environment:env, every:nil)
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.people])
+        #expect(try await reopened.pendingStoryAssistance(sessionID:session.id).isEmpty)
+        #expect(StoryCharacterVisualStore.load(sessionID:session.id).first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+    }
+
+    @Test func failedStageCoversTheOriginalWindowOnALaterTurn() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        try await play(f.service, session, count:0, text:"最初的灯火。", probe:probe, environment:env, every:2)
+        try await play(f.service, session, count:1, text:Self.arrival, probe:probe, environment:env, every:2, reply:.badStage)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).map(\.kind) == [.memory])
+        #expect(try await f.service.failedStoryAssistance(sessionID:session.id).isEmpty)
+        #expect(try await f.service.savedStorySummaries(sessionID:session.id).isEmpty)
+        let third = try await play(f.service, session, count:2, text:Self.later, probe:probe, environment:env, every:2)
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.memory])
+        #expect(calls.last?.input.contains("最初的灯火") == true && calls.last?.input.contains("屋檐") == true)
+        #expect(try await f.service.savedStorySummaries(sessionID:session.id).map(\.turnID) == [third.id])
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+    }
+
+    @Test func brokenEventsKeepIntroductionsAndStageWithoutInventingAnOutcome() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, reply:.badWorld)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).map(\.kind) == [.world])
+        let first = try #require(StoryWorldJournal.latest(session.id))
+        #expect(first.state.lastInferredMinute == nil && first.assists == [.people])
+        #expect(try await f.service.savedStorySummaries(sessionID:session.id).map(\.text) == ["渡口雨声"])
+        let actors = StoryCharacterVisualStore.load(sessionID:session.id)
+        #expect(actors.first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+        try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env, every:nil)
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.world])
+        #expect(StoryWorldJournal.latest(session.id)?.state.lastInferredTurn == 2)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func eachManualWorldRetrySendsOnceEvenWhenAutomationIsPausedAndSpent() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        let id = session.id
+        defer { clearFixtures(id) }
+        let probe = Probe(), env = environment(policy(1, retries:2))
+        let turn = try await play(f.service, session, count:0, text:Self.arrival, probe:probe,
+                                  environment:env, reply:.badWorld)
+        let failed = try await f.service.failedStoryAssistance(sessionID:id)
+        let item = try #require(failed.first)
+        #expect(failed.count == 1 && item.kind == .world && item.canRetry)
+        await env.scheduler.configure(policy(0, retries:2))
+        await env.scheduler.pause(true, sessionID:id)
+        let request = try await f.service.previewStoryAssistanceRetry(item, sessionID:id, environment:env)
+        #expect(request.isAssistanceRetry && request.input.contains("秋石"))
+        #expect(await probe.requests.count == 1)
+        // More confirmations than the configured automatic retry allowance.
+        for attempt in 1...4 {
+            do {
+                _ = try await f.service.retryStoryAssistance(request, environment:env) { model, body in
+                    try await probe.respond(.interrupted, config:model, body:body)
+                }
+                Issue.record("Interrupted world retry was accepted")
+            } catch StoryModelTransportError.http(503) {}
+            #expect(await probe.requests.count == 1 + attempt)
+            #expect(try await f.service.failedStoryAssistance(sessionID:id).map(\.kind) == [.world])
+            #expect(StoryWorldJournal.latest(id)?.state.lastInferredMinute == nil)
+        }
+        let done = try await f.service.retryStoryAssistance(request, environment:env) { model, body in
+            try await probe.respond(.valid, config:model, body:body)
+        }
+        let calls = await probe.requests
+        #expect(done && calls.count == 6)
+        #expect(calls.first?.purposes == [.memory,.people,.world])
+        #expect(calls.dropFirst().allSatisfy {
+            $0.purposes == [.world] && $0.model == request.model &&
+            $0.input == request.input && $0.instruction == request.instructions
+        })
+        let ledger = await env.scheduler.snapshot(sessionID:id, turn:1)
+        let manual = ledger.entries.filter { $0.automatic == false }
+        #expect(ledger.textAttempts == 1 && manual.count == 5)
+        #expect(manual.allSatisfy { $0.attempts == 1 && $0.kind == .world })
+        #expect(try await f.service.pendingStoryAssistance(sessionID:id).isEmpty)
+        #expect(try await f.service.failedStoryAssistance(sessionID:id).isEmpty)
+        #expect(StoryWorldJournal.latest(id)?.state.lastInferredTurn == 1)
+        #expect(StoryCharacterVisualStore.load(sessionID:id).first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+        #expect(try await f.service.savedStorySummaries(sessionID:id).map(\.text) == ["渡口雨声"])
+        #expect(try await f.store.storyTurns(sessionID:id) == [turn])
+        #expect(await probe.main.count == 1)
+    }
+
+    @Test func partialPeopleRetriesNarrowTheNextPreviewToUnansweredCharacters() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        let id = session.id
+        defer { clearFixtures(id) }
+        let probe = Probe(), env = environment(policy(1))
+        let text = """
+        林月、初雪和阿青一同进门，雨还没停。
+        <scene>{"present":["林月","初雪","阿青"],"elapsedMinutes":60,"people":[{"name":"林月","age":26},{"name":"初雪","age":23},{"name":"阿青","age":29},{"name":"秋石","isKnown":true,"presence":"away","goal":"访友"}]}</scene>
+        """
+        try await play(f.service, session, count:0, text:text, probe:probe, environment:env, reply:.firstPersonOnly)
+        let initial = await probe.requests
+        let packet = try #require(initial.first)
+        #expect(initial.count == 1 && packet.purposes == [.memory,.people,.world])
+        let names: Set<String> = ["林月","初雪","阿青"]
+        let cast = StoryCharacterVisualStore.load(sessionID:id).filter { names.contains($0.name) }
+        var unfinished = Set(cast.map { $0.id.uuidString })
+        try #require(unfinished.count == 3 && Set(packet.fillIDs) == unfinished)
+        let firstAccepted = try #require(packet.fillIDs.first)
+        unfinished.remove(firstAccepted)
+        #expect(cast.first { $0.id.uuidString == firstAccepted }?.dossier.likes == "桃花酥")
+        let answer: StoryCompletion = { model, body in
+            try await probe.respond(.firstPersonOnly, config:model, body:body)
+        }
+        for remaining in [2,1] {
+            let failures = try await f.service.failedStoryAssistance(sessionID:id)
+            let item = try #require(failures.first)
+            #expect(failures.count == 1 && item.kind == .people && item.retryID != nil)
+            let preview = try await f.service.previewStoryAssistanceRetry(item, sessionID:id, environment:env)
+            #expect(preview.isAssistanceRetry && preview.purposes == [.people])
+            let done = try await f.service.retryStoryAssistance(preview, environment:env, completion:answer)
+            #expect(done == (remaining == 1))
+            let calls = await probe.requests
+            let sent = try #require(calls.last)
+            #expect(calls.count == 4 - remaining && sent.purposes == [.people])
+            #expect(sent.input == preview.input && sent.fillIDs.count == remaining && Set(sent.fillIDs) == unfinished)
+            let accepted = try #require(sent.fillIDs.first)
+            unfinished.remove(accepted)
+            let saved = StoryCharacterVisualStore.load(sessionID:id).filter { names.contains($0.name) && $0.dossier.likes == "桃花酥" }
+            #expect(Set(saved.map { $0.id.uuidString }) == Set(packet.fillIDs).subtracting(unfinished))
+            do {
+                _ = try await f.service.retryStoryAssistance(preview, environment:env, completion:answer)
+                Issue.record("Already applied people were submitted again")
+            } catch StoryTaskProblem.changed {}
+            #expect(await probe.requests.count == calls.count)
+        }
+        #expect(try await f.service.failedStoryAssistance(sessionID:id).isEmpty)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:id).isEmpty)
+        #expect(try await f.service.savedStorySummaries(sessionID:id).map(\.text) == ["渡口雨声"])
+        #expect(StoryWorldJournal.latest(id)?.state.lastInferredTurn == 1)
+        #expect(await probe.main.count == 1)
+    }
+
+    @Test func failedAssistanceCannotFollowAForkOrReplayAgainstChangedProse() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        for regenerate in [true,false] {
+            let session = try await room(f)
+            let id = session.id
+            defer { clearFixtures(id) }
+            let probe = Probe(), env = environment(policy(1))
+            let turn = try await play(f.service, session, count:0, text:Self.arrival, probe:probe,
+                                      environment:env, reply:.badPeople)
+            let failures = try await f.service.failedStoryAssistance(sessionID:id)
+            let item = try #require(failures.first)
+            let preview = try await f.service.previewStoryAssistanceRetry(item, sessionID:id, environment:env)
+            let fork = try await f.service.forkStory(sessionID:id, after:1, expectedCount:1)
+            defer { clearFixtures(fork.id) }
+            #expect(try await f.service.failedStoryAssistance(sessionID:fork.id).isEmpty)
+            do {
+                _ = try await f.service.previewStoryAssistanceRetry(item, sessionID:fork.id, environment:env)
+                Issue.record("Sibling branch accepted the original failure")
+            } catch StoryTaskProblem.changed {}
+            if regenerate {
+                try await play(f.service, session, count:1, text:"只剩潮声。", probe:probe, environment:env,
+                               every:nil, replacing:turn.id)
+            } else {
+                _ = try await f.service.editStoryTurn(sessionID:id, turnID:turn.id, action:nil, narration:"只剩潮声。")
+            }
+            do {
+                _ = try await f.service.retryStoryAssistance(preview, environment:env) { model, body in
+                    try await probe.respond(.valid, config:model, body:body)
+                }
+                Issue.record("A superseded reply authorized a paid retry")
+            } catch StoryTaskProblem.changed {}
+            #expect(await probe.requests.count == 1)
+            #expect(await probe.main.count == (regenerate ? 2 : 1))
+            #expect(try await f.service.failedStoryAssistance(sessionID:id).isEmpty)
+            #expect(try await f.store.storyTurns(sessionID:fork.id).first?.narration == turn.narration)
+        }
+    }
+
+    @Test func incompatibleProfilesDoNotBorrowCredentialsOrStarveAnOlderStage() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1), separate:true)
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env)
+        let pending = try await f.service.pendingStoryAssistance(sessionID:session.id)
+        #expect(pending.map(\.kind) == [.memory] && pending.first?.detail.contains("额度") == true)
+        try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env)
+        let calls = await probe.requests
+        #expect(calls.map(\.model) == ["helper","other"])
+        #expect(calls.map(\.purposes) == [[.people,.world],[.memory]])
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+    }
+
+    @Test func zeroBudgetRegistersOnceAndDisabledAutomationNeverCharges() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(0))
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env)
+        let pending = try await f.service.pendingStoryAssistance(sessionID:session.id)
+        #expect(Set(pending.map(\.kind)) == [.memory,.world,.people] && pending.count == 3)
+        #expect(pending.allSatisfy { $0.canRetry == false && $0.retryID == nil })
+        #expect(try await f.service.failedStoryAssistance(sessionID:session.id).isEmpty)
+        let state = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(state.entries.count == 3 && Set(state.entries.map(\.kind)) == [.memory,.people,.world])
+        #expect(state.textAttempts == 0 && state.entries.allSatisfy { $0.phase == .deferred && $0.attempts == 0 })
+        await env.scheduler.configure(policy(1, enabled:false))
+        try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env)
+        #expect(await probe.requests.isEmpty)
+        let disabled = await env.scheduler.snapshot(sessionID:session.id, turn:2)
+        let remaining = try await f.service.pendingStoryAssistance(sessionID:session.id)
+        #expect(remaining == pending && disabled.textAttempts == 0)
+        await env.scheduler.configure(policy(1))
+        try await play(f.service, session, count:2, text:Self.later, probe:probe, environment:env)
+        let calls = await probe.requests
+        #expect(calls.count == 1 && calls.first?.purposes == [.memory,.people,.world])
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cancellingAPausedPacketWithdrawsItAcrossTheNextReview() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        await env.scheduler.pause(true, sessionID:session.id)
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, wait:false)
+        let waiting = try await queued(env.scheduler, session.id)
+        #expect(try await f.service.failedStoryAssistance(sessionID:session.id).isEmpty)
+        try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env, wait:false)
+        await env.scheduler.cancelWaiting(id:waiting)
+        await env.scheduler.pause(false, sessionID:session.id)
+        _ = await f.service.storySummaryDrafts(sessionID:session.id)
+        #expect(await probe.requests.isEmpty)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+        #expect(try await f.store.storyTurns(sessionID:session.id).count == 2)
+        let first = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+        let second = await env.scheduler.snapshot(sessionID:session.id, turn:2)
+        #expect(first.entries.first { $0.id == waiting }?.phase == .cancelled)
+        #expect(first.textAttempts == 0 && second.textAttempts == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func queuedRegenerationRechecksTheReplyAndProtectsTheOriginalBranch() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let env = environment(policy(1)), probe = Probe()
+        await env.scheduler.pause(true, sessionID:session.id)
+        let first = try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, wait:false)
+        _ = try await queued(env.scheduler, session.id)
+        let fork = try await f.service.forkStory(sessionID:session.id, after:1, expectedCount:1)
+        defer { clearFixtures(fork.id) }
+        #expect(try await f.service.pendingStoryAssistance(sessionID:fork.id).isEmpty)
+        let replacement = try await play(f.service, session, count:1, text:"只剩潮声。", probe:probe,
+                                         environment:env, replacing:first.id, wait:false)
+        await env.scheduler.pause(false, sessionID:session.id)
+        _ = await f.service.storySummaryDrafts(sessionID:session.id)
+        let calls = await probe.requests
+        #expect(calls.count == 1 && calls.first?.purposes == [.memory])
+        let sent = try #require(calls.first?.input)
+        #expect(sent.contains("只剩潮声") && !sent.contains("访友"))
+        #expect(!sent.contains("雨还没停") && !sent.contains("林月"))
+        let oldTurns = try await f.store.storyTurns(sessionID:fork.id)
+        #expect(oldTurns.count == 1 && oldTurns.first?.narration == first.narration)
+        #expect(try await f.store.storyTurns(sessionID:session.id).map(\.id) == [replacement.id])
+        #expect(try await f.service.savedStorySummaries(sessionID:session.id).map(\.turnID) == [replacement.id])
+        #expect(try await f.service.savedStorySummaries(sessionID:fork.id).isEmpty)
+        let ledger = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+        #expect(ledger.textAttempts == 1)
+    }
+
+    @Test func auxiliaryFailureNeverResendsTheStoryOrExceedsOneAttempt() async throws {
+        for reply in [Probe.Reply.interrupted,.refusal] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = try await room(f)
+            defer { clearFixtures(session.id) }
+            let probe = Probe(), env = environment(policy(1, retries:2))
+            let turn = try await play(f.service, session, count:0, text:Self.arrival, probe:probe,
+                                      environment:env, reply:reply)
+            #expect(await probe.main.count == 1)
+            #expect(await probe.requests.count == 1)
+            #expect(try await f.store.storyTurns(sessionID:session.id) == [turn])
+            #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).count == 3)
+            let failures = try await f.service.failedStoryAssistance(sessionID:session.id)
+            #expect(Set(failures.map(\.kind)) == [.people,.world] && failures.count == 2)
+            #expect(failures.allSatisfy { $0.canRetry && $0.retryID != nil })
+            let ledger = await env.scheduler.snapshot(sessionID:session.id, turn:1)
+            #expect(ledger.textAttempts == 1 && ledger.entries.first?.phase == .failed)
+            await StoryAuxiliaryModelNoticeCenter.shared.clear(sessionID:session.id, kind:.stageSummary)
+        }
+    }
+
+    @Test func independentRequestsAndExplicitTemplatesKeepTheirOwnProtocol() async throws {
+        for style in [StoryWorldStrategy.independent,.balanced] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = try await room(f)
+            defer { clearFixtures(session.id) }
+            let template = style == .balanced ? "只记录公开爱好。" : ""
+            let env = environment(policy(3), strategy:style, template:template), probe = Probe()
+            try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env)
+            let calls = await probe.requests
+            let people = try #require(calls.first(where: { $0.purposes.contains(.people) }))
+            #expect(people.purposes == [.people])
+            #expect(!people.input.contains("秋石") && !people.input.contains("priorSummary"))
+            if style == .independent {
+                #expect(calls.count == 3 && calls.allSatisfy { $0.purposes.count == 1 })
+            } else {
+                #expect(people.instruction.contains(template))
+                #expect(calls.count == 2 && calls.contains { $0.purposes == [.world,.memory] })
+            }
+            #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+        }
+    }
+
+    @Test func aCompatiblePairSharesTheOnlyAttemptAndAnOlderIntroductionGetsTheNextTurn() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1), template:"只补公开爱好。")
+        try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env)
+        let first = await probe.requests
+        #expect(first.count == 1 && first.first?.purposes == [.memory,.world])
+        #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).map(\.kind) == [.people])
+        try await play(f.service, session, count:1, text:Self.later, probe:probe, environment:env)
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.people])
+        let remaining = try await f.service.pendingStoryAssistance(sessionID:session.id)
+        #expect(remaining.map(\.kind) == [.memory] && remaining.first?.sinceTurn == 2)
+        #expect(StoryCharacterVisualStore.load(sessionID:session.id).first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+    }
+
+    @Test func presetSceneSummaryIsReusedOnceWithoutReplayingThePreset() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        for combine in [false, true] {
+            let session = try await room(f)
+            defer { clearFixtures(session.id) }
+            let probe = Probe(), env = environment(policy(1))
+            let prose = combine ? Self.arrival : "屋外下起小雨。"
+            let note = "<summary>\n- 【本轮事件链】：渡船更名为云鹤。\n</summary>"
+            try await play(f.service, session, count:0, text:prose + "\n" + note, probe:probe, environment:env)
+            let calls = await probe.requests
+            #expect(calls.count == 1)
+            let call = try #require(calls.first)
+            #expect(call.purposes.contains(.memory))
+            #expect(call.input.components(separatedBy:"渡船更名为云鹤").count == 2)
+            #expect(!call.input.contains("<summary>"))
+            #expect(await probe.main.count == 1)
+        }
+    }
+
+    @Test func anIdenticalSceneNoteInTheLatestReplyIsNotSentTwice() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let probe = Probe(), env = environment(policy(1))
+        let note = "渡船更名为云鹤。"
+        let text = note + "\n" + Self.arrival + "\n<summary>\n- 【本轮事件链】：\(note)\n</summary>"
+        try await play(f.service, session, count:0, text:text, probe:probe, environment:env)
+        let calls = await probe.requests
+        let packet = try #require(calls.first)
+        #expect(calls.count == 1 && packet.purposes == [.memory,.people,.world])
+        #expect(packet.input.components(separatedBy:"渡船更名为云鹤").count == 2)
+        #expect(!packet.input.contains("<summary>"))
+    }
+
+    @Test func aLongStageUsesOnlyVerifiedOlderNotesAndKeepsTheCurrentChoiceAndProse() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        for hasNote in [true,false] {
+            let session = try await room(f)
+            defer { clearFixtures(session.id) }
+            let probe = Probe(), base = environment(policy(1))
+            let small = StoryAutomaticEnvironment(scheduler:base.scheduler, settings:base.settings) { kind, settings, fallback in
+                var value = try base.resolve(kind, settings, fallback)
+                value.runtime.contextWindow = 4096
+                return value
+            }
+            let note = hasNote ? "\n<summary>\n- 【本轮事件链】：渡船改名为云鹤。\n</summary>" : ""
+            let first = "船笛响起。" + String(repeating:"水声", count:4096) + note
+            try await play(f.service, session, count:0, text:first, probe:probe, environment:small, every:2)
+            let final = "船家已经解开了缆绳。"
+            try await play(f.service, session, count:1, text:final, probe:probe, environment:small, every:2)
+            let requests = await probe.requests
+            let waiting = try await f.service.pendingStoryAssistance(sessionID:session.id)
+            if hasNote {
+                let packet = try #require(requests.first)
+                #expect(requests.count == 1 && waiting.isEmpty)
+                #expect(packet.input.contains("本幕公开场记") && packet.input.contains("渡船改名为云鹤"))
+                #expect(!packet.input.contains("船笛响起") && packet.input.contains(final))
+                #expect(packet.input.components(separatedBy:"看向门外。").count == 3)
+            } else {
+                #expect(requests.isEmpty && waiting.map(\.kind) == [.memory])
+                #expect(waiting.first?.detail.contains("容量") == true)
+                let usage = await small.scheduler.snapshot(sessionID:session.id, turn:2)
+                #expect(usage.textAttempts == 0)
+                try await play(f.service, session, count:2, text:"第三幕的船灯。", probe:probe, environment:base, every:2)
+                let resumed = await probe.requests
+                #expect(resumed.count == 1 && resumed.first?.input.contains("船笛响起") == true)
+                #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+            }
+        }
+    }
+
+    @Test func skippingAnOversizedStageNeverWithdrawsANewerReviewOrTheNextPeriod() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        defer { clearFixtures(session.id) }
+        let id = session.id
+        let probe = Probe(), base = environment(policy(1))
+        let tiny = StoryAutomaticEnvironment(scheduler:base.scheduler, settings:base.settings) { kind, settings, fallback in
+            var model = try base.resolve(kind, settings, fallback)
+            model.runtime.contextWindow = 128
+            return model
+        }
+        for count in 0..<2 {
+            try await play(f.service, session, count:count, text:"旧窗口第\(count + 1)幕。", probe:probe, environment:tiny, every:2)
+        }
+        let before = try await f.service.pendingStoryAssistance(sessionID:id)
+        let old = try #require(before.first)
+        #expect(old.canSkipStage)
+        try await play(f.service, session, count:2, text:"新的船笛响了。", probe:probe, environment:tiny, every:2)
+        for target in [UUID(), id] {
+            do {
+                try await f.service.skipDeferredStage(old, sessionID:target)
+                Issue.record("A different branch or newer review accepted an obsolete skip")
+            } catch StoryTaskProblem.changed {}
+        }
+        let updated = try await f.service.pendingStoryAssistance(sessionID:id)
+        let current = try #require(updated.first)
+        #expect(current.canSkipStage && current.sinceTurn == 2)
+        try await f.service.skipDeferredStage(current, sessionID:id)
+        #expect(try await f.service.pendingStoryAssistance(sessionID:id).isEmpty)
+        #expect(try await f.store.storyTurns(sessionID:id).count == 3)
+        #expect(await probe.requests.isEmpty)
+        try await play(f.service, session, count:3, text:"岸边有人。", probe:probe, environment:base, every:2)
+        let next = await probe.requests
+        #expect(next.count == 1 && next.first?.input.contains("新的船笛") == true)
+        #expect(next.first?.input.contains("旧窗口") == false)
+    }
+
+    @Test func pureTavernAndLeanPlayDoNotArmAdditionalSceneRequests() async throws {
+        for pure in [true, false] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = try await room(f, pure:pure)
+            defer { clearFixtures(session.id) }
+            let env = environment(policy(2), strategy:pure ? .balanced : .lean), probe = Probe()
+            try await play(f.service, session, count:0, text:Self.arrival, probe:probe, environment:env, every:nil)
+            #expect(await probe.requests.isEmpty)
+            #expect(try await f.service.pendingStoryAssistance(sessionID:session.id).isEmpty)
+        }
+    }
+
+    @Test func aQueuedRuleUsesTheCurrentWorkshopPreferencesAndExactTemplate() throws {
+        let suite = "StoryAutoRule." + UUID().uuidString
+        let prefs = try #require(UserDefaults(suiteName:suite))
+        defer { prefs.removePersistentDomain(forName:suite) }
+        typealias Options = StoryRecurringAnalysisSettings
+        let rule = StoryStageRule(interval:5, followsPreferences:true)
+        #expect(!rule.isCurrent(defaults:prefs))
+        prefs.set(true, forKey:Options.enabledKey)
+        #expect(rule.isCurrent(defaults:prefs))
+        prefs.set(3, forKey:Options.intervalKey)
+        #expect(!rule.isCurrent(defaults:prefs))
+        let custom = StoryStageRule(interval:3, template:"只记录归期", followsPreferences:true)
+        prefs.set(" 只记录归期\n", forKey:Options.customPromptKey)
+        #expect(custom.isCurrent(defaults:prefs))
+        prefs.set("只记录天色", forKey:Options.customPromptKey)
+        #expect(!custom.isCurrent(defaults:prefs))
+        prefs.set(false, forKey:Options.enabledKey)
+        #expect(!Options.makePlugin(defaults:prefs).enabled)
+    }
+
+    @Test func anUnreadableSummarySelectionCannotSilentlyRouteToTheStoryModel() throws {
+        let suite = "StoryAutoRoute." + UUID().uuidString
+        let prefs = try #require(UserDefaults(suiteName:suite))
+        defer { prefs.removePersistentDomain(forName:suite) }
+        let story = try Self.configuration("story")
+        let fallback = try StoryModelVault.selectFeatureConfiguration(for:.stageSummary, fallback:story, defaults:prefs) { nil }
+        #expect(fallback?.matchesSelection(story) == true)
+        #expect(throws:StoryModelVaultError.self) {
+            _ = try StoryModelVault.selectFeatureConfiguration(for:.stageSummary, fallback:story, defaults:prefs) {
+                throw StoryModelVaultError.unavailable
+            }
+        }
+    }
+
+    @Test func wireIdentityRequiresTheSameApprovedRecordAndRuntime() throws {
+        var first = try Self.configuration("same"), other = first
+        first.credentialScope = .summary
+        #expect(!StoryAutomaticEnvironment.canCombine(first, other))
+        other.credentialScope = .directorSummary
+        #expect(StoryAutomaticEnvironment.canCombine(first, other))
+        other.directStorySend = false
+        #expect(!StoryAutomaticEnvironment.canCombine(first, other))
+        other = first
+        other.featureBinding = (.stageSummary, UUID())
+        #expect(!StoryAutomaticEnvironment.canCombine(first, other))
+        other = first
+        other.assignedProfileRevision = UUID()
+        #expect(!StoryAutomaticEnvironment.canCombine(first, other))
+        other = first
+        other.runtime.contextWindow = 12
+        #expect(!StoryAutomaticEnvironment.canCombine(first, other))
+        #expect(!StoryAutomaticRequest.fits(Data(String(repeating:"雨", count:13).utf8), model:other))
+        #expect(StoryAutomaticRequest.fits(Data("小雨".utf8), model:other))
+    }
+
+    @Test func changingAnActiveSummaryCredentialAtTheSameEndpointInvalidatesOnlyTheOldPacket() throws {
+        typealias Vault = StoryModelVault
+        let endpoint = "https://fixture.invalid/v1/chat/completions"
+        var blob: Data?
+        let storage = Vault.ProfileStorage(read:{ blob }, write:{ blob = $0 })
+        func save(_ key: String) throws -> StoryModelConfiguration {
+            try Vault.saveSummaryConfiguration(endpoint:endpoint, model:"same", apiKey:key, directStorySend:true,
+                                               storage:storage, readChat:{ nil })
+        }
+        func valid(_ expected: StoryModelConfiguration) throws -> Bool {
+            try Vault.readRecord(matching:expected, storage:storage, readChat:{ nil }) != nil
+        }
+
+        let original = try save("offline-A")
+        var stage = original
+        stage.credentialScope = .directorSummary
+        let unchanged = try save("offline-A")
+        #expect(StoryAutomaticEnvironment.canCombine(stage, unchanged))
+        #expect(try valid(original))
+        #expect(try valid(stage))
+
+        let replaced = try save("offline-B")
+        #expect(!StoryAutomaticEnvironment.canCombine(stage, replaced))
+        #expect(try !valid(original))
+        #expect(try !valid(stage))
+        #expect(try valid(replaced))
+        #expect(throws: StoryModelVaultError.self) {
+            try Vault.updateSummaryDirectSend(false, expected:original, storage:storage)
+        }
+
+        var chat = Vault.Record(endpoint:endpoint, model:"same", apiKey:"offline", approvedLANEndpoint:nil,
+                                directStorySend:true, embeddingBindingID:UUID())
+        let snapshot = try chat.validated()
+        chat.embeddingBindingID = UUID()
+        let fresh = try chat.validated()
+        #expect(!StoryAutomaticEnvironment.canCombine(snapshot, fresh))
+        #expect(try Vault.readRecord(matching:snapshot, storage:storage, readChat:{ chat }) == nil)
+    }
+
+    @Test func privateClausesAndUndeliveredLocationsCannotCrossIntoPublicSections() throws {
+        let answer = """
+        {"stage":{"summary":"渡口停雨，井底封有旧诏。","entries":[{"content":"渡船开航"},{"content":"信交给东街更夫"}]},
+         "people":[{"fields":{"likes":"石洞北室"}},{"fields":{"likes":"春茶"}},{"fields":{"likes":"井底封有旧诏"}}],
+         "events":[{"outcome":"信已送达。井底封有旧诏。","message":{"text":"信交给东街更夫","location":"石洞北室"}}]}
+        """
+        let sections = try StoryAutomaticSections(answer, stage:true, scene:true, publicInput:"渡口停雨")
+        let stage = try #require(sections.stage)
+        #expect(stage.contains("渡船开航") && !stage.contains("旧诏") && !stage.contains("更夫"))
+        let scene = try #require(sections.scene)
+        let projection = try StoryAutomaticSections.object(scene)
+        let people = try #require(projection["people"] as? [[String:[String:String]]])
+        #expect(people.map { $0["fields"]?["likes"] ?? "" } == ["春茶"])
+        #expect((projection["events"] as? [[String:Any]])?.count == 1)
+        let disclosed = try StoryAutomaticSections(answer, stage:true, scene:true,
+            publicInput:#"{"turns":[{"narration":"井底封有旧诏。"}]}"#)
+        #expect(disclosed.stage?.contains("井底封有旧诏") == true)
+        // A substring spanning JSON values and words in field names do not count as disclosed.
+        let boundaries = #"{"stage":{"summary":"井底封有旧诏"},"events":[{"outcome":"井底封有旧诏"}]}"#
+        let guarded = try StoryAutomaticSections(boundaries, stage:true, scene:true,
+            publicInput:#"{"井底封有旧诏":"无","present":["井底","封有旧诏"]}"#)
+        #expect(guarded.stage == nil)
+    }
+
+    @Test func hiddenCharacterRowsCannotPopulateAnUnrelatedSummaryOrPerson() throws {
+        let answer = """
+        {"stage":{"summary":"初雪的身世已查明。","visualUpdates":[{"name":"岚","fields":{"hidden":true,"appearance":"虹色鳞片"}}]},
+         "people":[{"private":true,"fields":{"goal":"初雪的身世"}},{"fields":{"likes":"虹色鳞片"}},{"fields":{"likes":"听雨"}}]}
+        """
+        let sections = try StoryAutomaticSections(answer, stage:true, scene:true)
+        #expect(sections.stage?.contains("初雪") != true)
+        let scene = try #require(sections.scene)
+        #expect(scene.contains("听雨") && !scene.contains("身世") && !scene.contains("鳞片"))
+        #expect(!StoryStagePrivacy.visible(["visibility":"public","可见性":"隐藏"]))
+        #expect(StoryStagePrivacy.prose("晴天；幕后：井底有密令") == "晴天；")
+        #expect(StoryStagePrivacy.prose("幕后计划已公开。") == "幕后计划已公开。")
+    }
+
+    @Test func hiddenEventsNeverBecomePublicFieldsAndMalformedEnvelopesNeverSettleWork() throws {
+        let hidden = #"{"stage":{"summary":"失散之女在封印地窖。"},"people":[{"fields":{"likes":"失散之女"}}],"events":[{"cause":"雨","outcome":"出城","location":"封印地窖","relation":{"label":"失散之女"}}]}"#
+        let parts = try StoryAutomaticSections(hidden, stage:true, scene:true, publicInput:"已见雨")
+        #expect(parts.stage == nil)
+        let text = try #require(parts.scene)
+        let object = try StoryAutomaticSections.object(text)
+        #expect((object["people"] as? [String])?.isEmpty == true && object["events"] != nil)
+        let badShape = #"{"stage":{"summary":"已知密约。"},"events":{"nextAction":"密约"}}"#
+        #expect(try StoryAutomaticSections(badShape, stage:true, scene:true).stage == nil)
+        let visible = #"{"stage":{"summary":"雨后天晴"},"events":[{"cause":"雨","outcome":"出城"}]}"#
+        #expect(try StoryAutomaticSections(visible, stage:true, scene:true, publicInput:"已见雨").stage != nil)
+        let privateRecord = #"{"private":true,"stage":{"summary":"secret"},"events":[]}"#
+        #expect(try StoryAutomaticSections(privateRecord, stage:true, scene:true).stage == nil)
+        for invalid in [#"[{"events":[]}]"#, #"<think>{"events":[]}"#, #"{"events":[]}{"stage":{}}"#] {
+            #expect(throws:StoryTaskProblem.noEvidence) {
+                _ = try StoryAutomaticSections(invalid, stage:true, scene:true)
+            }
+        }
+        let valid = "<thinking>推理</thinking>\n```json\n" + visible + "\n```"
+        #expect(try StoryAutomaticSections(valid, stage:true, scene:true, publicInput:"雨").stage != nil)
+        for name in ["private","secret","hidden","thought","variables","mvu","tool_call","tool_result"] {
+            let source = StoryMemorySource("船靠岸。<\(name)>不应出现在摘要</\(name)>灯亮了。")
+            #expect(!source.text.contains("不应出现在摘要") && source.text.contains("灯亮了"))
+        }
+    }
+}

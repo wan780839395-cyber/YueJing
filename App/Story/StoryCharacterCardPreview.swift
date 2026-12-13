@@ -68,11 +68,11 @@ struct StoryCharacterCardPreview: View {
                 }
             }
             if !source.tags.isEmpty { Text(source.tags.joined(separator: " · ")).font(.caption) }
-            if !source.description.isEmpty { Text(source.description).textSelection(.enabled) }
+            if !source.description.isEmpty { StorySelectablePassage(title: "角色介绍", text: source.description) }
             if !source.personality.isEmpty || !source.scenario.isEmpty {
                 DisclosureGroup("性格与场景") {
-                    if !source.personality.isEmpty { Text(source.personality) }
-                    if !source.scenario.isEmpty { Text(source.scenario) }
+                    if !source.personality.isEmpty { StorySelectablePassage(title: "性格", text: source.personality) }
+                    if !source.scenario.isEmpty { StorySelectablePassage(title: "场景", text: source.scenario) }
                 }
             }
             let greetings = source.fields.greetings(group: true)
@@ -81,7 +81,7 @@ struct StoryCharacterCardPreview: View {
                     ForEach(greetings) { choice in
                         VStack(alignment: .leading) {
                             Text(choice.title).font(.caption).foregroundStyle(.secondary)
-                            Text(choice.text).textSelection(.enabled)
+                            StorySelectablePassage(title: choice.title, text: choice.text)
                         }
                     }
                 }
@@ -123,7 +123,7 @@ struct StoryCharacterCardPreview: View {
                         Spacer()
                         Text(identity.savedAt, style: .date).font(.caption).foregroundStyle(.secondary)
                     }
-                    if !identity.description.isEmpty { Text(identity.description).font(.subheadline) }
+                    if !identity.description.isEmpty { StorySelectablePassage(title: "身份描述", text: identity.description).font(.subheadline) }
                     Button { setDefault(preferred == identity.id ? nil : identity.id) } label: {
                         Label(preferred == identity.id ? "已绑定此卡，点此取消默认" : "设为这张卡的默认身份",
                               systemImage: preferred == identity.id ? "star.fill" : "star")

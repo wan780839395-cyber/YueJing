@@ -59,7 +59,10 @@ public enum StoryIllustrationBatchMode: String, CaseIterable, Sendable { case co
 
 public enum StoryInlineImageGuidance {
     public static let enabledKey = "story.inlineImageGuidance.enabled"
-    public enum Mode: String, CaseIterable, Sendable { case off, inline, directorAPI }
+    public enum Mode: String, CaseIterable, Sendable {
+        case off, inline, directImage, directorAPI
+        public var usesPostProcessing: Bool { self == .directImage || self == .directorAPI }
+    }
     public static let directorFollowChatKey = "story.illustration.directorFollowChat"
     public static let modeKey = "story.illustration.mode", promptKey = "story.illustration.prompt", countKey = "story.illustration.count"
     public static func mode(defaults: UserDefaults = .standard) -> Mode {
@@ -89,7 +92,41 @@ public enum StoryInlineImageGuidance {
     public static func setIncludeSceneFacts(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: includeSceneFactsKey) }
     public static func autoIllustrate(defaults: UserDefaults = .standard) -> Bool { flag(autoIllustrateKey, defaults) }
     public static func setAutoIllustrate(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: autoIllustrateKey) }
-    public static let instruction = "After each selected passage, add one [img: English scene description] line. Frame one or two named subjects in a close-up, medium close-up or medium shot. Give each a position, torso angle, gaze and visible hand action. Set the camera at a stated angle, place the focal face on a third, and soften the foreground at f/1.4–2.0. Use a consistent key light, readable facial features, naturally spaced fingers and smooth folds on clothing visible within the frame. Use concrete visual details from this passage."
+    public static let instruction = "After each chosen passage, add a single [img: English scene description] line. Capture one revealing instant in natural visual language. Follow the story's action, identities and setting. Let the moment determine viewpoint, scale, visible details and who, if anyone, is in frame."
+    public static func formatGuidance(defaults: UserDefaults = .standard) -> String {
+        let cinema = StoryCinemaSettings.load(defaults: defaults)
+        let limit = cinema.imageLimit(count(defaults: defaults))
+        let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。即使正文包在 <game> 等容器内，也要在对应段落后另起一行写 [img: 英文画面描述]，不要集中放在末尾。"
+        let preferences = cinema.direction(forStory: true, excluding: [.art, .identity, .scene, .continuity, .references])
+        return [format, preferences].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+    // Direct selection can choose a whole paragraph. Authenticate the copy by exact
+    // content digest and adjacency before eliding it from the next text request.
+    // Keep every authored image tag and all source/evidence coordinates intact.
+    private static let localPrefix = "阅境直绘·"
+    static func directTag(for passage: String) -> String {
+        StoryImageTagParser.tag(for: localPrefix + StoryIllustrationSource.digest(passage) + " " + passage)
+    }
+
+    static func visiblePrompt(_ prompt: String) -> String {
+        guard prompt.hasPrefix(localPrefix), let boundary = prompt.firstIndex(of: " ") else { return prompt }
+        let body = String(prompt[prompt.index(after: boundary)...])
+        guard !body.isEmpty, String(prompt[..<boundary]) == localPrefix + StoryIllustrationSource.digest(body) else { return prompt }
+        return body
+    }
+
+    static func historyText(_ source: String) -> String {
+        guard source.contains("\n[img: " + localPrefix) else { return source }
+        var restored = source
+        for case let .imagePrompt(passage) in StoryImageTagParser.split(source) {
+            let annotation = "\n" + directTag(for: passage) + "\n"
+            guard let span = restored.range(of: annotation, options: .literal),
+                  restored[..<span.lowerBound].trimmingCharacters(in: .whitespaces).hasSuffix(passage) else { continue }
+            restored.removeSubrange(span)
+        }
+        return restored
+    }
+
     static func shouldInject(enabled: Bool, definitions: [String]) -> Bool {
         enabled && !definitions.contains { text in
             text.range(of: #"(?i)\[\s*img\s*:|<\s*image_prompt\b|\b(?:\w+_)?generate[_ -]?images?\b|\bimage[_ -]?(?:generation|prompt)\b|\btext[_ -]to[_ -]image\b|\btxt2img\b|生图提示词|插图提示词"#, options: .regularExpression) != nil
@@ -103,6 +140,9 @@ public struct StorySceneBrief: Sendable {
     public let bookVersion: String
     public let entries: [StoryBriefEntry]
     let actionIndex: Int
+    /// The end of in-chat messages before any trailing card instruction.
+    /// Depths still use the original complete history, including that instruction.
+    let chatEndIndex: Int
     let history: [StoryModelMessage]
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
@@ -162,8 +202,9 @@ public struct StorySceneBrief: Sendable {
         if let opening = session.displayOpening, !opening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let regex = activeRegex.forOpening
             let source = "本局序幕（分支开场白，非原著引文）"
-            let cleanOpening = StoryThinkingExtractor.extract(from: opening).prose.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expandedOpening = expandTemplate(cleanOpening.isEmpty ? opening : cleanOpening)
+            let promptSource = session.isPureTavern ? opening : StoryInlineImageGuidance.historyText(opening)
+            let cleanOpening = StoryThinkingExtractor.extract(from: promptSource).prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expandedOpening = expandTemplate(cleanOpening.isEmpty ? promptSource : cleanOpening)
             let sourcedOpening = regex.apply(.source, to: expandedOpening, placement: .narration, depth: turns.count, visibleMessageDepth: depths.opening)
             let promptOpening = regex.apply(.promptHistory, to: sourcedOpening, placement: .narration, depth: turns.count, visibleMessageDepth: depths.opening)
             rows.append(.init(.branchState, opening, source))
@@ -187,7 +228,8 @@ public struct StorySceneBrief: Sendable {
             }
             if let narration = turn.assistantText {
                 rows.append(.init(.recentNarration, narration, "最近回合已保存的分支正文", sequence: turn.sequence, sourceTurnID: turn.id))
-                let prompt = regex.apply(.promptHistory, to: narration, placement: .narration, depth: depth, visibleMessageDepth: depths[turn.sequence].narration)
+                let promptSource = session.isPureTavern ? narration : StoryInlineImageGuidance.historyText(narration)
+                let prompt = regex.apply(.promptHistory, to: promptSource, placement: .narration, depth: depth, visibleMessageDepth: depths[turn.sequence].narration)
                 let narrator = turn.messageKind == .narrator
                 let text = narrator ? prompt : named(prompt, name: turn.speakerName, current: session.characterName)
                 messages.append(StoryModelMessage(role: narrator ? "system" : "assistant", content: text).attributed(.turn(turn.sequence)))
@@ -201,6 +243,7 @@ public struct StorySceneBrief: Sendable {
             let text = named(promptCurrentAction, name: storedPlayerName, current: session.playerName)
             messages.append(StoryModelMessage(role: "user", content: text).attributed(.currentInput))
         }
+        var chatEnd = messages.count
         if includeCardPostHistory, let rawText = card?.postHistoryInstructions, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let text = expandTemplate(rawText)
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -213,8 +256,10 @@ public struct StorySceneBrief: Sendable {
             let protected = session.isPureTavern ? 0 : 1
             let slot = messages.count - min(max(0, depth.depth), max(0, messages.count - protected))
             messages.insert(.init(role: depth.role, content: expandedPrompt), at: slot)
+            chatEnd = max(chatEnd, slot) + 1
             if slot <= actionSlot { actionSlot += 1 }
         }
+        chatEndIndex = chatEnd
         actionIndex = actionSlot; entries = rows; history = messages
     }
     static let writerInstruction = "你负责执笔本局小说，不是与玩家聊天。让行动的后果发生在场景中，不替玩家做重大决定。仅引用已提供的原著依据；分支事件不改写原著。分别核对每个人当时能知道什么，听闻不等于证实，在场不等于认出。承诺、履行和失约是不同事件，证据不足时不替人物下结论。"

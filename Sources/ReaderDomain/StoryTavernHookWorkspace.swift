@@ -262,14 +262,12 @@ public final class StoryTavernHookWorkspace {
 
     public var scriptData: Data? { write.value.scriptData }
     public var scriptState: [String: [String: Any]] {
-        guard let scriptData,
-              let state = try? JSONSerialization.jsonObject(with: scriptData) as? [String: [String: Any]] else { return [:] }
-        return state
+        (try? StoryTavernScriptState.decodedState(scriptData)) ?? [:]
     }
 
     public func saveScriptData(_ values: [String: Any], key: String) throws {
         guard !isSealed, !key.isEmpty else { throw StoryTurnError.staleCount }
-        var result = scriptState
+        var result = try StoryTavernScriptState.decodedState(scriptData)
         result[key] = StoryTavernHostData.sanitized(values)
         write.value.scriptData = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     }

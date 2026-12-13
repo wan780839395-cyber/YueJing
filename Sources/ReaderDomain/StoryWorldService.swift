@@ -1,0 +1,393 @@
+import Foundation
+
+/// The reply can be replaced without changing its turn number. Selecting another
+/// speaker or persona can also change the view without editing the transcript.
+/// Keep this immutable snapshot local. It is never encoded in a model request.
+public final class StoryWorldTarget: Identifiable, Equatable, Sendable {
+    public var id: UUID { replyID ?? sessionID }
+    public var sessionID: UUID { owner.id }
+    public let turn: Int
+    private let owner: StorySession
+    private let replyID: UUID?
+    private let revision: Int
+
+    fileprivate init(_ session: StorySession, _ tip: StoryTurn?, _ revision: Int) {
+        owner = session
+        replyID = tip?.id
+        turn = tip?.sequence ?? 0
+        self.revision = revision
+    }
+    fileprivate func matches(_ session: StorySession, _ tip: StoryTurn?, _ revision: Int) -> Bool {
+        self.revision == revision && replyID == tip?.id && turn == (tip?.sequence ?? 0) &&
+            owner.isSameCast(as: session)
+    }
+    public static func == (lhs: StoryWorldTarget, rhs: StoryWorldTarget) -> Bool {
+        lhs.revision == rhs.revision && lhs.replyID == rhs.replyID && lhs.turn == rhs.turn && lhs.owner == rhs.owner
+    }
+}
+
+public struct StoryWorldBookSuggestion: Sendable, Equatable, Identifiable {
+    public let id = UUID()
+    public let content, evidence: String
+    public let keywords: [String]
+    let sessionID: UUID
+    let target: StoryWorldTarget
+    let cursor: StoryWorldCursor
+}
+
+/// A visible recovery action belongs to one saved reply, even if another reply
+/// takes the same turn number while the settings sheet is open.
+public struct StoryWorldRecovery: Equatable, Sendable {
+    public var sessionID: UUID { target.sessionID }
+    public var turn: Int { target.turn }
+    let target: StoryWorldTarget
+}
+
+extension LibraryStore {
+    private func currentWorld(_ id: UUID) throws -> (StorySession, StoryTurn?, Int, StoryWorldFrame?) {
+        let session = try storyCastSnapshot(id)
+        guard !session.isPureTavern else { throw StoryTaskProblem.disabled }
+        let tip = try worldTip(sessionID: id, asReader: session)
+        let frame = StoryWorldJournal.latest(id)
+        guard frame?.cursor == StoryWorldJournal.head(id) else { throw StoryTaskProblem.changed }
+        return (session, tip.turn, tip.revision, frame)
+    }
+
+    public func worldPlanTarget(sessionID id: UUID, turn: Int) throws -> StoryWorldTarget {
+        let (session, tip, revision, _) = try currentWorld(id)
+        guard (tip?.sequence ?? 0) == turn else { throw StoryTaskProblem.changed }
+        return StoryWorldTarget(session, tip, revision)
+    }
+
+    private func editableWorld(_ id: UUID, expected: StoryWorldTarget? = nil) throws -> StoryWorldFrame {
+        let (session, turn, revision, current) = try currentWorld(id)
+        if let expected, !expected.matches(session, turn, revision) { throw StoryTaskProblem.changed }
+        if let current, current.cursor.turn == (turn?.sequence ?? 0) { return current }
+        return StoryWorldFrame(turn: turn?.sequence ?? 0, prior: current, stage: .init(),
+                               source: nil, settings: .load())
+    }
+
+    public func planWorldEvent(sessionID id: UUID, title raw: String, subjects: [String], afterMinutes: Int, certain: Bool,
+                               channel: String, expectedTurn: Int, expected: StoryWorldTarget? = nil) throws {
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, afterMinutes >= 0 else { throw StoryTaskProblem.noEvidence }
+        var frame = try editableWorld(id, expected:expected)
+        guard expectedTurn == frame.cursor.turn else { throw StoryTaskProblem.changed }
+        let due = frame.state.minute.addingReportingOverflow(afterMinutes)
+        guard !due.overflow else { throw StoryTaskProblem.noEvidence }
+        let event = StoryWorldPlan(title: title, dueMinute: due.partialValue, subjects: subjects, certain: certain,
+                                   channel: channel, createdTurn: frame.cursor.turn)
+        if afterMinutes == 0 && certain {
+            frame.news.append(event.arrival(turn: frame.cursor.turn))
+        } else {
+            frame.state.schedule(event)
+            guard frame.state.plans.contains(event) else { throw StoryTaskProblem.noEvidence }
+        }
+        try persistWorld(frame, id: id)
+    }
+
+    public func finishWorldEvent(sessionID id: UUID, plan: StoryWorldPlan, confirmed: Bool,
+                                 expected: StoryWorldTarget? = nil) throws {
+        var frame = try editableWorld(id, expected:expected)
+        guard plan.known, frame.state.plans.contains(plan) else { throw StoryTaskProblem.changed }
+        frame.state.plans.removeAll { $0.id == plan.id }
+        if confirmed {
+            frame.news.append(plan.arrival(turn:frame.cursor.turn, confirmedAt:frame.state.minute))
+        }
+        try persistWorld(frame, id: id)
+    }
+
+    private func persistWorld(_ frame: StoryWorldFrame, id: UUID) throws {
+        let current = StoryWorldJournal.head(id)
+        if current == frame.cursor { try StoryWorldJournal.revise(frame, sessionID:id) }
+        else {
+            guard frame.previous == current else { throw StoryTaskProblem.changed }
+            try StoryWorldJournal.stage(frame, sessionID: id, expected: current)
+            StoryWorldJournal.publish(frame.cursor, sessionID: id)
+        }
+    }
+
+    private func recoverySource(_ id: UUID) throws -> (session: StorySession, turn: StoryTurn, target: StoryWorldRecovery) {
+        let (session, tip, revision, frame) = try currentWorld(id)
+        guard let tip, tip.canContinueReply, !session.heardTurn(tip).isHearingProjection,
+              (frame?.cursor.turn ?? 0) < tip.sequence || (frame?.cursor.turn == tip.sequence && frame?.source == nil),
+              tip.narration.contains(where: { !$0.isWhitespace }) else { throw StoryTaskProblem.notReady }
+        return (session, tip, StoryWorldRecovery(target:StoryWorldTarget(session, tip, revision)))
+    }
+
+    /// Called only for a missing scene after the local overview is already available.
+    /// Never expose the contents of a restricted turn, including why it was restricted.
+    public func worldRecoveryTarget(sessionID id: UUID, turn: Int) throws -> StoryWorldRecovery? {
+        do {
+            let target = try recoverySource(id).target
+            return target.turn == turn ? target : nil
+        } catch StoryTaskProblem.notReady {
+            return nil
+        }
+    }
+
+    /// Manual recovery only re-reads public, saved prose. It does not replay a
+    /// plugin, arm automatic portraits or send a model request.
+    public func recoverWorldScene(sessionID id: UUID, expected: StoryWorldRecovery? = nil) throws {
+        let (session, turn, target) = try recoverySource(id)
+        if let expected, expected != target { throw StoryTaskProblem.changed }
+        let settings = StoryWorldSettings.load()
+        guard settings.enabled else { throw StoryTaskProblem.disabled }
+        try StoryWorldProcessor.record(session: session, turn: turn, raw: nil, variables: [:],
+            excludedTags: [], settings: settings, armPortraits: false)
+    }
+
+    func worldJobs(sessionID id: UUID, after turn: StoryTurn, settings: StoryWorldSettings,
+                   owner: StorySession? = nil) throws -> [StoryWorldInference.Work] {
+        try automaticScene(sessionID:id, after:turn, settings:settings, owner:owner)?.jobs ?? []
+    }
+
+    func automaticScene(sessionID id: UUID, after turn: StoryTurn, settings: StoryWorldSettings,
+                        owner: StorySession?, pending: Set<UUID> = [], deferredWorld: Bool = false) throws
+        -> (jobs: [StoryWorldInference.Work], waiting: Set<UUID>)? {
+        let (session, current, revision, frame) = try currentWorld(id)
+        guard owner?.isSameCast(as:session) != false,
+              let frame, let current, current.id == turn.id, frame.cursor.turn == turn.sequence,
+              frame.source?.turnID == turn.id, !current.isSystem, current.messageKind != .ooc,
+              frame.source?.contentDigest == StoryIllustrationSource(turn:turn).contentDigest,
+              StoryWorldJournal.positions(.init(turn:current), frame:frame, sessionID:id) != nil else { return nil }
+        let people = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID:id))
+        let target = StoryWorldTarget(session, current, revision)
+        let waiting = StoryWorldInference.waitingPeople(people, ids:pending)
+        var jobs = StoryWorldInference.jobs(settings:settings, frame:frame, people:people,
+                                            deferredPeople:waiting, deferredWorld:deferredWorld)
+        for i in jobs.indices { jobs[i].origin = target }
+        return (jobs, waiting)
+    }
+
+    func prepareWorldRequest(_ work: StoryWorldInference.Work, sessionID id: UUID, settings: StoryWorldSettings,
+                             configuration: StoryModelConfiguration, automatic: Bool,
+                             expected: UUID? = nil,
+                             retry: StoryPendingAssistance.Retry? = nil) throws -> StoryWorldRequest {
+        let (session, tip, revision, frame) = try currentWorld(id)
+        if let target = work.origin, !target.matches(session, tip, revision) { throw StoryTaskProblem.changed }
+        if let expected {
+            guard tip?.id == expected, frame?.cursor.turn == tip?.sequence else { throw StoryTaskProblem.changed }
+        }
+        if automatic {
+            guard configuration.directStorySend else { throw StoryModelVaultError.directSendNotApproved }
+            guard let frame, !work.purposes.isEmpty, settings.strategy != .lean,
+                  work.purposes.isDisjoint(with:frame.assists),
+                  !work.purposes.contains(.people) || settings.automaticPeople,
+                  !work.purposes.contains(.world) || settings.automaticWorld else { throw StoryTaskProblem.changed }
+        }
+        if work.kind != .people || retry != nil {
+            guard let tip, let frame, frame.cursor.turn == tip.sequence, frame.source != nil,
+                  StoryWorldJournal.positions(.init(turn:tip), frame:frame, sessionID:id) != nil
+            else { throw StoryTaskProblem.notReady }
+        }
+        let sheets = StoryPeople.project(session:session, sheets:StoryCharacterVisualStore.load(sessionID:id))
+        return try StoryWorldInference.prepare(work:work, sessionID:id, configuration:configuration,
+            settings:settings, automatic:automatic, frame:frame, turn:tip, revision:revision, sheets:sheets,
+            origin:StoryWorldTarget(session, tip, revision), retry:retry)
+    }
+
+    @discardableResult
+    func validateWorldRequest(_ request: StoryWorldRequest,
+                              readSettings: @Sendable () -> StoryWorldSettings = { .load() }) throws
+        -> (saved: [StoryCharacterVisualSheet], projected: [StoryCharacterVisualSheet]) {
+        try Task.checkCancellation()
+        let id = request.sessionID
+        let (session, tip, revision, frame) = try currentWorld(id)
+        guard request.origin?.matches(session, tip, revision) == true, frame?.cursor == request.cursor,
+              request.source?.turnID == tip?.id, request.turn == (tip?.sequence ?? 0),
+              request.settings == readSettings() else { throw StoryTaskProblem.changed }
+        if let retry = request.retry { try validateAssistanceTickets(retry) }
+        if let tip, let source = request.source {
+            let current = StoryIllustrationSource(turn:tip)
+            if source.contentDigest != current.contentDigest {
+                guard let frame, frame.source?.contentDigest == source.contentDigest,
+                      StoryWorldJournal.positions(current, frame:frame, sessionID:id) != nil else { throw StoryTaskProblem.changed }
+            }
+        }
+        let saved = StoryCharacterVisualStore.load(sessionID:id)
+        let people = StoryPeople.project(session:session, sheets:saved)
+        let byID = Dictionary(people.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for actor in request.actors.values {
+            guard let person = byID[actor.id], person.dossier == actor.dossier,
+                  person.aliases == actor.aliases, person.portraitDisplayPath == actor.portraitDisplayPath,
+                  person.portraitLocked == actor.portraitLocked, person.isProtagonist == actor.isProtagonist,
+                  person.name == actor.name, person.bodyIdentity == actor.bodyIdentity,
+                  person.appearanceTokens == actor.appearanceTokens, person.outfitTokens == actor.outfitTokens else {
+                throw StoryTaskProblem.changed
+            }
+        }
+        return (saved, people)
+    }
+
+    func finishWorldRequest(_ request: StoryWorldRequest, reply: String,
+                            readSettings: @Sendable () -> StoryWorldSettings = { .load() }) throws -> StoryWorldBookSuggestion? {
+        let (old, projected) = try validateWorldRequest(request, readSettings:readSettings)
+        let id = request.sessionID
+        if request.kind == .worldBook {
+            struct Proposal: Decodable { let keywords: [String], content: String, evidence: String }
+            guard let target = request.origin, let cursor = request.cursor, let frame = StoryWorldJournal.read(cursor,sessionID:id),
+                  let start = reply.firstIndex(of:"{"), let end = reply.lastIndex(of:"}"), start < end,
+                  let result = try? JSONDecoder().decode(Proposal.self, from:Data(reply[start...end].utf8)),
+                  !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !result.evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  frame.stage.summary.contains(result.evidence) || frame.stage.paragraphs.contains(where: { $0.contains(result.evidence) })
+            else { throw StoryTaskProblem.noEvidence }
+            let keywords = result.keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !keywords.isEmpty else { throw StoryTaskProblem.noEvidence }
+            return .init(content:result.content, evidence:result.evidence, keywords:keywords, sessionID:id,
+                         target:target, cursor:cursor)
+        }
+        var frame = try editableWorld(id)
+        let delta = try StoryWorldInference.merge(StoryWorldReply.decode(reply), for: request,
+                                                 frame: &frame, current: projected)
+        try persistWorldResult(request, frame:frame, delta:delta, old:old)
+        try? retireAutomaticScene(request, changed:delta.ids)
+        return nil
+    }
+
+    func finishAutomaticWorld(_ request: StoryWorldRequest, reply: String,
+                              readSettings: @Sendable () -> StoryWorldSettings, batch: StoryAutomaticBatch) throws
+        -> (completedPeople: Set<UUID>, worldComplete: Bool, applied: Set<StoryTaskKind>) {
+        let (old, projected) = try validateWorldRequest(request, readSettings:readSettings)
+        var slots = Set(request.targets.map(StoryAutomaticTicket.person))
+        if request.includesWorld { slots.insert("world") }
+        guard batch.sessionID == request.sessionID, slots.isSubset(of:try currentAutomaticWork(batch)) else {
+            throw StoryTaskProblem.changed
+        }
+        var frame = try editableWorld(request.sessionID)
+        let result = try StoryWorldInference.mergeAutomatic(reply, for:request, frame:&frame, current:projected)
+        if !result.applied.isEmpty {
+            try persistWorldResult(request, frame:frame, delta:result.delta, old:old)
+            // Finish before the next turn can register. The projected dossier
+            // and world clock also record success if the app exits between stores.
+            var completed = Set(result.completedPeople.map(StoryAutomaticTicket.person))
+            if result.worldComplete { completed.insert("world") }
+            try settleAutomaticWork(batch, slots:completed, status:nil, attempted:true)
+        }
+        return (result.completedPeople, result.worldComplete, result.applied)
+    }
+
+    private func persistWorldResult(_ request: StoryWorldRequest, frame next: StoryWorldFrame,
+                                    delta changes: StorySceneCast.Delta, old: [StoryCharacterVisualSheet]) throws {
+        let id = request.sessionID
+        var frame = next
+        var delta = changes
+        // Persist the identities behind a newly completed companion's ties, including the opening
+        // persona. Projecting an entire hand into a save here would mutate unrelated people.
+        let original = Set(old.map(\.id))
+        let linked = Set(delta.sheets.filter { delta.ids.contains($0.id) }.flatMap { $0.dossier.relations.keys })
+        for index in delta.sheets.indices where !original.contains(delta.sheets[index].id) &&
+            linked.contains(delta.sheets[index].id) && delta.sheets[index].dossier.isKnown {
+            delta.sheets[index].effectiveTurnIndex = request.turn
+            delta.sheets[index].automaticTurn = request.turn
+            delta.ids.insert(delta.sheets[index].id)
+        }
+        frame.cursor = StoryWorldCursor(turn:request.turn)
+        try Task.checkCancellation()
+        try StoryWorldJournal.stage(frame, sessionID:id, expected:request.cursor)
+        try StoryCharacterVisualStore.commitScene(delta, replacing:old, sessionID:id, defaults:.standard)
+        StoryWorldJournal.publish(frame.cursor, sessionID:id)
+        StoryCharacterVisualStore.notifyChanges(sessionID:id, ids:delta.ids, portraitIDs:delta.portraitIDs, defaults:.standard)
+    }
+
+    public func adoptWorldSuggestion(_ suggestion: StoryWorldBookSuggestion) throws {
+        let id = suggestion.sessionID
+        let (session, tip, revision, frame) = try currentWorld(id)
+        guard suggestion.target.matches(session, tip, revision), frame?.cursor == suggestion.cursor, tip?.sequence == suggestion.cursor.turn
+        else { throw StoryTaskProblem.changed }
+        let existing = try storyWorldBookEntries(sessionID: id)
+        guard !existing.contains(where: { $0.content == suggestion.content }) else { throw StoryTaskProblem.noEvidence }
+        let row = StoryWorldBookRecord(sessionID:id, keywords:suggestion.keywords, content:suggestion.content)
+        try saveOwnedStoryWorldBookEntry(row, replacing:nil, in:id)
+    }
+}
+
+extension LibraryService {
+    public nonisolated static var worldDidChange: Notification.Name { StoryWorldJournal.changed }
+    public nonisolated func worldSnapshot(sessionID id: UUID) async throws -> StoryWorldSnapshot {
+        let cursor = StoryWorldJournal.head(id)
+        let latest = StoryWorldJournal.read(cursor, sessionID:id)
+        guard cursor == nil || latest != nil else { throw StoryTaskProblem.changed }
+        let events = latest?.news ?? []
+        guard StoryWorldJournal.head(id) == cursor else { throw StoryTaskProblem.changed }
+        return .init(latest, settings:.load(), reports:events)
+    }
+
+    public nonisolated func worldReports(sessionID id: UUID) async throws -> [StoryWorldEvent] {
+        let cursor = StoryWorldJournal.head(id)
+        let events = try StoryWorldJournal.events(id, startingAt:cursor, includeUnrevealed:false)
+        guard StoryWorldJournal.head(id) == cursor else { throw StoryTaskProblem.changed }
+        return events
+    }
+
+    /// Only the separate, explicitly confirmed yearbook can show unrevealed events.
+    public nonisolated func worldYearbook(sessionID id: UUID) async throws -> [StoryWorldEvent] {
+        let cursor = StoryWorldJournal.head(id)
+        let events = try StoryWorldJournal.events(id, startingAt:cursor, includeUnrevealed:true)
+        guard StoryWorldJournal.head(id) == cursor else { throw StoryTaskProblem.changed }
+        return events
+    }
+
+    public func previewWorldRequest(sessionID: UUID, kind: StoryTaskKind, personID: UUID? = nil) async throws -> StoryWorldRequest {
+        guard (kind == .people && personID != nil) || kind == .world || kind == .worldBook else { throw StoryTaskProblem.notReady }
+        let targets = Set([personID].compactMap { $0 })
+        let work = StoryWorldInference.Work(kind:kind, purposes:[kind], targets:targets)
+        let settings = StoryWorldSettings.load()
+        guard settings.enabled, kind != .people || settings.people, kind != .world || settings.world else {
+            throw StoryTaskProblem.disabled
+        }
+        let config = try StoryWorldInference.configuration(for:kind, settings:settings)
+        return try await store.prepareWorldRequest(work, sessionID:sessionID, settings:settings,
+                                                   configuration:config, automatic:false)
+    }
+
+    public func sendWorldRequest(_ request: StoryWorldRequest) async throws -> StoryWorldBookSuggestion? {
+        guard !request.automatic, !request.isAssistanceRetry else { throw StoryTaskProblem.changed }
+        return try await runWorldRequest(request) { configuration, data in
+            try await StoryModelTransport.complete(configuration:configuration, body:data) { _ in }
+        }
+    }
+
+    func claimWorldRequest(_ scope: StoryWorldRequest.Scope, attempt: UUID) throws {
+        if let running = runningWorldJobs[scope], running != attempt { throw StoryGenerationError.busy }
+        runningWorldJobs[scope] = attempt
+    }
+
+    func releaseWorldRequest(_ scope: StoryWorldRequest.Scope, attempt: UUID) {
+        if runningWorldJobs[scope] == attempt { runningWorldJobs[scope] = nil }
+    }
+
+    func runWorldRequest(_ request: StoryWorldRequest, scheduler: StoryTaskScheduler = .shared,
+                         readSettings: @escaping @Sendable () -> StoryWorldSettings = { .load() },
+                         completion: @escaping StoryCompletion) async throws -> StoryWorldBookSuggestion? {
+        guard !request.isAssistanceRetry else { throw StoryTaskProblem.changed }
+        let id = request.sessionID
+        let scope = request.scope
+        guard runningWorldJobs[scope] == nil else { throw StoryGenerationError.busy }
+        let attempt = UUID()
+        // Manual submissions claim the preview before the first suspension.
+        // A world-book preview produces a proposal without moving the cursor,
+        // so a second queued tap could otherwise pay again after the first.
+        if !request.automatic { try claimWorldRequest(scope, attempt:attempt) }
+        defer { releaseWorldRequest(scope, attempt: attempt) }
+        let body = try request.body()
+        try await store.validateWorldRequest(request, readSettings:readSettings)
+        let writer = store
+        return try await scheduler.run(request.kind, sessionID:id, turn:request.turn, automatic:request.automatic,
+            admissionCheck: {
+                // A paused background job has no claim on this frame. When it
+                // resumes, validate it again before reserving its first attempt.
+                try await self.claimWorldRequest(scope, attempt:attempt)
+                _ = try await writer.validateWorldRequest(request, readSettings:readSettings)
+            }, releaseForWait: {
+                await self.releaseWorldRequest(scope, attempt: attempt)
+            }) {
+                try await writer.validateWorldRequest(request, readSettings:readSettings)
+                let reply = try await completion(request.configuration, body)
+                try Task.checkCancellation()
+                guard reply.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+                return try await writer.finishWorldRequest(request, reply:reply, readSettings:readSettings)
+            }
+    }
+}

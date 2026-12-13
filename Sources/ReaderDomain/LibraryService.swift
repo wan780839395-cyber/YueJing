@@ -83,6 +83,7 @@ public actor LibraryService {
     private var readingBuild: ReadingBuild?
     // Actor-isolated; a second confirmation for this branch must not issue another paid request.
     var activeStoryGenerations: Set<UUID> = []
+    var runningWorldJobs: [StoryWorldRequest.Scope: UUID] = [:]
     var storyPluginHost = StoryPluginHost()
 
     let embeddingProvider: (any StoryEmbeddingProvider)?
@@ -107,10 +108,14 @@ public actor LibraryService {
     }
 
     func tavernSummary(sessionID: UUID, turns: [StoryTurn]) async throws -> String {
-        let live = await storySummaryDrafts(sessionID: sessionID)
+        // The next story consumes only committed automatic summaries. Joining
+        // their queue here would block a new turn or a regeneration on pause.
+        let generation = storyPluginHost.analysisGeneration(sessionID: sessionID)
+        let live = await pluginSummaryDrafts(sessionID: sessionID)
         let saved = try await store.savedStorySummaries(sessionID: sessionID)
-        // Model analyses appear both in the task results and in storage. Include them once,
-        // in story order, also on the first request after a relaunch.
+        // An edit may also revoke the live results during the database read.
+        if let generation, generation != storyPluginHost.analysisGeneration(sessionID: sessionID) { return "" }
+        // A plugin and a saved analysis may independently return the same text.
         let grouped = Dictionary(grouping: saved + live, by: \.turnID)
         return turns.prefix { !$0.isHearingProjection }.flatMap { turn -> [String] in
             if turn.isSystem { return [] }

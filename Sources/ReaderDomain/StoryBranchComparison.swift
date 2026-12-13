@@ -58,8 +58,8 @@ public struct StoryBranchComparison: Equatable, Sendable {
             guard same(a, b) else { break }
             common += 1
         }
-        let a = try ancestor.map { try details($0.id, in: db) } ?? []
-        let b = try details(sessionID, in: db)
+        let a = try ancestor.map { try details($0.id, turns:left, in: db) } ?? []
+        let b = try details(sessionID, turns:right, in: db)
         let onlyLeft = Set(a).subtracting(b)
         let onlyRight = Set(b).subtracting(a)
         return Self(forkSequence: fork, matchingThrough: common,
@@ -69,7 +69,7 @@ public struct StoryBranchComparison: Equatable, Sendable {
                                  uniqueDetails: b.filter(onlyRight.contains)))
     }
 
-    private static func details(_ id: UUID, in db: Database) throws -> [Detail] {
+    private static func details(_ id: UUID, turns: [StoryTurn], in db: Database) throws -> [Detail] {
         let scene = StorySceneProjection.current(id)
         var result: [Detail] = []
         func add(_ label: String, _ text: String, sequence: Int? = nil) {
@@ -95,21 +95,58 @@ public struct StoryBranchComparison: Equatable, Sendable {
             add("\(plan.actorName) · \(plan.resolved ? "已结束" : "场外行动")",
                 [plan.goal, plan.progress, plan.revealThrough].filter { !$0.isEmpty }.joined(separator: " · "))
         }
+        // A pending turn may already contain independently verified events.
+        // As in StoryMemoryRows.context, rank those rows ahead of an older
+        // completed job on the same slot and keep their original evidence.
         let rows = try Row.fetchAll(db, sql: """
             WITH ranked AS (
-                SELECT e.kind, e.subject, e.value, e.evidence, t.sequence,
+                SELECT e.kind, e.subject, e.value, e.evidence, t.sequence, j.state,
                     ROW_NUMBER() OVER (PARTITION BY e.kind,e.subject ORDER BY t.sequence DESC) AS rank
                 FROM storyMemoryEvents e JOIN storyTurns t ON e.turnID=t.id
                 JOIN storyMemoryJobs j ON j.turnID=t.id
-                WHERE t.sessionID=? AND j.state='done'
+                WHERE t.sessionID=? AND j.state IN ('done','pending')
             )
-            SELECT kind,subject,value,evidence,sequence FROM ranked WHERE rank=1 ORDER BY sequence,kind,subject
+            SELECT kind,subject,value,evidence,sequence,state FROM ranked WHERE rank=1 ORDER BY sequence,kind,subject
             """, arguments: [id.uuidString])
+        var latest: [Data:(sequence:Int, detail:Detail)] = [:]
+        func accept(_ fact: StoryMemoryFact, at sequence: Int, pending: Bool) {
+            let key = fact.repairSlot
+            guard (latest[key]?.sequence ?? 0) < sequence else { return }
+            let kind = switch fact.kind {
+            case "possession": "物品归属"
+            case "knowledge": "知情"
+            case "promise": "约定"
+            case "location": "位置"
+            case "state": "状态"
+            case "event": "事件"
+            default: fact.kind
+            }
+            let label = "\(fact.subject) · \(kind)" + (pending ? " · 本幕待补齐" : "")
+            latest[key] = (sequence, Detail(label, fact.value, sequence:sequence, evidence:fact.evidence))
+        }
         for row in rows {
             try Task.checkCancellation()
-            let subject: String = row["subject"], kind: String = row["kind"]
-            result.append(Detail("\(subject) · \(kind)", row["value"], sequence: row["sequence"], evidence: row["evidence"]))
+            let fact = StoryMemoryFact(kind:row["kind"], subject:row["subject"], value:row["value"], evidence:row["evidence"])
+            accept(fact, at:row["sequence"], pending:(row["state"] as String) == "pending")
         }
+        // Apply the same read-only projection as the next turn's context. No
+        // second read of narration, and a persisted fact wins at equal time.
+        let gaps = try Set(Int.fetchAll(db,sql:"""
+            SELECT t.sequence FROM storyTurns t JOIN storyMemoryJobs j ON j.turnID=t.id
+            WHERE t.sessionID=? AND j.state='pending'
+            """,arguments:[id.uuidString]))
+        for turn in turns where gaps.contains(turn.sequence) {
+            try Task.checkCancellation()
+            guard turn.narration.utf8.count <= StoryBuffer.maxBytes else { continue }
+            for fact in StoryMemoryProtocol.pendingFacts(turn.narration) {
+                accept(fact, at:turn.sequence, pending:true)
+            }
+        }
+        let ordered = latest.sorted {
+            if $0.value.sequence != $1.value.sequence { return $0.value.sequence < $1.value.sequence }
+            return $0.key.lexicographicallyPrecedes($1.key)
+        }
+        result.append(contentsOf:ordered.map { $0.value.detail })
         return result
     }
 }

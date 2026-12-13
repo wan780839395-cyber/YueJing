@@ -9,6 +9,7 @@ import WebKit
 
 final class StoryLocalImageCache: @unchecked Sendable {
     static let shared = StoryLocalImageCache()
+    @MainActor static var cardPixels: Int { Int(540 * UIScreen.main.scale) }
 
     private let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -70,24 +71,20 @@ struct StoryCachedLocalImageView<Placeholder: View>: View {
     let path: String?
     let maxPixelSize: Int
     let alignment: Alignment
-    let onTapImage: ((UIImage) -> Void)?
     let placeholder: () -> Placeholder
 
     @State private var loadedImage: UIImage?
     @State private var loadedPath: String?
-    @State private var fullLoadTask: Task<Void, Never>?
 
     init(
         path: String?,
         maxPixelSize: Int,
         alignment: Alignment = .center,
-        onTapImage: ((UIImage) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.path = path
         self.maxPixelSize = maxPixelSize
         self.alignment = alignment
-        self.onTapImage = onTapImage
         self.placeholder = placeholder
         let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmed.isEmpty,
@@ -115,32 +112,11 @@ struct StoryCachedLocalImageView<Placeholder: View>: View {
     var body: some View {
         Group {
             if let img = displayedImage {
-                if let onTapImage {
-                    Button {
-                        StoryHaptics.selection()
-                        let targetPath = normalizedPath
-                        fullLoadTask?.cancel()
-                        fullLoadTask = Task { @MainActor in
-                            let full = await StoryLocalImageCache.shared.loadFullImage(path: targetPath)
-                            guard !Task.isCancelled else { return }
-                            onTapImage(full ?? img)
-                        }
-                    } label: {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-                            .clipped()
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-                        .clipped()
-                }
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                    .clipped()
             } else {
                 placeholder()
             }
@@ -161,227 +137,6 @@ struct StoryCachedLocalImageView<Placeholder: View>: View {
             guard !Task.isCancelled, normalizedPath == target else { return }
             loadedImage = decoded
             loadedPath = target
-        }
-        .onDisappear {
-            fullLoadTask?.cancel()
-            fullLoadTask = nil
-        }
-    }
-}
-
-// MARK: - 0. Unified Auto Character Portrait Coordinator (主角与配角统一自动定妆照协调器)
-
-@MainActor
-final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
-    static let shared = StoryCharacterAutoPortraitCoordinator()
-
-    @Published private(set) var activeSessionID: UUID?
-    @Published private(set) var activeCharacterName: String?
-    @Published private(set) var lastUpdatedToken: Int = 0
-    @Published private(set) var failureMessageBySession: [UUID: String] = [:]
-
-    private struct SessionContext {
-        let protagonistName: String
-        let profile: StoryCharacterProfile?
-        let worldGenre: StoryWorldGenre
-    }
-
-    private var tasksBySession: [UUID: Task<Void, Never>] = [:]
-    private var generationsBySession: [UUID: UUID] = [:]
-    private var latestContextBySession: [UUID: SessionContext] = [:]
-    private var dirtySessions: Set<UUID> = []
-
-    private init() {}
-
-    static var portraitsDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("StoryCharacterPortraits", isDirectory: true)
-    }
-
-    static func resolvedWorldAnchorPrompt(sessionID: UUID, fallbackGenre: StoryWorldGenre) -> String {
-        let worldProfile = StoryWorldVisualStore.load(sessionID: sessionID)
-        guard worldProfile.enabled else { return "" }
-        let effectiveGenre = StoryWorldVisualStore.effectiveGenre(sessionGenre: fallbackGenre, profile: worldProfile)
-        return [effectiveGenre.imageWorldAnchorTokens, worldProfile.customWorldTokens]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: ", ")
-    }
-
-    @discardableResult
-    static func ensureProtagonistSheetIfNeeded(sessionID: UUID, protagonistName: String) -> StoryCharacterVisualSheet? {
-        let cleanName = protagonistName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else { return nil }
-        let existing = StoryCharacterVisualStore.load(sessionID: sessionID)
-        if let found = existing.first(where: { $0.isProtagonist })
-            ?? existing.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == cleanName }) {
-            if !found.isProtagonist {
-                var promoted = found
-                promoted.isProtagonist = true
-                StoryCharacterVisualStore.upsert(promoted, sessionID: sessionID)
-                return promoted
-            }
-            return found
-        }
-        let created = StoryCharacterVisualSheet(
-            name: cleanName,
-            isProtagonist: true,
-            roleTag: "主角"
-        )
-        StoryCharacterVisualStore.upsert(created, sessionID: sessionID)
-        return created
-    }
-
-    func enqueueAutoPortraits(
-        sessionID: UUID,
-        protagonistName: String,
-        profile: StoryCharacterProfile?,
-        worldGenre: StoryWorldGenre = .general
-    ) {
-        guard StoryImageRuntimeSettings.autoGenerateEnabled(),
-              (try? StoryImageModelVault.load()) != nil else {
-            return
-        }
-        latestContextBySession[sessionID] = SessionContext(
-            protagonistName: protagonistName,
-            profile: profile,
-            worldGenre: worldGenre
-        )
-        dirtySessions.insert(sessionID)
-        failureMessageBySession.removeValue(forKey: sessionID)
-
-        // If a drain task is already running for this session, let it finish and re-scan via dirtySessions.
-        guard tasksBySession[sessionID] == nil else { return }
-
-        let runID = UUID()
-        generationsBySession[sessionID] = runID
-        let directory = Self.portraitsDirectory
-
-        tasksBySession[sessionID] = Task { @MainActor [weak self] in
-            let lifecycleToken = StoryActiveRequestLifecycle.shared.begin(reason: "story.autoPortrait")
-            var failedAttempts: Set<String> = []
-            defer {
-                StoryActiveRequestLifecycle.shared.end(lifecycleToken)
-                if let self, self.generationsBySession[sessionID] == runID {
-                    self.tasksBySession.removeValue(forKey: sessionID)
-                    if self.activeSessionID == sessionID {
-                        self.activeSessionID = nil
-                        self.activeCharacterName = nil
-                    }
-                }
-            }
-
-            while let self,
-                  !Task.isCancelled,
-                  self.generationsBySession[sessionID] == runID,
-                  self.dirtySessions.remove(sessionID) != nil {
-                guard StoryImageRuntimeSettings.autoGenerateEnabled(),
-                      let config = try? StoryImageModelVault.load(),
-                      let context = self.latestContextBySession[sessionID] else {
-                    break
-                }
-                _ = Self.ensureProtagonistSheetIfNeeded(
-                    sessionID: sessionID,
-                    protagonistName: context.protagonistName
-                )
-                let stylePreset = StoryImageStyleObservableStore.shared.selectedPreset
-                let candidates = StoryCharacterVisualStore.portraitCandidates(
-                    sessionID: sessionID,
-                    profile: context.profile,
-                    stylePreset: stylePreset
-                )
-                guard !candidates.isEmpty else { continue }
-
-                let stylePrompt = Self.resolvedWorldAnchorPrompt(
-                    sessionID: sessionID,
-                    fallbackGenre: context.worldGenre
-                )
-                let baseTurnIndex = StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID).effectiveTurnIndex
-
-                for sheet in candidates {
-                    guard !Task.isCancelled,
-                          self.generationsBySession[sessionID] == runID,
-                          StoryImageRuntimeSettings.autoGenerateEnabled() else {
-                        return
-                    }
-                    let activeProfile = sheet.isProtagonist ? context.profile : nil
-                    let attemptKey = "\(sheet.id.uuidString):\(sheet.majorPortraitFingerprint(profile: activeProfile, stylePreset: stylePreset))"
-                    guard !failedAttempts.contains(attemptKey) else { continue }
-
-                    self.activeSessionID = sessionID
-                    self.activeCharacterName = sheet.name
-                    let turnIndex = max(sheet.effectiveTurnIndex, baseTurnIndex)
-                    let portraitStart = ProcessInfo.processInfo.systemUptime
-                    do {
-                        _ = try await StoryImageGenerator.generateCharacterPortrait(
-                            for: sheet,
-                            stylePrompt: stylePrompt,
-                            configuration: config,
-                            sessionID: sessionID,
-                            effectiveTurnIndex: turnIndex,
-                            directory: directory,
-                            profile: activeProfile,
-                            stylePreset: stylePreset,
-                            automatic: true
-                        )
-                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
-                        StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .portrait, durationMs: durationMs)
-                        guard !Task.isCancelled, self.generationsBySession[sessionID] == runID else { return }
-                        self.lastUpdatedToken &+= 1
-                    } catch is CancellationError {
-                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
-                        StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: durationMs)
-                        continue
-                    } catch {
-                        let durationMs = Int((ProcessInfo.processInfo.systemUptime - portraitStart) * 1000)
-                        StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .portrait, error: error, durationMs: durationMs)
-                        StoryAuxiliaryModelNoticeCenter.shared.report(
-                            StoryAuxiliaryModelFailure(
-                                kind: .portrait,
-                                sessionID: sessionID,
-                                taskID: sheet.id.uuidString,
-                                taskName: "角色定妆照",
-                                modelName: nil,
-                                error: error
-                            )
-                        )
-                        // Record failed fingerprint in this drain so we never retry infinitely; manual retry stays open.
-                        failedAttempts.insert(attemptKey)
-                        if self.generationsBySession[sessionID] == runID {
-                            self.failureMessageBySession[sessionID] = "生图模型为「\(sheet.name)」自动绘制定妆照失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    func clearFailure(sessionID: UUID) {
-        failureMessageBySession.removeValue(forKey: sessionID)
-    }
-
-    func retryFailedPortraits(sessionID: UUID) {
-        failureMessageBySession.removeValue(forKey: sessionID)
-        guard let context = latestContextBySession[sessionID] else { return }
-        cancel(sessionID: sessionID)
-        enqueueAutoPortraits(
-            sessionID: sessionID,
-            protagonistName: context.protagonistName,
-            profile: context.profile,
-            worldGenre: context.worldGenre
-        )
-    }
-
-    func cancel(sessionID: UUID) {
-        dirtySessions.remove(sessionID)
-        latestContextBySession.removeValue(forKey: sessionID)
-        generationsBySession[sessionID] = UUID()
-        tasksBySession[sessionID]?.cancel()
-        tasksBySession.removeValue(forKey: sessionID)
-        if activeSessionID == sessionID {
-            activeSessionID = nil
-            activeCharacterName = nil
         }
     }
 }
@@ -961,16 +716,29 @@ struct StoryPortraitTitle: View {
 struct StoryPortraitHeader: View {
     let name: String
     let relation: String
-    let sheet: StoryCharacterVisualSheet?
+    private let portraitPath: String?
+    private let aliases: [String]
     let turns: [StoryTurn]
     let tint: Color
     let motif: StoryWorldMotif
-    var knownMention: Int? = nil
+    let knownMention: Int?
     @State private var lastMention = 0
+
+    init(name: String, relation: String, sheet: StoryCharacterVisualSheet?,
+         turns: [StoryTurn], tint: Color, motif: StoryWorldMotif, knownMention: Int? = nil) {
+        self.name = name
+        self.relation = relation
+        portraitPath = sheet?.portraitDisplayPath
+        aliases = sheet?.aliases ?? []
+        self.turns = turns
+        self.tint = tint
+        self.motif = motif
+        self.knownMention = knownMention
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            StoryCachedLocalImageView(path: sheet?.referenceImagePath, maxPixelSize: 160, alignment: .top) {
+            StoryCachedLocalImageView(path: portraitPath, maxPixelSize: 160, alignment: .top) {
                 Text(String(name.prefix(1))).font(.system(.title3, design: .serif))
             }
             .frame(width: 36, height: 48)
@@ -987,7 +755,7 @@ struct StoryPortraitHeader: View {
         .foregroundStyle(tint)
         .task(id: turns.isEmpty) {
             guard knownMention == nil, !turns.isEmpty, lastMention == 0 else { return }
-            let names = ([name] + (sheet?.aliases ?? [])).filter { !$0.isEmpty }
+            let names = ([name] + aliases).filter { !$0.isEmpty }
             let found = await StoryHandFanCharacterDeckOverlay.findLastMention(names: names, turns: turns)
             guard !Task.isCancelled else { return }
             lastMention = found
@@ -1003,6 +771,8 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
     let isDarkSurface: Bool
     var worldMotif: StoryWorldMotif = .plain
     var highlightedOnDraw = false
+    let portraitPath: String?
+    let onOpenPortrait: (UIImage) -> Void
     @ViewBuilder let front: () -> Front
     @ViewBuilder let back: () -> Back
 
@@ -1015,9 +785,45 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
     @State private var flipAngle = 0.0
     @State private var flipID = UUID()
     @State private var flipTask: Task<Void, Never>?
+    @State private var portraitTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var portrait: String? {
+        guard let path = portraitPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        return path
+    }
+
+    // One recognizer owns the face. A front portrait opens on a double tap,
+    // the back and a portrait-free face keep their original flip gesture.
+    private func activateFace() {
+        guard showingBack == isFlipped else { return }
+        StoryHaptics.selection()
+        cancelPortrait()
+        guard !showingBack, let path = portrait else {
+            isFlipped.toggle()
+            return
+        }
+        portraitTask = Task { @MainActor in
+            let image = await StoryLocalImageCache.shared.loadFullImage(path: path)
+            guard !Task.isCancelled, !isFlipped, !showingBack else { return }
+            portraitTask = nil
+            if let image = image ?? StoryLocalImageCache.shared.cachedImage(
+                forPath: path, maxPixelSize: StoryLocalImageCache.cardPixels
+            ) {
+                onOpenPortrait(image)
+            } else {
+                isFlipped = true
+            }
+        }
+    }
+
+    private func cancelPortrait() {
+        portraitTask?.cancel()
+        portraitTask = nil
+    }
+
     private func syncFace(_ target: Bool, animated: Bool) {
+        cancelPortrait()
         flipTask?.cancel()
         flipTask = nil
         let token = UUID()
@@ -1058,7 +864,16 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
             .frame(maxWidth: .infinity)
             .overlay {
                 ZStack {
-                    if showingBack { back() } else { front() }
+                    if showingBack {
+                        back()
+                    } else {
+                        front()
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint(portrait == nil ? "翻到背面" : "查看角色大图")
+                            .accessibilityAction(.default) { activateFace() }
+                            .accessibilityIdentifier("story.card.front")
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1125,7 +940,9 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
             .onAppear { syncFace(isFlipped, animated: false) }
             .onChange(of: isFlipped) { target in syncFace(target, animated: true) }
             .onChange(of: reduceMotion) { _ in syncFace(isFlipped, animated: false) }
+            .onChange(of: portraitPath) { _ in cancelPortrait() }
             .onDisappear {
+                cancelPortrait()
                 flipID = UUID()
                 flipTask?.cancel()
                 flipTask = nil
@@ -1155,20 +972,40 @@ struct StoryCollectible3DCard<Front: View, Back: View>: View {
                         }
                     }
             )
-            .onTapGesture(count: 2) {
-                StoryHaptics.selection()
-                isFlipped.toggle()
-            }
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .onTapGesture(count: 2, perform: activateFace)
     }
 }
 
 // MARK: - 1. In-Session Character Card Book & Supporting Bond Cards (角色卡册与配角动态羁绊卡)
 
+private final class StoryProfileSource: Sendable {
+    let session: StorySession
+    let turns: [StoryTurn]
+
+    init(_ session: StorySession, turns: [StoryTurn]) {
+        self.session = session
+        self.turns = turns
+    }
+
+    func load() async -> (hero: StoryPortraitTarget?, supporting: [StoryPortraitTarget], templates: [StoryCharacterCardTemplate]) {
+        let saved = StoryCharacterVisualStore.load(sessionID: session.id)
+        let owner = StoryPeople.primaryOwnerID(sessionID: session.id, name: session.roleName, profile: session.profile, sheets: saved)
+        let hero = saved.first { $0.dossier.isKnown && $0.isProtagonist && $0.id == owner }
+        let supporting = saved.compactMap { sheet -> StoryPortraitTarget? in
+            guard sheet.dossier.isKnown, !sheet.isProtagonist, sheet.id != hero?.id else { return nil }
+            return StoryPortraitTarget(sheet)
+        }
+        return (hero.map(StoryPortraitTarget.init), supporting, (try? StoryCharacterCardStore.load()) ?? [])
+    }
+}
+
 @MainActor
 struct StoryCharacterProfileSheet: View {
-    let session: StorySession
+    private let source: StoryProfileSource
+    private var session: StorySession { source.session }
     let appearance: LibraryAppearance
-    private let turns: [StoryTurn]
+    private var turns: [StoryTurn] { source.turns }
     private let worldMotif: StoryWorldMotif
     var onCallCharacter: ((String) -> Void)? = nil
     var onOpenVisuals: (() -> Void)? = nil
@@ -1189,13 +1026,14 @@ struct StoryCharacterProfileSheet: View {
     @State private var traitItems: [TraitRow]
     @State private var newTraitKey: String = ""
     @State private var newTraitValue: String = ""
-    @State private var visualSheets: [StoryCharacterVisualSheet] = []
+    @State private var protagonistTarget: StoryPortraitTarget?
+    @State private var supportingVisualSheets: [StoryPortraitTarget] = []
     @State private var savedTemplates: [StoryCharacterCardTemplate] = []
     @State private var isProtagonistFlipped = false
     @State private var isEditingProfile = false
     @State private var expandedBondIDs: Set<UUID> = []
     @State private var isPresentingTemplatePicker = false
-    @State private var generatingPortraitID: UUID?
+    @State private var portraitStudio: StoryPortraitTarget?
     @State private var fullscreenPortraitImage: UIImage?
     @State private var feedbackMessage: String?
     @State private var isSaving = false
@@ -1216,9 +1054,8 @@ struct StoryCharacterProfileSheet: View {
         onOpenVisuals: (() -> Void)? = nil,
         onSave: @escaping @MainActor (StoryCharacterProfile) async throws -> Void
     ) {
-        self.session = session
+        source = StoryProfileSource(session, turns: turns)
         self.appearance = appearance
-        self.turns = turns
         self.worldMotif = StoryResolvedStyle.resolve(world: StoryWorldTheme.resolve(session: session), base: appearance).worldMotif
         self.onCallCharacter = onCallCharacter
         self.onOpenVisuals = onOpenVisuals
@@ -1238,17 +1075,7 @@ struct StoryCharacterProfileSheet: View {
         _traitItems = State(initialValue: sortedTraits)
     }
 
-    private var protagonistVisualSheet: StoryCharacterVisualSheet? {
-        visualSheets.first(where: { $0.isProtagonist })
-            ?? visualSheets.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == session.roleName.trimmingCharacters(in: .whitespacesAndNewlines) })
-    }
-
-    private var supportingVisualSheets: [StoryCharacterVisualSheet] {
-        let protagonistID = protagonistVisualSheet?.id
-        return visualSheets.filter { sheet in
-            !sheet.isProtagonist && sheet.id != protagonistID
-        }
-    }
+    private var protagonistVisualSheet: StoryCharacterVisualSheet? { protagonistTarget?.sheet }
 
     private var goldAccent: Color {
         appearance.isDarkSurface
@@ -1315,19 +1142,21 @@ struct StoryCharacterProfileSheet: View {
                                 .foregroundStyle(appearance.sealAccent)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
-                            Button {
-                                StoryHaptics.selection()
-                                autoPortraitCoordinator.retryFailedPortraits(sessionID: session.id)
-                            } label: {
-                                Label("重试定妆照", systemImage: "arrow.clockwise")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(appearance.accentSoft, in: Capsule())
+                            if let retry = autoPortraitCoordinator.retryBySession[session.id] {
+                                Button {
+                                    StoryHaptics.selection()
+                                    autoPortraitCoordinator.retryFailedPortraits(sessionID: session.id, retry: retry)
+                                } label: {
+                                    Label("重试定妆照", systemImage: "arrow.clockwise")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(appearance.accent)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(appearance.accentSoft, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("story.profile.retryAutoPortrait")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("story.profile.retryAutoPortrait")
                             Button {
                                 autoPortraitCoordinator.clearFailure(sessionID: session.id)
                             } label: {
@@ -1354,6 +1183,9 @@ struct StoryCharacterProfileSheet: View {
                     }
 
                     AnyView(protagonistCardSection)
+                    if let hero = protagonistVisualSheet {
+                        StoryPortraitStatusLine(sessionID: session.id, sheet: hero, appearance: appearance)
+                    }
                     templateToolbarRow
 
                     if isEditingProfile {
@@ -1416,6 +1248,12 @@ struct StoryCharacterProfileSheet: View {
             .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
                 reloadLocalState()
             }
+            .sheet(item: $portraitStudio, onDismiss: reloadLocalState) { target in
+                StoryPortraitStudioSheet(sessionID: session.id, sheet: target.sheet, protagonistName: session.roleName,
+                                         profile: target.sheet.isProtagonist ? buildDraftProfile() : nil,
+                                         worldGenre: autoPortraitCoordinator.genre(sessionID: session.id), appearance: appearance,
+                                         sourceSession: session)
+            }
             .fullScreenCover(isPresented: Binding(
                 get: { fullscreenPortraitImage != nil },
                 set: { if !$0 { fullscreenPortraitImage = nil } }
@@ -1448,16 +1286,14 @@ struct StoryCharacterProfileSheet: View {
             StoryCollectible3DCard(
                 isFlipped: $isProtagonistFlipped,
                 borderTint: goldAccent,
-                isDarkSurface: appearance.isDarkSurface, worldMotif: worldMotif
+                isDarkSurface: appearance.isDarkSurface, worldMotif: worldMotif,
+                portraitPath: protagonistVisualSheet?.portraitDisplayPath, onOpenPortrait: { fullscreenPortraitImage = $0 }
             ) {
                 ZStack(alignment: .bottomLeading) {
                     cardPortraitFullBleed(
                         name: session.roleName,
-                        imagePath: protagonistVisualSheet?.referenceImagePath,
-                        tint: goldAccent,
-                        onTapImage: { img in
-                            fullscreenPortraitImage = img
-                        }
+                        imagePath: protagonistVisualSheet?.portraitDisplayPath,
+                        tint: goldAccent
                     )
 
                     StoryPortraitTitle(name: session.roleName, badge: "主角",
@@ -1525,7 +1361,7 @@ struct StoryCharacterProfileSheet: View {
                                     dossierDetailRow(label: "双极性情罗盘", value: compass.anchorLines.joined(separator: "\n"))
                                 }
 
-                                if let polished = session.profile?.polishedDossier?.trimmingCharacters(in: .whitespacesAndNewlines), !polished.isEmpty {
+                                if let polished = session.profile?.polishedDossier {
                                     dossierDetailRow(label: "人物小传", value: polished)
                                 }
 
@@ -1548,7 +1384,9 @@ struct StoryCharacterProfileSheet: View {
                                         dossierDetailRow(label: "外貌锚点", value: anchor)
                                     }
                                 }
-                                ForEach(traitItems) { item in dossierDetailRow(label: item.key, value: item.value) }
+                                LazyVStack(alignment: .leading, spacing: 7) {
+                                    ForEach(traitItems) { item in dossierDetailRow(label: item.key, value: item.value) }
+                                }
                             }.font(.caption)
                         }
                     }
@@ -1564,8 +1402,8 @@ struct StoryCharacterProfileSheet: View {
     }
 
     private var protagonistActions: some View {
-        let hasPortrait = protagonistVisualSheet?.referenceImagePath?.isEmpty == false
-        let isDrawing = generatingPortraitID != nil && generatingPortraitID == protagonistVisualSheet?.id
+        let hasPortrait = protagonistVisualSheet?.portraitDisplayPath != nil
+        let isDrawing = autoPortraitCoordinator.progress(sessionID: session.id, id: protagonistVisualSheet?.id ?? session.id) != nil
         let count = 3 + (onCallCharacter == nil ? 0 : 1) + (onOpenVisuals == nil ? 0 : 1)
         return StoryPortraitActionGrid(count: count) {
             if let onCallCharacter {
@@ -1587,7 +1425,6 @@ struct StoryCharacterProfileSheet: View {
                     .foregroundStyle(goldAccent)
                     .tint(goldAccent)
             }
-            .disabled(generatingPortraitID != nil)
             .accessibilityIdentifier("story.profile.generateProtagonistPortrait")
 
             Button {
@@ -1619,11 +1456,11 @@ struct StoryCharacterProfileSheet: View {
 
     private func portraitGenerationLabel(hasPortrait: Bool, isDrawing: Bool) -> some View {
         StoryPortraitActionLabel(
-            title: isDrawing ? "绘制中" : (hasPortrait ? "重绘" : "定妆"),
+            title: isDrawing ? "处理中" : (hasPortrait ? "定妆室" : "定妆"),
             symbol: hasPortrait ? "arrow.clockwise" : "sparkles",
             isDrawing: isDrawing
         )
-        .accessibilityLabel(isDrawing ? "绘制中" : (hasPortrait ? "按主画风重绘" : "生成定妆照"))
+        .accessibilityLabel(isDrawing ? "查看定妆进度" : (hasPortrait ? "管理定妆照" : "打开定妆室"))
     }
 
     private var templateToolbarRow: some View {
@@ -1687,55 +1524,53 @@ struct StoryCharacterProfileSheet: View {
                 }
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(supportingVisualSheets) { sheet in
-                        supportingBondCard(sheet)
+                    ForEach(supportingVisualSheets) { target in
+                        supportingBondCard(target)
                     }
                 }
             }
         }
     }
 
-    private func supportingBondCard(_ sheet: StoryCharacterVisualSheet) -> some View {
+    private func supportingBondCard(_ target: StoryPortraitTarget) -> some View {
         let isFlippedBinding = Binding<Bool>(
-            get: { expandedBondIDs.contains(sheet.id) },
+            get: { expandedBondIDs.contains(target.id) },
             set: { next in
                 if next {
-                    expandedBondIDs.insert(sheet.id)
+                    expandedBondIDs.insert(target.id)
                 } else {
-                    expandedBondIDs.remove(sheet.id)
+                    expandedBondIDs.remove(target.id)
                 }
             }
         )
-        let tierTint = favorabilityTint(for: sheet.favorabilityTier)
-        let impression = sheet.favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines)
-        let reason = sheet.favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasPortrait = sheet.referenceImagePath?.isEmpty == false
-        let isDrawing = generatingPortraitID == sheet.id
+        let tierTint = favorabilityTint(for: target.sheet.favorabilityTier)
+        let impression = target.sheet.favorabilityImpression
+        let reason = target.sheet.favorabilityReason
+        let hasPortrait = target.sheet.portraitDisplayPath != nil
+        let isDrawing = autoPortraitCoordinator.progress(sessionID: session.id, id: target.id) != nil
 
         return VStack(spacing: 8) {
             StoryCollectible3DCard(
                 isFlipped: isFlippedBinding,
                 borderTint: tierTint,
-                isDarkSurface: appearance.isDarkSurface, worldMotif: worldMotif
+                isDarkSurface: appearance.isDarkSurface, worldMotif: worldMotif,
+                portraitPath: target.sheet.portraitDisplayPath, onOpenPortrait: { fullscreenPortraitImage = $0 }
             ) {
                 ZStack(alignment: .bottomLeading) {
                     cardPortraitFullBleed(
-                        name: sheet.name,
-                        imagePath: sheet.referenceImagePath,
-                        tint: tierTint,
-                        onTapImage: { img in
-                            fullscreenPortraitImage = img
-                        }
+                        name: target.sheet.name,
+                        imagePath: target.sheet.portraitDisplayPath,
+                        tint: tierTint
                     )
 
-                    StoryPortraitTitle(name: sheet.name, badge: sheet.favorabilityTier.displayTitle,
-                                       identity: sheet.roleTag.isEmpty ? impression : sheet.roleTag)
+                    StoryPortraitTitle(name: target.sheet.name, badge: target.sheet.favorabilityTier.displayTitle,
+                                       identity: target.sheet.roleTag.isEmpty ? impression : target.sheet.roleTag)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(cardBackdropGradient)
             } back: {
                 VStack(alignment: .leading, spacing: 10) {
-                    StoryPortraitHeader(name: sheet.name, relation: sheet.favorabilityTier.displayTitle, sheet: sheet,
+                    StoryPortraitHeader(name: target.sheet.name, relation: target.sheet.favorabilityTier.displayTitle, sheet: target.sheet,
                                         turns: isFlippedBinding.wrappedValue ? turns : [], tint: tierTint, motif: worldMotif)
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1745,11 +1580,11 @@ struct StoryCharacterProfileSheet: View {
                             if !reason.isEmpty {
                                 dossierDetailRow(label: "羁绊变动原因", value: reason)
                             }
-                            dossierDetailRow(label: "最近变化", value: sheet.lastChangeNote)
+                            dossierDetailRow(label: "最近变化", value: target.sheet.lastChangeNote)
                             DisclosureGroup("形象与装束") {
-                                dossierDetailRow(label: "外貌锚点", value: sheet.appearanceTokens)
-                                dossierDetailRow(label: "常驻装束", value: sheet.outfitTokens)
-                                dossierDetailRow(label: "武器与随身物", value: sheet.weaponAndPropsTokens)
+                                dossierDetailRow(label: "外貌锚点", value: target.sheet.appearanceTokens)
+                                dossierDetailRow(label: "常驻装束", value: target.sheet.outfitTokens)
+                                dossierDetailRow(label: "武器与随身物", value: target.sheet.weaponAndPropsTokens)
                             }.font(.caption)
                         }
                     }
@@ -1761,24 +1596,24 @@ struct StoryCharacterProfileSheet: View {
             }
             StoryPortraitActionGrid(count: onCallCharacter == nil ? 2 : 3) {
                 if let onCallCharacter {
-                    Button { dismiss(); onCallCharacter(sheet.name) } label: {
+                    Button { dismiss(); onCallCharacter(target.sheet.name) } label: {
                         StoryPortraitActionLabel(title: "调用", symbol: "at")
                     }
-                    .accessibilityIdentifier("story.profile.callSupporting.\(sheet.id.uuidString)")
+                    .accessibilityIdentifier("story.profile.callSupporting.\(target.id.uuidString)")
                 }
                 Button { StoryHaptics.cardTick(); isFlippedBinding.wrappedValue.toggle() } label: {
                     StoryPortraitActionLabel(title: "翻面", symbol: StorySafeSymbol.resolved("rectangle.2.swap", fallback: "arrow.triangle.2.circlepath"))
                 }
                 Button {
                     StoryHaptics.selection()
-                    triggerDirectPortrait(for: sheet, profile: nil)
+                    portraitStudio = target
                 } label: {
                     portraitGenerationLabel(hasPortrait: hasPortrait, isDrawing: isDrawing)
                         .tint(appearance.accent)
                 }
-                .disabled(generatingPortraitID != nil)
-                .accessibilityIdentifier("story.profile.generateSupportingPortrait.\(sheet.id.uuidString)")
+                .accessibilityIdentifier("story.profile.generateSupportingPortrait.\(target.id.uuidString)")
             }
+            StoryPortraitStatusLine(sessionID: session.id, sheet: target.sheet, appearance: appearance)
             .foregroundStyle(appearance.accent)
         }
     }
@@ -1787,16 +1622,13 @@ struct StoryCharacterProfileSheet: View {
     private func cardPortraitFullBleed(
         name: String,
         imagePath: String?,
-        tint: Color,
-        onTapImage: ((UIImage) -> Void)? = nil
+        tint: Color
     ) -> some View {
         let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
-        let maxPixels = Int(520 * UIScreen.main.scale)
         StoryCachedLocalImageView(
             path: imagePath,
-            maxPixelSize: maxPixels,
-            alignment: .top,
-            onTapImage: onTapImage
+            maxPixelSize: StoryLocalImageCache.cardPixels,
+            alignment: .top
         ) {
             ZStack {
                 LinearGradient(
@@ -1820,16 +1652,14 @@ struct StoryCharacterProfileSheet: View {
 
     @ViewBuilder
     private func dossierDetailRow(label: String, value: String) -> some View {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
+        if value.contains(where: { !$0.isWhitespace }) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label)
+                StoryArchiveField(title: "档案项目", text: label)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(goldAccent)
-                Text(trimmed)
+                StoryArchiveField(title: StoryLongTextDisclosure.excerpt(label), text: value)
                     .font(.caption)
                     .foregroundStyle(appearance.foreground.opacity(0.92))
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -1864,20 +1694,14 @@ struct StoryCharacterProfileSheet: View {
     }
 
     private func reloadLocalState() {
-        let targetSessionID = session.id
         reloadLocalTask?.cancel()
-        reloadLocalTask = Task {
-            let loaded: (sheets: [StoryCharacterVisualSheet], templates: [StoryCharacterCardTemplate]) = await Task.detached(priority: .userInitiated) {
-                let sheets = StoryCharacterVisualStore.load(sessionID: targetSessionID)
-                let templates = (try? StoryCharacterCardStore.load()) ?? []
-                return (sheets, templates)
-            }.value
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                visualSheets = loaded.sheets
-                savedTemplates = loaded.templates
-                reloadLocalTask = nil
-            }
+        reloadLocalTask = Task { @MainActor in
+            let loaded = await source.load()
+            guard !Task.isCancelled else { return }
+            protagonistTarget = loaded.hero
+            supportingVisualSheets = loaded.supporting
+            savedTemplates = loaded.templates
+            reloadLocalTask = nil
         }
     }
 
@@ -1941,7 +1765,7 @@ struct StoryCharacterProfileSheet: View {
     }
 
     private var traitsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("细化特征维度（性别、年龄、境界、特质等）")
                     .font(.subheadline.weight(.semibold))
@@ -2061,55 +1885,9 @@ struct StoryCharacterProfileSheet: View {
     }
 
     private func triggerDirectProtagonistPortrait() {
-        guard let sheet = StoryCharacterAutoPortraitCoordinator.ensureProtagonistSheetIfNeeded(
-            sessionID: session.id,
-            protagonistName: session.roleName
-        ) else { return }
-        reloadLocalState()
-        triggerDirectPortrait(for: sheet, profile: buildDraftProfile())
-    }
-
-    private func triggerDirectPortrait(for sheet: StoryCharacterVisualSheet, profile: StoryCharacterProfile?) {
-        errorMessage = nil
-        feedbackMessage = nil
-        guard let config = try? StoryImageModelVault.load() else {
-            errorMessage = "请先配置生图模型后再生成角色定妆照。"
-            return
-        }
-        let stylePreset = imageStyleStore.selectedPreset
-        let stylePrompt = StoryCharacterAutoPortraitCoordinator.resolvedWorldAnchorPrompt(
-            sessionID: session.id,
-            fallbackGenre: .general
-        )
-        let directory = StoryCharacterAutoPortraitCoordinator.portraitsDirectory
-        let turnIndex = max(
-            sheet.effectiveTurnIndex,
-            StoryContinuityLedgerStore.loadStateAnchor(sessionID: session.id).effectiveTurnIndex
-        )
-        generatingPortraitID = sheet.id
-        Task { @MainActor in
-            defer { generatingPortraitID = nil }
-            do {
-                _ = try await StoryImageGenerator.generateCharacterPortrait(
-                    for: sheet,
-                    stylePrompt: stylePrompt,
-                    configuration: config,
-                    sessionID: session.id,
-                    effectiveTurnIndex: turnIndex,
-                    directory: directory,
-                    profile: profile,
-                    stylePreset: stylePreset,
-                    automatic: false
-                )
-                reloadLocalState()
-                StoryHaptics.success()
-                feedbackMessage = "已按当前主画风「\(stylePreset.name)」更新「\(sheet.name)」定妆照。"
-            } catch is CancellationError {
-                return
-            } catch {
-                errorMessage = "生成「\(sheet.name)」定妆照失败：\(error.localizedDescription)"
-            }
-        }
+        portraitStudio = StoryPortraitTarget(protagonistVisualSheet ?? StoryCharacterVisualSheet(
+            id: session.id, name: session.roleName, isProtagonist: true, roleTag: "主角"
+        ))
     }
 
     private func commitProfile() {
@@ -2120,11 +1898,16 @@ struct StoryCharacterProfileSheet: View {
             defer { isSaving = false }
             do {
                 try await onSave(next)
-                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
-                    sessionID: session.id,
-                    protagonistName: session.roleName,
-                    profile: next
-                )
+                let identityChanged = session.profile?.gender != next.gender || session.profile?.age != next.age ||
+                    session.profile?.race != next.race || session.profile?.appearanceNote != next.appearanceNote
+                if !(next.pureTavernPreference ?? session.isPureTavern) {
+                    StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                        sessionID: session.id,
+                        protagonistName: session.roleName,
+                        profile: next, worldGenre: autoPortraitCoordinator.genre(sessionID: session.id),
+                        changedIDs: identityChanged ? [protagonistVisualSheet?.id ?? session.id] : []
+                    )
+                }
                 StoryHaptics.success()
                 dismiss()
             } catch {
@@ -2248,23 +2031,78 @@ struct StoryCharacterCardTemplatePickerSheet: View {
 
 // MARK: - 2. Character Visual Consistency Manager (生图角色形象库)
 
+/// Display ordinary names and short facts directly. Only large or many-line
+/// fields need a second screen; editing and persistence always use the original.
+@MainActor
+private struct StoryArchiveField: View {
+    let title: String
+    let text: String
+
+    var body: some View {
+        let excerpt = StoryLongTextDisclosure.excerpt(text)
+        if excerpt != text || excerpt.filter(\.isNewline).count >= 3 {
+            StoryLongTextDisclosure(title: title, text: text)
+        } else {
+            Text(text)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// An editor must save against the record it opened, even if a pending portrait
+/// finishes while it is visible. Keep that record out of the manager's value type.
+private struct StoryVisualDestination: Identifiable {
+    enum Screen: Equatable { case create, edit, studio }
+
+    let id = UUID()
+    let screen: Screen
+    let target: StoryPortraitTarget
+}
+
+private final class StoryVisualLibrarySource: Sendable {
+    let profile: StoryCharacterProfile?
+
+    init(profile: StoryCharacterProfile?) { self.profile = profile }
+
+    func load(sessionID: UUID, name: String, activeProfile: StoryCharacterProfile?) async
+        -> (StoryWorldVisualProfile, [StoryPortraitTarget]) {
+        let (world, sheets) = await StoryPortraitWork.visuals(sessionID, name: name, profile: activeProfile ?? profile)
+        return (world, sheets.map(StoryPortraitTarget.init))
+    }
+
+    static func delete(id: UUID, sessionID: UUID) async {
+        StoryCharacterVisualStore.delete(id: id, sessionID: sessionID)
+    }
+}
+
 @MainActor
 struct StoryCharacterVisualManagerSheet: View {
     let sessionID: UUID
     let protagonistName: String?
     let appearance: LibraryAppearance
-    var seedPrompt: String? = nil
-    var defaultWorldGenre: StoryWorldGenre = .general
-    var protagonistProfile: StoryCharacterProfile? = nil
-    var embedded: Bool = false
+    let seedPrompt: String?
+    let defaultWorldGenre: StoryWorldGenre
+    let embedded: Bool
+    private let source: StoryVisualLibrarySource
+
+    init(sessionID: UUID, protagonistName: String?, appearance: LibraryAppearance,
+         seedPrompt: String? = nil, defaultWorldGenre: StoryWorldGenre = .general,
+         protagonistProfile: StoryCharacterProfile? = nil, embedded: Bool = false) {
+        self.sessionID = sessionID
+        self.protagonistName = protagonistName
+        self.appearance = appearance
+        self.seedPrompt = seedPrompt
+        self.defaultWorldGenre = defaultWorldGenre
+        self.embedded = embedded
+        source = StoryVisualLibrarySource(profile: protagonistProfile)
+    }
 
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var autoPortraitCoordinator = StoryCharacterAutoPortraitCoordinator.shared
     @State private var worldProfile: StoryWorldVisualProfile = StoryWorldVisualProfile()
-    @State private var sheets: [StoryCharacterVisualSheet] = []
-    @State private var editingSheet: StoryCharacterVisualSheet?
-    @State private var isCreatingNew = false
-    @State private var generatingPortraitSheetID: UUID?
+    @State private var sheets: [StoryPortraitTarget] = []
+    @State private var destination: StoryVisualDestination?
+    @State private var reloadToken = 0
     @State private var portraitErrorMessage: String?
     private var effectiveWorldGenre: StoryWorldGenre {
         StoryWorldVisualStore.effectiveGenre(sessionGenre: defaultWorldGenre, profile: worldProfile)
@@ -2299,26 +2137,25 @@ struct StoryCharacterVisualManagerSheet: View {
                 }
             }
         }
-        .onAppear {
-            reload()
+        .task(id: reloadToken) {
+            let loaded = await source.load(sessionID: sessionID,
+                name: autoPortraitCoordinator.primaryName(sessionID: sessionID) ?? protagonistName ?? "",
+                activeProfile: autoPortraitCoordinator.profile(sessionID: sessionID))
+            guard !Task.isCancelled else { return }
+            worldProfile = loaded.0
+            sheets = loaded.1
         }
-        .sheet(isPresented: $isCreatingNew) {
-            StoryCharacterVisualEditorSheet(
-                initial: StoryCharacterVisualSheet(
-                    name: "",
-                    isProtagonist: sheets.isEmpty,
-                    appearanceTokens: seedPrompt ?? ""
-                ),
-                appearance: appearance
-            ) { saved in
-                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
-                reload()
-            }
-        }
-        .sheet(item: $editingSheet) { target in
-            StoryCharacterVisualEditorSheet(initial: target, appearance: appearance) { saved in
-                StoryCharacterVisualStore.upsert(saved, sessionID: sessionID)
-                reload()
+        .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in reload() }
+        .sheet(item: $destination, onDismiss: reload) { route in
+            switch route.screen {
+            case .create, .edit:
+                StoryCharacterVisualEditorSheet(initial: route.target.sheet, appearance: appearance) { saved in
+                    try await savePerson(saved, replacing: route.screen == .edit ? route.target.sheet : nil)
+                }
+            case .studio:
+                StoryPortraitStudioSheet(sessionID: sessionID, sheet: route.target.sheet, protagonistName: protagonistName ?? "",
+                                         profile: route.target.sheet.isProtagonist ? source.profile : nil,
+                                         worldGenre: effectiveWorldGenre, appearance: appearance)
             }
         }
         .accessibilityIdentifier("story.visuals.sheet")
@@ -2353,19 +2190,21 @@ struct StoryCharacterVisualManagerSheet: View {
                         .foregroundStyle(appearance.sealAccent)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    Button {
-                        StoryHaptics.selection()
-                        autoPortraitCoordinator.retryFailedPortraits(sessionID: sessionID)
-                    } label: {
-                        Label("重试定妆照", systemImage: "arrow.clockwise")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(appearance.accentSoft, in: Capsule())
+                    if let retry = autoPortraitCoordinator.retryBySession[sessionID] {
+                        Button {
+                            StoryHaptics.selection()
+                            autoPortraitCoordinator.retryFailedPortraits(sessionID: sessionID, retry: retry)
+                        } label: {
+                            Label("重试定妆照", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(appearance.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("story.visuals.retryAutoPortrait")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("story.visuals.retryAutoPortrait")
                 }
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2386,7 +2225,7 @@ struct StoryCharacterVisualManagerSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 10) {
                         Button {
-                            isCreatingNew = true
+                            newPerson(StoryCharacterVisualSheet(name: "", appearanceTokens: seedPrompt ?? ""))
                         } label: {
                             Label("新增角色形象", systemImage: "person.badge.plus")
                                 .font(.caption.weight(.semibold))
@@ -2399,13 +2238,15 @@ struct StoryCharacterVisualManagerSheet: View {
                         .accessibilityIdentifier("story.visuals.add")
 
                         if let protagonistName, !protagonistName.isEmpty,
-                           !sheets.contains(where: { $0.isProtagonist }) {
+                           (autoPortraitCoordinator.profile(sessionID: sessionID) ?? source.profile)?.cast?.activePersona?.usesCharacterProfile != false,
+                           !sheets.contains(where: { $0.sheet.isProtagonist }) {
                             Button {
-                                editingSheet = StoryCharacterVisualSheet(
+                                newPerson(StoryCharacterVisualSheet(
+                                    id: sessionID,
                                     name: protagonistName,
                                     isProtagonist: true,
                                     appearanceTokens: seedPrompt ?? ""
-                                )
+                                ))
                             } label: {
                                 Label("登记主角「\(protagonistName)」", systemImage: "sparkles")
                                     .font(.caption.weight(.medium))
@@ -2435,210 +2276,39 @@ struct StoryCharacterVisualManagerSheet: View {
                         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     } else {
                         LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(sheets) { sheet in
-                                visualSheetRow(sheet)
+                            ForEach(sheets) { target in
+                                StoryVisualLibraryRow(
+                                    target: target, sessionID: sessionID, appearance: appearance,
+                                    open: { destination = StoryVisualDestination(screen: $0, target: target) },
+                                    setLocked: { setLocked($0, for: target) },
+                                    onDelete: reload
+                                )
                             }
                         }
                     }
         }
     }
 
-    private func visualSheetRow(_ sheet: StoryCharacterVisualSheet) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(sheet.name)
-                    .font(.subheadline.weight(.semibold))
-                if sheet.isProtagonist {
-                    Text("主角")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(appearance.accentSoft, in: Capsule())
-                }
-                if !sheet.roleTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(sheet.roleTag)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(appearance.subtleSurface, in: Capsule())
-                }
-                Text("好感：\(sheet.favorabilityTier.displayTitle)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(appearance.accentSoft, in: Capsule())
-                if !sheet.aliases.isEmpty {
-                    Text(sheet.aliases.joined(separator: " / "))
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { sheet.locked },
-                    set: { next in
-                        var updated = sheet
-                        updated.locked = next
-                        StoryCharacterVisualStore.upsert(updated, sessionID: sessionID)
-                        reload()
-                    }
-                ))
-                .labelsHidden()
-                .tint(appearance.accent)
-            }
+    private func newPerson(_ person: StoryCharacterVisualSheet) {
+        destination = StoryVisualDestination(screen: .create, target: StoryPortraitTarget(person))
+    }
 
-            HStack(alignment: .top, spacing: 12) {
-                if let path = sheet.referenceImagePath,
-                   !path.isEmpty {
-                    let thumbPixels = Int(68 * UIScreen.main.scale)
-                    VStack(spacing: 4) {
-                        StoryCachedLocalImageView(
-                            path: path,
-                            maxPixelSize: thumbPixels,
-                            alignment: .center
-                        ) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(appearance.subtleSurface)
-                                .overlay {
-                                    Image(systemName: "photo")
-                                        .font(.caption)
-                                        .foregroundStyle(appearance.secondary.opacity(0.6))
-                                }
-                        }
-                        .frame(width: 68, height: 68)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
-                        }
-                        Text("定妆照")
-                            .font(.caption2)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    if !sheet.appearanceTokens.isEmpty {
-                        detailLine("辨识核", sheet.appearanceTokens)
-                    }
-                    if !sheet.outfitTokens.isEmpty {
-                        detailLine("常驻服饰", sheet.outfitTokens)
-                    }
-                    if !sheet.weaponAndPropsTokens.isEmpty {
-                        detailLine("常用武器", sheet.weaponAndPropsTokens)
-                    }
-                    if !sheet.favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        detailLine("好感印象", sheet.favorabilityImpression)
-                    }
-                    if !sheet.favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        detailLine("演变缘由", sheet.favorabilityReason)
-                    }
-                    if !sheet.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        detailLine("人物备注", sheet.notes)
-                    }
-                }
+    private func setLocked(_ locked: Bool, for target: StoryPortraitTarget) {
+        Task { @MainActor in
+            var updated = target.sheet
+            updated.locked = locked
+            do {
+                try await savePerson(updated, replacing: target.sheet)
+                reload()
+            } catch {
+                portraitErrorMessage = StoryPortraitWork.message(error)
             }
-
-            HStack(spacing: 6) {
-                strategyBadge(sheet.allowSceneOutfitOverride ? "换装随剧情" : "服饰固定")
-                strategyBadge("武器：\(sheet.weaponCarryMode.displayTitle)")
-            }
-            if !sheet.lastChangeNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text("近期演变：\(sheet.lastChangeNote)")
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 12) {
-                let hasPortrait = (sheet.referenceImagePath?.isEmpty == false)
-                let isGenerating = generatingPortraitSheetID == sheet.id
-                Button {
-                    generatePortrait(for: sheet)
-                } label: {
-                    HStack(spacing: 4) {
-                        if isGenerating {
-                            ProgressView()
-                                .tint(appearance.accent)
-                                .scaleEffect(0.75)
-                        } else {
-                            Image(systemName: StorySafeSymbol.resolved("person.crop.rectangle.stack", fallback: "person.crop.circle"))
-                        }
-                        Text(isGenerating ? "生成中…" : (hasPortrait ? "重生成定妆照" : "生成定妆照"))
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(appearance.accentSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(generatingPortraitSheetID != nil)
-
-                Button("编辑") {
-                    editingSheet = sheet
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(appearance.accent)
-                .buttonStyle(.plain)
-
-                Button("删除") {
-                    StoryCharacterVisualStore.delete(id: sheet.id, sessionID: sessionID)
-                    reload()
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(appearance.sealAccent)
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(sheet.locked ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.65), lineWidth: 0.75)
-                .allowsHitTesting(false)
         }
     }
 
-    private func generatePortrait(for sheet: StoryCharacterVisualSheet) {
+    private func savePerson(_ person: StoryCharacterVisualSheet, replacing old: StoryCharacterVisualSheet?) async throws {
+        _ = try await StoryPortraitWork.saveEdit(person, replacing: old, sessionID: sessionID)
         portraitErrorMessage = nil
-        guard let config = try? StoryImageModelVault.load() else {
-            portraitErrorMessage = "请先配置生图模型后再生成角色定妆照。"
-            return
-        }
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("StoryCharacterPortraits", isDirectory: true)
-        let stylePrompt = worldProfile.enabled
-            ? [effectiveWorldGenre.imageWorldAnchorTokens, worldProfile.customWorldTokens]
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: ", ")
-            : ""
-        let turnIndex = max(sheet.effectiveTurnIndex, StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID).effectiveTurnIndex)
-        let stylePreset = StoryImageStyleObservableStore.shared.selectedPreset
-        generatingPortraitSheetID = sheet.id
-        Task { @MainActor in
-            defer { generatingPortraitSheetID = nil }
-            do {
-                _ = try await StoryImageGenerator.generateCharacterPortrait(
-                    for: sheet,
-                    stylePrompt: stylePrompt,
-                    configuration: config,
-                    sessionID: sessionID,
-                    effectiveTurnIndex: turnIndex,
-                    directory: directory,
-                    profile: sheet.isProtagonist ? protagonistProfile : nil,
-                    stylePreset: stylePreset,
-                    automatic: false
-                )
-                reload()
-                StoryHaptics.success()
-            } catch {
-                portraitErrorMessage = "生成定妆照失败：\(error.localizedDescription)"
-            }
-        }
     }
 
     private var worldAnchorCard: some View {
@@ -2728,6 +2398,172 @@ struct StoryCharacterVisualManagerSheet: View {
         }
     }
 
+    private func reload() { reloadToken &+= 1 }
+}
+
+@MainActor
+private struct StoryVisualLibraryRow: View {
+    let target: StoryPortraitTarget
+    let sessionID: UUID
+    let appearance: LibraryAppearance
+    let open: (StoryVisualDestination.Screen) -> Void
+    let setLocked: (Bool) -> Void
+    let onDelete: () -> Void
+    @State private var deleting = false
+
+    private var sheet: StoryCharacterVisualSheet { target.sheet }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            details
+            HStack(spacing: 6) {
+                strategyBadge(sheet.allowSceneOutfitOverride ? "换装随剧情" : "服饰固定")
+                strategyBadge("武器：\(sheet.weaponCarryMode.displayTitle)")
+            }
+            if !sheet.lastChangeNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                detailLine("近期演变", sheet.lastChangeNote)
+            }
+            StoryPortraitStatusLine(sessionID: sessionID, sheet: sheet, appearance: appearance)
+            actions
+        }
+        .disabled(deleting)
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(sheet.locked ? appearance.accent.opacity(0.45) : appearance.edge.opacity(0.65), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                StoryArchiveField(title: "角色名", text: sheet.name)
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
+                Toggle("启用该角色形象管理", isOn: Binding(get: { target.sheet.locked }, set: setLocked))
+                    .labelsHidden()
+                    .tint(appearance.accent)
+            }
+            HStack(spacing: 8) {
+                if sheet.isProtagonist {
+                    Text("主角")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(appearance.accentSoft, in: Capsule())
+                }
+                strategyBadge("好感：\(sheet.favorabilityTier.displayTitle)")
+            }
+            if !sheet.roleTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                detailLine("身份定位", sheet.roleTag)
+            }
+            if !sheet.aliases.isEmpty {
+                detailLine("别名", sheet.aliases.joined(separator: " / "))
+            }
+        }
+    }
+
+    private var details: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let path = sheet.portraitDisplayPath,
+               !path.isEmpty {
+                let thumbPixels = Int(68 * UIScreen.main.scale)
+                VStack(spacing: 4) {
+                    StoryCachedLocalImageView(
+                        path: path,
+                        maxPixelSize: thumbPixels,
+                        alignment: .center
+                    ) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(appearance.subtleSurface)
+                            .overlay {
+                                Image(systemName: "photo")
+                                    .font(.caption)
+                                    .foregroundStyle(appearance.secondary.opacity(0.6))
+                            }
+                    }
+                    .frame(width: 68, height: 68)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.75)
+                    }
+                    Text("定妆照")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                let identity = sheet.dossier.identityDescription
+                let appearanceText = sheet.dossier.appearanceDescription
+                if !identity.isEmpty {
+                    detailLine("身份", identity)
+                }
+                if !appearanceText.isEmpty {
+                    detailLine("外貌", appearanceText)
+                }
+                if !sheet.appearanceTokens.isEmpty {
+                    detailLine("辨识核", sheet.appearanceTokens)
+                }
+                if !sheet.outfitTokens.isEmpty {
+                    detailLine("常驻服饰", sheet.outfitTokens)
+                }
+                if !sheet.weaponAndPropsTokens.isEmpty {
+                    detailLine("常用武器", sheet.weaponAndPropsTokens)
+                }
+                if !sheet.favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    detailLine("好感印象", sheet.favorabilityImpression)
+                }
+                if !sheet.favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    detailLine("演变缘由", sheet.favorabilityReason)
+                }
+                if !sheet.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    detailLine("人物备注", sheet.notes)
+                }
+            }
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 12) {
+            Button {
+                open(.studio)
+            } label: {
+                Label("定妆室", systemImage: "person.crop.rectangle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(appearance.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("story.visuals.studio.\(sheet.id.uuidString)")
+
+            Button("编辑") {
+                open(.edit)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(appearance.accent)
+            .buttonStyle(.plain)
+
+            Button("删除") {
+                deleting = true
+                Task { @MainActor in
+                    await StoryVisualLibrarySource.delete(id: target.id, sessionID: sessionID)
+                    onDelete()
+                }
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(appearance.sealAccent)
+            .buttonStyle(.plain)
+        }
+    }
+
     private func strategyBadge(_ text: String) -> some View {
         Text(text)
             .font(.caption2)
@@ -2743,24 +2579,19 @@ struct StoryCharacterVisualManagerSheet: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(appearance.secondary)
                 .frame(width: 56, alignment: .leading)
-            Text(text)
+            StoryArchiveField(title: label, text: text)
                 .font(.caption)
                 .foregroundStyle(appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    private func reload() {
-        worldProfile = StoryWorldVisualStore.load(sessionID: sessionID)
-        sheets = StoryCharacterVisualStore.load(sessionID: sessionID)
     }
 }
 
 @MainActor
-private struct StoryCharacterVisualEditorSheet: View {
-    let initial: StoryCharacterVisualSheet
+struct StoryCharacterVisualEditorSheet: View {
+    private let original: StoryPortraitTarget
+    private var initial: StoryCharacterVisualSheet { original.sheet }
     let appearance: LibraryAppearance
-    let onSave: (StoryCharacterVisualSheet) -> Void
+    let onSave: @MainActor (StoryCharacterVisualSheet) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
@@ -2772,6 +2603,9 @@ private struct StoryCharacterVisualEditorSheet: View {
     @State private var favorabilityReason: String
     @State private var notes: String
     @State private var referenceImagePath: String?
+    @State private var dossier: StoryPersonDossier
+    @State private var saving = false
+    @State private var saveError: String?
     @State private var appearanceTokens: String
     @State private var outfitTokens: String
     @State private var weaponTokens: String
@@ -2783,9 +2617,9 @@ private struct StoryCharacterVisualEditorSheet: View {
     init(
         initial: StoryCharacterVisualSheet,
         appearance: LibraryAppearance,
-        onSave: @escaping (StoryCharacterVisualSheet) -> Void
+        onSave: @escaping @MainActor (StoryCharacterVisualSheet) async throws -> Void
     ) {
-        self.initial = initial
+        original = StoryPortraitTarget(initial)
         self.appearance = appearance
         self.onSave = onSave
         _name = State(initialValue: initial.name)
@@ -2796,7 +2630,8 @@ private struct StoryCharacterVisualEditorSheet: View {
         _favorabilityImpression = State(initialValue: initial.favorabilityImpression)
         _favorabilityReason = State(initialValue: initial.favorabilityReason)
         _notes = State(initialValue: initial.notes)
-        _referenceImagePath = State(initialValue: initial.referenceImagePath)
+        _referenceImagePath = State(initialValue: initial.portraitDisplayPath)
+        _dossier = State(initialValue: initial.dossier)
         _appearanceTokens = State(initialValue: initial.appearanceTokens)
         _outfitTokens = State(initialValue: initial.outfitTokens)
         _weaponTokens = State(initialValue: initial.weaponAndPropsTokens)
@@ -2808,12 +2643,16 @@ private struct StoryCharacterVisualEditorSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     editorField("角色名", text: $name, multiline: false)
                     editorField("别名 / 英文名（逗号分隔，用于匹配 [img: ...]）", text: $aliasesText, multiline: false)
                     editorField("身份定位 / 角色标签（如：同门师姐、宿敌、神秘掌柜）", text: $roleTag, multiline: false)
                     Toggle("标记为主角", isOn: $isProtagonist).tint(appearance.accent)
                     Toggle("启用该角色形象管理", isOn: $locked).tint(appearance.accent)
+                    StoryPersonDossierEditor(dossier: $dossier, appearance: appearance)
+                    if let saveError {
+                        Text(saveError).font(.callout).foregroundStyle(appearance.sealAccent)
+                    }
 
                     HStack(spacing: 8) {
                         Text("当前好感度层级")
@@ -2853,15 +2692,16 @@ private struct StoryCharacterVisualEditorSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("已绑定定妆参考照")
                                     .font(.caption.weight(.semibold))
-                                Text(URL(fileURLWithPath: path).lastPathComponent)
+                                Text(initial.portraitLocked ? "照片已锁定，可在定妆室解锁" : "停用后可在定妆室恢复")
                                     .font(.caption2)
                                     .foregroundStyle(appearance.secondary)
                                     .lineLimit(1)
                             }
                             Spacer()
-                            Button("清除定妆照") {
+                            Button("停用定妆照") {
                                 referenceImagePath = nil
                             }
+                            .disabled(initial.portraitLocked)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.sealAccent)
                             .buttonStyle(.plain)
@@ -2870,7 +2710,7 @@ private struct StoryCharacterVisualEditorSheet: View {
                         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
-                    editorField("不变辨识核：面部特征、族群、发色、瞳色与标志印记（跨幕锁定）", text: $appearanceTokens, multiline: true)
+                    editorField("补充外貌特征与辨识标记", text: $appearanceTokens, multiline: true)
                     editorField("当前常驻服饰与配色", text: $outfitTokens, multiline: true)
                     Toggle(isOn: $allowSceneOutfitOverride) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -2919,33 +2759,36 @@ private struct StoryCharacterVisualEditorSheet: View {
                             .components(separatedBy: ",")
                             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                             .filter { !$0.isEmpty }
-                        let result = StoryCharacterVisualSheet(
-                            id: initial.id,
-                            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                            aliases: aliases,
-                            isProtagonist: isProtagonist,
-                            appearanceTokens: appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines),
-                            outfitTokens: outfitTokens.trimmingCharacters(in: .whitespacesAndNewlines),
-                            weaponAndPropsTokens: weaponTokens.trimmingCharacters(in: .whitespacesAndNewlines),
-                            allowSceneOutfitOverride: allowSceneOutfitOverride,
-                            weaponCarryMode: weaponCarryMode,
-                            lastChangeNote: lastChangeNote.trimmingCharacters(in: .whitespacesAndNewlines),
-                            locked: locked,
-                            referenceImagePath: referenceImagePath,
-                            roleTag: roleTag.trimmingCharacters(in: .whitespacesAndNewlines),
-                            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
-                            favorabilityTier: favorabilityTier,
-                            favorabilityImpression: favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines),
-                            favorabilityReason: favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines),
-                            favorabilityUpdatedAtTurn: initial.favorabilityUpdatedAtTurn,
-                            effectiveTurnIndex: initial.effectiveTurnIndex
-                        )
-                        onSave(result)
-                        dismiss()
+                        // Start with the same full snapshot the user edited. Reconstructing
+                        // from visible fields would drop body consent, appearance history and locks.
+                        var result = initial
+                        result.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.aliases = aliases
+                        result.isProtagonist = isProtagonist
+                        result.dossier = dossier
+                        result.appearanceTokens = appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.outfitTokens = outfitTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.weaponAndPropsTokens = weaponTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.allowSceneOutfitOverride = allowSceneOutfitOverride
+                        result.weaponCarryMode = weaponCarryMode
+                        result.lastChangeNote = lastChangeNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.locked = locked
+                        if referenceImagePath == nil, initial.portraitDisplayPath != nil { result.detachPortrait() }
+                        result.roleTag = roleTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.favorabilityTier = favorabilityTier
+                        result.favorabilityImpression = favorabilityImpression.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.favorabilityReason = favorabilityReason.trimmingCharacters(in: .whitespacesAndNewlines)
+                        saving = true
+                        Task { @MainActor [result] in
+                            defer { saving = false }
+                            do { try await onSave(result); dismiss() }
+                            catch { saveError = StoryPortraitWork.message(error) }
+                        }
                     }
                     .font(AppVisualStyle.actionFont)
                     .foregroundStyle(appearance.accent)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
@@ -3178,6 +3021,182 @@ struct StoryContinuityAndSummarySection: View {
     @ObservedObject private var auxiliaryNoticeCenter = StoryAuxiliaryModelNoticeCenter.shared
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var autoSummaryEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var autoSummaryInterval = StoryRecurringAnalysisSettings.defaultInterval
+    @State private var ledgerRevision = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            stageSummaryCard
+            StoryContinuityLedgerSection(sessionID: sessionID, appearance: appearance, revision: ledgerRevision)
+                .id(sessionID)
+        }
+        .onChange(of: isRunningStageSummary) { running in
+            if !running { ledgerRevision &+= 1 }
+        }
+        .onChange(of: latestStageSummary) { _ in ledgerRevision &+= 1 }
+    }
+
+    private var stageSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("自动阶段摘要", systemImage: StorySafeSymbol.resolved("doc.text.magnifyingglass", fallback: "magnifyingglass"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer()
+                Button {
+                    onRunStageSummary()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isRunningStageSummary {
+                            ProgressView().tint(appearance.accent).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text(isRunningStageSummary ? "整理中…" : "立即整理摘要")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(appearance.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
+                .accessibilityIdentifier("story.memory.runStageSummary")
+            }
+
+            let auxiliaryStageFailure = auxiliaryNoticeCenter.queuedFailures(for: sessionID)
+                .last(where: { $0.kind == .stageSummary })
+            let auxiliaryStageError: String? = auxiliaryStageFailure.map { failure in
+                let suffix = failure.modelName.map { "（\($0)）" } ?? ""
+                return "摘要模型\(suffix)后台整理失败：\(failure.message)"
+            }
+            if let summaryError = stageSummaryErrorMessage ?? auxiliaryStageError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    StoryArchiveField(title: "摘要失败详情", text: summaryError)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.sealAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        StoryHaptics.selection()
+                        if let failure = auxiliaryStageFailure {
+                            StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: sessionID)
+                        }
+                        onRunStageSummary()
+                    } label: {
+                        Label("重试摘要", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(appearance.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
+                    .accessibilityIdentifier("story.memory.retryStageSummary")
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.sealSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Toggle(isOn: $autoSummaryEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动定期阶段摘要与认知提炼")
+                        .font(.caption.weight(.medium))
+                    Text("每 \(StoryRecurringAnalysisSettings.normalizedInterval(autoSummaryInterval)) 幕自动总结剧情并同步防吃书账本（优先使用摘要模型档）")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
+            }
+            .tint(appearance.accent)
+
+            if autoSummaryEnabled {
+                HStack(spacing: 8) {
+                    Text("触发间隔")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                    ForEach(StoryRecurringAnalysisSettings.intervalOptions, id: \.self) { opt in
+                        let selected = StoryRecurringAnalysisSettings.normalizedInterval(autoSummaryInterval) == opt
+                        Button("每 \(opt) 幕") {
+                            autoSummaryInterval = opt
+                            StoryHaptics.selection()
+                        }
+                        .font(.caption2.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? appearance.accent : appearance.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(selected ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let latestStageSummary, latestStageSummary.contains(where: { !$0.isWhitespace }) {
+                StoryArchiveField(title: "阶段摘要", text: latestStageSummary)
+                    .font(.caption)
+                    .foregroundStyle(appearance.foreground.opacity(0.9))
+                    .lineSpacing(4)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                Text("本局暂无阶段摘要。可点击右上角「立即整理摘要」或开启自动定期整理。")
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+            }
+        }
+        .padding(14)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Decoding the saved anchor history and facts can dominate an initial settings
+/// visit. Keep those reads and the ledger's full-history writes off the UI actor.
+private struct StoryContinuityArchive: Sendable {
+    let facts: [StoryContinuityFact]
+    let anchor: StoryStateAnchor
+    let contradictions: [StoryContinuityContradiction]
+
+    static func read(sessionID: UUID) async -> Self {
+        Self(facts: StoryContinuityLedgerStore.load(sessionID: sessionID),
+             anchor: StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID),
+             contradictions: StoryContinuityLedgerStore.lastContradictions(sessionID: sessionID))
+    }
+
+    enum Change: Sendable {
+        case save(StoryContinuityFact)
+        case remove(UUID)
+
+        func apply(to sessionID: UUID) async {
+            switch self {
+            case .save(let fact): _ = StoryContinuityLedgerStore.upsert(fact, sessionID: sessionID)
+            case .remove(let id): StoryContinuityLedgerStore.delete(id: id, sessionID: sessionID)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct StoryContinuityLedgerSection: View {
+    let sessionID: UUID
+    let appearance: LibraryAppearance
+    let revision: Int
+
+    @State private var request = UUID()
+    @State private var loaded = false
+    @State private var reading = false
+    @State private var writing = false
     @State private var facts: [StoryContinuityFact] = []
     @State private var stateAnchor: StoryStateAnchor = StoryStateAnchor()
     @State private var contradictions: [StoryContinuityContradiction] = []
@@ -3193,29 +3212,48 @@ struct StoryContinuityAndSummarySection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            stageSummaryCard
-            stateAnchorCard
-            continuityLedgerCard
-        }
-        .onAppear {
-            reloadContinuityState()
-        }
-        .onChange(of: isRunningStageSummary) { running in
-            if !running {
-                reloadContinuityState()
+            if loaded {
+                stateAnchorCard
+                continuityLedgerCard
+            } else {
+                ProgressView("正在读取本局记忆…")
             }
         }
-        .onChange(of: latestStageSummary) { _ in
-            reloadContinuityState()
+        .disabled(reading || writing)
+        .onChange(of: revision) { _ in
+            if !writing { request = UUID() }
+        }
+        .task(id: request) {
+            let token = request
+            reading = true
+            let saved = await StoryContinuityArchive.read(sessionID: sessionID)
+            guard !Task.isCancelled, request == token, !writing else { return }
+            facts = saved.facts
+            stateAnchor = saved.anchor
+            contradictions = saved.contradictions
+            if !isEditingAnchor {
+                draftCurrentTime = saved.anchor.currentTime
+                draftCurrentLocation = saved.anchor.currentLocation
+            }
+            loaded = true
+            reading = false
         }
     }
 
-    private func reloadContinuityState() {
-        facts = StoryContinuityLedgerStore.load(sessionID: sessionID)
-        stateAnchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: sessionID)
-        contradictions = StoryContinuityLedgerStore.lastContradictions(sessionID: sessionID)
-        draftCurrentTime = stateAnchor.currentTime
-        draftCurrentLocation = stateAnchor.currentLocation
+    private func changeFact(_ change: StoryContinuityArchive.Change) {
+        guard !reading, !writing else { return }
+        writing = true
+        Task { @MainActor in
+            await change.apply(to: sessionID)
+            if case .save = change {
+                newSubject = ""
+                newDetail = ""
+                isAddingFact = false
+                StoryHaptics.success()
+            }
+            writing = false
+            request = UUID()
+        }
     }
 
     private var stateAnchorCard: some View {
@@ -3305,7 +3343,7 @@ struct StoryContinuityAndSummarySection: View {
                         .foregroundStyle(appearance.secondary)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        LazyHStack(spacing: 6) {
                             ForEach(stateAnchor.presentCharacters, id: \.self) { character in
                                 HStack(spacing: 4) {
                                     Text(character)
@@ -3368,7 +3406,7 @@ struct StoryContinuityAndSummarySection: View {
                         .foregroundStyle(appearance.secondary)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        LazyHStack(spacing: 6) {
                             ForEach(stateAnchor.keyItems, id: \.self) { item in
                                 HStack(spacing: 4) {
                                     Text(item)
@@ -3422,152 +3460,8 @@ struct StoryContinuityAndSummarySection: View {
             }
 
             if !contradictions.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("已拦截设定冲突诊断（\(contradictions.count)）", systemImage: StorySafeSymbol.resolved("exclamationmark.shield.fill", fallback: "exclamationmark.triangle.fill"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.sealAccent)
-                    ForEach(Array(contradictions.enumerated()), id: \.offset) { _, item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("[\(item.kind.displayTitle)] \(item.subject) · 第\(item.turnIndex)幕")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(appearance.foreground)
-                            Text("已锁定事实：\(item.existingFact.detail)")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.secondary)
-                            Text("拦截冲突项：\(item.rejectedCandidate.detail)（\(item.reason)）")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.sealAccent)
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.sealSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
-                .padding(.top, 4)
-            }
-        }
-        .padding(14)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-    }
-    private var stageSummaryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("自动阶段摘要", systemImage: StorySafeSymbol.resolved("doc.text.magnifyingglass", fallback: "magnifyingglass"))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.foreground)
-                Spacer()
-                Button {
-                    onRunStageSummary()
-                } label: {
-                    HStack(spacing: 4) {
-                        if isRunningStageSummary {
-                            ProgressView().tint(appearance.accent).scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "sparkles")
-                        }
-                        Text(isRunningStageSummary ? "整理中…" : "立即整理摘要")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(appearance.accentSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
-                .accessibilityIdentifier("story.memory.runStageSummary")
-            }
-
-            let auxiliaryStageFailure = auxiliaryNoticeCenter.queuedFailures(for: sessionID)
-                .last(where: { $0.kind == .stageSummary })
-            let auxiliaryStageError: String? = auxiliaryStageFailure.map { failure in
-                let suffix = failure.modelName.map { "（\($0)）" } ?? ""
-                return "摘要模型\(suffix)后台整理失败：\(failure.message)"
-            }
-            if let summaryError = stageSummaryErrorMessage ?? auxiliaryStageError {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(appearance.sealAccent)
-                        .padding(.top, 1)
-                        .accessibilityHidden(true)
-                    Text(summaryError)
-                        .font(.caption2)
-                        .foregroundStyle(appearance.sealAccent)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button {
-                        StoryHaptics.selection()
-                        if let failure = auxiliaryStageFailure {
-                            StoryAuxiliaryModelNoticeCenter.shared.dismissFailure(id: failure.id, sessionID: sessionID)
-                        }
-                        onRunStageSummary()
-                    } label: {
-                        Label("重试摘要", systemImage: "arrow.clockwise")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(appearance.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!hasModelConfig || isRunningStageSummary || isOtherBusy)
-                    .accessibilityIdentifier("story.memory.retryStageSummary")
-                }
-                .padding(9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(appearance.sealSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-
-            Toggle(isOn: $autoSummaryEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动定期阶段摘要与认知提炼")
-                        .font(.caption.weight(.medium))
-                    Text("每 \(StoryRecurringAnalysisSettings.normalizedInterval(autoSummaryInterval)) 幕自动总结剧情并同步防吃书账本（优先使用摘要模型档）")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                }
-            }
-            .tint(appearance.accent)
-
-            if autoSummaryEnabled {
-                HStack(spacing: 8) {
-                    Text("触发间隔")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                    ForEach(StoryRecurringAnalysisSettings.intervalOptions, id: \.self) { opt in
-                        let selected = StoryRecurringAnalysisSettings.normalizedInterval(autoSummaryInterval) == opt
-                        Button("每 \(opt) 幕") {
-                            autoSummaryInterval = opt
-                            StoryHaptics.selection()
-                        }
-                        .font(.caption2.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? appearance.accent : appearance.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(selected ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            if let latestStageSummary, !latestStageSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(latestStageSummary)
-                    .font(.caption)
-                    .foregroundStyle(appearance.foreground.opacity(0.9))
-                    .lineSpacing(4)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(appearance.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else {
-                Text("本局暂无阶段摘要。可点击右上角「立即整理摘要」或开启自动定期整理。")
-                    .font(.caption2)
-                    .foregroundStyle(appearance.secondary)
+                StoryContinuityConflicts(items: contradictions, appearance: appearance)
+                    .padding(.top, 4)
             }
         }
         .padding(14)
@@ -3626,11 +3520,7 @@ struct StoryContinuityAndSummarySection: View {
 
                     Button("保存至防吃书红线") {
                         let item = StoryContinuityFact(kind: newKind, subject: newSubject, detail: newDetail, locked: true)
-                        facts = StoryContinuityLedgerStore.upsert(item, sessionID: sessionID)
-                        newSubject = ""
-                        newDetail = ""
-                        isAddingFact = false
-                        StoryHaptics.success()
+                        changeFact(.save(item))
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.accent)
@@ -3652,43 +3542,12 @@ struct StoryContinuityAndSummarySection: View {
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
             } else {
-                ForEach(facts) { item in
-                    HStack(alignment: .top, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(item.kind.displayTitle)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(appearance.accentSoft, in: Capsule())
-                                Text(item.subject)
-                                    .font(.caption.weight(.semibold))
-                                if let seq = item.turnSequence {
-                                    Text("第\(seq)幕")
-                                        .font(.caption2)
-                                        .foregroundStyle(appearance.secondary)
-                                }
-                            }
-                            Text(item.detail)
-                                .font(.caption)
-                                .foregroundStyle(appearance.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(facts) { item in
+                        StoryContinuityFactRow(item: item, appearance: appearance) {
+                            changeFact(.remove(item.id))
                         }
-                        Spacer(minLength: 4)
-                        Button {
-                            StoryContinuityLedgerStore.delete(id: item.id, sessionID: sessionID)
-                            facts = StoryContinuityLedgerStore.load(sessionID: sessionID)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.sealAccent)
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain)
                     }
-                    .padding(10)
-                    .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
         }
@@ -3699,6 +3558,97 @@ struct StoryContinuityAndSummarySection: View {
                 .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+    }
+}
+
+@MainActor
+private struct StoryContinuityConflicts: View {
+    let items: [StoryContinuityContradiction]
+    let appearance: LibraryAppearance
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 6) {
+            Label("已拦截设定冲突诊断（\(items.count)）", systemImage: StorySafeSymbol.resolved("exclamationmark.shield.fill", fallback: "exclamationmark.triangle.fill"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.sealAccent)
+            // One rejected candidate can appear more than once. Read the index
+            // from the same immutable array rather than copying enumerated pairs.
+            ForEach(items.indices, id: \.self) { index in
+                StoryContinuityConflictRow(item: items[index], appearance: appearance)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct StoryContinuityConflictRow: View {
+    let item: StoryContinuityContradiction
+    let appearance: LibraryAppearance
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("[\(item.kind.displayTitle)] · 第\(item.turnIndex)幕")
+                .font(.caption2.weight(.semibold))
+            StoryArchiveField(title: "冲突对象", text: item.subject)
+                .font(.caption.weight(.semibold))
+            field("已锁定事实", item.existingFact.detail, color: appearance.secondary)
+            field("拦截冲突项", item.rejectedCandidate.detail, color: appearance.sealAccent)
+            field("拦截原因", item.reason, color: appearance.sealAccent)
+        }
+        .foregroundStyle(appearance.foreground)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.sealSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func field(_ title: String, _ value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2.weight(.semibold))
+            StoryArchiveField(title: title, text: value).font(.caption)
+        }
+        .foregroundStyle(color)
+    }
+}
+
+@MainActor
+private struct StoryContinuityFactRow: View {
+    let item: StoryContinuityFact
+    let appearance: LibraryAppearance
+    let remove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(item.kind.displayTitle)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(appearance.accentSoft, in: Capsule())
+                if let sequence = item.turnSequence {
+                    Text("第\(sequence)幕")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
+                Spacer(minLength: 4)
+                Button(action: remove) {
+                    Image(systemName: "trash")
+                        .foregroundStyle(appearance.sealAccent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("删除这条事实")
+                .accessibilityIdentifier("story.continuity.delete.\(item.id.uuidString)")
+                .buttonStyle(.plain)
+            }
+            StoryArchiveField(title: "事实对象", text: item.subject)
+                .font(.caption.weight(.semibold))
+            StoryArchiveField(title: "已确立事实", text: item.detail)
+                .font(.caption)
+                .foregroundStyle(appearance.foreground)
+        }
+        .padding(10)
+        .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -5575,6 +5525,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     self.parent.service, sessionID: self.parent.sessionID, character: charName,
                     preset: self.currentVersion, session: activeSession
                 )
+                await StoryTavernBuiltins.prepare()
                 await self.metadataPage.refresh(service: self.parent.service, sessionID: sessionID)
                 guard self.parent.sessionID == sessionID, self.webView === webView, self.closeTask == nil,
                       !Task.isCancelled else { return }
@@ -5586,6 +5537,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 self.mountedSelection = StoryPresetSelection.active(sessionPresetID: activeSession?.presetID)
                 let projected = activeSession.map { StoryTavernChatProjection.heardIncludingOpening(turns, session: $0) } ?? []
                 self.snapshotTurnsByID = activeSession.map { StoryTavernChatProjection.editableOriginals(projected, session: $0) } ?? [:]
+                if !StoryTavernBuiltins.install(into: webView.configuration.userContentController) {
+                    self.parent.onNotice(StoryTavernBuiltins.unavailable)
+                }
                 let html = self.makeHTML(turns: projected, name1: userName, name2: charName, catalogPayload: catalogPayload)
                 webView.loadHTMLString(html, baseURL: URL(string: "https://localhost/"))
             }
@@ -5671,7 +5625,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let activeModelName = activeModel?.model
             let limits = try? StoryTavernTokenLimits(runtime: activeModel?.runtime ?? .init(), preset: currentVersion)
             let oaiSettingsPayload = Self.serializeOAISettingsForJS(currentVersion, modelName: activeModelName,
-                                                                   limits: limits, runtime: activeModel?.runtime)
+                                                                   limits: limits, runtime: activeModel?.runtime,
+                                                                   modelBinding: StoryHostGenerationRequest.modelBinding(for: activeModel))
             let hiddenModelControls = Self.hiddenModelControlsHTML(modelName: activeModelName)
             let jqShim = Self.jQueryShimJS()
             let variablesPayload = Self.serializeVariablesForJS(currentVariables)
@@ -5863,9 +5818,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     el.className = 'xb-script-btn';
                     el.textContent = btn.name;
                     el.addEventListener('click', function() {
-                      if (window.TavernHelper) {
-                        window.TavernHelper.eventEmit(window.TavernHelper.getButtonEvent(btn.name));
-                      }
+                      hostHelper.eventEmit(hostHelper.getButtonEvent(btn.name));
                     });
                     bar.appendChild(el);
                   }
@@ -5915,13 +5868,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   saveSettings: saveAllToHost,
                   saveSettingsDebounced: saveAllToHost,
                   eventSource: {
-                    on: function(ev, fn) { if (window.TavernHelper) window.TavernHelper.eventOn(ev, fn); },
-                    emit: function(ev) {
-                      if (window.TavernHelper) {
-                        const args = Array.prototype.slice.call(arguments, 1);
-                        return window.TavernHelper.eventEmit.apply(window.TavernHelper, [ev].concat(args));
-                      }
-                    }
+                    on: (ev, fn) => hostHelper.eventOn(ev, fn),
+                    emit: (...args) => hostHelper.eventEmit(...args)
                   },
                   event_types: {}
                 };
@@ -5961,7 +5909,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
 
                 const eventListeners = Object.create(null);
 
-                window.TavernHelper = {
+                // Extensions can publish a different global on ready. Keep the native
+                // bridge bound to this document and its original event bus.
+                const hostHelper = {
                   getVariables: function(opts) {
                     const type = variablesType(opts);
                     const values = type==='global' ? currentGlobalVariables : type==='chat' ? currentVariables : {};
@@ -5981,30 +5931,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     postBridge({type:type==='global' ? 'replaceGlobalVariables' : 'replaceVariables', variables:normalized});
                     return {...values};
                   },
-                  eventOn: function(eventName, handler) {
-                    const key = String(eventName || '');
-                    if (!key || typeof handler !== 'function') return function() {};
-                    if (!eventListeners[key]) eventListeners[key] = [];
-                    eventListeners[key].push(handler);
-                    return function() {
-                      if (!eventListeners[key]) return;
-                      eventListeners[key] = eventListeners[key].filter(function(fn) { return fn !== handler; });
-                    };
-                  },
-                  eventEmit: async function(eventName) {
-                    const key = String(eventName || '');
-                    const args = Array.prototype.slice.call(arguments, 1);
-                    const list = eventListeners[key] ? eventListeners[key].slice() : [];
-                    let failed=0;
-                    for (let i = 0; i < list.length; i++) {
-                      try {
-                        await list[i].apply(null, args);
-                      } catch (_) { failed++; }
-                    }
-                    if (list.length) postBridge({type:'eventReceipt',event:Object.values(stEventTypes).includes(key)?key:'custom',
-                                                listeners:list.length,failed});
-                    return true;
-                  },
+                  eventOn: (...args) => stEventSource.on(...args),
+                  eventEmit: (...args) => stEventSource.emit(...args),
                   generateRaw: function(opts) {
                     const callId = 'call_' + (nextHostCallId++);
                     let promptText = '';
@@ -6050,16 +5978,16 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   },
                   generateQuietPrompt: function(opts) {
                     if (typeof opts === 'string') {
-                      return window.TavernHelper.generateRaw({ prompt: opts });
+                      return hostHelper.generateRaw({ prompt: opts });
                     }
                     if (opts && typeof opts === 'object') {
                       const qPrompt = opts.quiet_prompt || opts.quietPrompt || opts.prompt || '';
-                      return window.TavernHelper.generateRaw({
+                      return hostHelper.generateRaw({
                         prompt: String(qPrompt),
                         systemPrompt: opts.systemPrompt || opts.system_prompt || null
                       });
                     }
-                    return window.TavernHelper.generateRaw('');
+                    return hostHelper.generateRaw('');
                   },
                   getScriptButtons: function() {
                     return scriptButtons.map(function(b) { return { name: b.name, visible: b.visible !== false }; });
@@ -6074,12 +6002,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                       }
                     }
                     renderScriptButtonsBar();
-                    return window.TavernHelper.getScriptButtons();
+                    return hostHelper.getScriptButtons();
                   },
                   replaceScriptButtons: function(btns) {
                     scriptButtons = normalizeScriptButtons(btns);
                     renderScriptButtonsBar();
-                    return window.TavernHelper.getScriptButtons();
+                    return hostHelper.getScriptButtons();
                   },
                   setChatMessages: function(messages) {
                     const updates = [];
@@ -6144,18 +6072,19 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   }
                 };
 
-                window.injectPrompts = window.TavernHelper.injectPrompts;
-                window.uninjectPrompts = window.TavernHelper.uninjectPrompts;
-                window.getPreset = window.TavernHelper.getPreset;
-                window.setPreset = window.TavernHelper.setPreset;
-                window.loadPreset = window.TavernHelper.loadPreset;
-                window.eventOn = window.TavernHelper.eventOn;
-                window.eventEmit = window.TavernHelper.eventEmit;
-                window.generateRaw = window.TavernHelper.generateRaw;
-                window.generateQuietPrompt = window.TavernHelper.generateQuietPrompt;
-                window.getScriptButtons = window.TavernHelper.getScriptButtons;
-                window.appendInexistentScriptButtons = window.TavernHelper.appendInexistentScriptButtons;
-                window.replaceScriptButtons = window.TavernHelper.replaceScriptButtons;
+                window.TavernHelper = hostHelper;
+                window.injectPrompts = hostHelper.injectPrompts;
+                window.uninjectPrompts = hostHelper.uninjectPrompts;
+                window.getPreset = hostHelper.getPreset;
+                window.setPreset = hostHelper.setPreset;
+                window.loadPreset = hostHelper.loadPreset;
+                window.eventOn = hostHelper.eventOn;
+                window.eventEmit = hostHelper.eventEmit;
+                window.generateRaw = hostHelper.generateRaw;
+                window.generateQuietPrompt = hostHelper.generateQuietPrompt;
+                window.getScriptButtons = hostHelper.getScriptButtons;
+                window.appendInexistentScriptButtons = hostHelper.appendInexistentScriptButtons;
+                window.replaceScriptButtons = hostHelper.replaceScriptButtons;
                 const stEventTypes = {
                   MESSAGE_SENT: 'message_sent',
                   MESSAGE_RECEIVED: 'message_received',
@@ -6175,44 +6104,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   CHARACTER_EDITED: 'character_edited'
                 };
 
-                const stEventSource = {
-                  events: eventListeners,
-                  on: function(ev, fn) { return window.TavernHelper.eventOn(ev, fn); },
-                  makeFirst: function(ev, fn) {
-                    const key = String(ev || '');
-                    if (!key || typeof fn !== 'function') return function() {};
-                    if (!eventListeners[key]) eventListeners[key] = [];
-                    eventListeners[key].unshift(fn);
-                    return function() {
-                      if (!eventListeners[key]) return;
-                      eventListeners[key] = eventListeners[key].filter(function(item) { return item !== fn; });
-                    };
-                  },
-                  off: function(ev, fn) {
-                    const key = String(ev || '');
-                    if (!key || !eventListeners[key]) return;
-                    if (typeof fn === 'function') {
-                      eventListeners[key] = eventListeners[key].filter(function(item) { return item !== fn; });
-                    } else {
-                      delete eventListeners[key];
-                    }
-                  },
-                  removeListener: function(ev, fn) { stEventSource.off(ev, fn); },
-                  once: function(ev, fn) {
-                    if (typeof fn !== 'function') return function() {};
-                    let unsub = null;
-                    unsub = window.TavernHelper.eventOn(ev, function() {
-                      if (unsub) unsub();
-                      return fn.apply(null, arguments);
-                    });
-                    return unsub;
-                  },
-                  emit: function(ev) {
-                    const args = Array.prototype.slice.call(arguments, 1);
-                    return window.TavernHelper.eventEmit.apply(window.TavernHelper, [ev].concat(args));
-                  }
-                };
-
+                const stEventSource = {events:eventListeners, __yjBusMode:'manual'};
+                window.__stEventSource = stEventSource;
                 window.__stScriptModule.eventSource = stEventSource;
                 window.__stScriptModule.event_types = stEventTypes;
 
@@ -6255,19 +6148,19 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                           },
                           selectPreset: function(indexOrName) {
                             const name = typeof indexOrName === 'number' ? [presetName][indexOrName] : indexOrName;
-                            return name ? window.TavernHelper.loadPreset(name) : Promise.resolve(false);
+                            return name ? hostHelper.loadPreset(name) : Promise.resolve(false);
                           }
                         };
                       },
                       saveSettings: saveAllToHost,
                       saveSettingsDebounced: saveAllToHost,
-                      generateRaw: window.TavernHelper.generateRaw,
-                      generateQuietPrompt: window.TavernHelper.generateQuietPrompt,
-                      setExtensionPrompt: window.TavernHelper.setExtensionPrompt,
-                      injectPrompts: window.TavernHelper.injectPrompts,
-                      uninjectPrompts: window.TavernHelper.uninjectPrompts,
-                      getChatMessages: window.TavernHelper.getChatMessages,
-                      setChatMessages: window.TavernHelper.setChatMessages
+                      generateRaw: hostHelper.generateRaw,
+                      generateQuietPrompt: hostHelper.generateQuietPrompt,
+                      setExtensionPrompt: hostHelper.setExtensionPrompt,
+                      injectPrompts: hostHelper.injectPrompts,
+                      uninjectPrompts: hostHelper.uninjectPrompts,
+                      getChatMessages: hostHelper.getChatMessages,
+                      setChatMessages: hostHelper.setChatMessages
                     };
                   }
                 };
@@ -6367,6 +6260,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
               })();
               (async function() {
+                const hostEvents = window.__stEventSource, hostTypes = window.tavern_events;
                 await window.__yjHostDOMReady;
                 function decodeB64UTF8(b64) {
                   if (!b64) return '';
@@ -6418,7 +6312,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
                 if (window.__xbRenderScriptButtonsBar) window.__xbRenderScriptButtonsBar();
                 await window.__yjRuntime.announceExtras();
-                await window.TavernHelper.eventEmit(window.tavern_events.APP_READY);
+                // A plugin can publish its own global or mount controls in
+                // jQuery.ready. Keep first delivery in the same order as the
+                // resident page, before late subscriptions need event replay.
+                await window.__yjFlushDocumentReady?.();
+                await hostEvents.emit(hostTypes.APP_INITIALIZED);
+                await hostEvents.emit(hostTypes.APP_READY);
               })();
               </script>
             </body>
@@ -6537,7 +6436,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     operations[id]?.cancel()
                 }
             case "runtimeIssue":
-                parent.onNotice(StoryTavernBrowserRuntime.issue(dict["kind"] as? String))
+                parent.onNotice(StoryTavernBrowserRuntime.issue(dict["kind"] as? String, reason: dict["reason"] as? String))
             case "scriptVariables":
                 do {
                     try StoryTavernBrowserRuntime.saveScriptData(dict, sessionID: parent.sessionID, preset: currentVersion)
@@ -6870,10 +6769,28 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
-        private func taskTransport(_ config: StoryModelConfiguration, callID: String?) -> StoryModelTransport {
+        private func taskTransport(_ config: StoryModelConfiguration, callID: String?,
+                                   source: StoryHostModelApproval.Source) -> StoryModelTransport {
             let sessionID = parent.sessionID
             let owner = parent.task.id
-            return StoryHostModelApproval.transport(configuration: config, sessionID: sessionID, interactive: true) {
+            let presetID = currentVersion.summary.id
+            return StoryHostModelApproval.transport(configuration: config, sessionID: sessionID, interactive: true,
+                                                     recheckBinding: { [weak self] in
+                guard let self else { throw StoryHostGenerationRequest.Failure.target }
+                if case let .template(task, scope) = source {
+                    try await StoryHostModelApproval.recheckTemplate(task, scope: scope, presetID: presetID,
+                        sessionID: sessionID, service: self.parent.service, approved: config, automatic: false)
+                }
+                guard self.webView != nil, self.parent.sessionID == sessionID, self.parent.task.id == owner,
+                      self.currentVersion.summary.id == presetID else {
+                    throw StoryHostGenerationRequest.Failure.target
+                }
+                guard case let .raw(request) = source else { return }
+                try request.recheckBinding(
+                    approved: config, current: self.generationModel(for: request),
+                    allowCustomEndpoint: self.externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
+                )
+            }) {
                 [weak self] text, streaming in
                 guard let callID else { return }
                 await self?.taskProgress(callID, text: text, streaming: streaming, sessionID: sessionID, owner: owner)
@@ -6884,6 +6801,20 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             guard !Task.isCancelled, let webView, parent.sessionID == sessionID, parent.task.id == owner else { return }
             let args = StoryTavernBrowserRuntime.payload([callID, text, streaming] as [Any])
             webView.evaluateJavaScript("window.__yjTaskProgress?.(...\(args)); void 0;", completionHandler: nil)
+        }
+
+        private func generationModel(for request: StoryHostGenerationRequest) throws -> StoryModelConfiguration {
+            let task: StoryPresetScheduledTask
+            if request.taskID.isEmpty || request.taskID == parent.task.id {
+                task = parent.task
+            } else if !request.checksBinding,
+                      let selected = StoryTavernBrowserRuntime.task(request.taskID, scope: request.scope,
+                                                                   preset: currentVersion, sessionID: parent.sessionID) {
+                task = selected
+            } else {
+                throw StoryTavernBrowserRuntime.ConfigurationError.unavailable
+            }
+            return try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: false)
         }
 
         private func handleGenerateRaw(callId: String, message: [String: Any]) async {
@@ -6898,18 +6829,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
             do {
                 let request = try StoryHostGenerationRequest(message)
-                let task: StoryPresetScheduledTask
-                if request.taskID.isEmpty || request.taskID == owner {
-                    task = parent.task
-                } else if let selected = StoryTavernBrowserRuntime.task(request.taskID, scope: request.scope,
-                                                                         preset: currentVersion, sessionID: sessionID) {
-                    task = selected
-                } else {
-                    throw StoryTavernBrowserRuntime.ConfigurationError.unavailable
-                }
-                let config = try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: false)
+                let config = try generationModel(for: request)
                 let output = try await request.perform(
-                    service: service, sessionID: sessionID, transport: taskTransport(config, callID: callId),
+                    service: service, sessionID: sessionID, transport: taskTransport(config, callID: callId, source: .raw(request)),
                     allowCustomEndpoint: externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
                 )
                 guard !Task.isCancelled, webView != nil, parent.sessionID == sessionID, parent.task.id == owner else { return }
@@ -6952,7 +6874,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             do {
                 let extracted: [String: String]
                 let config = try StoryTavernBrowserRuntime.approvedProfile(for: resolvedTask, automatic: false)
-                let transport = taskTransport(config, callID: callId)
+                let transport = taskTransport(config, callID: callId, source: .template(resolvedTask, scope: scope))
                 if scope == "preset" {
                     extracted = try await service.runStoryPresetScheduledTask(
                         sessionID: parent.sessionID, taskID: resolvedTask.id, presetID: currentVersion.summary.id,
@@ -7185,9 +7107,13 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 var lwbDict = ext["LittleWhiteBox"] as? [String: Any] ?? [:]
                 let genDict = lwbDict["gen"] as? [String: Any] ?? [:]
                 let apiDict: [String: Any]
+                var modelBinding: [String: String]?
                 if let profileID = t.assignedProfileID,
                    let config = try? StoryModelVault.loadConfiguration(forProfileID: profileID) {
                     apiDict = ["url": "/api/backends/chat-completions/generate", "model": config.model]
+                    if t.automaticModelCallsAllowed {
+                        modelBinding = StoryHostGenerationRequest.modelBinding(for: config)
+                    }
                 } else { apiDict = [:] }
                 let templateRaw = lwbDict["tplRaw"] as? [String: Any] ?? tplDict
                 let fields: [String: Any] = [
@@ -7229,6 +7155,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     "x": ext,
                     "LittleWhiteBox": lwbDict
                 ]
+                row["modelBinding"] = modelBinding
                 if let raw = t.helperScriptJSON {
                     let metadata = StoryTavernHostData.object(raw)
                     row["helper"] = metadata
@@ -7400,6 +7327,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         static func jQueryShimJS() -> String {
             return """
             (function setupJQueryShim() {
+              window.__yjActivateTavernUI?.();
               // Only projected rows from the current page enter this read-only view.
               const domReady = document.readyState === 'loading' ?
                 new Promise(resolve=>document.addEventListener('DOMContentLoaded',()=>resolve(),{once:true})) :
@@ -7895,7 +7823,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         static func serializeOAISettingsForJS(_ preset: StoryPresetVersion, modelName: String? = nil,
-                                              limits: StoryTavernTokenLimits? = nil, runtime: StoryModelRuntimeSettings? = nil) -> String {
+                                              limits: StoryTavernTokenLimits? = nil, runtime: StoryModelRuntimeSettings? = nil,
+                                              modelBinding: [String: String]? = nil) -> String {
             let entries = preset.entries
             let meta = inferModelMetadata(modelName: modelName)
             let prompts: [[String: Any]] = entries.map { entry in
@@ -7948,8 +7877,11 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 payload[alias] = number
             }
             payload["stream_openai"] = runtime?.streamEnabled
+            payload["yj_model_binding"] = modelBinding
             if let format = preset.chatFormat {
                 payload["names_behavior"] = format.namesBehavior
+                payload["send_if_empty"] = format.sendIfEmpty
+                payload["squash_system_messages"] = format.squashSystem
                 payload["scenario_format"] = format.scenarioFormat
                 payload["personality_format"] = format.personalityFormat
                 payload["wi_format"] = format.wiFormat

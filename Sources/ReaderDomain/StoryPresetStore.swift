@@ -134,6 +134,20 @@ enum StoryPresetRows {
             ON CONFLICT(id) DO NOTHING
             """, arguments: [s.id, s.name, s.canSelect, encoded, Date().timeIntervalSinceReferenceDate])
         let stored = try read(s.id, in: db)
+        if stored.snapshotRevision == 5, value.snapshotRevision == 6 {
+            // V5 already owns the user's selected order, dormant entries,
+            // regex source and task grants. The new field is independent of
+            // those choices, even when the file's default order differs.
+            var upgraded = stored
+            if let text = value.chatFormat?.sendIfEmpty, upgraded.chatFormat?.sendIfEmpty == nil {
+                var format = upgraded.chatFormat ?? .init()
+                format.sendIfEmpty = text
+                upgraded.chatFormat = format
+            }
+            upgraded.logUploadNotice = stored.logUploadNotice ?? value.logUploadNotice
+            upgraded.snapshotRevision = value.snapshotRevision
+            return try update(upgraded, in: db)
+        }
         if stored.snapshotRevision < value.snapshotRevision {
             var upgraded = value
             if stored.snapshotRevision >= 1 {

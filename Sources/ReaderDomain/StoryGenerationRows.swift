@@ -49,7 +49,8 @@ enum StoryGenerationRows {
         try StoryMemoryRows.checkMemoryRevision(sessionID: s.id, revision: d.memoryRevision, in: db)
     }
 
-    static func commit(_ d: StoryGenerationDraft, text: String, in db: Database) throws -> (StoryTurn, StorySceneProjection?, [String]) {
+    static func commit(_ d: StoryGenerationDraft, text: String, in db: Database) throws
+        -> (StoryTurn, StorySceneProjection?, [String], StoryTurn?) {
         try check(d, in: db)
         let restored = try StoryReplyRows.prepareCommit(d, in: db)
         var envelope = d.replyEnvelope
@@ -80,7 +81,13 @@ enum StoryGenerationRows {
         try db.execute(sql: """
             INSERT INTO storyModelOrigins(turnID,modelName) VALUES(?,?)
             """, arguments: [t.id.uuidString, d.model])
-        if let local = d.memoryWithoutSidecar {
+        if let previous = restored.continued, previous.turn.id == d.continuation?.id, !previous.facts.isEmpty,
+           previous.job == "pending" || (try? StoryMemoryFact.validate(previous.facts,narration:previous.turn.narration)) == nil {
+            if let proof = StoryMemoryEvidence.continued(previous, additions:d.continuationFacts ?? d.memoryWithoutSidecar,
+                                                         narration:text) {
+                try StoryMemoryRows.persist(proof,turnID:t.id,in:db)
+            }
+        } else if let local = d.memoryWithoutSidecar {
             try StoryMemoryRows.finishWithoutSidecar(sessionID: d.session.id, turn: t, local: local, in: db)
         } else if let previous = restored.continued, previous.job == "done", let additions = d.continuationFacts {
             // Revalidate the whole body before carrying forward any evidence from the old ID.
@@ -95,6 +102,6 @@ enum StoryGenerationRows {
                            arguments: [t.id.uuidString, clip.entity, clip.quote, clip.byteStart])
         }
         try Task.checkCancellation()
-        return (t, restored.projection, restored.continued?.activations ?? [])
+        return (t, restored.projection, restored.continued?.activations ?? [], restored.continued?.turn)
     }
 }

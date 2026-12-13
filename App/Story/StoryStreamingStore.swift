@@ -13,7 +13,7 @@ struct StoryStreamingPreview: Sendable, Equatable {
     static func prepare(_ raw: String) async -> StoryStreamingPreview? {
         guard !raw.isEmpty, !Task.isCancelled else { return nil }
         let split = StoryThinkingExtractor.extract(from: raw, allowUnclosed: true)
-        let prose = sanitizeStreamingDisplayText(split.prose)
+        let prose = StoryProseControls.cleaned(sanitizeStreamingDisplayText(split.prose))
         guard !Task.isCancelled else { return nil }
         return Self(thinking: split.thinking, isStreamingThinking: split.isStreamingThinking, prose: prose,
                     formatted: prose.isEmpty ? nil : StorySessionTheaterView.formatProse(prose))
@@ -66,11 +66,13 @@ final class StoryStreamingStore: ObservableObject {
     @Published private(set) var preview: StoryStreamingPreview?
     @Published private(set) var startedAt: Date?
     private(set) var latestNarration = ""
+    private(set) var recoverableTurnID: UUID?
     private var refreshTask: Task<Void, Never>?
     private var nextRefresh: ContinuousClock.Instant?
 
-    func begin(actionText: String) {
+    func begin(actionText: String, recoverableTurnID: UUID? = nil) {
         reset()
+        self.recoverableTurnID = recoverableTurnID
         self.actionText = actionText
         startedAt = Date()
     }
@@ -105,6 +107,7 @@ final class StoryStreamingStore: ObservableObject {
         refreshTask = nil
         nextRefresh = nil
         latestNarration = ""
+        recoverableTurnID = nil
         if preview != nil { preview = nil }
         if !actionText.isEmpty { actionText = "" }
         if startedAt != nil { startedAt = nil }

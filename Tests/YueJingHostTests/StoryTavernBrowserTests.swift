@@ -1,5 +1,5 @@
 import Foundation
-import ReaderDomain
+@testable import ReaderDomain
 import Testing
 import UIKit
 import WebKit
@@ -261,6 +261,152 @@ struct StoryTavernBrowserTests {
         #expect(paths.isEmpty)
     }
 
+    /// Exercise the actual card coordinator and WKWebView, including a new
+    /// host for the same DOM after a scroll off screen and back.
+    @Test func branchVariableRemovalRespectsLiteralKeysAndNestedSiblings() throws {
+        typealias Branch = StoryBranchVariableAccessor
+        var values = ["bag": #"{"day":[4,7],"label":"moon"}"#, "bag.label": "literal", "home": "A"]
+        try Branch.write("new", at: "bag.label", in: &values)
+        #expect(Branch.read("bag.label", in: values) == "new")
+        try Branch.write(nil, at: "bag.label", in: &values)
+        #expect(Branch.read("bag.label", in: values) == "moon")
+        try Branch.write(nil, at: "bag.label", in: &values)
+        #expect(Branch.read("bag.label", in: values) == nil)
+        try Branch.write(nil, at: "bag.day.0", in: &values)
+        #expect(Branch.read("bag.day.0", in: values) == "null")
+        #expect(Branch.read("bag.day.1", in: values) == "7")
+        try Branch.write("9", at: "bag.day.2", in: &values)
+        #expect(Branch.read("bag.day", in: values) == "[null,7,9]")
+        let original = values
+        #expect(throws: Branch.WriteError.self) { try Branch.write("1", at: "bag.day.12", in: &values) }
+        #expect(throws: Branch.WriteError.self) { try Branch.write("1", at: "home.score", in: &values) }
+        try Branch.write(nil, at: "missing.key", in: &values)
+        try Branch.write(nil, at: "bag.day.9", in: &values)
+        #expect(values == original)
+        try Branch.write(nil, at: "bag", in: &values)
+        #expect(values == ["home": "A"])
+    }
+
+    @Test func webKitInlineCardReusesThePageButRenewsTapAccessAndRespectsHearing() async throws {
+        let member = StoryCastMember(name: "Reader")
+        var cast = StoryCast(playerName: "Player")
+        cast.add(member)
+        cast.speakerID = member.id
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "Inline", roleKind: .original,
+            roleName: "Player", premise: "", opening: "", presetID: nil, createdAt: Date(), profile: cast.applying(to: .init()))
+        let key = member.id.uuidString
+        let hidden = StoryTurn(id: UUID(), sequence: 1, action: "private", narration: "private",
+            envelope: .init(kind: .pair, userHearing: [key: .absent], replyHearing: [key: .report("report")]))
+        let visible = StoryTurn(id: UUID(), sequence: 2, action: "question", narration: "visible")
+        let turns = [hidden, visible]
+        let cache = StoryInlineChatCache()
+        let chat = cache.snapshot(session: session, turns: turns, allowsSharing: true)
+        let same = cache.snapshot(session: session, turns: turns, allowsSharing: true)
+        #expect(chat === same)
+        #expect(!chat.allowsCardBridge(sessionID: session.id, sequence: 1))
+        #expect(!chat.allowsCardBridge(sessionID: UUID(), sequence: 2))
+        #expect(chat.allowsCardBridge(sessionID: session.id, sequence: 2))
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.isHidden = false
+        let first = StoryWKHostContainerView(frame: window.bounds)
+        let second = StoryWKHostContainerView(frame: window.bounds)
+        root.view.addSubview(first)
+        let style = StoryResolvedStyle.resolve(recipe: .standard, base: LibraryAppearance(colorScheme: .light, appAppearance: .mist))
+        let tokens = StoryHTMLStyleTokens.cached(for: style)
+        let html = """
+        <div id="panel" style="height:180px">Panel</div>
+        <script>
+          window.signals = 0;
+          eventOn('variables_updated', () => {
+            window.signals += 1;
+            window.postMessage({type:'resizeIframe', height:500 + window.signals}, '*');
+          });
+        </script>
+        """
+        let ready = XCTestExpectation(description: "First projection installed after the page subscribed")
+        let remounted = XCTestExpectation(description: "Reused DOM reports its height to the new owner")
+        let changed = XCTestExpectation(description: "Same sequence edit synchronized without a reload")
+        let initial = StorySandboxedWKWebView.Coordinator(interactiveBridgeEnabled: true, minHeight: 80, maxHeight: 2400,
+            onHeightChange: { if $0 == 501 { ready.fulfill() } }, onBridgeCommand: { _ in "" })
+        var receivedHeight = false
+        let resumed = StorySandboxedWKWebView.Coordinator(interactiveBridgeEnabled: true, minHeight: 80, maxHeight: 2400,
+            onHeightChange: { height in
+                if !receivedHeight { receivedHeight = true; remounted.fulfill() }
+                if height == 502 { changed.fulfill() }
+            }, onBridgeCommand: { _ in "" })
+        defer {
+            initial.detachToPool(from: first)
+            resumed.detachToPool(from: second)
+            cache.clear()
+            StoryLiveWKWebViewPool.shared.retireChatPages(sessionID: session.id)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        @MainActor func mount(_ coordinator: StorySandboxedWKWebView.Coordinator, _ host: StoryWKHostContainerView,
+                   _ snapshot: StoryInlineChatSnapshot) {
+            coordinator.attachOrReload(in: host, sessionID: session.id, blockID: "panel", html: html, tokens: tokens,
+                interactiveBridgeEnabled: true, branchVariables: ["room": "A"], globalVariables: ["room": "B"],
+                latestFloor: 2, projection: snapshot)
+        }
+        let deadline = Date().addingTimeInterval(15)
+        @MainActor func waitFor(_ expectation: XCTestExpectation) async throws {
+            let result = await XCTWaiter.fulfillment(of: [expectation], timeout: max(0, deadline.timeIntervalSinceNow))
+            try #require(result == .completed)
+        }
+        mount(initial, first, chat)
+        initial.detachToPool(from: first)
+        #expect(first.attachedWebView == nil)
+        mount(initial, first, chat)
+        mount(initial, first, same)
+        try await waitFor(ready)
+        let web = try #require(first.attachedWebView)
+        try await requireInlineJS(web, """
+            window.firstMount = window.__yjInlineMount;
+            signals === 1 && typeof firstMount === 'string' && firstMount.length > 0
+              && getCurrentMessageId() === 2 && getContext().chat.length === 3
+              && getContext().chat[0].mes === '【转述，非亲历】report'
+              && getContext().chat[0].is_hearing_projection === true
+              && getContext().chat[2].mes === 'visible' && !JSON.stringify(getContext().chat).includes('private')
+              && getVariables().room === 'A' && getVariables('global').room === 'B'
+              && getContext().variables.local.get('room') === 'A' && getContext().variables.global.get('room') === 'B'
+              && getContext().variables.local.has('room') && !getContext().variables.global.has('missing')
+            """)
+        initial.detachToPool(from: first)
+        first.removeFromSuperview()
+        root.view.addSubview(second)
+        mount(resumed, second, chat)
+        try await waitFor(remounted)
+        #expect(second.attachedWebView === web)
+        try await requireInlineJS(web, "signals === 1 && firstMount !== window.__yjInlineMount")
+        let edit = StoryTurn(id: visible.id, sequence: 2, action: "question", narration: "edited")
+        let updated = cache.snapshot(session: session, turns: [hidden, edit], allowsSharing: true)
+        #expect(!chat.isCurrent && updated !== chat)
+        mount(resumed, second, updated)
+        try await waitFor(changed)
+        #expect(second.attachedWebView === web)
+        try await requireInlineJS(web, "signals === 2 && getContext().chat[2].mes === 'edited'")
+        let denied = cache.snapshot(session: session, turns: [hidden, edit], allowsSharing: false)
+        #expect(!updated.isCurrent && !denied.allowsCardBridge(sessionID: session.id, sequence: 2))
+        mount(resumed, second, denied)
+        #expect(!resumed.interactiveBridgeEnabled && second.attachedWebView !== web)
+        cache.clear()
+        #expect(!denied.isCurrent)
+    }
+
+    private func requireInlineJS(_ web: WKWebView, _ expression: String) async throws {
+        let valid = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+            web.evaluateJavaScript(expression) { value, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: value as? Bool == true) }
+            }
+        }
+        try #require(valid)
+    }
+
     /// A fresh scheme handler receives only this test's in-memory extension.
     /// The old classic-library fixture uses its own fixed, non-digest URL.
     @MainActor
@@ -281,7 +427,7 @@ struct StoryTavernBrowserTests {
         }
 
         func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
-            if !mounted.bundles.isEmpty {
+            if !mounted.bundles.isEmpty || task.request.url?.host == StoryTavernFrameLibrary.host {
                 if let path = task.request.url?.path { paths.append(path) }
                 mounted.webView(webView, start: task)
                 return
@@ -301,11 +447,13 @@ struct StoryTavernBrowserTests {
             task.didFinish()
         }
 
-        func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
+        func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
+            mounted.webView(webView, stop: task)
+        }
     }
 
     private func exercise(_ scenario: String, includeDOM: Bool = false, mountClassic: Bool = false,
-                          bundle: StoryPluginBundleStorage.Bundle? = nil) async throws -> [String] {
+                          bundle: StoryPluginBundleStorage.Bundle? = nil, builtins: Bool = false) async throws -> [String] {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let host = UIViewController()
@@ -317,6 +465,13 @@ struct StoryTavernBrowserTests {
         configuration.websiteDataStore = .nonPersistent()
         configuration.setURLSchemeHandler(probe, forURLScheme: "yuejing-st")
         let controller = configuration.userContentController
+        if builtins {
+            await StoryTavernBuiltins.prepare()
+            let installed = StoryTavernBuiltins.install(into: controller)
+            try #require(installed)
+            StoryTavernBuiltins.install(into: controller)
+            #expect(controller.userScripts.count == StoryTavernBuiltins.resources.count + 1)
+        }
         controller.add(probe, name: "testReceipt")
         let web = WKWebView(frame: window.bounds, configuration: configuration)
         window.rootViewController = host
@@ -377,6 +532,172 @@ struct StoryTavernBrowserTests {
         try #require(done == .completed)
         #expect(probe.status == "ok")
         return probe.paths
+    }
+
+    @Test func webKitLoadsBundledToolsBeforeExtensionsAndKeepsDialogsLocal() async throws {
+        let paths = try await exercise(#"""
+        check(_.get({branch:[{id:'a'}]},'branch[0].id')==='a' && typeof _.debounce==='function','first script');
+        const runtime=install({automatic:false},[],[]);
+        runtime.setPanelPresented(true);
+        await runtime.boot();
+        const c=window.SillyTavern.getContext();
+        const api=await window.__yjImportHost('/lib.js');
+        check(api.lodash===_ && _.VERSION==='4.18.1' && api.default.lodash===window.SillyTavern.libs.lodash,'shared library');
+        const seen=[];const delayed=_.debounce(x=>seen.push(x),1);
+        delayed(1);delayed(2);delayed.flush();
+        check(seen.length===1 && seen[0]===2,'real debounce');
+        check(!!$.ui && typeof $.fn.select2==='function' && api.hljs.getLanguage('swift'),'offline widgets');
+        check(api.yaml.parse('answer: 7').answer===7 && !api.DOMPurify.sanitize('<img onerror="bad()">').includes('onerror'),
+          'parser and sanitizer');
+        check(c.getTextTokens(c.tokenizers.OPENAI,'hello world','gpt-4o').join(',')==='24912,2375','local vocabulary');
+        const sheet=new c.Popup('Local',c.POPUP_TYPE.INPUT,'first');
+        const pending=sheet.show();
+        check(sheet.dlg.open,'opened real dialog');
+        sheet.mainInput.value='changed';
+        sheet.okButton.click();
+        check(await pending==='changed' && !c.Popup.util.isPopupOpen(),'input completion');
+        const waiting=c.Popup.show.confirm('Close','Return');
+        runtime.setPanelPresented(false);
+        check(await waiting===null && !document.querySelector('dialog[open]') && calls===0,'cancelled on dismissal');
+        const selected={get:()=>37};
+        window._=selected;
+        check(api.lodash===selected && api.default.lodash===selected,'explicit page override');
+        """#, includeDOM: true, builtins: true)
+        #expect(paths.isEmpty)
+    }
+
+    @Test func webKitEmbeddedPagesLoadOnlyBundledFrameAssetsOffline() async throws {
+        let paths = try await exercise(#"""
+        const root='yuejing-st://builtin/v1/';
+        const ref='https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js';
+        install({builtinScripts:{[ref]:root+'vue.js'}},[],[]);
+        const script=document.createElement('script');
+        script.type='text/javascript';
+        script.src=ref;
+        const loaded=new Promise((ok,no)=>{script.onload=ok;script.onerror=no;});
+        document.head.appendChild(script);
+        await loaded;
+        check(window.Vue?.version==='3.5.47','dynamic panel dependency');
+        const files=['fontawesome.css','jquery.js','jquery-ui.js','jquery-ui.css','touch.js','vue.js','vue-router.js','frame-console.js'];
+        const tags=files.map(name=>name.endsWith('.css')?'<link rel="stylesheet" href="'+root+name+'">':
+          '<script src="'+root+name+'"><\/script>').join('');
+        const init='<script>window.frameEvents=[];window.getIframeName=()=>"frame";window._th_impl={'+
+          '_init:key=>frameEvents.push(key),_log:(key,level,value)=>frameEvents.push(value)};<\/script>';
+        const html='<!doctype html><meta charset="utf-8">'+init+tags+'<div id="target"></div>';
+        for (const kind of ['srcdoc','blob']) {
+          step=kind;
+          const frame=document.createElement('iframe');
+          const ready=new Promise(resolve=>{frame.onload=resolve;});
+          if(kind==='srcdoc')frame.srcdoc=html;
+          else frame.src=URL.createObjectURL(new Blob([html],{type:'text/html'}));
+          document.body.append(frame);
+          await ready;
+          const realm=frame.contentWindow;
+          check(realm.jQuery?.ui && realm.jQuery('#target').length===1 && realm.jQuery!==window.jQuery,kind+' document');
+          check(realm.Vue?.version==='3.5.47' && typeof realm.VueRouter?.createRouter==='function',kind+' framework');
+          realm.console.info('fixture');
+          check(realm.frameEvents.join()==='frame,fixture' && realm.Vue!==window.Vue,kind+' child isolation');
+          const vue=realm.Vue;
+          const app=vue.createApp({render:()=>vue.h('button',{onClick:()=>realm.selected=true},'First')});
+          app.mount('#target');
+          realm.document.querySelector('#target button').click();
+          check(realm.selected===true && !window.selected,kind+' child event');
+          app.unmount();
+          if(kind==='blob')URL.revokeObjectURL(frame.src);
+          frame.remove();
+        }
+        """#, builtins: true)
+        let expected = Set(StoryTavernFrameLibrary.names.map { "/v1/" + $0 })
+        #expect(Set(paths) == expected)
+    }
+
+    @Test func bundledNoticesPreserveAllComponentsIncludingTheLastOne() async throws {
+        let result = await LibraryTavernNotices.load()
+        let index = try #require(result)
+        #expect(index.entries.count == 39)
+        let lodash = try #require(index.entries.first { $0.id.hasPrefix("lodash ") })
+        #expect(lodash.body.contains("OpenJS Foundation"))
+        #expect(index.entries.contains { $0.id.hasPrefix("vue-router ") })
+        let url = try #require(Bundle.main.url(forResource: "YueJingTavern-LICENSE", withExtension: "txt"))
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let full = index.preamble + index.entries.map { "\n==== " + $0.id + " ====\n" + $0.body }.joined()
+        #expect(full == text)
+    }
+
+    @Test func builtinsReadAsAGroupRetryAndSkipTokenizerOnInlinePages() async throws {
+        let retry = StoryTavernBuiltins.Group(names: StoryTavernBuiltins.resources)
+        await retry.prepare(bundle: Bundle(for: NSString.self))
+        #expect(retry.scripts.isEmpty)
+        await retry.prepare()
+        #expect(retry.scripts.count == StoryTavernBuiltins.resources.count)
+        let incomplete = StoryTavernBuiltins.Group(names: ["YueJingTavernCore", "missing-fixture"])
+        await incomplete.prepare()
+        #expect(incomplete.scripts.isEmpty)
+        // A successful navigation with unavailable dependencies must not
+        // pin the degraded page for the next visit to this exact block.
+        let pool = StoryLiveWKWebViewPool.shared
+        let sessionID = UUID()
+        defer { pool.retireChatPages(sessionID: sessionID) }
+        let style = StoryResolvedStyle.resolve(recipe: .standard, base: LibraryAppearance(colorScheme: .light, appAppearance: .mist))
+        let key = StoryLiveWKWebViewPool.Key(sessionID: sessionID, blockID: "library-retry", html: "<b>ok</b>",
+                                             tokens: .cached(for: style), interactiveBridgeEnabled: false,
+                                             hearingScope: nil, accessID: nil)
+        let degraded = pool.checkout(key)
+        _ = pool.materialize(degraded)
+        degraded.hasLoadedContent = true
+        degraded.builtinsInstalled = !incomplete.scripts.isEmpty
+        pool.release(degraded)
+        let replaced = pool.checkout(key)
+        #expect(replaced !== degraded)
+        pool.release(replaced)
+        let license = try #require(Bundle.main.url(forResource: "YueJingTavern-LICENSE", withExtension: "txt"))
+        let legal = try String(contentsOf: license, encoding: .utf8)
+        #expect(legal.contains("lodash 4.18.1") && legal.contains("fontawesome-free 6.5.2"))
+        await StoryTavernBuiltins.prepare(inline: true)
+        let controller = WKUserContentController()
+        for _ in 0..<2 {
+            let ready = StoryTavernBuiltins.install(into: controller, inline: true)
+            try #require(ready)
+            #expect(controller.userScripts.count == StoryTavernBuiltins.resources.count)
+            #expect(controller.userScripts.allSatisfy { $0.injectionTime == .atDocumentStart && $0.isForMainFrameOnly })
+            controller.removeAllUserScripts()
+        }
+    }
+
+    @Test func workshopSuggestionRequiresTheSamePanelThroughDownloadAndCommit() throws {
+        let owner = StoryPluginFileExport()
+        var active = true
+        var completed: [Bool] = []
+        let url = "https://example.invalid/demo"
+        try owner.presentWorkshop(suggestion: url, authorize: {
+            if !active { throw StoryPluginCommandIssue.changed }
+        }, completion: { completed.append($0) })
+        let first = try #require(owner.workshop)
+        #expect(first.suggestion == url && completed.isEmpty && owner.workshopSaved == 0)
+        #expect(throws: StoryPluginCommandIssue.self) {
+            try owner.presentWorkshop(suggestion: "", authorize: {}, completion: { _ in })
+        }
+        try first.authorize()
+        active = false
+        #expect(throws: StoryPluginCommandIssue.self) { try first.authorize() }
+        owner.cancel()
+        try owner.presentWorkshop(suggestion: "", authorize: {}, completion: { completed.append($0) })
+        let second = try #require(owner.workshop)
+        first.recordSave()
+        first.complete(true)
+        #expect(throws: StoryPluginCommandIssue.self) { try first.authorize() }
+        #expect(owner.workshop?.id == second.id && owner.workshopSaved == 0 && completed == [false])
+        try second.authorize()
+        second.recordSave()
+        second.complete(true)
+        second.complete(false)
+        #expect(owner.workshop == nil && completed == [false, true])
+        try owner.presentWorkshop(suggestion: "", authorize: {}, completion: { completed.append($0) })
+        let replacing = try #require(owner.workshop)
+        replacing.recordSave()
+        owner.cancel()
+        replacing.complete(true)
+        #expect(owner.workshopSaved == 1 && completed == [false, true, false])
     }
 
     @Test func webKitStartsAPackagedWorkerFromTheTrustedPageUsingOnlyItsOwnImports() async throws {

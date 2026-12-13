@@ -17,12 +17,20 @@ import task3_test_inventory as inventory
 ROOT = Path(__file__).resolve().parent.parent
 SUITES = (
     "cast_storage", "launch_storage", "preset_storage", "preset_roundtrip",
-    "image_gallery", "turn_storage", "generation_storage", "memory_storage",
+    "image_gallery", "portraits", "turn_storage", "generation_storage", "memory_storage",
     "fork_storage", "timeline_storage", "preset_dependencies", "integration",
     "data_bank", "world_book_ownership", "world_book_export", "preset_samples",
-    "tavern_helper_import", "character_card_pack", "extension_modules", "workshop_ui",
+    "tavern_helper_import", "character_card_pack", "extension_modules", "workshop_ui", "bundled_libraries",
 )
 RUNTIMES = {
+    "scene_recorder": r"OFFLINE_SCENE_RECORDER checks=(\d+) native=0 network=0",
+    "browser_features": r"OFFLINE_BROWSER_FEATURES checks=(\d+) native=0 network=0",
+    "helper_replacement": r"OFFLINE_HELPER_REPLACEMENT checks=(\d+) native=0 network=0",
+    "event_surface": r"OFFLINE_EVENT_SURFACE checks=(\d+) native=0 network=0",
+    "context_surface": r"OFFLINE_CONTEXT_SURFACE checks=(\d+) fields=146 native=0 network=0",
+    "worldinfo_surface": r"OFFLINE_WORLDINFO checks=(\d+) native=0 network=0",
+    "character_surface": r"OFFLINE_CHARACTER_SURFACE checks=(\d+) native=0 network=0",
+    "completion_surface": r"OFFLINE_COMPLETION_SURFACE checks=(\d+) synthetic_requests=\d+ native=0 network=0",
     "quick_reply": r"Quick Reply interpreter passed (\d+) synthetic cases",
     "message_state": r"State preview passed (\d+) synthetic patches",
     "web_host": r"OFFLINE_PRODUCTION_JS_ONLY synthetic checks=(\d+) vm_modules=1 native=0 network=0",
@@ -31,6 +39,7 @@ RUNTIMES = {
     "build_manifest": r"OFFLINE_BUILD_MANIFEST discovery=(\d+) native=0 network=0 externalCode=0",
     "generation_bridge": r"SYNTHETIC_HOST_CALLS checks=(\d+) native=0 network=0",
     "host_modules": r"OFFLINE_HOST_MODULES checks=(\d+) native=0 network=0",
+    "inline_html": r"OFFLINE_INLINE_HTML checks=(\d+) native=0 network=0",
     "offline_builder": r"(?m)^(?:ℹ |# )pass (\d+)\s*$",
     "helper_switches": r"(?m)^(?:ℹ |# )pass (\d+)\s*$",
     "extension_dom": r"OFFLINE_EXTENSION_DOM synthetic checks=(\d+) native=0 network=0",

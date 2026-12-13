@@ -18,6 +18,10 @@ ARCHIVE = (DOMAIN / "StoryImageGalleryArchive.swift").read_text(encoding="utf8")
 GALLERY = (APP / "StoryImageGalleryStore.swift").read_text(encoding="utf8")
 CARDS = (APP / "StoryHTMLBlockWebView.swift").read_text(encoding="utf8")
 VARIANTS = (APP / "StoryImageVariants.swift").read_text(encoding="utf8")
+SHOT = (DOMAIN / "StoryCinemaShot.swift").read_text(encoding="utf8")
+DIRECTOR = (DOMAIN / "StoryIllustrationDirector.swift").read_text(encoding="utf8")
+GUIDANCE = (DOMAIN / "StorySceneBrief.swift").read_text(encoding="utf8")
+RETAKES = (APP / "StoryCinemaRetakeSheet.swift").read_text(encoding="utf8")
 
 
 class ImageGalleryOffline(unittest.TestCase):
@@ -84,10 +88,22 @@ class ImageGalleryOffline(unittest.TestCase):
     def test_gallery_and_inline_paths(self):
         self.assertNotIn("class StoryGeneratedImageGalleryStore", CARDS)
         for marker in ["StoryGalleryVersionImage(", "StoryImageVariantStrip(", "StoryImageBatchButton(",
-                       "StoryGeneratedImageGalleryStore.shared.append(", "sessionID: sessionID, scene: scene",
-                       "scene: scene, prompt: targetPrompt", "referenceImagePaths: StoryIllustrationDirector.referencePaths"]:
+                       "sessionID: sessionID, scene: scene", "scene: scene, prompt: targetPrompt"]:
             self.assertIn(marker, CARDS)
+        # Inline and gallery redraws share a single generation path so they cannot diverge
+        # in their body versions, permission checks, scheduler, cancellation or receipts.
+        inline = CARDS.split("struct StoryInlineImageCard:", 1)[1].split("struct StoryImageGallerySheet:", 1)[0]
+        detail = CARDS.split("struct StoryGalleryDetailSheet:", 1)[1].split("struct StoryInlineImageGuidanceSettingsCard:", 1)[0]
+        for caller in [inline, detail]:
+            self.assertIn(".enqueueManagedGeneration(", caller)
+            self.assertIn("StoryCinemaRetakeSheet(", caller)
+            self.assertNotIn("StoryImageGenerator.generate", caller)
+        self.assertIn("existingGalleryItemID: item.id", detail)
+        self.assertIn("existingGalleryItemID: galleryItemID", inline)
+        self.assertIn("automatic: !forceRestart", inline)
         for marker in ["StoryImageGalleryArchive.select(", "StoryImageGalleryArchive.append(",
+                       "StoryCinemaShot.render(", "self.append(render.imageData", "take: render.take",
+                       "item.record.isSelected", "origin.contentDigest == source.contentDigest", "old < current",
                        "for _ in 0..<count", "await self.io.isDeleted", "try Task.checkCancellation()",
                        "number < sequence", "runID", "generation > (appliedVersions"]:
             self.assertIn(marker, GALLERY)
@@ -95,6 +111,55 @@ class ImageGalleryOffline(unittest.TestCase):
         self.assertIn("try await gallery.select(item)", VARIANTS)
         self.assertIn('openAccessibilityID: "story.imageGallery.detail.open"', VARIANTS)
         self.assertEqual(TEST.read_text(encoding="utf8").count("@Test func "), 6)
+
+    def test_camera_reference_permissions_and_take_receipts(self):
+        for marker in ["StorySceneContinuity.shot(", "StorySceneContinuity.moments(", "offset: retake.offset",
+                       "StoryCharacterVisualStore.resolveSceneVisualContext(", "resolved.consistency.prompt",
+                       "StoryInlineImageGuidance.sendReferenceImages(", "person.portraitReferencePath",
+                       "StoryImageGenerator.generateDetailed(", "referenceImagePaths: prepared.paths",
+                       "referenceLabels: prepared.labels", "preflight:", "delivery.submittedPrompt",
+                       "delivery.referenceReceipt", "label(for: person.name)"]:
+            self.assertIn(marker, SHOT)
+        self.assertNotIn("allowTextFallback: true", SHOT)
+        self.assertNotIn("prefix(2)", SHOT)
+        self.assertIn("if canReference {", SHOT)
+        guard = SHOT.split("if canReference {", 1)[1].split("if StoryInlineImageGuidance.mode", 1)[0]
+        self.assertIn("paths.append(priorSetting)", guard)
+        self.assertIn("paths.append(valid)", guard)
+        self.assertIn("bodyIdentity != nil", guard)
+        self.assertIn("!changedBody", guard)
+        self.assertIn("styleReference: row.styleReference", ARCHIVE)
+        self.assertIn("origin.contentDigest == destination.contentDigest", ARCHIVE)
+        self.assertIn("StoryImageGalleryArchive.styleReferencePath", SHOT)
+        self.assertIn("take: row.take", ARCHIVE)
+        self.assertIn("imageIndex: scene.imageIndex", ARCHIVE)
+        self.assertIn("StoryCinemaReceiptLine(", VARIANTS)
+        self.assertIn("StoryCinemaRetakeMenu(", VARIANTS)
+        self.assertIn("StoryCinemaReferencePurpose.allCases", RETAKES)
+        self.assertIn("StoryPortraitFiles.renderPhoto(", RETAKES)
+        self.assertIn("StoryCinemaFrame.moments(", RETAKES)
+        self.assertIn("choices?.adjacent(to: originalOffset)", RETAKES)
+        self.assertIn("StoryPeople.uniqueIndex(name:", SHOT)
+        self.assertIn("!assigned.contains(person.id)", SHOT)
+        self.assertIn("generationStatuses[key] = .cancelled", GALLERY)
+        self.assertIn("sequentialTail[sessionID]", GALLERY)
+
+    def test_direct_selection_precedes_any_model_lookup(self):
+        region = DIRECTOR.split("private static func direct(", 1)[1].split("public static func skipReason", 1)[0]
+        local, professional = region.split("let configuration = try resolveModel()", 1)
+        self.assertIn("try plan.directImage(", local)
+        self.assertNotIn("StoryModelTransport", local)
+        self.assertIn("StoryTaskScheduler.shared.run(.director", professional)
+        self.assertIn("StoryModelTransport.complete(", professional)
+        self.assertIn("requireDirectApproval: automatic", professional)
+        self.assertIn("storyIllustrationContext(", professional)
+        self.assertNotIn(".storyTurns(", professional)
+        self.assertIn("current.credentialScope == expected.credentialScope", DIRECTOR)
+        self.assertIn("planned != current", DIRECTOR)
+        self.assertIn("usesPostProcessing", GUIDANCE)
+        for token in ("f/1.4", "visible hand action", "torso angle", "one or two named subjects"):
+            self.assertNotIn(token, DIRECTOR + GUIDANCE)
+        self.assertNotIn("StoryImageGenerator.generate", DIRECTOR)
 
     def test_remapped_source_identity_and_failure_cleanup(self):
         store = (DOMAIN / "LibraryStore.swift").read_text(encoding="utf8")

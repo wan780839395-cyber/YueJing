@@ -84,12 +84,28 @@ enum StoryForkRows {
             UPDATE storySessions SET (profileJSON,customOpening,chatHeader) =
             (SELECT profileJSON,customOpening,chatHeader FROM storySessions WHERE id=?) WHERE id=?
             """, arguments: [source, child])
+        // The imported JSONL index belongs to the old physical message list.
+        // Leave unmodified forks byte-identical. A future local generation can
+        // provide its own validated index through the normal export path.
+        if sequence < expectedCount,
+           let bytes = try Data.fetchOne(db, sql: "SELECT chatHeader FROM storySessions WHERE id=?", arguments: [child]) {
+            var header = try StoryChatJSONL.object(bytes)
+            if var metadata = header["chat_metadata"] as? [String: Any],
+               metadata.removeValue(forKey: "lastInContextMessageId") != nil {
+                header["chat_metadata"] = metadata
+                let encoded = try StoryChatJSONL.bytes(header)
+                try db.execute(sql: "UPDATE storySessions SET chatHeader=? WHERE id=?", arguments: [encoded, child])
+            }
+        }
         let ownership = try StoryWorldBookOwnership.LiveRows(sessionID: sessionID, in: db)
         var state = try StoryTimelineState.prefix(sequence, of: expectedCount, sessionID: sessionID,
                                                   ownership: ownership, in: db)
         if sequence < expectedCount {
-            let current = try String.fetchOne(db, sql: "SELECT profileJSON FROM storySessions WHERE id=?", arguments: [source])
-            state.profileJSON = try StoryBranchAccess.restoring(state.profileJSON, current: current)
+            guard let live = try Row.fetchOne(db, sql: "SELECT profileJSON,bookID FROM storySessions WHERE id=?",
+                                               arguments: [source]) else { throw StoryTurnError.unavailableSession }
+            let bookID: String? = live["bookID"]
+            state.profileJSON = try StoryBranchAccess.restoring(state.profileJSON, current: live["profileJSON"],
+                                                               standalone: bookID == nil)
         }
         try connection?.attach(from: sessionID, to: childID, through: sequence, in: db)
         var mapping = StoryForkMapping(child: childID, connection: connection)

@@ -296,6 +296,12 @@ struct StoryImmersiveTests {
         #expect(StorySTscriptCommandParser.parse("/getglobalvar phase") == .getGlobalVariable("phase"))
         #expect(StorySTscriptCommandParser.parse("/addvar coins 2") == .addVariable(key: "coins", delta: "2"))
         #expect(StorySTscriptCommandParser.parse("/incvar coins") == .incVariable("coins"))
+        #expect(StorySTscriptCommandParser.parse("/flushvar key=coins") == .deleteVariable("coins"))
+        #expect(StorySTscriptCommandParser.parse("/flushglobalvar") == nil)
+        let commands = StorySTscriptCommandParser.segments(#"/flushglobalvar "门 | /send" | /echo ok"#)
+        #expect(commands.count == 2)
+        let parsed = commands.compactMap { StorySTscriptCommandParser.parseSegment($0, pipe: nil) }
+        #expect(parsed == [.deleteGlobalVariable("门 | /send"), .echo("ok")])
         #expect(StorySTscriptCommandParser.parse("/decvar coins") == .decVariable("coins"))
         #expect(StorySTscriptCommandParser.parse("/getchatmessages 0-2") == .getChatMessages("0-2"))
         #expect(StorySTscriptCommandParser.parse("/getlorebook") == .getLorebook(nil))
@@ -601,14 +607,22 @@ struct StoryImmersiveTests {
     @Test func chatImageGenerationReadsImagesBlocksAndMarkdown() async throws {
         let cfg = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
         let referenceBytes = [Data([1]), Data([2]), Data([3])]
-        _ = try await StoryImageGenerator.generate(prompt: "Two travelers", referenceImagePaths: [], referenceImageData: referenceBytes, configuration: cfg) { request in
-            let bytes = try #require(request.httpBody)
-            let payload = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-            let messages = try #require(payload["messages"] as? [[String: Any]])
-            let parts = try #require(messages.first?["content"] as? [[String: Any]])
-            #expect(parts.compactMap { $0["type"] as? String } == ["text", "text", "image_url", "text", "image_url"])
-            #expect((parts[1]["text"] as? String)?.contains("Reference #1") == true && (parts[3]["text"] as? String)?.contains("Reference #2") == true)
-            return Data(#"{"choices":[{"message":{"images":[{"b64_json":"AP8B"}]}}]}"#.utf8)
+        for count in [2, 3] {
+            let supplied = Array(referenceBytes.prefix(count))
+            _ = try await StoryImageGenerator.generate(prompt: "Travelers", referenceImagePaths: [], referenceImageData: supplied, configuration: cfg) { request in
+                let bytes = try #require(request.httpBody)
+                let payload = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: Any]])
+                let parts = try #require(messages.first?["content"] as? [[String: Any]])
+                try #require(parts.count == 1 + count * 2)
+                #expect(parts.compactMap { $0["type"] as? String } == ["text"] + supplied.flatMap { _ in ["text", "image_url"] })
+                for (index, data) in supplied.enumerated() {
+                    #expect((parts[index * 2 + 1]["text"] as? String)?.contains("Reference #\(index + 1)") == true)
+                    let attachment = try #require(parts[index * 2 + 2]["image_url"] as? [String: String])
+                    #expect(attachment["url"] == "data:image/png;base64," + data.base64EncodedString())
+                }
+                return Data(#"{"choices":[{"message":{"images":[{"b64_json":"AP8B"}]}}]}"#.utf8)
+            }
         }
         for message in [
             #"{"images":[{"image_url":{"url":"data:image/png;base64,AP8B"}}]}"#,

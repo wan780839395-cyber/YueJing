@@ -136,6 +136,7 @@ public enum StoryImageModelVault {
             configCache.value = nil
         }
         StoryModelVault.notifyConfigurationChange()
+        NotificationCenter.default.post(name: StoryImageRuntimeSettings.didChange, object: nil)
     }
 
     public static func saveKeepingKey(endpoint: String, model: String, approvedLANEndpoint: String? = nil, size: String = "1024x1024") throws {
@@ -157,6 +158,7 @@ public enum StoryImageModelVault {
             configCache.value = nil
         }
         StoryModelVault.notifyConfigurationChange()
+        NotificationCenter.default.post(name: StoryImageRuntimeSettings.didChange, object: nil)
     }
 
     fileprivate static func credential(for configuration: StoryImageModelConfiguration) throws -> String {
@@ -181,28 +183,54 @@ public enum StoryImageTagParser {
         return "[img: \(escaped)]"
     }
 
+    /// Memory and page rendering must agree on escaped and nested brackets.
+    static func readPrompt(in text: String, from start: String.Index) -> (end: String.Index, prompt: String)? {
+        var cursor = start, depth = 1
+        var prompt = ""
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            text.formIndex(after: &cursor)
+            if ch == "\\", cursor < text.endIndex, "\\[]".contains(text[cursor]) {
+                prompt.append(text[cursor])
+                text.formIndex(after: &cursor)
+                continue
+            }
+            if ch == "[" { depth += 1 }
+            if ch == "]" {
+                depth -= 1
+                if depth == 0 { return (cursor, prompt) }
+            }
+            prompt.append(ch)
+        }
+        return nil
+    }
+
+    /// A dangling tag is still a private instruction, not prose for speech,
+    /// plain-text export or the embedding service.
+    static func removingPrompts(from text: String) -> String {
+        var cursor = text.startIndex
+        var result = ""
+        while let open = text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex) {
+            result.append(contentsOf: text[cursor..<open.lowerBound])
+            guard let tag = readPrompt(in: text, from: open.upperBound) else { return result }
+            cursor = tag.end
+        }
+        if cursor == text.startIndex { return text }
+        result.append(contentsOf: text[cursor...])
+        return result
+    }
+
     public static func split(_ text: String) -> [StoryImageSegment] {
         var segments: [StoryImageSegment] = []
         var prose = text.startIndex
         var cursor = prose
         while let open = text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex) {
-            cursor = open.upperBound
-            var depth = 1
-            var prompt = ""
-            while cursor < text.endIndex {
-                let ch = text[cursor]
-                text.formIndex(after: &cursor)
-                if ch == "\\", cursor < text.endIndex, "\\[]".contains(text[cursor]) {
-                    prompt.append(text[cursor]); text.formIndex(after: &cursor); continue
-                }
-                if ch == "[" { depth += 1 }
-                if ch == "]" { depth -= 1; if depth == 0 { break } }
-                prompt.append(ch)
-            }
-            prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard depth == 0, !prompt.isEmpty else { continue }
+            guard let tag = readPrompt(in: text, from: open.upperBound) else { break }
+            cursor = tag.end
+            let prompt = tag.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty else { continue }
             if prose < open.lowerBound { segments.append(.text(String(text[prose..<open.lowerBound]))) }
-            segments.append(.imagePrompt(prompt))
+            segments.append(.imagePrompt(StoryInlineImageGuidance.visiblePrompt(prompt)))
             prose = cursor
         }
         if prose < text.endIndex { segments.append(.text(String(text[prose...]))) }
@@ -222,6 +250,29 @@ public struct StoryImagePromptRequest: Equatable, Sendable {
     }
 }
 
+public struct StoryImageReferenceReceipt: Codable, Equatable, Sendable {
+    public let requested: Int
+    /// Number attached to the first submission, including an explicitly rejected submission.
+    public let sent: Int
+    /// The endpoint returned an image to a request containing references. It may still ignore them.
+    public let accepted: Bool
+    public let rejectedStatus: Int?
+    public var summary: String {
+        if requested == 0 { return "纯文字绘制，未发送参考图。" }
+        if let rejectedStatus {
+            return "已发送 \(sent) 张参考图，接口拒绝（HTTP \(rejectedStatus)），经允许后改用纯文字绘制。"
+        }
+        return accepted ? "已发送 \(sent) 张参考图，接口返回图片。实际参考效果需看成图。"
+                        : "已发送 \(sent) 张参考图，未确认生效。"
+    }
+}
+
+public struct StoryImageDelivery: Sendable {
+    public let imageData: Data
+    public let referenceReceipt: StoryImageReferenceReceipt
+    public let submittedPrompt: String
+}
+
 public enum StoryImageGenerator {
     /// Injected transports receive credential-free requests. Only the built-in transport reads the image key for the POST.
     public typealias Fetch = @Sendable (URLRequest) async throws -> Data
@@ -235,10 +286,10 @@ public enum StoryImageGenerator {
                                 onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                                 fetch: Fetch? = nil) async throws -> Data {
         if let fetch {
-            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch)
+            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch).imageData
         }
         return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange) {
-            try await perform(prompt: prompt, configuration: configuration, fetch: nil)
+            try await perform(prompt: prompt, configuration: configuration, fetch: nil).imageData
         }
     }
 
@@ -261,12 +312,35 @@ public enum StoryImageGenerator {
     public static func generate(prompt: String, referenceImagePaths: [String], referenceImageData: [Data],
                                 configuration: StoryImageModelConfiguration,
                                 onQueueStateChange: (@Sendable (Bool) async -> Void)?, fetch: Fetch? = nil) async throws -> Data {
-        let operation: @Sendable () async throws -> Data = {
-            var seen = Set<Data>()
-            let images = (referenceImageData + loadReferenceImageData(from: Array(referenceImagePaths.prefix(2)))).filter { !$0.isEmpty && seen.insert($0).inserted }
-            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch, references: images)
+        try await generateDetailed(prompt: prompt, referenceImagePaths: referenceImagePaths,
+                                   referenceImageData: referenceImageData, configuration: configuration,
+                                   onQueueStateChange: onQueueStateChange, fetch: fetch).imageData
+    }
+
+    /// Ordered references are all inline data first, then local paths. Never compact, truncate,
+    /// or deduplicate here: each label and position encodes a different purpose in the scene.
+    public static func generateDetailed(prompt: String, referenceImagePaths: [String], referenceImageData: [Data],
+                                        configuration: StoryImageModelConfiguration,
+                                        onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                        allowTextFallback: Bool = false, referenceLabels: [String] = [],
+                                        automatic: Bool = false, sessionID: UUID? = nil, turn: Int? = nil,
+                                        admissionCheck: (@Sendable () throws -> Void)? = nil,
+                                        sourceCheck: (@Sendable () async throws -> Void)? = nil,
+                                        preflight: (@Sendable () throws -> Void)? = nil,
+                                        fetch: Fetch? = nil) async throws -> StoryImageDelivery {
+        let operation: @Sendable () async throws -> StoryImageDelivery = {
+            try Task.checkCancellation()
+            guard !automatic || StoryImageRuntimeSettings.autoGenerateEnabled() else { throw CancellationError() }
+            let requested = referenceImageData.count + referenceImagePaths.count
+            guard referenceLabels.isEmpty || referenceLabels.count == requested else { throw StoryPortraitIssue.mismatchedLabels }
+            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch,
+                                     referenceImageData: referenceImageData, referenceImagePaths: referenceImagePaths,
+                                     labels: referenceLabels, allowTextFallback: allowTextFallback,
+                                     automatic: automatic, sessionID: sessionID, turn: turn,
+                                     onQueueStateChange: onQueueStateChange,
+                                     admissionCheck: admissionCheck ?? preflight, sourceCheck: sourceCheck, beforeSend: preflight)
         }
-        if fetch != nil { return try await operation() }
+        if fetch != nil || sessionID != nil { return try await operation() }
         return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange, operation)
     }
 
@@ -279,53 +353,151 @@ public enum StoryImageGenerator {
         return portrait
     }
 
-    public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String, profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
-        var parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
-                     "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
-                     "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
+    public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String,
+                                              profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil,
+                                              method: StoryPortraitMethod = .redesign, styling: String = "",
+                                              direction: String = "") -> String {
+        guard sheet.dossier.isKnown else { return "" }
+        let identity = sheet.portraitIdentity(profile: profile, restyling: method == .restyle)
+        let custom = direction.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String]
+        if custom.isEmpty {
+            parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
+                         "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
+                         "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
+        } else {
+            parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable.",
+                     "Use this direction only for framing, expression, pose, background and lighting. \(custom)"]
+        }
         func add(_ label: String, _ value: String) {
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { parts.append(label + ": " + text) }
         }
-        add("Face and hair", sheet.appearanceTokens); add("Clothing", sheet.outfitTokens)
-        add("Visible prop", sheet.weaponAndPropsTokens); add("Setting", stylePrompt)
-        if let stylePreset { add("Rendering", stylePreset.promptTokens) }
-        if sheet.isProtagonist, let profile {
-            add("Secondary visual context", profile.polishedDossier ?? "")
-            add("Subject", [profile.gender, profile.age].filter { !$0.isEmpty }.joined(separator: ", "))
-            add("Profile role context", ([profile.identity, profile.personality] + profile.traits.sorted { $0.key < $1.key }.map(\.value)).filter { !$0.isEmpty }.joined(separator: "; "))
-        } else { add("Profile role context", [sheet.roleTag, sheet.notes, sheet.favorabilityImpression].filter { !$0.isEmpty }.joined(separator: "; ")) }
+        parts.append("One subject. Treat the following declared identity as authoritative over occupation, notes, style and clothing.")
+        add("Gender", identity.gender)
+        add("Age", identity.age)
+        add("Apparent age", sheet.dossier.apparentAge)
+        add("Species", identity.species)
+        add("Face and hair", identity.appearance)
+        if method == .restyle {
+            add("New outfit, hair or makeup for this portrait only", styling)
+        } else {
+            add("Clothing", sheet.outfitTokens)
+        }
+        add("Visible prop", sheet.weaponAndPropsTokens)
+        add("Setting", stylePrompt)
+        if let stylePreset, stylePreset.id != "style-reference" { add("Rendering", stylePreset.promptTokens) }
+        add("Profile role context", sheet.portraitRoleContext(profile: profile, restyling: method == .restyle))
         return parts.joined(separator: " ")
     }
+
+    // UserDefaults is documented as thread-safe but not Sendable. This handle is read only
+    // and all compound portrait mutations are serialized by StoryCharacterVisualStore.
+    private struct PortraitPreferences: @unchecked Sendable { let value: UserDefaults }
 
     public static func generateCharacterPortrait(for sheet: StoryCharacterVisualSheet, stylePrompt: String, configuration: StoryImageModelConfiguration,
                                                 sessionID: UUID, effectiveTurnIndex: Int, directory: URL, defaults: UserDefaults = .standard,
                                                 profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil, automatic: Bool = false,
+                                                method: StoryPortraitMethod = .redesign, styling: String = "", asCandidate: Bool = false,
+                                                allowTextFallback: Bool = false, allowSizeFallback: Bool = false,
+                                                onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                                onSubmission: (@Sendable () async -> Void)? = nil,
+                                                sourceCheck: (@Sendable () async throws -> Void)? = nil,
                                                 fetch: Fetch? = nil) async throws -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
         try Task.checkCancellation()
-        if automatic, !StoryImageRuntimeSettings.autoGenerateEnabled(defaults: defaults) { throw CancellationError() }
+        if automatic && (!StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) ||
+                         profile?.pureTavernPreference == true || method != .redesign) {
+            throw CancellationError()
+        }
+        guard method != .legacy, method != .upload, sheet.portraitCandidate == nil else { throw StoryPortraitIssue.stale }
         let wasStored = try StoryCharacterVisualStore.beginPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, automatic: automatic, defaults: defaults)
         defer { StoryCharacterVisualStore.endPortrait(sheet, sessionID: sessionID) }
-        let prompt = characterPortraitPrompt(for: sheet, stylePrompt: stylePrompt, profile: profile, stylePreset: stylePreset)
+        let prompt = characterPortraitPrompt(for: sheet, stylePrompt: stylePrompt, profile: profile,
+                                             stylePreset: stylePreset, method: method, styling: styling,
+                                             direction: StoryWorldSettings.load(defaults: defaults).portraitPrompt)
         let portrait = portraitConfiguration(for: configuration)
-        let paths = sheet.referenceImagePath.flatMap { $0.isEmpty ? nil : [$0] } ?? []
-        let operation: @Sendable () async throws -> Data = {
-            let refs = loadReferenceImageData(from: paths)
-            return try await perform(prompt: prompt, configuration: portrait, fetch: fetch, references: refs,
-                                     fallbackSize: paths.isEmpty && portrait.size != configuration.size ? configuration.size : nil)
+        let preferences = PortraitPreferences(value: defaults)
+        let checkReferences: @Sendable () throws -> Void = {
+            if method.usesReference && !StoryInlineImageGuidance.sendReferenceImages(defaults: preferences.value) {
+                throw StoryPortraitIssue.referencesDisabled
+            }
         }
-        let data = try await (fetch != nil ? operation() : StoryImageGenerationLimiter.shared.run(operation))
+        let operation: @Sendable () async throws -> StoryImageDelivery = {
+            try checkReferences()
+            var paths: [String] = []
+            if method.usesReference {
+                guard let path = sheet.portraitReferencePath else { throw StoryPortraitIssue.missing }
+                paths = [path]
+            }
+            let useOldSize = !automatic && allowSizeFallback && !sheet.isFirstPortraitForNewBody &&
+                paths.isEmpty && portrait.size != configuration.size
+            let label = "Preserve \(sheet.name)'s facial identity and proportions only. Follow the written design for the current look."
+            return try await perform(prompt: prompt, configuration: portrait, fetch: fetch, referenceImagePaths: paths,
+                                     fallbackSize: useOldSize ? configuration.size : nil, labels: paths.isEmpty ? [] : [label],
+                                     allowTextFallback: !automatic && allowTextFallback, automatic: automatic,
+                                     sessionID: sessionID, turn: effectiveTurnIndex, portrait: true,
+                                     onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
+                                     admissionCheck: {
+                try checkReferences()
+                try StoryCharacterVisualStore.checkPortraitAdmission(sheet, sessionID: sessionID, profile: profile,
+                                                                     stylePreset: stylePreset, wasStored: wasStored,
+                                                                     automatic: automatic, defaults: preferences.value)
+            }, sourceCheck: sourceCheck, beforeSend: {
+                try checkReferences()
+                try StoryCharacterVisualStore.willSendPortrait(sheet, sessionID: sessionID, profile: profile,
+                                                              stylePreset: stylePreset, wasStored: wasStored, automatic: automatic,
+                                                              turn: effectiveTurnIndex, defaults: preferences.value)
+            })
+        }
+        do {
+            let delivery = try await operation()
+            try Task.checkCancellation()
+            try await sourceCheck?()
+            return try publishPortrait(delivery.imageData, sheet: sheet, sessionID: sessionID, turn: effectiveTurnIndex,
+                                       directory: directory, defaults: defaults, profile: profile, stylePreset: stylePreset,
+                                       wasStored: wasStored, method: method, prompt: delivery.submittedPrompt,
+                                       receipt: delivery.referenceReceipt, asCandidate: asCandidate)
+        } catch {
+            if wasStored {
+                StoryCharacterVisualStore.failPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
+                                                       turn: effectiveTurnIndex, method: method, prompt: prompt, styling: styling,
+                                                       error: error, defaults: defaults)
+            }
+            throw error
+        }
+    }
+
+    public static func importPortraitCandidate(data: Data, sheet: StoryCharacterVisualSheet, sessionID: UUID, turn: Int,
+                                               directory: URL = StoryPortraitFiles.directory,
+                                               defaults: UserDefaults = .standard) async throws -> StoryCharacterVisualSheet {
         try Task.checkCancellation()
-        if automatic, !StoryImageRuntimeSettings.autoGenerateEnabled(defaults: defaults) { throw CancellationError() }
+        guard sheet.portraitCandidate == nil else { throw StoryPortraitIssue.stale }
+        let stored = try StoryCharacterVisualStore.beginPortrait(sheet, sessionID: sessionID, profile: nil, stylePreset: nil,
+                                                                automatic: false, defaults: defaults)
+        defer { StoryCharacterVisualStore.endPortrait(sheet, sessionID: sessionID) }
+        return try publishPortrait(data, sheet: sheet, sessionID: sessionID, turn: turn, directory: directory,
+                                   defaults: defaults, profile: nil, stylePreset: nil, wasStored: stored,
+                                   method: .upload, prompt: nil, receipt: nil, asCandidate: true).updatedSheet
+    }
+
+    private static func publishPortrait(_ data: Data, sheet: StoryCharacterVisualSheet, sessionID: UUID, turn: Int,
+                                        directory: URL, defaults: UserDefaults, profile: StoryCharacterProfile?,
+                                        stylePreset: StoryImageStylePreset?, wasStored: Bool, method: StoryPortraitMethod,
+                                        prompt: String?, receipt: StoryImageReferenceReceipt?, asCandidate: Bool) throws
+        -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
+        guard StoryPortraitFiles.isImage(data) else { throw StoryPortraitIssue.invalidImage }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Immutable filenames: a new portrait must never overwrite an earlier fork's image.
         let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(imageFormat(data))
         try data.write(to: url, options: .atomic)
         do {
-            let updated = try StoryCharacterVisualStore.finishPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, wasStored: wasStored, path: url.path, turn: effectiveTurnIndex, defaults: defaults)
+            let updated = try StoryCharacterVisualStore.finishPortrait(sheet, sessionID: sessionID, profile: profile,
+                                                                      stylePreset: stylePreset, wasStored: wasStored,
+                                                                      path: url.path, turn: turn, method: method, prompt: prompt,
+                                                                      receipt: receipt, asCandidate: asCandidate, defaults: defaults)
             return (data, url.path, updated)
         } catch {
-            try FileManager.default.removeItem(at: url) // Only our unpublished UUID-named file.
+            try? FileManager.default.removeItem(at: url) // Only our unpublished UUID-named file.
             throw error
         }
     }
@@ -348,32 +520,103 @@ public enum StoryImageGenerator {
         }
     }
 
+    /// Pause at the session scheduler first. A paused story must leave the image
+    /// slots available to other stories and to explicit manual requests.
+    static func submitImage(sessionID: UUID, turn: Int?, portrait: Bool, automatic: Bool,
+                            scheduler: StoryTaskScheduler = .shared, limiter: StoryImageGenerationLimiter = .shared,
+                            onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                            admissionCheck: (@Sendable () async throws -> Void)? = nil,
+                            operation: @escaping @Sendable () async throws -> Data) async throws -> Data {
+        try await scheduler.run(portrait ? .portrait : .illustration, sessionID: sessionID,
+                                turn: turn, automatic: automatic, admissionCheck: admissionCheck) {
+            try await limiter.run(onQueueStateChange: onQueueStateChange, operation)
+        }
+    }
+
+    /// Only a rejected generation POST can authorize a second attempt.
+    /// Never reinterpret a failed download or a bad response as a generation refusal.
+    private enum AuthorizedFallback: Error { case text(Int), originalSize }
+
     private static func perform(prompt: String, configuration: StoryImageModelConfiguration,
-                                fetch: Fetch?, probeKey: String? = nil, references: [Data] = [], fallbackSize: String? = nil) async throws -> Data {
+                                fetch: Fetch?, probeKey: String? = nil, referenceImageData: [Data] = [],
+                                referenceImagePaths: [String] = [], fallbackSize: String? = nil,
+                                labels: [String] = [], allowTextFallback: Bool = false, automatic: Bool = false,
+                                sessionID: UUID? = nil, turn: Int? = nil, portrait: Bool = false,
+                                onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                onSubmission: (@Sendable () async -> Void)? = nil,
+                                admissionCheck: (@Sendable () throws -> Void)? = nil,
+                                sourceCheck: (@Sendable () async throws -> Void)? = nil,
+                                beforeSend: (@Sendable () throws -> Void)? = nil) async throws -> StoryImageDelivery {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
         guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
         else { throw StoryModelVaultError.invalidEndpoint }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
         let needsApproval = endpoint.scheme?.lowercased() == "http"
-        let key = try probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
         let send: Fetch = fetch ?? { request in
             try await networkFetch(request, classifyMismatch: probeKey != nil && request.httpMethod == "POST")
         }
-        var request = StoryModelSessionPolicy.request(to: endpoint, key: fetch == nil ? key : "")
-        request.timeoutInterval = 120
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let requested = referenceImageData.count + referenceImagePaths.count
         let chat = endpoint.path.hasSuffix("/chat/completions")
-        func body(including images: [Data], size: String) throws -> Data {
-            let urls = images.prefix(2).map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
+        func post(attach: Bool, size: String) async throws -> Data {
+            let work: @Sendable () async throws -> Data = {
+                await onSubmission?()
+                try Task.checkCancellation()
+                if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
+                // Load files only after both queues. Waiting jobs must neither retain
+                // base64 copies of large images nor upload a since-deleted local photo.
+                let images = attach ? referenceImageData + loadReferenceImageData(from: referenceImagePaths) : []
+                guard !attach || (images.count == requested &&
+                    images.allSatisfy({ !$0.isEmpty && (!portrait || StoryPortraitFiles.isImage($0)) })) else {
+                    throw StoryPortraitIssue.missing
+                }
+                let bytes = try body(including: images, size: size)
+                try await sourceCheck?()
+                try Task.checkCancellation()
+                // A queued job must not keep using a credential after a configuration change.
+                let key = try probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
+                var request = StoryModelSessionPolicy.request(to: endpoint, key: fetch == nil ? key : "")
+                request.timeoutInterval = 120
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = bytes
+                try beforeSend?()
+                if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
+                let response: Data
+                do { response = try await send(request) }
+                catch StoryModelTransportError.http(let status) where attach && [400, 413, 415, 422].contains(status) {
+                    guard allowTextFallback else { throw StoryPortraitIssue.rejected(status) }
+                    throw AuthorizedFallback.text(status)
+                } catch StoryModelTransportError.http(let status)
+                    where !chat && requested == 0 && fallbackSize != nil && fallbackSize != size && [400, 422].contains(status) {
+                    throw AuthorizedFallback.originalSize
+                }
+                try Task.checkCancellation()
+                let image = try await decodeImage(response, endpoint: endpoint, chat: chat, probing: probeKey != nil, send: send)
+                guard !portrait || StoryPortraitFiles.isImage(image) else { throw StoryPortraitIssue.invalidImage }
+                return image
+            }
+            guard let sessionID, fetch == nil else { return try await work() }
+            return try await submitImage(sessionID: sessionID, turn: turn, portrait: portrait, automatic: automatic,
+                                         onQueueStateChange: onQueueStateChange, admissionCheck: {
+                if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
+                try await sourceCheck?()
+                try admissionCheck?()
+            }, operation: work)
+        }
+        @Sendable func label(_ index: Int) -> String {
+            if labels.indices.contains(index) { return "Reference #\(index + 1): \(labels[index])" }
+            return "Reference #\(index + 1) belongs to subject \(index + 1). Use facial identity only. Follow the current scene for clothes, hair, pose, camera and setting."
+        }
+        @Sendable func body(including images: [Data], size: String) throws -> Data {
+            let urls = images.map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
             var json: [String: Any] = ["model": configuration.model]
             if chat {
                 var content: Any = prompt
                 if !urls.isEmpty {
                     var parts: [[String: Any]] = [["type": "text", "text": prompt]]
                     for (index, url) in urls.enumerated() {
-                        parts.append(["type": "text", "text": "Reference #\(index + 1) belongs to subject \(index + 1) in the scene description. Use its facial proportions, hair and garment colors for this subject only. Stage the pose, camera and setting from the written scene."])
+                        parts.append(["type": "text", "text": label(index)])
                         parts.append(["type": "image_url", "image_url": ["url": url]])
                     }
                     content = parts
@@ -381,7 +624,7 @@ public enum StoryImageGenerator {
                 json["messages"] = [["role": "user", "content": content]]
                 json["stream"] = false
             } else {
-                json["prompt"] = prompt
+                json["prompt"] = ([prompt] + urls.indices.map(label)).joined(separator: "\n")
                 json["size"] = size
                 json["quality"] = configuration.quality
                 json["style"] = configuration.style
@@ -389,20 +632,28 @@ public enum StoryImageGenerator {
             }
             return try JSONSerialization.data(withJSONObject: json)
         }
-        request.httpBody = try body(including: references, size: configuration.size)
-        let response: Data
-        do { response = try await send(request) }
-        catch StoryModelTransportError.http(let status) where !references.isEmpty && [400, 413, 415, 422].contains(status) {
-            // Only replay a rejected POST, never an ambiguous network failure or failed CDN download.
+        let image: Data
+        var rejectedStatus: Int?
+        do { image = try await post(attach: requested > 0, size: configuration.size) }
+        catch AuthorizedFallback.text(let status) {
             try Task.checkCancellation()
-            request.httpBody = try body(including: [], size: configuration.size)
-            response = try await send(request)
-        } catch StoryModelTransportError.http(let status) where !chat && references.isEmpty && fallbackSize != nil && [400, 422].contains(status) {
+            rejectedStatus = status
+            image = try await post(attach: false, size: configuration.size)
+        } catch AuthorizedFallback.originalSize {
             try Task.checkCancellation()
-            request.httpBody = try body(including: [], size: fallbackSize ?? configuration.size)
-            response = try await send(request)
+            image = try await post(attach: false, size: fallbackSize ?? configuration.size)
         }
         try Task.checkCancellation()
+        let receipt = StoryImageReferenceReceipt(requested: requested, sent: requested,
+                                                 accepted: requested > 0 && rejectedStatus == nil,
+                                                 rejectedStatus: rejectedStatus)
+        let submitted = rejectedStatus == nil ? ([prompt] + (0..<requested).map(label)).joined(separator: "\n") : prompt
+        return StoryImageDelivery(imageData: image, referenceReceipt: receipt, submittedPrompt: submitted)
+    }
+
+    /// Keep the image slot and the original task alive through the provider's
+    /// download, so a missing CDN asset cannot show up as a successful drawing.
+    private static func decodeImage(_ response: Data, endpoint: URL, chat: Bool, probing: Bool, send: Fetch) async throws -> Data {
         let item: Item
         if chat {
             guard let extracted = chatImage(in: response) else { throw StoryModelTransportError.malformed }
@@ -415,17 +666,19 @@ public enum StoryImageGenerator {
         }
         if let encoded = item.b64_json {
             let compact = encoded.filter { !$0.isWhitespace }
-            if let image = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), !image.isEmpty { return image }
+            if let image = Data(base64Encoded: compact, options: .ignoreUnknownCharacters), !image.isEmpty {
+                return image
+            }
         }
         guard let url = item.url, !(url.host ?? "").isEmpty, url.user == nil, url.password == nil,
-              url.scheme?.lowercased() == "https" || (!chat && needsApproval && url.absoluteString == endpoint.absoluteString)
+              url.scheme?.lowercased() == "https" || (!chat && endpoint.scheme?.lowercased() == "http" && url.absoluteString == endpoint.absoluteString)
         else { throw StoryModelTransportError.malformed }
         // A URL response is a separate GET (often a signed CDN URL), never a replay of the authorized POST.
         var download = StoryModelSessionPolicy.request(to: url, key: "")
         download.timeoutInterval = 120
         let image: Data
         do { image = try await send(download) }
-        catch StoryModelTransportError.http(404) where probeKey != nil {
+        catch StoryModelTransportError.http(404) where probing {
             // The generation POST succeeded. A missing CDN asset is not a missing generation route.
             throw ProbeDownloadError.notFound
         }
@@ -606,13 +859,41 @@ public actor StoryImageGenerationLimiter {
 
 public enum StoryImageRuntimeSettings {
     public static let autoGenerateKey = "story.image.autoGenerateEnabled"
+    public static let autoPortraitKey = "story.image.autoFirstPortraitEnabled"
+    public static let didChange = Notification.Name("YueJing.story.imagePreferencesChanged")
     public static let maxConcurrentKey = "story.image.maxConcurrent"
+    private static let migration = NSLock()
+    private static let pureTavernSessions = OSAllocatedUnfairLock(initialState: Set<UUID>())
+    public static func setPureTavern(_ pure: Bool, sessionID: UUID) {
+        pureTavernSessions.withLock { sessions in
+            if pure { _ = sessions.insert(sessionID) }
+            else { _ = sessions.remove(sessionID) }
+        }
+    }
+    public static func autoPortraitAllowed(sessionID: UUID, defaults: UserDefaults = .standard) -> Bool {
+        !pureTavernSessions.withLock { $0.contains(sessionID) } && autoPortraitEnabled(defaults: defaults)
+    }
 
     public static func autoGenerateEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: autoGenerateKey) == nil || defaults.bool(forKey: autoGenerateKey)
     }
     public static func setAutoGenerateEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        _ = autoPortraitEnabled(defaults: defaults)
         defaults.set(enabled, forKey: autoGenerateKey)
+    }
+    /// Snapshot the previous shared option exactly once before either control can be changed.
+    public static func autoPortraitEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if let value = defaults.object(forKey: autoPortraitKey) as? Bool { return value }
+        return migration.withLock {
+            if let value = defaults.object(forKey: autoPortraitKey) as? Bool { return value }
+            let value = autoGenerateEnabled(defaults: defaults)
+            defaults.set(value, forKey: autoPortraitKey)
+            return value
+        }
+    }
+    public static func setAutoPortraitEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: autoPortraitKey)
+        if defaults === UserDefaults.standard { NotificationCenter.default.post(name: didChange, object: nil) }
     }
     public static func maxConcurrent(defaults: UserDefaults = .standard) -> Int {
         defaults.object(forKey: maxConcurrentKey) == nil ? 2 : min(4, max(1, defaults.integer(forKey: maxConcurrentKey)))

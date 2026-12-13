@@ -13,6 +13,8 @@ enum StoryTavernLiveImport {
             live = ["user_avatar"]
         case "__stGroupModule":
             live = ["is_group_generating"]
+        case "__stAuthorsNoteModule":
+            live = ["shouldWIAddPrompt"]
         default: return nil
         }
         guard spec.hasPrefix("{"), spec.hasSuffix("}"), live.contains(where: { spec.contains($0) }) else { return nil }

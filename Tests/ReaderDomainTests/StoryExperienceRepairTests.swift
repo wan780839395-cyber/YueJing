@@ -163,7 +163,8 @@ struct StoryExperienceRepairTests {
         let originalStyles = ["default", "anime-cel", "painterly-fantasy", "guofeng-ink", "cinematic-live",
                               "watercolor-ln", "gothic-oil", "cyberpunk-neon", "retro-film"]
         let initialStyles = Store.allPresets(defaults: defaults)
-        #expect(initialStyles.map(\.id) == originalStyles + ["nextgen-3d-cg"])
+        #expect(initialStyles.map(\.id) == originalStyles + ["nextgen-3d-cg", "guofeng-paint", "anime-drawn",
+                                                            "korean-illustration", "oil-classic", "style-reference"])
         #expect(initialStyles.allSatisfy { $0.isBuiltIn })
         #expect(Store.selectedStyleID(defaults: defaults) == "default")
         Store.selectStyle(id: "nextgen-3d-cg", defaults: defaults)

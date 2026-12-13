@@ -1,0 +1,311 @@
+import ReaderDomain
+import SwiftUI
+
+/// Retain one immutable source until a modal editor is saved or closed. Keeping
+/// the complete value out of the navigation path is important on older SwiftUI.
+@MainActor
+final class StoryPersonPage {
+    let source: StoryPeopleSnapshot
+    let sheet: StoryCharacterVisualSheet
+    var id: UUID { sheet.id }
+
+    init?(id: UUID, source: StoryPeopleSnapshot?) {
+        guard let source, let sheet = source.directory.people[id] else { return nil }
+        self.source = source
+        self.sheet = sheet
+    }
+}
+
+@MainActor
+struct StoryPersonDetail: View {
+    let personID: UUID
+    @ObservedObject var model: StoryPeopleModel
+
+    var body: some View {
+        Group {
+            if let page = StoryPersonPage(id: personID, source: model.snapshot) {
+                StoryPersonProfile(page: page, model: model)
+                    .navigationTitle(page.sheet.name)
+                    .navigationBarTitleDisplayMode(.inline)
+            } else if model.snapshot == nil {
+                ProgressView("打开人物档案")
+            } else {
+                Text("当前剧情中暂无此人。").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct StoryPersonProfile: View {
+    private enum Panel: String, CaseIterable {
+        case profile = "档案", status = "近况", bonds = "羁绊", history = "经历"
+    }
+
+    private struct Route: Identifiable {
+        let id = UUID()
+        enum Content { case edit, bond(UUID?), portrait }
+        let content: Content
+        let page: StoryPersonPage
+    }
+
+    let page: StoryPersonPage
+    @ObservedObject var model: StoryPeopleModel
+    @Environment(\.displayScale) private var displayScale
+    @State private var panel: Panel = .profile
+    @State private var route: Route?
+    @State private var error: String?
+    @State private var mutation: Task<Void, Never>?
+    @State private var latestMention = 0
+
+    var body: some View {
+        List {
+            header
+            Section {
+                switch panel {
+                case .profile: StoryPersonFacts(page: page)
+                case .status: StoryPersonStatus(page: page)
+                case .bonds:
+                    StoryPersonBonds(page: page) { id in route = Route(content: .bond(id), page: page) }
+                case .history: StoryPersonHistory(page: page, model: model, latest: latestMention)
+                }
+            } header: {
+                Picker("人物详情", selection: $panel) {
+                    ForEach(Panel.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+                }
+                .pickerStyle(.segmented)
+                .textCase(nil)
+            }
+            if panel == .profile && !page.sheet.dossier.isArchived && page.sheet.dossier.life != .deceased {
+                Section { StoryWorldAssistButton(sessionID: model.session.id, characterID: page.id) }
+            }
+            if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .scrollContentBackground(.hidden)
+        .background(model.appearance.page.ignoresSafeArea())
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("编辑") { route = Route(content: .edit, page: page) }
+                    .disabled(model.saving)
+                    .accessibilityIdentifier("story.people.edit")
+            }
+        }
+        .sheet(item: $route, onDismiss: { model.refresh() }) { value in
+            switch value.content {
+            case .edit: StoryPersonForm(page: value.page, model: model)
+            case .bond(let other): StoryPersonBondForm(page: value.page, model: model, target: other)
+            case .portrait: model.studio(for: value.page.sheet)
+            }
+        }
+        .onDisappear { mutation?.cancel() }
+        .task(id: panel == .history ? page.source.id : nil) {
+            guard panel == .history else { return }
+            let value = await StoryHandFanCharacterDeckOverlay.findLastMention(
+                names: page.source.directory.unambiguousNames(for: page.id), turns: model.turns)
+            guard !Task.isCancelled else { return }
+            latestMention = value
+        }
+    }
+
+    private var header: some View {
+        Section {
+            HStack(alignment: .top, spacing: 16) {
+                Button { route = Route(content: .portrait, page: page) } label: {
+                    StoryCachedLocalImageView(path: page.sheet.portraitDisplayPath, maxPixelSize: Int(144 * displayScale),
+                                              alignment: .top) {
+                        ZStack {
+                            LinearGradient(colors: [model.appearance.accentSoft, model.appearance.elevatedSurface],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                            Text(String(page.sheet.name.prefix(1))).font(.system(.largeTitle, design: .serif))
+                        }
+                    }
+                    .frame(width: 96, height: 128)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("形象演变与定妆")
+                StoryPersonSummary(page: page)
+            }
+            StoryPortraitStatusLine(sessionID: model.session.id, sheet: page.sheet, appearance: model.appearance)
+            Button("形象演变与定妆") { route = Route(content: .portrait, page: page) }
+                .accessibilityIdentifier("story.people.portraits")
+            if !page.sheet.isProtagonist {
+                HStack(spacing: 16) {
+                    Button { change(\.isPinned) } label: {
+                        Label(page.sheet.dossier.isPinned ? "取消置顶" : "置顶", systemImage: "pin")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("story.people.pin")
+                    Spacer()
+                    Button { change(\.isArchived) } label: {
+                        Label(page.sheet.dossier.isArchived ? "移出收纳" : "收纳", systemImage: "archivebox")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("story.people.archive")
+                }
+                .buttonStyle(.borderless)
+                .disabled(model.saving)
+            }
+        } footer: {
+            if page.sheet.dossier.life == .deceased { Text("故人册保留此人的形象、关系和经历。") }
+            else if page.sheet.dossier.isArchived { Text("已收纳。移出收纳后，置顶、在场与同行人物会回到手牌。") }
+        }
+    }
+
+    private func change(_ field: WritableKeyPath<StoryPersonDossier, Bool>) {
+        guard var replacement = page.source.projected[page.id], !model.saving else { return }
+        replacement.dossier[keyPath: field].toggle()
+        error = nil
+        mutation = Task { @MainActor in
+            do { try await model.save(replacement, basedOn: page.source) }
+            catch is CancellationError { return }
+            catch { self.error = StoryPeopleModel.message(for: error) }
+        }
+    }
+}
+
+@MainActor
+private struct StoryPersonSummary: View {
+    let page: StoryPersonPage
+    var body: some View {
+        let d = page.sheet.dossier
+        VStack(alignment: .leading, spacing: 6) {
+            Text(page.sheet.name).font(.system(.title3, design: .serif).weight(.semibold))
+            let social = [d.faction, d.identity.isEmpty ? page.sheet.roleTag : d.identity].filter { !$0.isEmpty }
+            if !social.isEmpty { Text(social.joined(separator: " · ")).font(.subheadline) }
+            let identity = [d.gender, d.species, d.realm].filter { !$0.isEmpty }
+            if !identity.isEmpty { Text(identity.joined(separator: " · ")).font(.footnote).foregroundStyle(.secondary) }
+            if !page.sheet.isProtagonist { Text("羁绊 · " + page.sheet.favorabilityTier.displayTitle).font(.footnote) }
+            if d.life != .unknown && d.life != .alive { Text(d.life.title).font(.caption.weight(.semibold)) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+@MainActor
+private struct StoryPersonFacts: View {
+    let page: StoryPersonPage
+
+    var body: some View {
+        let sheet = page.sheet
+        if !sheet.aliases.isEmpty { StoryPersonLine(title: "已知别名", text: sheet.aliases.joined(separator: "、")) }
+        if !sheet.dossier.groups.isEmpty { StoryPersonLine(title: "分组", text: sheet.dossier.groups.joined(separator: "、")) }
+        ForEach(StoryPersonField.sections.indices.dropLast(), id: \.self) { index in
+            let section = StoryPersonField.sections[index]
+            let filled = section.fields.filter { !sheet.dossier[$0].isEmpty }
+            if !filled.isEmpty {
+                DisclosureGroup(section.title) {
+                    ForEach(filled, id: \.self) { field in
+                        if let fact = sheet.dossier.fact(field) {
+                            let badge = sheet.dossier.isLocked(field) ? " · 已锁定" : ""
+                            StoryPersonLine(title: field.title + " · " + fact.origin.title + badge, text: fact.value)
+                        }
+                    }
+                }
+            }
+        }
+        ForEach(sheet.dossier.customFields.keys.sorted(), id: \.self) { key in
+            StoryPersonLine(title: key, text: sheet.dossier.customFields[key] ?? "")
+        }
+        StoryPersonLine(title: "形象", text: sheet.appearanceTokens)
+        if sheet.bodyIdentity == nil { StoryPersonLine(title: "备注", text: sheet.notes) }
+    }
+}
+
+@MainActor
+private struct StoryPersonStatus: View {
+    let page: StoryPersonPage
+
+    var body: some View {
+        let sheet = page.sheet
+        let d = sheet.dossier
+        StoryPersonLine(title: "生死", text: d.life.title)
+        if d.life != .deceased {
+            StoryPersonLine(title: "在场", text: d.presence.title)
+            if !sheet.isProtagonist { StoryPersonLine(title: "同行", text: d.companionship.title) }
+        }
+        ForEach(StoryPersonField.sections.last?.fields ?? [], id: \.self) { field in
+            StoryPersonLine(title: field.title, text: d[field])
+        }
+        StoryPersonLine(title: "衣着", text: sheet.outfitTokens)
+        StoryPersonLine(title: "随身物品", text: sheet.weaponAndPropsTokens)
+        StoryPersonLine(title: "最近变化", text: sheet.lastChangeNote)
+    }
+}
+
+@MainActor
+private struct StoryPersonBonds: View {
+    let page: StoryPersonPage
+    let edit: (UUID?) -> Void
+
+    var body: some View {
+        if !page.sheet.isProtagonist {
+            StoryPersonLine(title: "对主角的印象", text: page.sheet.favorabilityImpression)
+            StoryPersonLine(title: "变化缘由", text: page.sheet.favorabilityReason)
+        }
+        ForEach(page.sheet.dossier.relations.keys.sorted { $0.uuidString < $1.uuidString }, id: \.self) { id in
+            if let other = page.source.directory.people[id], let bond = page.sheet.dossier.relations[id] {
+                VStack(alignment: .leading) {
+                    NavigationLink(value: id) { Text(other.name).font(.headline) }
+                    Text(bond.description).font(.subheadline)
+                    Button("编辑关系") { edit(id) }.buttonStyle(.borderless).frame(minHeight: 44)
+                }
+            }
+        }
+        if page.source.directory.count > 1 {
+            Button("记录一段关系") { edit(nil) }.accessibilityIdentifier("story.people.bond")
+        }
+    }
+}
+
+@MainActor
+private struct StoryPersonHistory: View {
+    let page: StoryPersonPage
+    @ObservedObject var model: StoryPeopleModel
+    let latest: Int
+
+    var body: some View {
+        let d = page.sheet.dossier
+        if let first = d.firstSeenTurn { milestone("初识", turn: first) }
+        if let last = d.lastSeenTurn, last != d.firstSeenTurn { milestone("最近登场", turn: last) }
+        if latest > 0, latest != d.lastSeenTurn { milestone("最近提及", turn: latest) }
+        ForEach(d.history.reversed()) { entry in
+            VStack(alignment: .leading, spacing: 6) {
+                milestone(entry.origin.title, turn: entry.turn)
+                if let target = entry.targetID, let other = page.source.directory.people[target] {
+                    Text("与" + other.name).font(.caption.weight(.medium))
+                }
+                if !entry.summary.isEmpty { Text(entry.summary).font(.subheadline) }
+                if !entry.reason.isEmpty { Text(entry.reason).font(.footnote).foregroundStyle(.secondary) }
+            }
+        }
+        if d.firstSeenTurn == nil && d.lastSeenTurn == nil && latest == 0 && d.history.isEmpty {
+            Text("尚未记录公开经历。").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func milestone(_ title: String, turn: Int) -> some View {
+        let label = title + (turn > 0 ? " · 第\(turn)幕" : " · 开局")
+        if let jump = model.jump, turn > 0, page.source.visibleTurns.contains(turn) {
+            Button { jump(turn) } label: { Label(label, systemImage: "arrow.uturn.backward") }
+                .buttonStyle(.borderless)
+                .frame(minHeight: 44)
+                .accessibilityLabel("回看" + label)
+        } else { Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary) }
+    }
+}
+
+@MainActor
+private struct StoryPersonLine: View {
+    let title: String
+    let text: String
+
+    var body: some View {
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}

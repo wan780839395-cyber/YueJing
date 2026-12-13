@@ -19,76 +19,137 @@ enum StoryTavernBundleAssets {
         case "js", "mjs", "": regex = js
         default: return []
         }
-        let root = manifest.deletingLastPathComponent()
-        let rootPath = root.path == "/" ? "/" : root.path + "/"
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-            guard let reference = (1..<match.numberOfRanges).compactMap({ index -> Int? in
-                match.range(at: index).location == NSNotFound ? nil : index
-            }).first, let span = Range(match.range(at: reference), in: text) else { return nil }
-            // The local mount serves the same stored path for cache-busted
-            // and fragment references. Never forward their parameters.
+            guard let reference = (1..<match.numberOfRanges).first(where: { match.range(at: $0).location != NSNotFound }),
+                  let span = Range(match.range(at: reference), in: text) else { return nil }
+            let template = regex === js && reference == 1
             var name = String(text[span].prefix { $0 != "?" && $0 != "#" })
-            guard !name.isEmpty, !name.contains(":"), !name.contains("$"), !name.contains("{"),
-                  !name.contains("\\") else { return nil }
-            var base = source
-            if regex === js && reference == 1 {
-                base = manifest
-                if (name as NSString).pathExtension.isEmpty { name += ".html" }
-            }
-            while name.hasPrefix("./") { name.removeFirst(2) }
-            if name.hasPrefix("/scripts/extensions/") || name.hasPrefix("scripts/extensions/") {
-                let parts = name.split(separator: "/").dropFirst(2)
-                let path = parts.first == "third-party" ? parts.dropFirst() : parts
-                guard let rawFolder = path.first, let folder = String(rawFolder).removingPercentEncoding,
-                      !folder.isEmpty, folder != ".", folder != "..", !folder.contains("/"), !folder.contains("\\"),
-                      aliases.contains(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) else { return nil }
-                name = path.dropFirst().joined(separator: "/")
-                base = manifest
-            }
-            guard !name.hasPrefix("/"), let url = StoryTavernRemoteInstaller.resourceURL(name, relativeTo: base)?.standardized,
-                  url.scheme == manifest.scheme, url.host == manifest.host, url.port == manifest.port,
-                  url.user == nil, url.password == nil, url.path.hasPrefix(rootPath),
+            if template && (name as NSString).pathExtension.isEmpty { name += ".html" }
+            guard let url = localURL(name, source: template ? manifest : source, manifest: manifest, aliases: aliases),
                   types.contains(url.pathExtension.lowercased()) else { return nil }
             return url
         }
     }
 
-    /// Templates and images can reference further styles or images. Retain the
-    /// module graph even when an optional image is absent and report partial assets.
-    static func collect(
-        initial: [URL], manifest: URL, aliases: [String], files: [String: Data],
-        usedBytes: Int, fetch: StoryTavernRemoteInstaller.Fetch
-    ) async throws -> (extra: [String: Data], missing: Int) {
-        var queue = initial
-        var cursor = 0
-        var seen = Set(files.keys)
-        var extra: [String: Data] = [:]
-        var total = usedBytes
-        var missing = 0
-        while cursor < queue.count {
-            try Task.checkCancellation()
-            let item = queue[cursor]
-            cursor += 1
-            guard seen.insert(item.path).inserted else { continue }
-            do {
-                let data = try await fetch(item)
-                try Task.checkCancellation()
-                guard data.count <= StoryPluginBundleStorage.maxBundleBytes - total else {
-                    throw URLError(.dataLengthExceedsMaximum)
+    // A srcdoc/Blob document cannot resolve a server-root URL through
+    // window.fetch. Capture only real attributes on resource-bearing tags.
+    private static let tag = try! NSRegularExpression(
+        pattern: #"(?is)<!--.*?-->|<(script|link|iframe|img|source|video|audio|track|embed)(?=[\s/>])[^<>]*+>"#
+    )
+    private static let attribute = try! NSRegularExpression(
+        pattern: #"(?is)\s+([a-z][\w:.-]*)\s*=\s*(?:\\?"([^"<>]*?)\\?"|\\?'([^'<>]*?)\\?'|([^\s"'<>\x60=]+))"#
+    )
+    private static let scriptTypes: Set<String> = [
+        "", "module", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript"
+    ]
+
+    struct PageLink {
+        let span: NSRange
+        let target: URL
+        let script: Bool
+        let needsAddress: Bool
+    }
+
+    static func pageLinks(_ text: String, source: URL, manifest: URL, aliases: [String]) -> [PageLink] {
+        let embedded: Bool
+        switch source.pathExtension.lowercased() {
+        case "js", "mjs", "": embedded = true
+        case "html", "htm", "hbs", "handlebars": embedded = false
+        default: return []
+        }
+        guard text.utf8.contains(60) else { return [] }
+        let matches = tag.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let tags = embedded ? StoryTavernModuleSyntax.literalMarkup(in: text, candidates: matches) : matches
+        var links: [PageLink] = []
+        for tag in tags {
+            guard let kindRange = Range(tag.range(at: 1), in: text), let tagRange = Range(tag.range, in: text) else { continue }
+            let kind = text[kindRange].lowercased()
+            let markup = String(text[tagRange])
+            let script = kind == "script"
+            var seen: Set<String> = []
+            var module = false
+            var stylesheet = false
+            var targets: [(NSRange, Substring)] = []
+            for match in attribute.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
+                guard let keyRange = Range(match.range(at: 1), in: markup),
+                      let index = (2...4).first(where: { match.range(at: $0).location != NSNotFound }),
+                      let range = Range(match.range(at: index), in: markup) else { continue }
+                let key = markup[keyRange].lowercased()
+                guard seen.insert(key).inserted else { continue }
+                if script && key == "type" {
+                    let type = markup[range].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    // Data blocks, JSON and templates are not executable page scripts.
+                    if !scriptTypes.contains(type) { targets.removeAll(); break }
+                    module = type == "module"
+                } else if kind == "link" && key == "rel" {
+                    stylesheet = markup[range].lowercased() == "stylesheet"
+                } else if key == (kind == "link" ? "href" : "src") || (kind == "video" && key == "poster") {
+                    targets.append((match.range(at: index), markup[range]))
                 }
-                if ["html", "htm", "hbs", "handlebars", "css"].contains(item.pathExtension.lowercased()) {
-                    guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
-                    queue.append(contentsOf: references(text, source: item, manifest: manifest, aliases: aliases))
+            }
+            for (span, value) in targets {
+                // Preserve the authored query and fragment on the local
+                // address. The fetch is for the file path alone.
+                let raw = String(value.prefix { $0 != "?" && $0 != "#" })
+                let name = embedded ? raw.replacingOccurrences(of: "\\/", with: "/") : raw
+                // Never replace a versioned, integrity-checked, module or
+                // parameterized distribution with a different build.
+                if (script || stylesheet), !module, !seen.contains("integrity"), raw.count == value.count,
+                   let builtin = StoryTavernFrameLibrary.address(for: name, script: script) {
+                    let absolute = NSRange(location: tag.range.location + span.location, length: span.length)
+                    links.append(.init(span: absolute, target: builtin, script: script, needsAddress: true))
+                    continue
                 }
-                extra[item.path] = data
-                total += data.count
-            } catch {
-                try Task.checkCancellation()
-                if error is CancellationError || (error as? URLError)?.code == .cancelled
-                    || (error as? URLError)?.code == .dataLengthExceedsMaximum { throw error }
-                missing += 1
+                guard let url = localURL(name, source: source, manifest: manifest, aliases: aliases) else { continue }
+                let ext = url.pathExtension.lowercased()
+                guard script ? (ext == "js" || ext == "mjs") : types.contains(ext) else { continue }
+                // Relative URLs in file-backed HTML already resolve at the
+                // mounted page. Keep those original bytes intact.
+                let needsAddress = embedded || name.hasPrefix("/scripts/extensions/") ||
+                    name.hasPrefix("scripts/extensions/") || name.hasPrefix("./scripts/extensions/")
+                links.append(.init(span: NSRange(location: tag.range.location + span.location, length: raw.utf16.count),
+                                   target: url, script: script, needsAddress: needsAddress))
             }
         }
-        return (extra, missing)
+        return links
+    }
+
+    private static func localURL(_ raw: String, source: URL, manifest: URL, aliases: [String]) -> URL? {
+        let root = manifest.deletingLastPathComponent().standardized.path
+        let rootPath = root.hasSuffix("/") ? root : root + "/"
+        guard !raw.isEmpty, !raw.contains(":"), !raw.contains("$"), !raw.contains("{"),
+              !raw.contains("\\"), raw.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        var name = raw
+        var base = source
+        while name.hasPrefix("./") { name.removeFirst(2) }
+        if name.hasPrefix("/scripts/extensions/") || name.hasPrefix("scripts/extensions/") {
+            let parts = name.split(separator: "/").dropFirst(2)
+            let path = parts.first == "third-party" ? parts.dropFirst() : parts
+            guard let rawFolder = path.first, let folder = String(rawFolder).removingPercentEncoding,
+                  !folder.isEmpty, folder != ".", folder != "..", !folder.contains("/"), !folder.contains("\\"),
+                  aliases.contains(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) else { return nil }
+            name = path.dropFirst().joined(separator: "/")
+            base = manifest
+        }
+        // URL.standardized clamps extra parents at a website root. Check
+        // each component before resolving, including a root-level manifest.
+        let directory = base.deletingLastPathComponent().standardized.path
+        let relative = directory == root ? "" : String(directory.dropFirst(rootPath.count))
+        var depth = relative.split(separator: "/").count
+        for token in name.split(separator: "/") {
+            if token == ".." {
+                guard depth > 0 else { return nil }
+                depth -= 1
+            } else if token != "." {
+                depth += 1
+            }
+        }
+        guard !name.hasPrefix("/"), let url = StoryTavernRemoteInstaller.resourceURL(name, relativeTo: base)?.standardized,
+              url.scheme == manifest.scheme, url.host == manifest.host, url.port == manifest.port,
+              url.user == nil, url.password == nil, url.path.hasPrefix(rootPath),
+              !url.path.dropFirst(rootPath.count).split(separator: "/").contains(where: {
+                  ["server", "server-plugins"].contains($0.lowercased())
+              }) else { return nil }
+        return url
     }
 }

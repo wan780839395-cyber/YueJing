@@ -4,6 +4,15 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// Owned by one presentation. A suggested URL never starts a download.
+struct StoryPluginWorkshopOffer: Identifiable {
+    let id: UUID
+    let suggestion: String
+    let authorize: @MainActor () throws -> Void
+    let recordSave: @MainActor () -> Void
+    let complete: @MainActor (_ installed: Bool) -> Void
+}
+
 /// An anchor is a request for a local copy, never permission to choose its
 /// destination. WebKit resolves its own Blob while the URL is still live.
 @MainActor
@@ -27,6 +36,8 @@ final class StoryPluginFileExport: NSObject, ObservableObject, WKDownloadDelegat
         let stillPresented: @MainActor () -> Bool
     }
 
+    @Published private(set) var workshop: StoryPluginWorkshopOffer?
+    @Published private(set) var workshopSaved = 0
     @Published private(set) var offer: Offer?
     @Published private(set) var attempt: UUID?
     @Published private(set) var notice: String?
@@ -128,7 +139,7 @@ final class StoryPluginFileExport: NSObject, ObservableObject, WKDownloadDelegat
             notice = "仅支持本机扩展页生成的文件。"
             return .cancel
         }
-        guard request == nil else {
+        guard request == nil, workshop == nil else {
             notice = "请先完成或取消当前文件。"
             return .cancel
         }
@@ -225,7 +236,31 @@ final class StoryPluginFileExport: NSObject, ObservableObject, WKDownloadDelegat
         finish(message: saved ? "已保存文件副本。" : "已取消导出。")
     }
 
-    func cancel() { finish(message: nil) }
+    func presentWorkshop(suggestion: String, authorize: @escaping @MainActor () throws -> Void,
+                         completion: @escaping @MainActor (Bool) -> Void) throws {
+        guard request == nil, attempt == nil, workshop == nil else { throw StoryPluginCommandIssue.busy }
+        try authorize()
+        let id = UUID()
+        workshopSaved = 0
+        workshop = StoryPluginWorkshopOffer(id: id, suggestion: suggestion, authorize: { [weak self] in
+            guard self?.workshop?.id == id else { throw StoryPluginCommandIssue.changed }
+            try authorize()
+        }, recordSave: { [weak self] in
+            // Replacing an enabled script retires this page immediately. The
+            // receipt belongs to the native sheet, never to that stale script.
+            guard let self, self.workshop?.id == id else { return }
+            self.workshopSaved += 1
+        }, complete: { [weak self] installed in
+            guard let self, self.workshop?.id == id else { return }
+            self.workshop = nil
+            completion(installed)
+        })
+    }
+
+    func cancel() {
+        workshop?.complete(false)
+        finish(message: nil)
+    }
 
     private func finish(message: String?) {
         validation?.cancel()
@@ -265,6 +300,12 @@ struct StoryPluginFileExportBar: View {
                 Button("取消") { files.resolve(id, saved: false) }
             }
             .padding()
+        }
+        if files.workshopSaved > 0, files.workshop == nil {
+            Label("已保存到插件工坊。请在工坊查看并启用新插件。", systemImage: "checkmark.circle")
+                .font(.callout)
+                .padding(.horizontal)
+                .accessibilityIdentifier("story.host.workshop.receipt")
         }
         if let notice = files.notice {
             Text(notice).font(.caption).padding(.horizontal)

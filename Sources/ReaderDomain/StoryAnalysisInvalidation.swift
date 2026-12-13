@@ -35,6 +35,7 @@ extension StoryWorldBookRecord {
 
 extension StorySceneProjection {
     mutating func invalidateAnalysis(from sequence: Int, baseline: Self) {
+        if let current = worldCursor, current.turn >= sequence { worldCursor = baseline.worldCursor }
         let earlierFacts = Dictionary(baseline.facts.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         facts = facts.compactMap { fact in
             guard !fact.locked, let turn = fact.automaticTurn, turn >= sequence else { return fact }
@@ -68,6 +69,7 @@ extension StorySceneProjection {
     func publishCorrection(to id: UUID) {
         StoryContinuityLedgerStore.restore(facts, anchor: anchor, sessionID: id)
         StoryCharacterVisualStore.restoreAfterStoryEdit(characters, sessionID: id)
+        StoryWorldJournal.publish(worldCursor, sessionID: id)
     }
 }
 

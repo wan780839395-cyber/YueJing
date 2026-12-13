@@ -6,14 +6,7 @@ import SwiftUI
 /// Follows the restrained "浑仪书阁" visual system and decomposes subviews for fast Swift 6 type-checking.
 @MainActor
 struct StoryBranchGraphSheet: View {
-    struct BranchNode: Identifiable, Equatable {
-        let session: StorySession
-        let depth: Int
-        let turnCount: Int
-        let lastUpdatedAt: Date
-
-        var id: UUID { session.id }
-    }
+    typealias BranchNode = StoryBranchGraph.Node
 
     let currentSession: StorySession
     let currentTurns: [StoryTurn]
@@ -27,7 +20,6 @@ struct StoryBranchGraphSheet: View {
     @State private var loadErrorMessage: String?
     @State private var forkingSequence: Int?
     @State private var forkErrorMessage: String?
-    @State private var loadTask: Task<Void, Never>?
     @State private var forkTask: Task<Void, Never>?
 
     @Environment(\.dismiss) private var dismiss
@@ -39,7 +31,7 @@ struct StoryBranchGraphSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     branchTreeSection
                     rewindTurnsSection
                 }
@@ -65,12 +57,10 @@ struct StoryBranchGraphSheet: View {
                 }
             }
         }
-        .onAppear {
-            loadBranchTree()
+        .task(id: currentSession.id) {
+            await loadBranchTree()
         }
         .onDisappear {
-            loadTask?.cancel()
-            loadTask = nil
             forkTask?.cancel()
             forkTask = nil
         }
@@ -80,7 +70,7 @@ struct StoryBranchGraphSheet: View {
     // MARK: - Sections
 
     private var branchTreeSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             StoryBranchSectionHeader(
                 title: "故事分支图谱",
                 subtitle: "点击任意分支即可切换当前故事线",
@@ -113,13 +103,8 @@ struct StoryBranchGraphSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(branchNodes.enumerated()), id: \.element.id) { index, node in
-                        if index > 0 {
-                            Divider()
-                                .overlay(appearance.edge.opacity(0.5))
-                                .padding(.leading, 14)
-                        }
+                LazyVStack(spacing: 0) {
+                    ForEach(branchNodes) { node in
                         StoryBranchNodeRow(
                             node: node,
                             isCurrent: node.id == currentSession.id,
@@ -129,6 +114,11 @@ struct StoryBranchGraphSheet: View {
                             guard node.id != currentSession.id else { return }
                             onSwitchBranch(node.session)
                             dismiss()
+                        }
+                        .overlay(alignment: .top) {
+                            if node.id != branchNodes.first?.id {
+                                Divider().overlay(appearance.edge.opacity(0.5)).padding(.leading, 14)
+                            }
                         }
                     }
                 }
@@ -143,7 +133,7 @@ struct StoryBranchGraphSheet: View {
     }
 
     private var rewindTurnsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             StoryBranchSectionHeader(
                 title: "当前分支回溯分叉",
                 subtitle: "从任意历史回合分出一条全新平行分支，原线完整保留",
@@ -159,11 +149,11 @@ struct StoryBranchGraphSheet: View {
                     .background(appearance.sealSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 StoryRewindTurnRow(
                     sequence: 0,
                     title: "序幕开篇",
-                    preview: currentSession.premise.trimmingCharacters(in: .whitespacesAndNewlines),
+                    preview: Self.preview(currentSession.premise),
                     appearance: appearance,
                     isForking: forkingSequence == 0,
                     canFork: canFork
@@ -172,18 +162,18 @@ struct StoryBranchGraphSheet: View {
                 }
 
                 ForEach(currentTurns) { turn in
-                    Divider()
-                        .overlay(appearance.edge.opacity(0.5))
-                        .padding(.leading, 14)
                     StoryRewindTurnRow(
                         sequence: turn.sequence,
                         title: "第 \(turn.sequence) 幕",
-                        preview: turn.action.trimmingCharacters(in: .whitespacesAndNewlines),
+                        preview: Self.preview(turn.action),
                         appearance: appearance,
                         isForking: forkingSequence == turn.sequence,
                         canFork: canFork
                     ) {
                         triggerFork(afterSequence: turn.sequence)
+                    }
+                    .overlay(alignment: .top) {
+                        Divider().overlay(appearance.edge.opacity(0.5)).padding(.leading, 14)
                     }
                 }
             }
@@ -198,42 +188,22 @@ struct StoryBranchGraphSheet: View {
 
     // MARK: - Actions
 
-    private func loadBranchTree() {
+    private func loadBranchTree() async {
         guard let store = model.service?.store else {
-            branchNodes = [
-                BranchNode(
-                    session: currentSession,
-                    depth: 0,
-                    turnCount: currentTurns.count,
-                    lastUpdatedAt: currentSession.createdAt
-                )
-            ]
+            branchNodes = [BranchNode(session: currentSession, depth: 0, turnCount: currentTurns.count)]
             return
         }
         isLoadingTree = true
         loadErrorMessage = nil
-        loadTask?.cancel()
-        loadTask = Task { @MainActor in
-            defer {
-                isLoadingTree = false
-                loadTask = nil
-            }
-            do {
-                let allSessions = try await store.storySessions()
-                guard !Task.isCancelled else { return }
-                let related = Self.relatedFamilySessions(for: currentSession, in: allSessions)
-                var turnCounts: [UUID: Int] = [currentSession.id: currentTurns.count]
-                for item in related where item.id != currentSession.id {
-                    let turns = (try? await store.storyTurns(sessionID: item.id)) ?? []
-                    guard !Task.isCancelled else { return }
-                    turnCounts[item.id] = turns.count
-                }
-                branchNodes = Self.buildFlattenedTree(sessions: related, turnCounts: turnCounts)
-            } catch is CancellationError {
-                return
-            } catch {
-                loadErrorMessage = "读取分支图谱失败：\(error.localizedDescription)"
-            }
+        defer { if !Task.isCancelled { isLoadingTree = false } }
+        do {
+            let nodes = try await StoryBranchGraph.load(for: currentSession, turnCount: currentTurns.count, store: store)
+            try Task.checkCancellation()
+            branchNodes = nodes
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled { loadErrorMessage = "读取分支图谱失败：\(error.localizedDescription)" }
         }
     }
 
@@ -266,69 +236,10 @@ struct StoryBranchGraphSheet: View {
         }
     }
 
-    // MARK: - Tree Helpers
-
-    private static func relatedFamilySessions(for target: StorySession, in all: [StorySession]) -> [StorySession] {
-        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
-        func rootID(of session: StorySession) -> UUID {
-            var cursor = session
-            var visited: Set<UUID> = [cursor.id]
-            while let parentID = cursor.parentSessionID,
-                  let parent = byID[parentID],
-                  !visited.contains(parent.id) {
-                visited.insert(parent.id)
-                cursor = parent
-            }
-            return cursor.id
-        }
-        let targetRoot = rootID(of: target)
-        let family = all.filter { rootID(of: $0) == targetRoot }
-        if !family.isEmpty {
-            return family
-        }
-        return [target]
-    }
-
-    private static func buildFlattenedTree(
-        sessions: [StorySession],
-        turnCounts: [UUID: Int]
-    ) -> [BranchNode] {
-        let ids = Set(sessions.map(\.id))
-        var childrenByParent: [UUID?: [StorySession]] = [:]
-        for session in sessions {
-            let parentKey: UUID? = (session.parentSessionID.map { ids.contains($0) ? $0 : nil }) ?? nil
-            childrenByParent[parentKey, default: []].append(session)
-        }
-        for key in childrenByParent.keys {
-            childrenByParent[key]?.sort { lhs, rhs in
-                if lhs.createdAt != rhs.createdAt {
-                    return lhs.createdAt < rhs.createdAt
-                }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-        }
-
-        var result: [BranchNode] = []
-        var visited: Set<UUID> = []
-
-        func visit(parent: UUID?, depth: Int) {
-            for item in childrenByParent[parent] ?? [] {
-                guard !visited.contains(item.id) else { continue }
-                visited.insert(item.id)
-                result.append(
-                    BranchNode(
-                        session: item,
-                        depth: depth,
-                        turnCount: turnCounts[item.id] ?? 0,
-                        lastUpdatedAt: item.createdAt
-                    )
-                )
-                visit(parent: item.id, depth: depth + 1)
-            }
-        }
-
-        visit(parent: nil, depth: 0)
-        return result
+    private static func preview(_ text: String) -> String {
+        // The row shows two lines. Preserve the complete original for the fork.
+        let excerpt = text.drop(while: \.isWhitespace).prefix(160)
+        return String(excerpt) + (excerpt.endIndex == text.endIndex ? "" : "…")
     }
 }
 
@@ -406,7 +317,7 @@ private struct StoryBranchNodeRow: View {
                             )
                     }
 
-                    Text("共 \(node.turnCount) 幕 · \(Self.dateFormatter.string(from: node.lastUpdatedAt))")
+                    Text("共 \(node.turnCount) 幕 · \(Self.dateFormatter.string(from: node.session.createdAt))")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
                 }

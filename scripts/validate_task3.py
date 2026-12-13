@@ -177,10 +177,26 @@ def processing_measurements():
            memory="test-host process RSS at boundaries, includes fixture/allocator; not a sampled peak or cache delta", rows=rows))
 
 
+def validate_tavern_resources(app):
+    """Check the actual copy phase as well as the source files before packaging."""
+    names = {"YueJingTavern" + part + ".js" for part in ("Core", "Lib", "HL", "UI", "Tokens")}
+    names.update(("YueJingTavern-LICENSE.txt", "YueJingTavernFrames.json"))
+    expected = json.loads((ROOT / "scripts/story_tavern_libraries.lock.json").read_bytes())["sha256"]
+    require(set(expected) == names, "Tavern resource index is incomplete")
+    for name, signature in expected.items():
+        source = ROOT / "App/Resources" / name
+        resource = app / name
+        require(source.is_file() and resource.is_file() and not resource.is_symlink()
+                and digest(source) == signature == digest(resource), f"Missing or changed library resource: {name}")
+    return expected
+
+
 def candidate_files():
-    paths = [ROOT / "project.yml"]
+    paths = [ROOT / "project.yml", ROOT / "App/Resources/YueJingTavernFrames.json",
+             ROOT / "scripts/story_tavern_libraries.lock.json",
+             ROOT / "scripts/story_tavern_context.json"]
     for folder in ("App", "Sources", "Tests", "scripts", ".github/workflows"):
-        paths += [p for p in (ROOT / folder).rglob("*") if p.is_file() and p.suffix in (".swift", ".py", ".yml", ".txt")]
+        paths += [p for p in (ROOT / folder).rglob("*") if p.is_file() and p.suffix in (".swift", ".py", ".yml", ".txt", ".js", ".mjs")]
     return {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(paths)}
 
 
@@ -595,6 +611,7 @@ def package_gate(reused=False, epub_compat=False, epub_paging=False, epub_readin
     privacy = checkout / "GRDB/PrivacyInfo.xcprivacy"
     resources = [path for path in APP.rglob("PrivacyInfo.xcprivacy") if digest(path) == digest(privacy)]
     require(resources, "Resolved GRDB privacy resource is missing or changed in the built App")
+    validate_tavern_resources(APP)
     license_path = APP / "GRDB-LICENSE.txt"
     require(license_path.is_file() and digest(license_path) == digest(ROOT / "App/Resources/GRDB-LICENSE.txt")
             and digest(license_path) == digest(checkout / "LICENSE"), "GRDB license resource is missing or changed")

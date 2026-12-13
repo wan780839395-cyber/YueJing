@@ -26,12 +26,59 @@ public struct StoryHostGenerationRequest: Sendable {
     private let parameters: Data
     private let customURL: String?
     private let customModel: String?
+    private let binding: [String: String]?
+    private let textCompletion: Bool
+    public var checksBinding: Bool { binding != nil }
+
+    /// Only identifiers already local to this page and the protocol are
+    /// projected. Neither a profile ID nor a model name selects an account.
+    public static func modelBinding(for configuration: StoryModelConfiguration?) -> [String: String]? {
+        guard let configuration else { return nil }
+        var result = ["kind": configuration.runtime.protocolSettings.kind.rawValue, "model": configuration.model]
+        result["id"] = configuration.assignedProfileID?.uuidString
+        result["revision"] = configuration.assignedProfileRevision?.uuidString
+        return result
+    }
+
+    /// A legacy page may omit its model assertion. The endpoint permission
+    /// and the native account the user reviewed still have to be current.
+    public func recheckBinding(approved: StoryModelConfiguration, current: StoryModelConfiguration,
+                               allowCustomEndpoint: Bool = false) throws {
+        try checkEndpoint(for: current, allowCustomEndpoint: allowCustomEndpoint)
+        if let binding, binding != Self.modelBinding(for: current) { throw Failure.target }
+        try Self.checkApprovedConfiguration(approved, current: current)
+    }
+
+    public static func checkApprovedConfiguration(_ approved: StoryModelConfiguration,
+                                                  current: StoryModelConfiguration) throws {
+        guard approved == current,
+              approved.credentialScope == current.credentialScope,
+              approved.embeddingBindingID == current.embeddingBindingID else { throw Failure.target }
+    }
+
+    private func checkEndpoint(for configuration: StoryModelConfiguration, allowCustomEndpoint: Bool) throws {
+        guard let customURL else { return }
+        guard allowCustomEndpoint else { throw Failure.disabled }
+        guard Self.matches(customURL, configuration: configuration) else { throw Failure.target }
+    }
 
     public init(_ message: [String: Any]) throws {
         guard Set(message.keys).isSubset(of: ["type", "callId", "pageID", "taskID", "scope", "prompt",
-                                            "systemPrompt", "messages", "parameters", "customAPI"]) else {
+                                            "systemPrompt", "messages", "parameters", "customAPI",
+                                            "modelBinding", "textCompletion"]) else {
             throw Failure.parameters
         }
+        if let raw = message["modelBinding"] {
+            guard let value = raw as? [String: String], let kind = value["kind"],
+                  StoryModelProtocol(rawValue: kind) != nil, value["model"]?.isEmpty == false,
+                  value["revision"] == nil || value["id"] != nil,
+                  Set(value.keys).isSubset(of: ["kind", "model", "id", "revision"]) else { throw Failure.target }
+            binding = value
+        } else { binding = nil }
+        if let raw = message["textCompletion"] {
+            guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { throw Failure.parameters }
+            textCompletion = flag.boolValue
+        } else { textCompletion = false }
         func optionalString(_ key: String) throws -> String? {
             guard let value = message[key], !(value is NSNull) else { return nil }
             guard let string = value as? String else { throw Failure.messages }
@@ -52,6 +99,10 @@ public struct StoryHostGenerationRequest: Sendable {
         } else { messages = [] }
         guard !messages.isEmpty || !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Failure.messages
+        }
+        if textCompletion {
+            guard binding?["kind"] == StoryModelProtocol.text.rawValue else { throw Failure.target }
+            guard messages.isEmpty, systemPrompt == nil else { throw Failure.messages }
         }
         if let value = message["customAPI"], !(value is NSNull) {
             guard let custom = value as? [String: Any],
@@ -145,10 +196,11 @@ public struct StoryHostGenerationRequest: Sendable {
     }
 
     public func body(for configuration: StoryModelConfiguration, allowCustomEndpoint: Bool) throws -> Data {
-        if let customURL {
-            guard allowCustomEndpoint else { throw Failure.disabled }
-            guard Self.matches(customURL, configuration: configuration) else { throw Failure.target }
+        if let binding {
+            guard binding == Self.modelBinding(for: configuration),
+                  binding["model"]?.utf8.elementsEqual(configuration.model.utf8) == true else { throw Failure.target }
         }
+        try checkEndpoint(for: configuration, allowCustomEndpoint: allowCustomEndpoint)
         guard var fields = try JSONSerialization.jsonObject(with: parameters) as? [String: Any] else {
             throw Failure.parameters
         }
@@ -166,6 +218,17 @@ public struct StoryHostGenerationRequest: Sendable {
         fields["stream"] = configuration.runtime.streamEnabled
         let input = try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)
         guard input.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        if textCompletion {
+            // This prompt already includes the caller's exact instruct format.
+            // Use the normal converter for stops, output length and wire checks.
+            let settings = configuration.runtime.protocolSettings
+            guard settings.kind == .text, settings.issue == nil else { throw Failure.target }
+            var literal = configuration
+            literal.runtime.protocolSettings = .init(kind: .text, template: .custom, stopSequences: settings.stops)
+            literal.runtime.protocolSettings.lineFormat = "{{content}}"
+            literal.runtime.protocolSettings.responsePrefix = ""
+            return try StoryModelWire.encode(configuration: literal, body: input)
+        }
         return try StoryModelWire.encode(configuration: configuration, body: input)
     }
 

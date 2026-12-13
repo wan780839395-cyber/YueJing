@@ -569,6 +569,21 @@ struct LibraryLicenseView: View {
 
     var body: some View {
         ScrollView {
+            NavigationLink {
+                LibraryTavernLicenseView(appearance: appearance)
+            } label: {
+                HStack(spacing: 10) {
+                    Label("剧场网页组件与版本", systemImage: "puzzlepiece.extension")
+                        .multilineTextAlignment(.leading)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote).accessibilityHidden(true)
+                }
+                .foregroundStyle(appearance.accent)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("library.license.story")
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
             Text(Self.text)
                 .font(.footnote.monospaced())
                 .textSelection(.enabled)
@@ -582,10 +597,91 @@ struct LibraryLicenseView: View {
         }
         .foregroundStyle(appearance.foreground)
         .background(appearance.page.ignoresSafeArea())
-        .navigationTitle("GRDB & ZIPFoundation · MIT")
+        .navigationTitle("开源许可")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(appearance.page, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+    }
+}
+
+/// The complete distribution notices stay in the bundle. Load them only on
+/// this screen, not during library startup or when opening a story.
+struct LibraryTavernNotices: Sendable {
+    struct Entry: Identifiable, Sendable {
+        let id: String
+        let body: String
+    }
+
+    let preamble: String
+    let entries: [Entry]
+
+    static func load() async -> LibraryTavernNotices? {
+        guard let url = Bundle.main.url(forResource: "YueJingTavern-LICENSE", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let parts = text.components(separatedBy: "\n==== ")
+        let entries = parts.dropFirst().compactMap { section -> Entry? in
+            guard let boundary = section.range(of: " ====\n") else { return nil }
+            let name = String(section[..<boundary.lowerBound])
+            let content = String(section[boundary.upperBound...])
+            guard !name.isEmpty, !content.isEmpty else { return nil }
+            return Entry(id: name, body: content)
+        }
+        guard !entries.isEmpty, entries.count == parts.count - 1, Set(entries.map(\.id)).count == entries.count
+        else { return nil }
+        return .init(preamble: parts[0], entries: entries)
+    }
+}
+
+@MainActor
+private struct LibraryTavernLicenseView: View {
+    let appearance: LibraryAppearance
+    @State private var notices: LibraryTavernNotices?
+    @State private var failed = false
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if let notices {
+                    Text(notices.preamble)
+                        .font(.footnote)
+                        .foregroundStyle(appearance.secondary)
+                    ForEach(notices.entries) { entry in
+                        DisclosureGroup {
+                            Text(entry.body)
+                                .font(.footnote.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } label: {
+                            Text(entry.id)
+                                .font(.subheadline.weight(.medium))
+                                .frame(minHeight: 44, alignment: .leading)
+                        }
+                        .padding(.horizontal, 14)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius))
+                    }
+                } else if failed {
+                    Text("许可文件读取失败。")
+                } else {
+                    ProgressView("正在读取组件许可")
+                }
+            }
+            .padding(.horizontal, LibraryAppearance.horizontalInset)
+        }
+        .tint(appearance.accent)
+        .foregroundStyle(appearance.foreground)
+        .background(appearance.page.ignoresSafeArea())
+        .navigationTitle("剧场网页组件")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(appearance.page, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+        .task {
+            guard notices == nil else { return }
+            let result = await LibraryTavernNotices.load()
+            if Task.isCancelled { return }
+            notices = result
+            failed = result == nil
+        }
     }
 }

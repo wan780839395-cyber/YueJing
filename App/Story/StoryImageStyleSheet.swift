@@ -6,15 +6,30 @@ import SwiftUI
 
 @MainActor
 final class StoryImageStyleObservableStore: ObservableObject {
-    static let shared = StoryImageStyleObservableStore()
+    static let shared = StoryImageStyleObservableStore(defaults: .standard)
 
-    @Published private(set) var presets: [StoryImageStylePreset]
-    @Published private(set) var selectedStyleID: String
+    private struct Snapshot: Equatable {
+        let presets: [StoryImageStylePreset]
+        let selected: StoryImageStylePreset
 
-    private init() {
-        self.presets = StoryImageStyleStore.allPresets()
-        self.selectedStyleID = StoryImageStyleStore.selectedStyleID()
+        init(defaults: UserDefaults) {
+            let list = StoryImageStyleStore.allPresets(defaults: defaults)
+            let id = defaults.string(forKey: StoryImageStyleStore.selectedStyleIDKey)
+            presets = list
+            selected = list.first { $0.id == id } ?? StoryImageStylePreset.builtInPresets[0]
+        }
     }
+
+    private let defaults: UserDefaults
+    @Published private var snapshot: Snapshot
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        snapshot = Snapshot(defaults: defaults)
+    }
+
+    var presets: [StoryImageStylePreset] { snapshot.presets }
+    var selectedStyleID: String { snapshot.selected.id }
 
     var builtInPresets: [StoryImageStylePreset] {
         presets.filter(\.isBuiltIn)
@@ -25,7 +40,7 @@ final class StoryImageStyleObservableStore: ObservableObject {
     }
 
     var selectedPreset: StoryImageStylePreset {
-        presets.first { $0.id == selectedStyleID } ?? StoryImageStyleStore.selectedPreset()
+        snapshot.selected
     }
 
     func preset(for id: String?) -> StoryImageStylePreset {
@@ -34,25 +49,26 @@ final class StoryImageStyleObservableStore: ObservableObject {
     }
 
     func reload() {
-        presets = StoryImageStyleStore.allPresets()
-        selectedStyleID = StoryImageStyleStore.selectedStyleID()
+        // Readers and inline image cards share this object with the settings sheets.
+        let next = Snapshot(defaults: defaults)
+        if next != snapshot { snapshot = next }
     }
 
     func select(id: String) {
-        StoryImageStyleStore.selectStyle(id: id)
+        StoryImageStyleStore.selectStyle(id: id, defaults: defaults)
         reload()
     }
 
     func saveCustom(_ preset: StoryImageStylePreset, selectImmediately: Bool = false) {
-        StoryImageStyleStore.saveCustomPreset(preset)
+        StoryImageStyleStore.saveCustomPreset(preset, defaults: defaults)
         if selectImmediately {
-            StoryImageStyleStore.selectStyle(id: preset.id)
+            StoryImageStyleStore.selectStyle(id: preset.id, defaults: defaults)
         }
         reload()
     }
 
     func deleteCustom(id: String) {
-        StoryImageStyleStore.deleteCustomPreset(id: id)
+        StoryImageStyleStore.deleteCustomPreset(id: id, defaults: defaults)
         reload()
     }
 
@@ -155,6 +171,21 @@ enum StoryImageStyleVisualMeta {
                 startColor: Color(red: 0.82, green: 0.48, blue: 0.32),
                 endColor: Color(red: 0.42, green: 0.58, blue: 0.52)
             )
+        case "guofeng-paint":
+            return Swatch(icon: "paintbrush.fill", startColor: Color(red: 0.16, green: 0.42, blue: 0.37),
+                          endColor: Color(red: 0.87, green: 0.57, blue: 0.27))
+        case "anime-drawn":
+            return Swatch(icon: "pencil.tip", startColor: Color(red: 0.66, green: 0.53, blue: 0.86),
+                          endColor: Color(red: 0.43, green: 0.75, blue: 0.96))
+        case "korean-illustration":
+            return Swatch(icon: "sparkles", startColor: Color(red: 0.86, green: 0.50, blue: 0.59),
+                          endColor: Color(red: 0.60, green: 0.58, blue: 0.85))
+        case "oil-classic":
+            return Swatch(icon: "paintpalette", startColor: Color(red: 0.43, green: 0.29, blue: 0.20),
+                          endColor: Color(red: 0.82, green: 0.63, blue: 0.34))
+        case "style-reference":
+            return Swatch(icon: "photo.on.rectangle", startColor: fallbackAccent,
+                          endColor: Color(red: 0.44, green: 0.48, blue: 0.72))
         case "nextgen-3d-cg":
             return Swatch(
                 icon: "cube.transparent",

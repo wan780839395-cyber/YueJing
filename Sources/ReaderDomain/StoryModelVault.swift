@@ -107,8 +107,14 @@ public struct StoryModelConfiguration: Equatable, Sendable {
     internal var credentialScope: CredentialScope = .chat
     internal var assignedProfileID: UUID?
     internal var assignedProfileRevision: UUID?
+    // Active summary and chat credentials can share a URL and model. A queued
+    // automatic request must still belong to the same saved selection.
+    internal var activeSummaryRevision: UUID?
     // Separate consent for sending historical snippets never follows a replaced chat credential.
     internal var embeddingBindingID: UUID?
+    // Legacy saved chat records have no binding ID. Distinguish a snapshot of
+    // such a record from an externally supplied, unbound model configuration.
+    internal var tracksChatRecord = false
     internal var featureBinding: (slot: StoryFeatureModelSlot, id: UUID)?
 
     public init(
@@ -131,6 +137,17 @@ public struct StoryModelConfiguration: Equatable, Sendable {
             && lhs.assignedProfileID == rhs.assignedProfileID
             && lhs.assignedProfileRevision == rhs.assignedProfileRevision
             && lhs.featureBinding?.id == rhs.featureBinding?.id && lhs.featureBinding?.slot == rhs.featureBinding?.slot
+    }
+
+    /// A shared packet can use one saved record through two approved roles.
+    func matchesRecord(_ other: Self) -> Bool {
+        self == other && activeSummaryRevision == other.activeSummaryRevision
+            && embeddingBindingID == other.embeddingBindingID
+    }
+
+    /// Rechecking a prior selection also requires the original role.
+    func matchesSelection(_ other: Self) -> Bool {
+        credentialScope == other.credentialScope && matchesRecord(other)
     }
 }
 
@@ -185,6 +202,7 @@ public enum StoryModelVault {
             config.runtime = runtime ?? .default
             config.credentialScope = scope
             config.embeddingBindingID = embeddingBindingID
+            config.tracksChatRecord = scope == .chat
             return config
         }
     }
@@ -397,8 +415,10 @@ public enum StoryModelVault {
     struct Metadata: Sendable {
         let configuration: StoryModelConfiguration?
         let hasKey: Bool
-        init(_ record: Record?, scope: StoryModelConfiguration.CredentialScope) throws {
-            configuration = try record?.validated(scope: scope)
+        init(_ record: Record?, scope: StoryModelConfiguration.CredentialScope, summaryRevision: UUID? = nil) throws {
+            var selected = try record?.validated(scope: scope)
+            selected?.activeSummaryRevision = summaryRevision
+            configuration = selected
             hasKey = record?.apiKey.isEmpty == false
         }
         func hasKey(for endpoint: String) -> Bool {
@@ -424,7 +444,13 @@ public enum StoryModelVault {
         try cacheLock.withLock { try configCache.value(\.chat, .chat, read: read) }
     }
     private static func summaryMetadata() throws -> Metadata {
-        try cacheLock.withLock { try configCache.value(\.summary, .summary) { try readProfiles().activeSummary?.textRecord } }
+        try cacheLock.withLock {
+            if let cached = configCache.summary { return cached }
+            let active = try readProfiles().activeSummary
+            let value = try Metadata(active?.textRecord, scope:.summary, summaryRevision:active?.selection)
+            configCache.summary = value
+            return value
+        }
     }
     private static func onboardingMetadata() throws -> Metadata {
         try cacheLock.withLock { try configCache.value(\.onboarding, .onboarding) { try readProfiles().activeOnboarding?.textRecord } }
@@ -516,22 +542,30 @@ public enum StoryModelVault {
         return record
     }
 
+    static func updatingRuntime(_ runtime: StoryModelRuntimeSettings, directStorySend: Bool,
+                                expected: StoryModelConfiguration, record: Record?) throws -> Record {
+        guard var record, try record.validated().matchesSelection(expected),
+              runtime.protocolSettings.kind == expected.runtime.protocolSettings.kind else {
+            throw StoryModelVaultError.configurationChanged
+        }
+        record.runtime = runtime
+        record.directStorySend = directStorySend
+        if expected.directStorySend != directStorySend { record.embeddingBindingID = UUID() }
+        return record
+    }
+
     /// Apply only runtime changes against the same saved configuration. Never move or replace credentials.
     public static func updateRuntime(_ runtime: StoryModelRuntimeSettings, directStorySend: Bool,
                                      expected: StoryModelConfiguration) throws -> StoryModelConfiguration {
         let updated = try cacheLock.withLock {
-            guard var record = try read(), try record.validated() == expected,
-                  runtime.protocolSettings.kind == expected.runtime.protocolSettings.kind else {
-                throw StoryModelVaultError.configurationChanged
-            }
-            record.runtime = runtime; record.directStorySend = directStorySend
-            if expected.directStorySend != directStorySend { record.embeddingBindingID = UUID() }
+            let record = try updatingRuntime(runtime, directStorySend: directStorySend, expected: expected, record: read())
             let metadata = try Metadata(record, scope: .chat)
             try writeData(JSONEncoder().encode(record), identity: identity)
             configCache.chat = metadata
             var result = expected
             result.runtime = runtime; result.directStorySend = directStorySend
             result.embeddingBindingID = record.embeddingBindingID
+            result.tracksChatRecord = true
             return result
         }
         notifyConfigurationChange()
@@ -580,6 +614,7 @@ extension StoryModelVault {
         var directStorySend: Bool? = nil
         var runtime: StoryModelRuntimeSettings? = nil
         var revision: UUID? = nil
+        var selection: UUID { revision ?? metadata.id }
 
         var textRecord: Record {
             Record(endpoint: metadata.endpoint, model: metadata.model, apiKey: apiKey,
@@ -742,12 +777,20 @@ extension StoryModelVault {
     }
 
     public static func resolveFeatureConfiguration(for slot: StoryFeatureModelSlot, fallback: StoryModelConfiguration? = nil) -> StoryModelConfiguration? {
-        if let id = StoryFeatureModelRouting.profileID(for: slot) {
-            guard var chosen = try? loadConfiguration(forProfileID: id) else { return nil }
+        try? selectFeatureConfiguration(for:slot, fallback:fallback) { try? loadSummaryConfiguration() }
+    }
+
+    /// For unattended work, failure to read a saved selection must remain
+    /// distinguishable from the user choosing to follow the story model.
+    static func selectFeatureConfiguration(for slot: StoryFeatureModelSlot, fallback: StoryModelConfiguration?,
+                                           defaults: UserDefaults = .standard,
+                                           readSummary: () throws -> StoryModelConfiguration?) throws -> StoryModelConfiguration? {
+        if let id = StoryFeatureModelRouting.profileID(for: slot, defaults:defaults) {
+            guard var chosen = try loadConfiguration(forProfileID: id) else { throw StoryModelVaultError.configurationChanged }
             chosen.featureBinding = (slot, id)
             return chosen
         }
-        if var summary = try? loadSummaryConfiguration() {
+        if var summary = try readSummary() {
             summary.credentialScope = .directorSummary // Only the active summary credential, not a matching chat profile.
             return summary
         }
@@ -887,9 +930,12 @@ extension StoryModelVault {
         var metadata = StoryModelProfile(id: previous?.metadata.id ?? UUID(), name: name ?? previous?.metadata.name ?? model,
                                          role: .summary, endpoint: url.absoluteString, model: model, size: nil)
         metadata.protocolKind = runtime.protocolSettings.kind
+        let isSummary = slot == \Profiles.activeSummary
+        let rotated = isSummary && previous?.apiKey != key
         let saved = SavedProfile(metadata: metadata, apiKey: key, approvedLANEndpoint: url.scheme == "http" ? approvedLANEndpoint : nil,
-                                 directStorySend: directStorySend, runtime: runtime)
-        let configuration = try saved.textRecord.validated(scope: slot == \Profiles.activeOnboarding ? .onboarding : .summary)
+                                 directStorySend: directStorySend, runtime: runtime, revision:rotated ? UUID() : previous?.revision)
+        var configuration = try saved.textRecord.validated(scope: isSummary ? .summary : .onboarding)
+        if isSummary { configuration.activeSummaryRevision = saved.selection }
         profiles[keyPath: slot] = saved
         try writeProfiles(profiles, to: storage)
         return configuration
@@ -904,7 +950,9 @@ extension StoryModelVault {
         var profiles = try readProfiles(storage)
         guard let summary = profiles.activeSummary else { throw StoryModelVaultError.configurationChanged }
         if let expected {
-            guard expected.credentialScope == .summary, try summary.textRecord.validated(scope: .summary) == expected else {
+            guard expected.credentialScope == .summary,
+                  expected.activeSummaryRevision == nil || expected.activeSummaryRevision == summary.selection,
+                  try summary.textRecord.validated(scope: .summary) == expected else {
                 throw StoryModelVaultError.configurationChanged
             }
         }
@@ -943,6 +991,26 @@ extension StoryModelVault {
         try writeProfiles(profiles, to: storage)
     }
 
+    /// Resolving a fallback returns the committed story's original snapshot.
+    /// Revalidate its own source, including a speaker's explicitly assigned
+    /// profile, before spending an attempt and again before publishing.
+    static func verifyAutomaticFallback(_ selected: StoryModelConfiguration, fallback: StoryModelConfiguration?,
+                                        storage: ProfileStorage = keychainProfiles, defaults: UserDefaults = .standard,
+                                        currentChat: () throws -> StoryModelConfiguration? = load) throws {
+        guard let fallback, selected.matchesSelection(fallback) else { return }
+        if fallback.assignedProfileID != nil || fallback.featureBinding != nil || fallback.activeSummaryRevision != nil {
+            guard let record = try readRecord(matching: fallback, storage: storage, defaults: defaults, readChat: { nil }),
+                  (record.directStorySend == true) == fallback.directStorySend,
+                  (record.runtime ?? .default) == fallback.runtime else {
+                throw StoryModelVaultError.configurationChanged
+            }
+        } else if fallback.credentialScope == .chat, fallback.tracksChatRecord || fallback.embeddingBindingID != nil {
+            guard let current = try currentChat(), current.matchesSelection(fallback) else {
+                throw StoryModelVaultError.configurationChanged
+            }
+        }
+    }
+
     /// Never let a switched or deleted primary model silently borrow a matching actor's credential.
     static func readRecord(matching expected: StoryModelConfiguration) throws -> Record? {
         try readRecord(matching: expected, storage: keychainProfiles, readChat: read)
@@ -964,20 +1032,20 @@ extension StoryModelVault {
             return saved.textRecord
         }
         switch expected.credentialScope {
-        case .directorChat:
-            guard UserDefaults.standard.bool(forKey: StoryInlineImageGuidance.directorFollowChatKey),
-                  let record = try readChat(), matches(record) else { return nil }
-            return record
-        case .directorSummary:
-            guard let record = try readProfiles(storage).activeSummary?.textRecord, matches(record) else { return nil }
-            return record
-        case .chat:
-            guard let primary = try readChat(), matches(primary) else { return nil }
+        case .directorSummary, .summary:
+            guard let saved = try readProfiles(storage).activeSummary,
+                  expected.activeSummaryRevision == nil || expected.activeSummaryRevision == saved.selection,
+                  matches(saved.textRecord) else { return nil }
+            return saved.textRecord
+        case .chat, .directorChat:
+            if expected.credentialScope == .directorChat,
+               !defaults.bool(forKey: StoryInlineImageGuidance.directorFollowChatKey) { return nil }
+            guard let primary = try readChat(), matches(primary),
+                  (!expected.tracksChatRecord && expected.embeddingBindingID == nil)
+                    || primary.embeddingBindingID == expected.embeddingBindingID else { return nil }
             return primary
-        case .summary, .onboarding:
-            let profiles = try readProfiles(storage)
-            let preferred = expected.credentialScope == .summary ? profiles.activeSummary : profiles.activeOnboarding
-            if let record = preferred?.textRecord { return matches(record) ? record : nil }
+        case .onboarding:
+            if let record = try readProfiles(storage).activeOnboarding?.textRecord { return matches(record) ? record : nil }
             // Older, cleared onboarding configurations can still follow the selected chat model.
             guard expected.credentialScope == .onboarding, expected.runtime.protocolSettings.kind == .chat,
                   let primary = try readChat(), matches(primary) else { return nil }

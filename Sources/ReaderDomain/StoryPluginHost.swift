@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Describes an editable draft or branch-local variable changes; it does not submit a turn.
@@ -118,7 +119,7 @@ public struct StoryPluginContext: Sendable {
     var pendingVariables: [String: String] = [:]
     var removedVariables: Set<String> = []
     fileprivate var workers: [@Sendable () async -> StorySummaryDraft?] = []
-    fileprivate var modelAnalysis: (@Sendable (Int, String?) async -> StorySummaryDraft?)?
+    fileprivate var stageRules: [StoryStageRule] = []
 }
 
 public protocol StoryNativePlugin: Sendable {
@@ -215,10 +216,34 @@ public enum StoryToolExecutionError: LocalizedError, Equatable {
 /// no host write happens until the corresponding turn's writer transaction succeeds.
 struct StoryPluginHost: Sendable {
     private var branches: [UUID: [String: String]] = [:]
-    fileprivate var analyses: [UUID: [Task<StorySummaryDraft?, Never>]] = [:]
+    fileprivate struct Analysis: Sendable {
+        /// A completed automatic task is a receipt, not another copy of the
+        /// summary. An edit can revoke its saved text without changing the turn ID.
+        struct Saved: Hashable, Sendable {
+            let turnID: UUID
+            let digest: Data
+            init(_ draft: StorySummaryDraft) {
+                turnID = draft.turnID
+                digest = Data(SHA256.hash(data: Data(draft.text.utf8)))
+            }
+        }
+        enum Receipt: Sendable {
+            case plugin(StorySummaryDraft)
+            case saved(Saved)
+        }
+        let id = UUID()
+        let automatic: Bool
+        let task: Task<Receipt?, Never>
+    }
+    fileprivate var analyses: [UUID: [Analysis]] = [:]
+
+    /// Stable through appends, replaced on the first commit after an invalidation.
+    func analysisGeneration(sessionID: UUID) -> UUID? {
+        analyses[sessionID]?.first?.id
+    }
 
     mutating func invalidateAnalyses(sessionID: UUID) {
-        for task in analyses.removeValue(forKey: sessionID) ?? [] { task.cancel() }
+        for job in analyses.removeValue(forKey: sessionID) ?? [] { job.task.cancel() }
         branches.removeValue(forKey: sessionID)
     }
 
@@ -336,22 +361,26 @@ struct StoryPluginHost: Sendable {
         return StoryPluginAttempt(plugins: plugins, context: context)
     }
 
-    mutating func onTurnCommitted(_ turn: StoryTurn, attempt: StoryPluginAttempt,
-                                  analyze: @escaping @Sendable (Int, String?) async -> StorySummaryDraft?) {
-        guard !attempt.plugins.isEmpty else { return }
+    mutating func onTurnCommitted(_ turn: StoryTurn, attempt: StoryPluginAttempt) -> [StoryStageRule] {
+        guard !attempt.plugins.isEmpty else { return [] }
         var context = attempt.context
-        context.modelAnalysis = analyze
         for plugin in attempt.plugins { plugin.onTurnCommitted(turn, context: &context) }
         branches[context.sessionID] = context.values
-        for worker in context.workers {
-            // Serialize only this branch's analyses so a late response cannot overwrite newer lore.
-            let previous = analyses[context.sessionID]?.last
-            analyses[context.sessionID, default: []].append(Task(priority: .background) {
-                _ = await previous?.value
-                guard !Task.isCancelled else { return nil }
-                return await worker()
-            })
+        for worker in context.workers { enqueueAnalysis(sessionID: context.sessionID, worker) }
+        return context.stageRules
+    }
+
+    mutating func enqueueAnalysis(sessionID: UUID, automatic: Bool = false,
+                                  _ worker: @escaping @Sendable () async -> StorySummaryDraft?) {
+        // Serialize each kind separately. A paused model request must not
+        // hold a plugin behind it, even when both belong to the same branch.
+        let previous = analyses[sessionID]?.last(where: { $0.automatic == automatic })?.task
+        let task = Task<Analysis.Receipt?, Never>(priority: .background) {
+            _ = await previous?.value
+            guard !Task.isCancelled, let draft = await worker(), draft.sessionID == sessionID else { return nil }
+            return automatic ? .saved(.init(draft)) : .plugin(draft)
         }
+        analyses[sessionID, default: []].append(.init(automatic: automatic, task: task))
     }
 }
 
@@ -415,19 +444,24 @@ public struct StoryRecurringTaskPlugin: StoryNativePlugin {
     /// Replaces the analysis system message. The model still receives branch context as JSON
     /// and must return the same `summary` / `entries` JSON format.
     public var customPromptTemplate: String?
+    private let followsPreferences: Bool
     /// Without a custom worker, use the committed generation's model and vault policy.
-    public init(every interval: Int, enabled: Bool = false, task: (any StoryRecurringTask)? = nil, customPromptTemplate: String? = nil) {
+    public init(every interval: Int, enabled: Bool = false, task: (any StoryRecurringTask)? = nil,
+                customPromptTemplate: String? = nil, followsPreferences: Bool = false) {
+        self.followsPreferences = followsPreferences
         self.customPromptTemplate = customPromptTemplate
         self.interval = interval; self.enabled = enabled; self.task = task
     }
 
     public func onTurnCommitted(_ turn: StoryTurn, context: inout StoryPluginContext) {
-        guard enabled, interval > 0, turn.sequence > 0, turn.sequence.isMultiple(of: interval) else { return }
-        let sessionID = context.sessionID
+        guard enabled, interval > 0, turn.sequence > 0 else { return }
         guard let task else {
-            if let analyze = context.modelAnalysis { context.workers.append { await analyze(interval, customPromptTemplate) } }
+            let rule = StoryStageRule(interval: interval, template: customPromptTemplate, followsPreferences: followsPreferences)
+            if !context.stageRules.contains(rule) { context.stageRules.append(rule) }
             return
         }
+        guard turn.sequence.isMultiple(of: interval) else { return }
+        let sessionID = context.sessionID
         context.workers.append {
             guard let text = await task.summary(for: turn, sessionID: sessionID) else { return nil }
             return StorySummaryDraft(sessionID: sessionID, turnID: turn.id, text: text)
@@ -439,16 +473,39 @@ extension LibraryService {
     /// Wait only on analyses already scheduled for this branch, in commit/registration order.
     /// Reading is repeatable and never promotes a draft into the model prompt.
     public func storySummaryDrafts(sessionID: UUID) async -> [StorySummaryDraft] {
-        let jobs = storyPluginHost.analyses[sessionID] ?? []
-        var result: [StorySummaryDraft] = []
-        for job in jobs {
-            if let draft = await job.value { result.append(draft) }
+        await collectedStoryDrafts(sessionID: sessionID, includeAutomatic: true)
+    }
+
+    func pluginSummaryDrafts(sessionID: UUID) async -> [StorySummaryDraft] {
+        await collectedStoryDrafts(sessionID: sessionID, includeAutomatic: false)
+    }
+
+    private func collectedStoryDrafts(sessionID: UUID, includeAutomatic: Bool) async -> [StorySummaryDraft] {
+        guard let jobs = storyPluginHost.analyses[sessionID], let generation = jobs.first?.id else { return [] }
+        var receipts: [StoryPluginHost.Analysis.Receipt] = []
+        var needsSaved = false
+        for job in jobs where includeAutomatic || !job.automatic {
+            guard let receipt = await job.task.value else { continue }
+            if case .saved = receipt { needsSaved = true }
+            receipts.append(receipt)
         }
-        return result
+        var saved: [StoryPluginHost.Analysis.Saved: StorySummaryDraft] = [:]
+        if needsSaved, let drafts = try? await store.savedStorySummaries(sessionID: sessionID) {
+            for draft in drafts { saved[.init(draft)] = draft }
+        }
+        // A transcript edit, swipe or branch deletion may have completed
+        // while the caller was joining workers, including uncooperative ones.
+        guard storyPluginHost.analysisGeneration(sessionID: sessionID) == generation else { return [] }
+        return receipts.compactMap { receipt in
+            switch receipt {
+            case .plugin(let draft): return draft
+            case .saved(let key): return saved[key]
+            }
+        }
     }
 
     public func cancelStoryAnalyses(sessionID: UUID) {
-        for job in storyPluginHost.analyses[sessionID] ?? [] { job.cancel() }
+        for job in storyPluginHost.analyses[sessionID] ?? [] { job.task.cancel() }
     }
 
     /// Durable model summaries, including those produced by a previous launch.

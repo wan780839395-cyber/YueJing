@@ -17,6 +17,7 @@ public struct StoryTavernRemoteInstallResult: Sendable {
     var manifestMetadata: StoryTavernManifest? = nil
     var manifestBytes: Data? = nil
     public internal(set) var bundle: StoryPluginBundleStorage.Bundle? = nil
+    public internal(set) var referencedLibraries: [String] = []
 
     /// Inspection can describe host-only scripts; only real native behavior or TavernHelper script exports may be installed.
     public func requireInstallable() throws {
@@ -37,12 +38,18 @@ public enum StoryPluginRemoteFetchError: LocalizedError, Equatable {
     case httpStatus(Int, host: String)
     case htmlPageReturned(host: String)
     case incompleteBundle
+    case unavailableModule(file: String, httpStatus: Int)
+    case invalidModule(file: String)
     case bundleWriteFailed
 
     public var errorDescription: String? {
         switch self {
         case .incompleteBundle:
             return "插件入口、样式或模块未能完整获取，未替换已有版本。请检查插件链接与依赖。"
+        case let .unavailableModule(file, code):
+            return "未取得插件模块「\(file)」（HTTP \(code)）。请核对该版本的模块和依赖，已有版本保持不变。"
+        case let .invalidModule(file):
+            return "插件模块「\(file)」返回了网页或无效文本。请检查该版本的文件直链，已有版本保持不变。"
         case .bundleWriteFailed:
             return "插件资源保存失败，未替换已有版本。请检查设备可用空间。"
         case let .httpStatus(code, host):
@@ -211,7 +218,8 @@ public enum StoryTavernRemoteInstaller {
                     format: item.format,
                     scriptButtons: item.scriptButtons,
                     info: item.info,
-                    bundle: bundle
+                    bundle: bundle,
+                    referencedLibraries: StoryTavernLibrary.referencedNames(in: s.scriptSource ?? "")
                 )
                 installable.append(adjusted)
                 continue
@@ -316,28 +324,45 @@ public enum StoryTavernRemoteInstaller {
         throw URLError(.badURL)
     }
 
-    // Ignore comments and quoted examples. Match static, re-export and literal dynamic imports,
-    // including minified import{x}from"./x.js". No downloaded code runs in the installer.
+    // Capture plain paths, bare dynamic bindings and literal backtick paths
+    // separately. Never treat an interpolated expression as a download URL.
     private static let moduleImports = try! NSRegularExpression(
-        pattern: #"(?s)//[^\r\n]*|/\*.*?\*/|"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+'|\x60(?:[^\x60\\]++|\\.)*+\x60|\b(?:import|export)\s*(?:(?:[\w$*,\s{}]+?)\bfrom\s*|\(\s*)?['"]((?:\.{1,2}/|/(?!/))[^'"]+)['"]|(?<![\w$.])(import)(?=\s*\(\s*[a-zA-Z_$][\w$]*\s*\))"#
+        pattern: #"(?<![\w$.])(?:import|export)\s*(?:(?:[\w$*,\s{}]+?)\bfrom\s*|\(\s*)?['"]((?:\.{1,2}/|/(?!/))[^'"\r\n]+)['"]|(?<![\w$.])(import)(?=\s*\(\s*[a-zA-Z_$][\w$]*\s*\))|(?<![\w$.])import\s*\(\s*\x60((?:\.{1,2}/|/(?!/))(?:[^\x60\\$]++|\$(?!\{))++)\x60(?=\s*\))"#
     )
+
+    private static func references(in text: String) -> [NSTextCheckingResult] {
+        let candidates = moduleImports.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return StoryTavernModuleSyntax.code(in: text, candidates: candidates)
+    }
+
+    private static func pathSpan(_ match: NSTextCheckingResult) -> NSRange {
+        match.range(at: 1).location == NSNotFound ? match.range(at: 3) : match.range(at: 1)
+    }
 
     public static func rewriteHostImports(in text: String, source: URL? = nil, root: String? = nil) -> String {
         guard text.contains("import") || text.contains("export") else { return text }
         let output = NSMutableString(string: text)
-        for match in moduleImports.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+        for match in references(in: text).reversed() {
             // Inline helpers sometimes select a host module through a variable.
             // Bundled ES modules retain native resolution relative to their URL.
             if source == nil, match.range(at: 2).location != NSNotFound {
                 output.replaceCharacters(in: match.range, with: "window.__yjImportHost")
                 continue
             }
-            guard match.range(at: 1).location != NSNotFound,
-                  let pathRange = Range(match.range(at: 1), in: text), let statement = Range(match.range, in: text) else { continue }
+            let span = pathSpan(match)
+            guard span.location != NSNotFound,
+                  let pathRange = Range(span, in: text), let statement = Range(match.range, in: text) else { continue }
             let path = String(text[pathRange])
             if let source, let root, !path.hasPrefix("/") {
-                guard path.hasPrefix("../"), let target = resourceURL(path, relativeTo: source),
-                      !target.path.hasPrefix(root + "/") else { continue }
+                guard path.hasPrefix("../"), let target = resourceURL(path, relativeTo: source) else { continue }
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                if target.path.hasPrefix(prefix) {
+                    // At a web origin's root URL normalization clamps excess "..".
+                    // Only an actual climb above the package is a host reference.
+                    guard prefix == "/",
+                          path.split(separator: "/").prefix(while: { $0 == ".." }).count >=
+                          source.path.split(separator: "/").count else { continue }
+                }
             }
             let modulePath = String(path.prefix { $0 != "?" && $0 != "#" })
             // A sibling file is not a Tavern module just because it has a
@@ -406,7 +431,11 @@ public enum StoryTavernRemoteInstaller {
         let repoParts = manifestURL.path.split(separator: "/")
         let folder = manifestURL.host == "raw.githubusercontent.com" && repoParts.count == 4
             ? String(repoParts[1]) : manifestDir.lastPathComponent
-        let aliases = [item.spec.id, item.spec.name, item.manifestMetadata?.name ?? "", folder]
+        let aliases = [item.spec.id, item.spec.name, item.manifestMetadata?.name ?? "",
+                       item.manifestMetadata?.repositoryAlias ?? "", folder]
+        if let translations = item.manifestMetadata?.locales {
+            resources += Set(translations.values).sorted().map { manifestDir.appendingPathComponent($0) }
+        }
         if let path = item.manifestCSS?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
             guard let url = resourceURL(path, relativeTo: manifestURL), isWebURL(url),
                   url.standardized.path != manifestURL.standardized.path else {
@@ -429,6 +458,25 @@ public enum StoryTavernRemoteInstaller {
         // specifier spans and chosen targets, including extensionless imports.
         var imports: [String: [(span: NSRange, path: String)]] = [:]
         var build = StoryTavernBuildManifest(manifest: manifestURL)
+        var pageLinks: [String: [StoryTavernBundleAssets.PageLink]] = [:]
+        var pageScripts: [URL] = []
+        func discover(_ text: String, at url: URL) throws {
+            resources += StoryTavernBundleAssets.references(text, source: url, manifest: manifestURL, aliases: aliases)
+            guard !build.isWorker(url) else { return }
+            let links = StoryTavernBundleAssets.pageLinks(text, source: url, manifest: manifestURL, aliases: aliases)
+            guard !links.isEmpty else { return }
+            let projections = links.filter(\.needsAddress)
+            if !projections.isEmpty { pageLinks[url.path] = projections }
+            for link in links {
+                if StoryTavernFrameLibrary.name(for: link.target) != nil { continue }
+                if link.script {
+                    try build.registerPageScript(link.target)
+                    pageScripts.append(link.target)
+                } else {
+                    resources.append(link.target)
+                }
+            }
+        }
         // ZIP additions and build outputs use the same graph. In particular a
         // lazy module still goes through host import projection and discovery.
         func include(_ url: URL, data: Data) throws {
@@ -444,7 +492,7 @@ public enum StoryTavernRemoteInstaller {
             case "html", "htm", "hbs", "handlebars", "css":
                 let text = try utf8(data)
                 if url.pathExtension.lowercased() == "css" { try validateAsset(text) }
-                resources += StoryTavernBundleAssets.references(text, source: url, manifest: manifestURL, aliases: aliases)
+                try discover(text, at: url)
             default: break
             }
             files[url.path] = data
@@ -457,9 +505,41 @@ public enum StoryTavernRemoteInstaller {
             let data = try await fetch(url)
             try include(url, data: data)
         }
-        var cursor = 0
-        while cursor < queue.count {
+        var cursor = 0, pageCursor = 0, assetCursor = 0
+        var missingAssets = Set<String>()
+        while cursor < queue.count || pageCursor < pageScripts.count || assetCursor < resources.count {
             try Task.checkCancellation()
+            // An optional template may itself contain a local script. Walk
+            // each new script through the same module graph as the entry.
+            if cursor >= queue.count {
+                let required = pageCursor < pageScripts.count
+                let asset: URL
+                if required {
+                    asset = pageScripts[pageCursor]
+                    pageCursor += 1
+                } else {
+                    asset = resources[assetCursor]
+                    assetCursor += 1
+                    if missingAssets.contains(asset.path) || build.missingOptional.contains(asset.path) { continue }
+                }
+                guard files[asset.path] == nil, asset.path != cssURL?.path else { continue }
+                do {
+                    let bytes = try await fetch(asset)
+                    try include(asset, data: bytes)
+                } catch {
+                    try Task.checkCancellation()
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled ||
+                        (error as? URLError)?.code == .dataLengthExceedsMaximum { throw error }
+                    if required {
+                        if let cause = error as? StoryPluginRemoteFetchError, case let .httpStatus(status, _) = cause {
+                            throw StoryPluginRemoteFetchError.unavailableModule(file: asset.lastPathComponent, httpStatus: status)
+                        }
+                        throw error
+                    }
+                    missingAssets.insert(asset.path)
+                }
+                continue
+            }
             let current = queue[cursor]
             cursor += 1
             guard let data = files[current.path], current.pathExtension.lowercased() != "json" else { continue }
@@ -476,11 +556,10 @@ public enum StoryTavernRemoteInstaller {
             let root = (manifestURL.path as NSString).deletingLastPathComponent
             // Workers have no page globals. Keep their own dynamic imports.
             let text = build.isWorker(current) ? original : rewriteHostImports(in: original, source: current, root: root)
-            resources += StoryTavernBundleAssets.references(text, source: current, manifest: manifestURL, aliases: aliases)
-            let matches = moduleImports.matches(in: text, range: NSRange(text.startIndex..., in: text))
-            for match in matches {
-                guard match.range(at: 1).location != NSNotFound,
-                      let range = Range(match.range(at: 1), in: text) else { continue }
+            try discover(text, at: current)
+            for match in references(in: text) {
+                let span = pathSpan(match)
+                guard span.location != NSNotFound, let range = Range(span, in: text) else { continue }
                 try Task.checkCancellation()
                 let relative = String(text[range])
                 if relative.hasPrefix("/") { throw StoryPluginRemoteFetchError.incompleteBundle }
@@ -492,6 +571,8 @@ public enum StoryTavernRemoteInstaller {
                        requested.appendingPathComponent("index.js")]
                     : [requested]
                 var found: URL?
+                var missingModule: StoryPluginRemoteFetchError?
+                var firstFailure: Error?
                 for url in candidates {
                     try build.registerImport(url, from: current)
                     // Deduplicate cycles and shared imports before scheduling the next download.
@@ -517,14 +598,36 @@ public enum StoryTavernRemoteInstaller {
                     } catch let error as StoryTavernPackageError {
                         if case .missing = error { continue }
                         throw error
+                    } catch let error as StoryPluginRemoteFetchError {
+                        try Task.checkCancellation()
+                        // A later missing fallback must not hide a transport failure.
+                        // Keep only the leaf name, never a source URL or query.
+                        if case .httpStatus(let status, _) = error {
+                            let detail = StoryPluginRemoteFetchError.unavailableModule(
+                                file: requested.lastPathComponent, httpStatus: status)
+                            if status == 404 || status == 410 { missingModule = missingModule ?? detail }
+                            else if firstFailure == nil { firstFailure = detail }
+                        } else if firstFailure == nil {
+                            firstFailure = StoryPluginRemoteFetchError.invalidModule(file: url.lastPathComponent)
+                        }
                     } catch {
                         try Task.checkCancellation()
                         if error is CancellationError || (error as? URLError)?.code == .cancelled ||
                             (error as? URLError)?.code == .dataLengthExceedsMaximum { throw error }
+                        if let transport = error as? URLError, transport.code != .fileDoesNotExist, firstFailure == nil {
+                            if transport.code == .cannotDecodeContentData {
+                                firstFailure = StoryPluginRemoteFetchError.invalidModule(file: url.lastPathComponent)
+                            } else {
+                                firstFailure = URLError(transport.code)
+                            }
+                        }
                     }
                 }
-                guard let found else { throw StoryPluginRemoteFetchError.incompleteBundle }
-                imports[current.path, default: []].append((match.range(at: 1), found.path))
+                guard let found else {
+                    if let firstFailure { throw firstFailure }
+                    throw missingModule ?? StoryPluginRemoteFetchError.incompleteBundle
+                }
+                imports[current.path, default: []].append((span, found.path))
             }
             if text != original {
                 let rewritten = Data(text.utf8)
@@ -533,11 +636,6 @@ public enum StoryTavernRemoteInstaller {
                 files[current.path] = rewritten
             }
         }
-        let assets = try await StoryTavernBundleAssets.collect(
-            initial: resources.filter { $0.path != cssURL?.path && !build.missingOptional.contains($0.path) }, manifest: manifestURL,
-            aliases: aliases, files: files, usedBytes: total, fetch: fetch
-        )
-        files.merge(assets.extra) { current, _ in current }
         if item.isManifestPlugin, let manifest = item.manifestMetadata {
             // fetch("./manifest.json") and JSON imports must see the same
             // public fields as the host. Keep the opaque archive off the page.
@@ -546,7 +644,8 @@ public enum StoryTavernRemoteInstaller {
                 files[key] = try visibleManifest(manifest, item: item)
             }
         }
-        guard files.values.reduce(css?.utf8.count ?? 0, { $0 + $1.count }) <= StoryPluginBundleStorage.maxBundleBytes else {
+        total = files.values.reduce(css?.utf8.count ?? 0, { $0 + $1.count })
+        guard total <= StoryPluginBundleStorage.maxBundleBytes else {
             throw URLError(.dataLengthExceedsMaximum)
         }
         // Preserve ../ relationships by giving every file the same in-bundle base directory.
@@ -569,6 +668,37 @@ public enum StoryTavernRemoteInstaller {
         bundle.manifestRoot = (local(manifestURL.path) as NSString).deletingLastPathComponent
         bundle.extensionFolder = folder == "/" ? nil : folder
         bundle.cssPath = cssURL.map { local($0.path) }
+        // Project stored assets and the fixed browser distributions onto
+        // local WebKit mounts. Keep the original source, manifest, ZIP, all
+        // other external references and missing optional assets untouched.
+        let mount = StoryTavernBundleMount(bundle)
+        for (path, links) in pageLinks {
+            try Task.checkCancellation()
+            guard let original = files[path] else { continue }
+            let rendered = NSMutableString(string: try utf8(original))
+            for link in links.reversed() {
+                if StoryTavernFrameLibrary.name(for: link.target) != nil {
+                    rendered.replaceCharacters(in: link.span, with: link.target.absoluteString)
+                    continue
+                }
+                let destination = link.target.path
+                guard files[destination] != nil || destination == cssURL?.path,
+                      let address = mount.address(local(destination)) else { continue }
+                rendered.replaceCharacters(in: link.span, with: address)
+            }
+            let projected = rendered as String
+            let bytes = Data(projected.utf8)
+            total += bytes.count - original.count
+            guard total <= StoryPluginBundleStorage.maxBundleBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            bundle.files[local(path)] = bytes
+            if !build.workerEntries.isEmpty, let previous = imports[path] {
+                // A shared module can also be needed by a worker. Keep its
+                // UTF-16 substitution table aligned after the URL edits.
+                let spans = references(in: projected).map(pathSpan)
+                guard spans.count == previous.count else { throw StoryPluginRemoteFetchError.incompleteBundle }
+                imports[path] = zip(spans, previous).map { (span: $0.0, path: $0.1.path) }
+            }
+        }
         if !build.workerEntries.isEmpty {
             var pending = Array(build.workerEntries)
             var visited = Set<String>()
@@ -586,7 +716,7 @@ public enum StoryTavernRemoteInstaller {
             }
             bundle.workerImports = links
         }
-        bundle.missingAssetCount = assets.missing + build.missingOptional.subtracting(files.keys).count
+        bundle.missingAssetCount = missingAssets.union(build.missingOptional).subtracting(files.keys).count
         return bundle
     }
 
@@ -598,6 +728,7 @@ public enum StoryTavernRemoteInstaller {
         fields["version"] = item.version
         fields["generate_interceptor"] = manifest.interceptor
         fields["hooks"] = manifest.hooks
+        fields["i18n"] = manifest.locales
         for (key, path) in [("js", item.manifestEntry), ("css", item.manifestCSS)] {
             guard let path, !path.contains(":"), !path.hasPrefix("//") else { continue }
             fields[key] = String(path.prefix { $0 != "?" && $0 != "#" })
@@ -636,12 +767,16 @@ public enum StoryTavernRemoteInstaller {
         guard !path.hasPrefix("/scripts/extensions/third-party/") else { return nil }
         var canonical = path[...]
         while canonical.hasPrefix("../") { canonical = canonical.dropFirst(3) }
+        if path == "/lib/eventemitter.js" || (path.hasPrefix("../") && canonical == "lib/eventemitter.js") {
+            return "__stScriptModule"
+        }
         if canonical.hasPrefix("./") { canonical = canonical.dropFirst(2) }
         if canonical.hasPrefix("/") { canonical = canonical.dropFirst() }
         if canonical.hasPrefix("scripts/") { canonical = canonical.dropFirst(8) }
         if canonical.contains("/"),
            !canonical.hasPrefix("slash-commands/"), !canonical.hasPrefix("macros/"),
-           canonical != "util/AccountStorage.js", canonical != "extensions/regex/engine.js",
+           canonical != "util/AccountStorage.js", canonical != "util/SimpleMutex.js",
+           canonical != "extensions/regex/engine.js",
            canonical != "regex/engine.js" { return nil }
         if path.hasSuffix("/scripts/extensions/regex/engine.js") || path.hasSuffix("/regex/engine.js") {
             return "__stRegexModule"
@@ -676,8 +811,17 @@ public enum StoryTavernRemoteInstaller {
         case "macros.js", "macro-system.js", "MacroRegistry.js", "MacroEngine.js": return "__stMacrosModule"
         case "tool-calling.js", "tools.js": return "__stToolsModule"
         case "popup.js": return "__stPopupModule"
+        case "message-formatter.js": return "__stFormatterModule"
+        case "loader.js": return "__stLoaderModule"
+        case "action-loader.js": return "__stActionLoaderModule"
+        case "SimpleMutex.js": return "__stMutexModule"
         case "power-user.js": return "__stPowerUserModule"
         case "utils.js": return "__stUtilsModule"
+        case "i18n.js": return "__stI18nModule"
+        case "tokenizers.js": return "__stTokenizersModule"
+        case "reasoning.js": return "__stReasoningModule"
+        case "sse-stream.js": return "__stSSEModule"
+        case "templates.js": return "__stTemplatesModule"
         default: return nil
         }
     }

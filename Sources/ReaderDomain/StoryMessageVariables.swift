@@ -48,10 +48,12 @@ enum StoryMessageVariableRows {
         if updated == live { return live }
         guard let envelope = updated.envelope else { throw StoryTurnError.storage }
         let data = try JSONEncoder().encode(envelope)
-        try db.execute(sql: """
-            UPDATE storyTurns SET messageJSON=? WHERE sessionID=? AND id=? AND sequence=?
-            """, arguments: [data, sessionID.uuidString, live.id.uuidString, live.sequence])
-        guard db.changesCount == 1 else { throw StoryTurnError.staleCount }
+        let changed = try StoryAutomaticRows.updatingMetadata(sessionID:sessionID, from:live.sequence, in:db) {
+            try db.execute(sql: """
+                UPDATE storyTurns SET messageJSON=? WHERE sessionID=? AND id=? AND sequence=?
+                """, arguments: [data, sessionID.uuidString, live.id.uuidString, live.sequence])
+        }
+        guard changed else { throw StoryTurnError.staleCount }
         if isUser { try sharePlayerVariables(bytes, from: live, sessionID: sessionID, in: db) }
         try Task.checkCancellation()
         return updated

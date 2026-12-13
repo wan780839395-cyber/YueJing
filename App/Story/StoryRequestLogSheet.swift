@@ -225,7 +225,9 @@ struct StoryRequestLogSheet: View {
 
     private func canRetry(_ failure: StoryAuxiliaryModelFailure) -> Bool {
         switch failure.kind {
-        case .stageSummary, .scheduledTask, .portrait, .chat:
+        case .portrait:
+            return failure.portraitRetry != nil
+        case .stageSummary, .scheduledTask, .chat:
             return true
         case .illustration, .deconstruction, .opening, .advisor, .script, .catalog:
             return false

@@ -1,6 +1,6 @@
-"""Offline source/negative-control/hash checks. No Swift, UI runtime or native tools.
---baseline is this batch's actual pre-edit freeze (never HEAD or an older batch).
-Synthetic truth tables describe the intended gate, not execution of a Swift model.
+"""Offline navigation wiring checks. No Swift execution, rendering or touch tests.
+Only --historical-baseline / --baseline uses the original three-layout contracts,
+synthetic specification and hash protection with that batch's pre-edit freeze.
 """
 import argparse
 import hashlib
@@ -173,17 +173,9 @@ def protection(baseline_path, sources):
                 changed=sorted(changed), exact_members_and_attachments=exact, head_index_unchanged=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--historical-baseline', '--baseline', dest='baseline', type=Path, help='Historical navigation batch hash protection only; current paint is validated by default')
-    args = parser.parse_args()
+def historical_result(baseline):
     sources = {p:(ROOT/p).read_text(encoding='utf8') for p in FILES}
     checked = contracts(sources)
-    if not args.baseline:
-        from check_ui_control_cohesion import current_exact
-        exact_paint = current_exact(sources)
-    else:
-        exact_paint = 'historical hash mode; no current freeze substitution'
     controls = [
         ('wrong-layout-key', FILES[1], 'dev.yuejing.ui.libraryLayout.v1', 'dev.yuejing.ui.appAppearance.v1'),
         ('wrong-default', FILES[1], 'defaultLayout: LibraryLayout = .tabs', 'defaultLayout: LibraryLayout = .direct'),
@@ -218,12 +210,237 @@ def main():
     gates = ['service','feedback','not-importing','no-encoding','no-message','no-reader','no-planned-push','no-info-push','no-drawer']
     specification = {name: not all([True]*i+[False]+[True]*(len(gates)-i-1)) for i,name in enumerate(gates)}
     assert all(specification.values()) and all([True]*len(gates))
-    checked.append('current-exact-paint-deltas-business-rest-equal' if not args.baseline else 'explicit-historical-mode')
-    result = dict(kind='OFFLINE_SOURCE_HASH_AND_SPEC_NOT_NATIVE', source_checks=len(checked), checks=checked,
+    checked.append('explicit-historical-mode')
+    return dict(kind='OFFLINE_SOURCE_HASH_AND_SPEC_NOT_NATIVE', source_checks=len(checked), checks=checked,
                   negative_controls_rejected=rejected, synthetic_gate_truth_table=specification,
-                  protection=protection(args.baseline,sources) if args.baseline else 'not requested',
+                  protection=protection(baseline, sources),
                   native_compilations=0, native_executions=0, ui_touch_tests=0, persistence_runtime_tests=0)
+
+
+# Current product. Keep the historical FILES, block() and contracts() independent.
+CURRENT_FILES = FILES + [PREFIX + name + '.swift' for name in (
+    'LibraryHeaderView', 'LibraryBookRow', 'LibraryViewModel', 'LibraryPlannedNavigation',
+    'BookReadingRouteOwner', 'LibraryPlannedFeature')]
+
+
+def compact(text):
+    return ''.join(text.split())
+
+
+def current_sources(read):
+    sources = {}
+    for path in CURRENT_FILES:
+        text = read(path)
+        code = lexical.strip_swift_comments_and_strings(text)
+        lexical.check_balanced_delimiters(path, code)
+        # Keep only the literals that form part of the import/asset/storage contract.
+        # Other UI copy and source-like text in comments must not satisfy checks.
+        if Path(path).stem in ('LibraryHeaderView', 'LibraryShelfContent', 'LibraryExploreSettings'):
+            code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', contract_literal, text, flags=re.S)
+        sources[Path(path).stem] = compact(code)
+    return sources
+
+
+def contract_literal(match):
+    value = match.group()
+    if value.startswith('/'):
+        return ''
+    if value in ('"GRDB-LICENSE"', '"ZIPFoundation-LICENSE"', '"dev.yuejing.ui.shelfLayout.v1"'):
+        return value
+    if '导入' in value and '书' in value:
+        return '"import-books"'
+    if 'TXT' in value and 'EPUB' in value and '规划中' not in value:
+        return '"both-formats"'
+    return '""'
+
+
+def current_contracts(src):
+    checks = []
+
+    def need(label, ok):
+        if not ok:
+            raise AssertionError(label)
+        checks.append(label)
+
+    def has(label, code, *patterns):
+        for pattern in patterns:
+            if compact(pattern) not in code:
+                raise AssertionError(f'{label}: missing {pattern}')
+        checks.append(label)
+
+    def member(code, marker):
+        if compact(marker) not in code:
+            raise AssertionError('Missing navigation source block: ' + marker)
+        return block(code, compact(marker))
+
+    root = src['ContentView']
+    shell = src['LibraryNavigationShell']
+    shelf = src['LibraryShelfContent']
+    settings = src['LibraryExploreSettings']
+    model = src['LibraryViewModel']
+    entries = src['LibraryPlannedEntriesView']
+    detail = src['LibraryPlannedFeatureView']
+    views = shell + shelf + settings + entries + detail + src['LibraryHeaderView'] + src['LibraryBookRow']
+
+    need('retired-layout-selector', 'enumLibraryLayout' not in src['LibraryLayout'] and
+         'libraryLayoutRawValue' not in root and 'LibraryLayout.storageKey' not in root and
+         'ForEach(LibraryLayout.allCases' not in settings)
+    need('single-owner', root.count('LibraryViewModel(') == root.count('NavigationStack{') ==
+         root.count('.task{awaitmodel.start()}') == 1 and
+         not any(t in views for t in ('LibraryViewModel(', 'LibraryService(', 'BookReadingRouteOwner(')))
+    busy = member(root, 'var canOpenPlannedFeatures:').split('{', 1)[1].rstrip('}')
+    need('busy', {'model.service!=nil', 'model.canPresentLibraryFeedback', '!model.importing',
+                  '!model.deletingBook', 'model.encodingChoice?.id==nil', 'model.message==nil',
+                  'readerRoutes.presentation?.id==nil'} <= set(busy.split('&&')) and '||' not in busy)
+    has('idle-root', root, '{ canOpenPlannedFeatures && !plannedNavigation.isActive && informationRoute == nil }',
+        'var canChangeManagement: Bool { canNavigateManagement }', 'canNavigate: canNavigateManagement',
+        'canOpenFeatures: canChangeManagement', 'canChange: canChangeManagement')
+    for action in ('func chooseAppearance', 'func openPlannedFeature', 'var sectionSelection:'):
+        has('guard-' + action, member(root, action), 'guard canChangeManagement else { return }')
+    has('selection', root, 'selectedSection: LibrarySection = .shelf', 'section: sectionSelection',
+        'selectedSection = value', 'shelf: shelfContent', 'explore: LibraryExploreContent(',
+        'settings: LibrarySettingsContent(')
+    has('bottom-dock', shell, 'ScrollViewReader', '.safeAreaInset(edge: .bottom', 'floatingTabDock(proxy)',
+        'ForEach(LibrarySection.allCases', 'guard canNavigate else { return }', '.disabled(!canNavigate)',
+        '.accessibilityLabel(item.title)', '.accessibilityAddTraits(selected ? .isSelected : [])',
+        'if dynamicType.isAccessibilitySize { Text(item.title)', 'if reduceMotion { section = item }')
+    has('reselect-top', member(shell, 'if section == item'), 'reduceMotion ? nil',
+        'proxy.scrollTo(item.topAnchor, anchor: .top)', 'return')
+    has('sections', src['LibraryLayout'], 'case shelf, explore, settings', 'var topAnchor:', '+ rawValue')
+    for section in ('shelf', 'explore', 'settings'):
+        has('switch-' + section, member(shell, 'var rootContent:'), f'case .{section}: {section}')
+        has('anchor-' + section, shelf if section == 'shelf' else settings, f'.id(LibrarySection.{section}.topAnchor)')
+
+    has('shelf-model', member(root, 'var shelfContent:'), 'index: model.shelf', 'query: $shelfQuery',
+        'canManageBooks: canChangeManagement', 'onOpenBook: { book in openBookFromShelf(book) }')
+    has('filtered-books', shelf, 'visibleBooks = index.results(for: query)', 'bookButton(leadBook)',
+        'shelfCollection(visibleBooks[...]', 'visibleBooks.dropFirst(showsLead ? 1 : 0)', 'shelfCollection(restBooks')
+    has('layout-choice', shelf, '@AppStorage("dev.yuejing.ui.shelfLayout.v1")',
+        'ShelfLayoutMode(rawValue: layoutRawValue) ?? .gallery',
+        'layoutToggleButton(mode: .gallery', 'layoutToggleButton(mode: .list',
+        'layoutRawValue = mode.rawValue', '.accessibilityLabel(label)')
+    has('accessible-list', member(shelf, 'var layoutMode:'), 'if dynamicType.isAccessibilitySize { return .list }')
+    has('accessible-title', member(src['LibraryBookRow'], 'struct LibraryHeroBookCard:'),
+        'if dynamicType.isAccessibilitySize { detailsColumn }')
+    has('both-layouts', member(shelf, 'func shelfCollection('), 'if layoutMode == .gallery', 'LazyVGrid',
+        'ForEach(items) { book in bookButton(book) { LibraryBookGridCard(book: book',
+        'ForEach(items) { book in bookButton(book) { LibraryBookRow(book: book')
+    has('book-action', member(shelf, 'func bookButton<'), 'onOpenBook(book)', '.disabled(!canManageBooks)',
+        '.accessibilityAction(named:', 'requestDeletion(book)')
+    has('open-book', member(root, 'func openBookFromShelf('),
+        'guard canChangeManagement, let service = model.service else { return }',
+        'readerRoutes.open(book: book, service: service)')
+    has('format-route', src['BookReadingRouteOwner'], 'bookID: book.id, format: book.format',
+        'guard presentation == nil else { return }', 'txtRoutes.open(bookID: bookID',
+        'EPUBReaderViewModel(bookID: bookID', 'guard let active = presentation, active.id == id else { return }')
+    has('reader-isolation', root, 'isReaderMounted: Bool { readerRoutes.presentation != nil }',
+        '.allowsHitTesting(!isReaderMounted)', '.accessibilityHidden(isReaderMounted)',
+        'mountedReaderView(for: route)', 'ReaderScreen(model: txtRoute.model', 'EPUBReaderScreen(model: epubModel',
+        'guard readerRoutes.presentation?.id == routeID else { return }', 'readerRoutes.finishExit(routeID)')
+
+    has('import-gate', root, 'canImport: model.canBeginFileSelection && canChangeManagement',
+        'onImport: { model.beginFileSelection() }', 'onDismiss: model.documentPickerDismissed).id(session.id)',
+        'model.choose($0, for: choice)')
+    has('import-header', member(src['LibraryHeaderView'], 'if let onImport'), 'Button(action: onImport)',
+        '.disabled(!canImport)', '.accessibilityLabel("import-books")', '.accessibilityHint("both-formats")')
+    has('accessible-header', src['LibraryHeaderView'], 'largeText = dynamicType.isAccessibilitySize',
+        'if largeText { shelfSummary }')
+    has('import-forward', shelf, 'canImport: canImport', 'onImport: onImport')
+    has('import-empty', member(shelf, 'var emptyStudyCard:'), 'onImport()', '.disabled(!canImport)',
+        '.accessibilityHint("both-formats")')
+    has('picker-session', model, 'fileSelection?.dismissalConfirmed ?? true',
+        'service != nil && !importing && !deletingBook && canPresentLibraryFeedback',
+        'guard canBeginFileSelection else { return }', 'guard fileSelection?.id == session.id, let result = session.takeReady()',
+        'ticket == choice.id, encodingChoice?.id == choice.id')
+    for event in ('Dismissed', 'Selected', 'Cancelled'):
+        has('picker-' + event, member(model, 'func documentPicker' + event + '('),
+            'guard let session = fileSelection, session.id == id,', 'handlePickerResult(session)')
+
+    has('explore', settings, 'features: LibraryPlannedFeature.modules', 'onOpenFeature: onOpenFeature')
+    has('modules', src['LibraryPlannedFeature'], 'modules: [LibraryPlannedFeature] = [.comics, .aiStory]')
+    has('launch', entries, 'aiStoryPortalCard(storyFeature)', '.disabled(!canOpenFeatures)')
+    for card in ('aiStoryPortalCard', 'moduleCard'):
+        has(card, member(entries, 'func ' + card + '('), 'onOpenFeature(feature)')
+    for destination in ('plannedFeaturePresentation', 'informationPresentation'):
+        need('unique-' + destination, root.count(f'.navigationDestination(isPresented:{destination})') == 1)
+    has('planned-route', root, 'onOpenFeature: openPlannedFeature', 'case .aiStory: StoryLaunchView(',
+        'plannedNavigation.begin(feature, allowed: canOpenPlannedFeatures)',
+        'let expectedID = plannedNavigation.activeRoute?.id', 'guard !isPresented, let expectedID else { return }',
+        'plannedNavigation.end(id: expectedID)')
+    has('planned-id', src['LibraryPlannedNavigation'], 'guard allowed, activeRoute == nil else { return false }',
+        'guard activeRoute?.id == id else { return false }')
+    has('information-id', root, 'let expectedID = informationRoute?.id',
+        'guard !presented, let expectedID, informationRoute?.id == expectedID else { return }')
+    has('appearance', root, '@AppStorage(AppAppearance.storageKey)', 'AppAppearance.restored(from: appAppearanceRawValue)',
+        'onAppearance: chooseAppearance', 'appAppearanceRawValue = option.rawValue',
+        'LibraryPlannedFeatureView(feature: plannedNavigation.displayedFeature, appearance: appearance)')
+    has('theme-options', settings, 'ForEach(AppAppearance.allCases', 'onAppearance(option)', '.disabled(!canChange)')
+    has('detail-theme', detail, '.toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)')
+    need('management-isolation', not any(t in root + views for t in (
+        'preferredColorScheme(', r'.environment(\.colorScheme,', '.id(layout)', 'URLSession', 'importSwiftData',
+        'importObservation', '@Observable', '.navigationDestination(item:')))
+    has('developer-only', root, 'guard canChangeManagement, page != .diagnostics || developerMode else { return }',
+        'onInformation: openInformation', 'case .license: LibraryLicenseView(appearance: appearance)',
+        'case .diagnostics: if developerMode { ReaderDiagnosticsView(importState: model.importDiagnostics,',
+        'importSummary: model.processingSummary', 'if informationRoute?.page == .diagnostics { informationRoute = nil }')
+    has('diagnostics-entry', member(settings, 'if developerMode {'), 'onInformation(.diagnostics)')
+    has('licenses', settings, 'onInformation(.license)', 'Bundle.main.url(forResource: "GRDB-LICENSE"',
+        'Bundle.main.url(forResource: "ZIPFoundation-LICENSE"', 'String(contentsOf: grdbURL, encoding: .utf8)',
+        'String(contentsOf: zipURL, encoding: .utf8)', '+ grdb +', '+ zip', 'Text(Self.text)')
+    return checks
+
+
+def current_result(read):
+    sources = current_sources(read)
+    checked = current_contracts(sources)
+    # Mutate only in memory. A different rejection reason is a broken control.
+    controls = [
+        ('retired-layout-selector', 'LibraryExploreSettings', 'ForEach(AppAppearance.allCases',
+         'ForEach(LibraryLayout.allCases'),
+        ('busy', 'ContentView', '&& !model.deletingBook', ''),
+        ('reselect-top', 'LibraryNavigationShell', 'proxy.scrollTo(item.topAnchor', 'proxy.scrollTo(other'),
+        ('anchor-explore', 'LibraryExploreSettings', 'LibrarySection.explore.topAnchor', 'LibrarySection.shelf.topAnchor'),
+        ('accessible-list', 'LibraryShelfContent', 'return .list', 'return .gallery'),
+        ('accessible-title', 'LibraryBookRow', '{ detailsColumn }', '{ statusRow }'),
+        ('book-action', 'LibraryShelfContent', 'onOpenBook(book)', 'requestDeletion(book)'),
+        ('import-gate', 'ContentView', 'model.beginFileSelection()', 'model.cancelImport()'),
+        ('import-header', 'LibraryHeaderView', '.accessibilityLabel("import-books")', '.accessibilityLabel("")'),
+        ('import-empty', 'LibraryShelfContent', 'onImport()', 'otherAction()'),
+        ('picker-Dismissed', 'LibraryViewModel', 'session.id == id, session.confirmDismissal()', 'session.confirmDismissal()'),
+        ('reader-isolation', 'ContentView', '.accessibilityHidden(isReaderMounted)', '.accessibilityHidden(false)'),
+        ('planned-id', 'LibraryPlannedNavigation', 'activeRoute?.id == id', 'true'),
+        ('information-id', 'ContentView', 'informationRoute?.id == expectedID', 'true'),
+        ('developer-only', 'ContentView', 'page != .diagnostics || developerMode', 'true'),
+        ('management-isolation', 'ContentView', 'NavigationStack {', 'NavigationStack { Color.clear.preferredColorScheme(.dark)'),
+        ('licenses', 'LibraryExploreSettings', '+ zip', '+ other'),
+    ]
+    rejected = []
+    for label, name, before, after in controls:
+        changed = sources[name].replace(compact(before), compact(after), 1)
+        if changed == sources[name]:
+            raise AssertionError('Missing mutation target: ' + label)
+        try:
+            current_contracts({**sources, name: changed})
+        except AssertionError as exc:
+            if str(exc).split(':', 1)[0] != label:
+                raise
+            rejected.append(label)
+        else:
+            raise AssertionError('Accepted negative control: ' + label)
+    return dict(kind='OFFLINE_NAVIGATION_SOURCE_NOT_NATIVE', source_checks=len(checked), checks=checked,
+                negative_controls_rejected=rejected, native_compilations=0, native_executions=0,
+                ui_touch_tests=0, persistence_runtime_tests=0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--historical-baseline', '--baseline', dest='baseline', type=Path,
+                        help='Original three-layout batch and matching historical freeze only')
+    args = parser.parse_args()
+    result = historical_result(args.baseline) if args.baseline else current_result(
+        lambda path: (ROOT / path).read_text(encoding='utf8'))
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()

@@ -31,6 +31,7 @@ function page(text) {
         loadPreset:vm.runInContext('('+method(text, 'loadPreset: function')+')', ctx),
         setPreset:vm.runInContext('('+method(text, 'setPreset: function')+')', ctx)
     };
+    vm.runInContext('const hostHelper=window.TavernHelper;',ctx);
     ctx.select=vm.runInContext('('+method(text,'selectPreset: function')+')',ctx);
     ctx.receive=vm.runInContext('('+method(text,'window.__stResolveHostCall = function')+')',ctx);
     return {ctx,calls,messages};

@@ -135,6 +135,9 @@ struct RemoteStoryEmbedding: StoryRemoteEmbeddingProvider {
 
     func embeddings(for texts: [String]) async throws -> [[Double]] {
         try Task.checkCancellation()
+        #if DEBUG && targetEnvironment(simulator)
+        if StoryOfflineTurnFixture.requested { throw URLError(.notConnectedToInternet) }
+        #endif
         let record: StoryModelVault.Record?
         if approval == nil { record = try StoryModelVault.readRecord(matching: chat) }
         else { record = nil }

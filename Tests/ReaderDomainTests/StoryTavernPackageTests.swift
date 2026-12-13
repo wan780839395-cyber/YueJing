@@ -62,6 +62,55 @@ struct StoryTavernPackageTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["纸灯.zip"])
     }
 
+    @Test func embeddedPagesAlsoWorkInOfflineArchivesWithoutChangingOriginals() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manifest = #"{"name":"灯","homePage":"https://github.com/fixture/Lamps","js":"dist/index.js"}"#
+        let script = #"""
+        const page = `<script src="/scripts/extensions/third-party/Lamps/lib/style.min.js"><\/script>
+        <script src="/scripts/extensions/third-party/Lamps-alt/lib/style.min.js"></script>
+        <img src="../paper.png"><img src="../missing.png">`;
+        """#
+        let file = root.appendingPathComponent("灯.zip")
+        let base = [
+            ("Copy-4.0/manifest.json", manifest),
+            ("Copy-4.0/dist/index.js", script),
+            ("Copy-4.0/paper.png", "synthetic image"),
+            ("Lamps-alt/manifest.json", #"{"name":"Other","js":"entry.js"}"#),
+            ("Lamps-alt/lib/style.min.js", "throw Error('wrong package');")
+        ]
+        let style = #"import "./base.mjs";"#
+        try zip(base + [
+            ("Copy-4.0/lib/style.min.js", style), ("Copy-4.0/lib/base.mjs", "throw Error('inert');")
+        ], at: file)
+        let original = try Data(contentsOf: file)
+        let package = try await StoryTavernLocalPackage.inspect(file)
+        let preview = try await package.prepare(manifest: "Copy-4.0/manifest.json")
+        let bundle = try #require(preview.result.bundle)
+        let entry = try #require(bundle.files["dist/index.js"])
+        let mounted = try #require(StoryTavernBundleMount(bundle).address("lib/style.min.js"))
+        let rendered = String(decoding: entry, as: UTF8.self)
+        #expect(rendered.contains(mounted) && rendered.contains("/scripts/extensions/third-party/Lamps-alt/lib/style.min.js"))
+        #expect(preview.result.spec.scriptSource == script && bundle.originalManifest == Data(manifest.utf8))
+        #expect(bundle.files["lib/style.min.js"] == Data(style.utf8) && bundle.missingAssetCount == 1)
+        #expect(Set(preview.included) == ["dist/index.js", "lib/style.min.js", "lib/base.mjs", "paper.png"])
+        #expect(try Data(contentsOf: file) == original)
+
+        // A sibling package cannot supply a missing script, even if its basename matches.
+        let partial = root.appendingPathComponent("partial.zip")
+        try zip(base, at: partial)
+        let partialBytes = try Data(contentsOf: partial)
+        let broken = try await StoryTavernLocalPackage.inspect(partial)
+        do {
+            _ = try await broken.prepare(manifest: "Copy-4.0/manifest.json")
+            Issue.record("The archive omitted a required page script")
+        } catch StoryTavernPackageError.missing(let path) {
+            #expect(path == "lib/style.min.js")
+        }
+        #expect(try Data(contentsOf: partial) == partialBytes)
+        #expect(try Data(contentsOf: file) == original)
+    }
+
     @Test func computedResourcesAreOptionalAndReachTheSameDisabledInstallation() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -293,6 +342,12 @@ struct StoryTavernPackageTests {
         let current = try #require(URL(string: "https://package.invalid/mine/src/index.js"))
         let sibling = #"import { yaml } from "../lib.js";"#
         #expect(StoryTavernRemoteInstaller.rewriteHostImports(in: sibling, source: current, root: "/mine") == sibling)
+        let atOrigin = try #require(URL(string: "https://fixture.invalid/dist/index.js"))
+        let owned = #"import { EventEmitter } from "../lib/eventemitter.js";"#
+        let external = #"import { EventEmitter } from "../../lib/eventemitter.js";"#
+        #expect(StoryTavernRemoteInstaller.rewriteHostImports(in: owned, source: atOrigin, root: "/") == owned)
+        let host = StoryTavernRemoteInstaller.rewriteHostImports(in: external, source: atOrigin, root: "/")
+        #expect(host.contains("window.__stScriptModule"))
     }
 
     @Test func libraryFileRetainsReviewedBytesEvenIfPickerCopyChanges() async throws {

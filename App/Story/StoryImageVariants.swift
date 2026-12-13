@@ -186,6 +186,7 @@ struct StoryGalleryVersionImage: View {
     let appearance: LibraryAppearance
     let disabled: Bool
     let onBrowse: (UUID) -> Void
+    let onRetake: (StoryCinemaAction) -> Void
 
     @State private var image: UIImage?
     @State private var loaded = false
@@ -198,12 +199,18 @@ struct StoryGalleryVersionImage: View {
             if let image {
                 StoryViewableIllustration(image: image, cornerRadius: 14,
                                           openAccessibilityID: "story.imageGallery.detail.open")
+                    .contextMenu {
+                        if !disabled, !item.record.isPluginImageCopy {
+                            StoryCinemaRetakeMenu(onSelect: onRetake)
+                        }
+                    }
             } else if loaded {
                 Text("图片文件无法读取，其他版本仍可查看。").foregroundStyle(appearance.sealAccent)
             } else {
                 ProgressView().frame(maxWidth: .infinity)
             }
             Text(item.record.sceneLabel).font(.subheadline.weight(.medium))
+            if let take = item.record.take { StoryCinemaReceiptLine(take: take, accent: appearance.secondary) }
             if let scene = item.scene {
                 StoryImageVariantStrip(sessionID: item.sessionID, scene: scene, appearance: appearance,
                                        disabled: disabled || saving, onBrowse: onBrowse)
@@ -215,6 +222,18 @@ struct StoryGalleryVersionImage: View {
                         .disabled(image == nil || disabled || saving)
                         .accessibilityIdentifier("story.imageGallery.detail.select")
                 }
+            }
+            if item.scene?.source != nil, !item.record.isPluginImageCopy {
+                Button {
+                    toggleGuide()
+                } label: {
+                    Label(item.record.styleReference == true ? "取消画风参考" : "设为本局画风参考", systemImage: "paintpalette")
+                }
+                .buttonStyle(.bordered)
+                .disabled(disabled || saving || (image == nil && item.record.styleReference != true))
+                .accessibilityIdentifier("story.imageGallery.styleReference")
+                Text("仅选择「参考图片画风」并允许附图时，从本镜头起可发送这张图作为画风样例。继承本镜头的分支会保留标记。")
+                    .foregroundStyle(appearance.secondary)
             }
             if let failure { Text(failure).font(.caption).foregroundStyle(appearance.sealAccent) }
             DisclosureGroup("画面来源") {
@@ -250,6 +269,17 @@ struct StoryGalleryVersionImage: View {
             guard !Task.isCancelled else { return }
             image = value
             loaded = true
+        }
+    }
+
+    private func toggleGuide() {
+        guard !saving else { return }
+        saving = true
+        failure = nil
+        Task { @MainActor in
+            defer { saving = false }
+            do { try await gallery.toggleStyleReference(item) }
+            catch { failure = "未能更换画风参考，已保留原先选择。" }
         }
     }
 

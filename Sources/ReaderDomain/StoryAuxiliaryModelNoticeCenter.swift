@@ -7,18 +7,25 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
     public let id = UUID()
     public let kind: Kind, sessionID: UUID, taskID: String?, taskName: String, modelName: String?, message: String
     let source: Source?
+    public let portraitRetry: StoryPortraitRetry?
 
-    public init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error) {
-        self.init(kind: kind, sessionID: sessionID, taskID: taskID, taskName: taskName, modelName: modelName, error: error, source: nil)
+    public init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error,
+                portraitRetry: StoryPortraitRetry? = nil) {
+        self.init(kind: kind, sessionID: sessionID, taskID: taskID, taskName: taskName, modelName: modelName, error: error,
+                  source: nil, portraitRetry: portraitRetry)
     }
-    init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error, source: Source?) {
+    init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error,
+         source: Source?, portraitRetry: StoryPortraitRetry? = nil) {
+        self.portraitRetry = portraitRetry
         self.kind = kind; self.sessionID = sessionID; self.taskID = taskID; self.taskName = taskName
         self.modelName = modelName; self.source = source
         message = Self.safeMessage(for: error)
     }
 
     /// Never show an endpoint, response body, Keychain diagnostics or an arbitrary NSError description.
-    public static func safeMessage(for error: Error) -> String {
+    public static func safeMessage(for error: Error, director: Bool = false) -> String {
+        if let portrait = error as? StoryPortraitIssue { return portrait.localizedDescription }
+        if let problem = error as? StoryTaskProblem { return problem.localizedDescription }
         if let transport = error as? StoryModelTransportError {
             switch transport {
             case .http(let code): return "模型服务返回 HTTP \(code)。"
@@ -31,6 +38,9 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
         }
         if let wire = error as? StoryModelWireError { return wire.localizedDescription }
         if let vault = error as? StoryModelVaultError {
+            if director, case .directSendNotApproved = vault {
+                return "导演所用模型尚未允许直接发送。可在模型配置里授权，或点重试手动配图。"
+            }
             if case .directSendNotApproved = vault { return "后台摘要/任务直接发送尚未开启，请在模型设置「摘要/任务」或指定档案中确认开启。" }
             return vault.localizedDescription
         }
@@ -63,6 +73,11 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
         latestFailureBySession[sessionID] = failures.last
     }
     public func dismissFailure(id: UUID, sessionID: UUID) { update(queuedFailures(for: sessionID).filter { $0.id != id }, sessionID: sessionID) }
+    public func dismissPortraitFailures(sessionID: UUID, for personID: UUID? = nil) {
+        let failures = queuedFailures(for: sessionID)
+        let retained = failures.filter { $0.kind != .portrait || (personID != nil && $0.taskID != personID?.uuidString) }
+        if retained.count != failures.count { update(retained, sessionID: sessionID) }
+    }
     public func clearFailures(sessionID: UUID) { update([], sessionID: sessionID) }
     public func clear(sessionID: UUID) { clearFailures(sessionID: sessionID) }
     func clear(sessionID: UUID, kind: StoryAuxiliaryModelFailure.Kind, taskID: String? = nil, source: StoryAuxiliaryModelFailure.Source? = nil) {

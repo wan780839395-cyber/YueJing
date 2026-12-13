@@ -80,12 +80,15 @@ public struct StoryModelSSEParser: Sendable {
     public var hasTerminalStop: Bool { stopped || done }
     public private(set) var text = ""
     private(set) var receivedBody = false
+    private(set) var receivedUsage: StoryTaskUsage?
     private var inReasoning = false
     private var hasProse = false
+    private let includeReasoning: Bool
 
     public init(format: Format, allowsTools: Bool = false, protocolKind: StoryModelProtocol = .chat,
-                stopSequences: [String] = []) {
+                stopSequences: [String] = [], includeReasoning: Bool = true) {
         self.format = format
+        self.includeReasoning = includeReasoning
         self.protocolKind = protocolKind
         self.allowsTools = allowsTools && protocolKind != .text
         self.matcher = StoryStopMatcher(stopSequences)
@@ -142,7 +145,7 @@ public struct StoryModelSSEParser: Sendable {
     private struct Packet: Decodable {
         let error: Present?
         let choices: [Choice]?
-        let usage: Present?
+        let usage: StoryTaskUsage.Report?
     }
     private struct Choice: Decodable {
         let index: Int?
@@ -175,6 +178,7 @@ public struct StoryModelSSEParser: Sendable {
         guard let packet = try? JSONDecoder().decode(Packet.self, from: data) else {
             throw StoryModelTransportError.malformed
         }
+        if let usage = packet.usage { receivedUsage = usage.updating(receivedUsage) }
         if packet.error != nil { throw allowsTools && StoryModelTransportError.rejectsTools(data) ? StoryModelTransportError.toolCallingUnsupported : .providerError }
         if format == .stream, packet.choices?.isEmpty == true, packet.usage != nil { return false }
         guard let choices = packet.choices, choices.count == 1, let choice = choices.first,
@@ -253,7 +257,8 @@ public struct StoryModelSSEParser: Sendable {
         }
         struct Content: Decodable { let role: String?, parts: [Part]? }
         struct Candidate: Decodable { let index: Int?, finishReason: String?, content: Content? }
-        let error: Present?, usageMetadata: Present?
+        let error: Present?
+        let usageMetadata: StoryTaskUsage.Report?
         let promptFeedback: Feedback?
         let candidates: [Candidate]?
     }
@@ -262,6 +267,7 @@ public struct StoryModelSSEParser: Sendable {
         guard let packet = try? JSONDecoder().decode(GeminiPacket.self, from: data) else {
             throw StoryModelTransportError.malformed
         }
+        if let usage = packet.usageMetadata { receivedUsage = usage.updating(receivedUsage) }
         if packet.error != nil { throw StoryModelTransportError.providerError }
         if let reason = packet.promptFeedback?.blockReason, reason != "BLOCK_REASON_UNSPECIFIED" {
             throw StoryModelTransportError.refusal
@@ -319,6 +325,9 @@ public struct StoryModelSSEParser: Sendable {
     }
 
     private mutating func appendReasoning(_ value: String) {
+        // A provider note can itself contain closing tags or example arrays.
+        // Keep it separate from the answer at the wire boundary.
+        guard includeReasoning else { return }
         if !inReasoning { text += "<thinking>\n"; inReasoning = true }
         // Provider metadata may itself include delimiters. Keep it inside the
         // display wrapper so it cannot become prose on the next tool round.

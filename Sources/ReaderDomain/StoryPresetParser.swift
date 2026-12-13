@@ -227,6 +227,7 @@ public enum StoryCustomScheduledTaskStore {
 
 public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
     public var assistantPrefill: String?, continueNudge: String?, squashSystem: Bool?
+    public var sendIfEmpty: String?
     public var newChatPrompt: String?, namesBehavior: Int?, reasoningEffort: String?
     public var newGroupChatPrompt: String?, newExampleChatPrompt: String?, groupNudgePrompt: String?
     public var impersonationPrompt: String?, assistantImpersonation: String?
@@ -243,6 +244,7 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
         assistantPrefill: String? = nil,
         continueNudge: String? = nil,
         squashSystem: Bool? = nil,
+        sendIfEmpty: String? = nil,
         newChatPrompt: String? = nil,
         namesBehavior: Int? = nil,
         reasoningEffort: String? = nil,
@@ -254,6 +256,7 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
         self.assistantPrefill = assistantPrefill
         self.continueNudge = continueNudge
         self.squashSystem = squashSystem
+        self.sendIfEmpty = sendIfEmpty
         self.newChatPrompt = newChatPrompt
         self.namesBehavior = namesBehavior
         self.reasoningEffort = reasoningEffort
@@ -313,6 +316,7 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
         ignoredFields.filter { key in
             !(key == "continue_nudge_prompt" && chatFormat?.continueNudge != nil
                 || key == "squash_system_messages" && chatFormat?.squashSystem != nil
+                || key == "send_if_empty" && chatFormat?.sendIfEmpty != nil
                 || key == "new_chat_prompt" && chatFormat?.newChatPrompt != nil
                 || key == "names_behavior" && chatFormat?.namesBehavior != nil
                 || key == "custom_include_body" && chatFormat?.customIncludeBodyJSON != nil
@@ -320,7 +324,7 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
         }
     }
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
-    var snapshotRevision = 5
+    var snapshotRevision = 6
 
     public init(
         summary: StoryPresetSummary, entries: [StoryPresetEntry], issues: [String],
@@ -604,6 +608,7 @@ enum StoryPresetParser {
             assistantPrefill: root["assistant_prefill"]?.string,
             continueNudge: root["continue_nudge_prompt"]?.string,
             squashSystem: root["squash_system_messages"]?.bool,
+            sendIfEmpty: root["send_if_empty"]?.string,
             newChatPrompt: root["new_chat_prompt"]?.string,
             namesBehavior: root["names_behavior"]?.integer,
             reasoningEffort: {

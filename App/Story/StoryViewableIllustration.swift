@@ -1,6 +1,29 @@
 import SwiftUI
 import UIKit
 
+/// A vertical reader negotiates cell heights repeatedly. Fitting a portrait
+/// into the temporary height offered by a stack can shrink it to one side.
+/// Only the available inner width and the actual aspect determine this row.
+struct StoryIllustrationWidthLayout: Layout {
+    let aspect: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = proposed
+        } else {
+            width = subviews.first?.sizeThatFits(.unspecified).width ?? 0
+        }
+        return CGSize(width: width, height: aspect > 0 && aspect.isFinite ? width / aspect : width)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for content in subviews {
+            content.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+        }
+    }
+}
+
 /// The full-screen route owns only an already-decoded image, never a generation task.
 struct StoryViewableIllustration: View {
     let image: UIImage

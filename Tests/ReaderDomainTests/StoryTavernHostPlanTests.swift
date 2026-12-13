@@ -219,6 +219,33 @@ struct StoryTavernHostPlanTests {
         let actual = try #require(StoryTavernScriptState.load(session, directory: dir)["k"])
         #expect(actual.count == 1 && actual["x"] as? [Int] == [1, 2])
         #expect(StoryTavernScriptState.load(UUID(), directory: dir).isEmpty)
+        try await MainActor.run {
+            let path = StoryTavernScriptState.file(session, directory: dir)
+            let key = "yuejing.chat.panelName"
+            try StoryTavernScriptState.save(["name": "Lake"], key: key, sessionID: session, directory: dir)
+            try StoryTavernScriptState.save(["name": "Harbor"], key: key, sessionID: session, directory: dir)
+            let saved = StoryTavernScriptState.load(session, directory: dir)
+            #expect(saved[key]?["name"] as? String == "Harbor")
+            #expect(saved["k"]?["x"] as? [Int] == [1, 2])
+            let room = StorySession(id: session, bookID: "", versionID: "", bookTitle: "Example",
+                                    roleKind: .original, roleName: "Player", premise: "", opening: "",
+                                    presetID: nil, createdAt: Date())
+            for broken in [Data(), Data("{".utf8), Data("[]".utf8), Data(#"{"k":2}"#.utf8)] {
+                try broken.write(to: path)
+                #expect(throws: CocoaError.self) {
+                    try StoryTavernScriptState.save(["name": "Overwrite"], key: key, sessionID: session, directory: dir)
+                }
+                #expect(try Data(contentsOf: path) == broken)
+                let view = StoryTavernHookView(variables: [:], entries: [], rules: [], prompts: [], scriptData: broken,
+                                               metadata: .init(sessionID: session, tipID: nil, json: Data("{}".utf8)))
+                let frame = StoryTavernHookWorkspace(.init(
+                    session: room, requestID: UUID(), revision: 0, count: 0, cutoff: 0, original: view, value: view,
+                    originalGlobals: [:], globals: [:], pendingUser: nil, sourceAction: nil, hearingFrom: nil
+                ))
+                #expect(throws: CocoaError.self) { try frame.saveScriptData(["x": 3], key: "k") }
+                #expect(!frame.hasChanges && frame.scriptData == broken)
+            }
+        }
 
         let turns: [StoryTurn] = [
             .init(id: UUID(), sequence: 1, action: "wait", narration: "start"),
@@ -269,6 +296,23 @@ struct StoryTavernHostPlanTests {
         let context = StoryTavernChatProjection(turns: heard, name1: "P", name2: "C", hearingScopeKey: scope)
         let json = context.contextJSON(sequence: 1)
         #expect(json.contains("summary") && json.contains("heard") && !json.contains("private"))
+        let prepared = context.preparedContext()
+        let rows = StoryTavernChatProjection.json(turns: heard, name1: "P", name2: "C")
+        for (sequence, expected) in [(1, 0), (2, -1), (3, -1), (4, 3), (99, -1)] {
+            let payload = prepared.contextJSON(sequence: sequence)
+            #expect(payload.hasSuffix("\"chat\":\(rows)}") && !payload.contains("private"))
+            let current = StoryTavernHostData.object(payload)["current"] as? Int
+            #expect(current == expected)
+        }
+        let escaped = StoryTavernChatProjection(turns: heard, name1: "<P>", name2: "C")
+            .preparedContext().contextJSON(sequence: 4)
+        #expect(!escaped.contains("<") && StoryTavernHostData.object(escaped)["name1"] as? String == "<P>")
+        var greeting = room
+        greeting.customOpening = "opening"
+        let opened = StoryTavernChatProjection.heardIncludingOpening(history, session: greeting)
+        let withGreeting = StoryTavernChatProjection(turns: opened, name1: "P", name2: "C").preparedContext()
+        #expect(StoryTavernHostData.object(withGreeting.contextJSON(sequence: 0))["current"] as? Int == 0)
+        #expect(StoryTavernHostData.object(withGreeting.contextJSON(sequence: 4))["current"] as? Int == 4)
         let visible = try #require(StoryTavernHostData.object(json)["chat"] as? [[String: Any]])
         #expect(visible.compactMap { $0["message_id"] as? Int } == [0, 1, 2, 3])
         #expect(visible.compactMap { $0["is_hearing_projection"] as? Bool } == [true, true])
@@ -277,6 +321,8 @@ struct StoryTavernHostPlanTests {
         #expect(!context.allowsCardBridge(sequence: 3) && context.allowsCardBridge(sequence: 4))
         let disabled = StoryTavernChatProjection(turns: heard, name1: "P", name2: "C", hearingScopeKey: scope, allowsSharing: false)
         #expect(!disabled.allowsCardBridge(sequence: 4) && !disabled.contextJSON(sequence: 4).contains("visible"))
+        let denied = StoryTavernHostData.object(disabled.preparedContext().contextJSON(sequence: 4))
+        #expect(denied["current"] as? Int == -1 && (denied["chat"] as? [Any])?.isEmpty == true)
         #expect(StoryTavernChatProjection.editableOriginals(history, session: room) == [editable.id: editable])
         #expect(StoryTavernChatProjection.editableOriginals(heard, session: room) == [editable.id: editable])
         let changed = StoryTurn(id: source.id, sequence: 1, action: source.action, narration: source.narration, envelope: details)

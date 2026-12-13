@@ -232,7 +232,7 @@ final class StoryTavernExtrasConnection: ObservableObject {
     }
 }
 
-private final class StoryServiceRequestPolicy: NSObject, URLSessionTaskDelegate {
+final class StoryServiceRequestPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest

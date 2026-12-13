@@ -118,9 +118,9 @@ struct StoryReplyChooser: View {
                 ForEach(choices) { choice in
                     Section {
                         if !choice.action.isEmpty {
-                            Text(choice.action).font(.subheadline).foregroundStyle(.secondary)
+                            StorySelectablePassage(title: "本版行动", text: choice.action).font(.subheadline).foregroundStyle(.secondary)
                         }
-                        Text(choice.narration).textSelection(.enabled)
+                        StorySelectablePassage(title: "候选回复", text: choice.narration)
                         if let location = choice.location, !location.isEmpty {
                             Label(location, systemImage: "mappin.and.ellipse").font(.footnote)
                         }

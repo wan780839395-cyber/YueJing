@@ -458,9 +458,9 @@ private struct StoryWorldBookEntryRow: View {
         if !entry.keywords.isEmpty {
             return entry.keywords.prefix(3).joined(separator: " / ")
         }
-        let firstLine = String(entry.content.prefix(while: { !$0.isNewline }))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return firstLine.isEmpty ? "未命名条目" : String(firstLine.prefix(24))
+        let firstLine = entry.content.drop(while: { $0.isWhitespace && !$0.isNewline })
+            .prefix(24).prefix(while: { !$0.isNewline })
+        return firstLine.isEmpty ? "未命名条目" : String(firstLine)
     }
 
     private var scopeLabel: String {
@@ -479,7 +479,7 @@ private struct StoryWorldBookEntryRow: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(titleSummary)
+                    Text(verbatim: StoryLongTextDisclosure.excerpt(titleSummary))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(entry.enabled ? appearance.foreground : appearance.secondary)
                         .lineLimit(2)
@@ -487,16 +487,13 @@ private struct StoryWorldBookEntryRow: View {
 
                     badgesRow
                     if entry.isIdentityBound {
-                        Text(ownerLabel + (applies == false ? " · 当前不适用" : ""))
-                            .font(.caption.weight(.medium))
+                        attribution("条目归属", ownerLabel)
                             .foregroundStyle(applies == false ? appearance.secondary : appearance.accent)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if applies == false {
+                            Text("当前不适用").font(.caption.weight(.medium)).foregroundStyle(appearance.secondary)
+                        }
                     }
-                    Text(sourceLabel)
-                        .font(.caption)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
+                    attribution("条目来源", sourceLabel).foregroundStyle(appearance.secondary)
                 }
 
                 Spacer(minLength: 4)
@@ -510,11 +507,10 @@ private struct StoryWorldBookEntryRow: View {
                 .accessibilityLabel("启用世界书条目 \(titleSummary)")
             }
 
-            Text(verbatim: entry.content)
-                .font(showingFullText ? .body : .subheadline)
-                .foregroundStyle(showingFullText ? appearance.foreground : appearance.secondary)
-                .lineLimit(showingFullText ? nil : 3)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: StoryLongTextDisclosure.excerpt(entry.content))
+                .font(.subheadline)
+                .foregroundStyle(appearance.secondary)
+                .lineLimit(3)
 
             Divider()
             StoryFittingRow(spacing: 12) {
@@ -522,11 +518,11 @@ private struct StoryWorldBookEntryRow: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(appearance.secondary)
                 HStack(spacing: 8) {
-                    Button { showingFullText.toggle() } label: {
-                        Label(showingFullText ? "收起" : "全文", systemImage: showingFullText ? "chevron.up" : "chevron.down")
+                    Button { showingFullText = true } label: {
+                        Label("全文", systemImage: "doc.text.magnifyingglass")
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel(showingFullText ? "收起条目全文" : "展开条目全文")
+                    .accessibilityLabel("展开条目全文")
                     Button(action: onEdit) {
                         Text("编辑").frame(minWidth: 44, minHeight: 44)
                     }
@@ -546,6 +542,18 @@ private struct StoryWorldBookEntryRow: View {
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .yuePaper(appearance, selected: showingFullText, radius: 16)
+        .sheet(isPresented: $showingFullText) {
+            StoryLongTextSheet(title: "世界书条目", text: entry.content)
+        }
+    }
+
+    @ViewBuilder
+    private func attribution(_ title: String, _ text: String) -> some View {
+        if StoryLongTextDisclosure.needsPreview(text) {
+            StoryLongTextDisclosure(title: title, text: text)
+        } else {
+            Text(verbatim: text).font(.caption)
+        }
     }
 
     private var badgesRow: some View {
@@ -1548,11 +1556,7 @@ private struct StoryDistillSnippetRow: View {
     @Binding var item: DistillSnippetItem
     let appearance: LibraryAppearance
     let isBusy: Bool
-    @State private var isExpanded = false
-
-    private var isLongText: Bool {
-        item.text.count > 120
-    }
+    @State private var showingSource = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1577,10 +1581,10 @@ private struct StoryDistillSnippetRow: View {
                             Spacer(minLength: 4)
                         }
 
-                        Text(item.text)
+                        Text(verbatim: StoryLongTextDisclosure.excerpt(item.text))
                             .font(.caption)
                             .foregroundStyle(item.isSelected ? appearance.foreground.opacity(0.9) : appearance.secondary)
-                            .lineLimit(isExpanded ? nil : 4)
+                            .lineLimit(4)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1591,16 +1595,16 @@ private struct StoryDistillSnippetRow: View {
             .disabled(isBusy)
             .accessibilityLabel("\(item.isSelected ? "已勾选" : "未勾选") 片段 \(item.index + 1)")
 
-            if isLongText {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button(isExpanded ? "收起片段" : "展开全文") {
-                        isExpanded.toggle()
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(appearance.accent)
-                    .buttonStyle(.plain)
-                }
+            Button { showingSource = true } label: {
+                Label("查看原文", systemImage: "doc.text.magnifyingglass")
+                    .frame(minHeight: 44)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(appearance.accent)
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .sheet(isPresented: $showingSource) {
+                StoryLongTextSheet(title: "原文片段 \(item.index + 1)", text: item.text)
             }
         }
         .padding(11)
@@ -1888,6 +1892,7 @@ private struct StoryDistillEntryCard: View {
     @Binding var entry: DistillDraftEntry
     let appearance: LibraryAppearance
     let isWriting: Bool
+    @State private var showingEntry = false
 
     private var displayTitle: String {
         if let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
@@ -1920,27 +1925,27 @@ private struct StoryDistillEntryCard: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(displayTitle)
+                        Text(verbatim: StoryLongTextDisclosure.excerpt(displayTitle))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(entry.isSelected ? appearance.foreground : appearance.secondary)
                             .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(2)
 
                         metaBadges
 
                         if !entry.keywords.isEmpty {
-                            Text("关键词：\(entry.keywords.joined(separator: " · "))")
+                            Text("关键词：\(StoryLongTextDisclosure.excerpt(entry.keywords.joined(separator: " · ")))")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
                                 .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .lineLimit(3)
                         }
 
-                        Text(entry.content)
+                        Text(verbatim: StoryLongTextDisclosure.excerpt(entry.content))
                             .font(.caption)
                             .foregroundStyle(entry.isSelected ? appearance.foreground.opacity(0.92) : appearance.secondary)
                             .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(4)
                     }
                     Spacer(minLength: 0)
                 }
@@ -1948,6 +1953,18 @@ private struct StoryDistillEntryCard: View {
             }
             .buttonStyle(.plain)
             .disabled(isWriting)
+
+            Button { showingEntry = true } label: {
+                Label("查看条目全文", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.borderless)
+            .sheet(isPresented: $showingEntry) {
+                let terms = entry.keywords.joined(separator: " · ")
+                let fields = [entry.name ?? "", terms.isEmpty ? "" : "关键词：\(terms)", entry.content]
+                StoryLongTextSheet(title: "提炼条目", text: fields.filter { !$0.isEmpty }.joined(separator: "\n\n"))
+            }
 
             Rectangle()
                 .fill(appearance.edge.opacity(0.4))

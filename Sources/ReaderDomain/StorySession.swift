@@ -86,6 +86,10 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
     /// Legacy profiles store a single card. A cast stores the selected card once, inside its roster.
     private var legacyCard: StoryCardFields?
     public var cast: StoryCast?
+    /// A branch may predate its first cast. Preserve the player's mode without
+    /// importing a later cast, persona, speaker or permission into that branch.
+    var legacyPureTavern: Bool?
+    public var pureTavernPreference: Bool? { cast?.isPureTavern ?? legacyPureTavern }
     public var tavernCard: StoryCardFields? {
         get { cast == nil ? legacyCard : cast?.speaker?.card }
         set {
@@ -100,7 +104,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         case polishedDossier, gender, age, attributes, race, origin, appearanceNote, initialRelationship
         case realm, difficulty, pickedTraits, rolledTraits, pickedKeepsakes, rolledKeepsakes, rollTicketsSpent
         case misfortuneCompensation, personalityCompass, companion, identity, personality, background, entryHook
-        case worldGenre, traits, qaRecords, cast
+        case worldGenre, traits, qaRecords, cast, legacyPureTavern
         case legacyCard = "tavernCard"
     }
 
@@ -155,6 +159,7 @@ public struct StoryCharacterProfile: Codable, Equatable, Sendable {
         qaRecords = try fields.decodeIfPresent([StoryCharacterQA].self, forKey: .qaRecords) ?? []
         legacyCard = try fields.decodeIfPresent(StoryCardFields.self, forKey: .legacyCard)
         cast = try fields.decodeIfPresent(StoryCast.self, forKey: .cast)
+        legacyPureTavern = try fields.decodeIfPresent(Bool.self, forKey: .legacyPureTavern)
     }
 
     var promptText: String { formattedAnchorText }
@@ -305,7 +310,7 @@ extension LibraryService {
             }
             excerpt = digest.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !excerpt.isEmpty else { throw StoryLaunchError.missingOpening }
-            if profile?.cast?.isPureTavern != true {
+            if profile?.pureTavernPreference != true {
                 let keywords = StoryBookFactExtractor.extractKeywords(from: [detail], roleName: name)
                 let outline = (digest.chapterTitles + [excerpt]).joined(separator: "\n")
                 // A selected chapter is explicit. Never seed it with excerpts from other chapters.
@@ -329,16 +334,21 @@ extension LibraryService {
         if let companion = profile?.companion, companion.enabled {
             let companionName = companion.name.trimmingCharacters(in: .whitespacesAndNewlines)
             if !companionName.isEmpty {
-                let sheet = StoryCharacterVisualSheet(
+                var sheet = StoryCharacterVisualSheet(
                     name: companionName,
                     isProtagonist: false,
                     appearanceTokens: companion.appearance,
                     roleTag: companion.roleTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "同行搭子" : companion.roleTag,
-                    notes: [companion.gender, companion.age, companion.race, companion.personality, companion.relationshipToPlayer]
+                    notes: [companion.personality, companion.relationshipToPlayer]
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                         .joined(separator: " · ")
                 )
+                sheet.dossier.gender = companion.gender
+                sheet.dossier.age = companion.age
+                sheet.dossier.species = companion.race
+                sheet.dossier.personality = companion.personality
+                sheet.dossier.companionship = .travelling
                 StoryCharacterVisualStore.upsert(sheet, sessionID: session.id)
             }
         }

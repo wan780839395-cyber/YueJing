@@ -148,16 +148,19 @@ struct StoryModelWirePreview: View {
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            DisclosureGroup("查看首个请求的 JSON · \(draft.modelRequestBytes) 字节", isExpanded: $expanded) {
-                if expanded {
-                    Text(verbatim: draft.modelRequestJSON)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            Button {
+                expanded = true
+            } label: {
+                Label("查看首个请求的 JSON · \(draft.modelRequestBytes) 字节", systemImage: "doc.text.magnifyingglass")
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .font(.subheadline)
+            .buttonStyle(.borderless)
+            .sheet(isPresented: $expanded) {
+                StoryWireRequestSheet(draft: draft)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -174,5 +177,33 @@ struct StoryModelWirePreview: View {
         case .gemini:
             return "开头的系统消息放入 systemInstruction，历史内的系统提示保留原位置并标为 [System]。已启用的工具转换为原生函数声明。工具返回值只在后续请求中追加。"
         }
+    }
+}
+
+/// Decode only after the player explicitly opens the private wire payload.
+/// Keep its exact bytes separate from the per-message display excerpts.
+@MainActor
+private struct StoryWireRequestSheet: View {
+    let draft: StoryGenerationDraft
+    @State private var document: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let document {
+                StoryLongTextSheet(title: "首个请求的 JSON", text: document, monospaced: true)
+            } else {
+                ProgressView("正在读取请求…")
+            }
+        }
+        .task(id: draft.id) {
+            document = nil
+            let source = await Self.read(draft)
+            guard !Task.isCancelled else { return }
+            document = source
+        }
+    }
+
+    private nonisolated static func read(_ draft: StoryGenerationDraft) async -> String {
+        draft.modelRequestJSON
     }
 }

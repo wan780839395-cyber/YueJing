@@ -11,6 +11,7 @@ final class StorySessionDraftCache {
         var writer = UUID()
         var text = ""
         var pendingTurnID: UUID?
+        var interruption: (turnID: UUID, prose: String)?
     }
 
     fileprivate var entries: [UUID: Entry] = [:]
@@ -28,10 +29,19 @@ final class StorySessionDraftCache {
     }
 }
 
+/// Provenance of a tap on the current inline card. The webpage can only
+/// supply its own textarea contents. Native editor contents never go back.
+struct StoryInlineDraftChoice: Equatable, Sendable {
+    let sessionID: UUID
+    let sourceID: UUID
+    let previousInput: String
+}
+
 @MainActor
 final class StoryActionDraftStore: ObservableObject {
     private let cache: StorySessionDraftCache
     private var editor: (sessionID: UUID, writer: UUID)?
+    private var cardInsert: (source: UUID, prefix: String)?
 
     init(cache: StorySessionDraftCache = .shared) {
         self.cache = cache
@@ -39,9 +49,11 @@ final class StoryActionDraftStore: ObservableObject {
 
     @Published var text: String = "" {
         didSet {
+            guard !text.utf8.elementsEqual(oldValue.utf8) else { return }
+            cardInsert = nil
             guard let editor, isEditing(editor.sessionID) else { return }
             cache.entries[editor.sessionID]?.text = text
-            if cache.entries[editor.sessionID]?.pendingTurnID != nil, !text.utf8.elementsEqual(oldValue.utf8) {
+            if cache.entries[editor.sessionID]?.pendingTurnID != nil {
                 cache.entries[editor.sessionID]?.pendingTurnID = nil
             }
         }
@@ -52,6 +64,11 @@ final class StoryActionDraftStore: ObservableObject {
     var needsCommitCheck: Bool {
         guard let editor, isEditing(editor.sessionID) else { return false }
         return cache.entries[editor.sessionID]?.pendingTurnID != nil
+    }
+
+    var hasInterruption: Bool {
+        guard let editor, isEditing(editor.sessionID) else { return false }
+        return cache.entries[editor.sessionID]?.interruption != nil
     }
 
     func isEditing(_ sessionID: UUID) -> Bool {
@@ -72,13 +89,75 @@ final class StoryActionDraftStore: ObservableObject {
 
     func close(_ id: UUID) {
         guard editor?.sessionID == id else { return }
-        if isEditing(id), text.isEmpty { cache.forget(id) }
+        if isEditing(id), text.isEmpty, cache.entries[id]?.interruption == nil { cache.forget(id) }
+        cardInsert = nil
         editor = nil
+    }
+
+    /// Like the action draft, the last partial reply belongs to this editor only.
+    /// It is not a saved turn and must never enter context or trigger a retry.
+    func rememberInterruption(turnID: UUID, prose: String) {
+        guard let editor, isEditing(editor.sessionID),
+              !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        cache.entries[editor.sessionID]?.interruption = (turnID, prose)
+    }
+
+    func discardInterruption() {
+        guard let editor, isEditing(editor.sessionID) else { return }
+        cache.entries[editor.sessionID]?.interruption = nil
+    }
+
+    /// Call only with a fresh read after leaving the previous request. A commit
+    /// can win the cancellation race even after the streaming view disappeared.
+    func reconcileAfterInterruption(_ contains: (UUID) -> Bool) -> String? {
+        guard let editor, isEditing(editor.sessionID) else { return nil }
+        let id = editor.sessionID
+        clearIfCommitted(contains)
+        cache.entries[id]?.pendingTurnID = nil
+        guard let partial = cache.entries[id]?.interruption else { return nil }
+        if contains(partial.turnID) {
+            discardInterruption()
+            return nil
+        }
+        return partial.prose
+    }
+
+    /// A new choice can replace only the part this same mounted card supplied.
+    /// A keystroke, restoring another editor or sending removes that privilege.
+    @discardableResult
+    func insertChoice(_ value: String, from choice: StoryInlineDraftChoice) -> Bool {
+        guard isEditing(choice.sessionID), !needsCommitCheck,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let prior = choice.previousInput
+        var appending = false
+        var inserted = value
+        // In append mode the card sends "its old textarea + newline + choice".
+        // After the player edits or sends, only the new suffix belongs in the editor.
+        if !prior.isEmpty {
+            let prefix = prior + (prior.hasSuffix("\n") ? "" : "\n")
+            if value.utf8.starts(with: prefix.utf8) {
+                inserted = String(value.dropFirst(prefix.count))
+                appending = true
+            }
+        }
+        guard !inserted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let prefix: String
+        if !appending, let previous = cardInsert, previous.source == choice.sourceID {
+            prefix = previous.prefix
+        } else {
+            if text.utf8.elementsEqual(inserted.utf8) { return true }
+            prefix = text + (text.isEmpty || text.last?.isNewline == true ? "" : "\n")
+        }
+        let next = prefix + inserted
+        if !text.utf8.elementsEqual(next.utf8) { text = next }
+        cardInsert = (choice.sourceID, prefix)
+        return true
     }
 
     func sending(_ action: String, as turnID: UUID) {
         guard let editor, isEditing(editor.sessionID), !action.isEmpty,
               trimmedText.utf8.elementsEqual(action.utf8) else { return }
+        cardInsert = nil
         cache.entries[editor.sessionID]?.pendingTurnID = turnID
     }
 

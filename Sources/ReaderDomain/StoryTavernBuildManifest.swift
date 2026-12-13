@@ -90,6 +90,13 @@ struct StoryTavernBuildManifest {
 
     func isWorker(_ source: URL) -> Bool { workers.contains(source.path) }
 
+    /// A script declared inside a page can import other local modules,
+    /// including across asset folders within this extension.
+    mutating func registerPageScript(_ url: URL) throws {
+        guard owns(url), Self.scripts.contains(url.pathExtension.lowercased()) else { throw Failure.outside }
+        restricted.insert(url.path)
+    }
+
     /// Called after host imports have been projected. A declared module may
     /// traverse from one output folder to another, but not escape the plugin.
     mutating func registerImport(_ target: URL, from source: URL) throws {

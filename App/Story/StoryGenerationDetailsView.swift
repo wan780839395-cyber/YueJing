@@ -180,14 +180,14 @@ private struct StoryEvidencePreview: View {
                         DisclosureGroup("\(item.spoilerGuard ? "保密参考" : "原著") · \(prefix) · UTF-16 \(location.utf16Offset)") {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("本次引用").font(.caption.bold())
-                                Text(item.text)
+                                StorySelectablePassage(title: "本次引用", text: item.text)
                                 Text("本地上下文").font(.caption.bold())
-                                Text(location.nearbyText)
+                                StorySelectablePassage(title: "本地上下文", text: location.nearbyText)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                         }
                     } else {
-                        Text(item.text).textSelection(.enabled)
+                        StorySelectablePassage(title: "本次引用", text: item.text).textSelection(.enabled)
                     }
                 }
                 ForEach(draft.evidenceTurns.keys.sorted(), id: \.self) { number in
@@ -201,12 +201,12 @@ private struct StoryEvidencePreview: View {
                                 ForEach(Array(draft.sceneBrief.entries.enumerated()), id: \.offset) { _, entry in
                                     if entry.sequence == number && entry.layer != .recentAction && entry.layer != .recentNarration {
                                         Text(entry.reason).font(.caption).foregroundStyle(.secondary)
-                                        Text(entry.text)
+                                        StorySelectablePassage(title: "记忆依据", text: entry.text)
                                     }
                                 }
                                 Divider()
-                                if let user = turn.userText { Text(user).foregroundStyle(.secondary) }
-                                if let reply = turn.assistantText { Text(reply) }
+                                if let user = turn.userText { StorySelectablePassage(title: "玩家行动", text: user).foregroundStyle(.secondary) }
+                                if let reply = turn.assistantText { StorySelectablePassage(title: "本幕回复", text: reply) }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                         }

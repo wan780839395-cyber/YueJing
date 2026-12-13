@@ -1,6 +1,19 @@
 import Foundation
 import Security
 
+#if DEBUG && targetEnvironment(simulator)
+/// The controlled seven-act fixture must never reach a model, including
+/// secondary features left enabled by a previous simulator session.
+public enum StoryOfflineTurnFixture {
+    public static let requested: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        guard env["YUEJING_UI_TEST_V1"] == "turnRecovery",
+              let token = env["YUEJING_UI_TEST_SESSION"] else { return false }
+        return UUID(uuidString: token) != nil
+    }()
+}
+#endif
+
 // No response is not proof that a billable POST was never sent.
 private final class StoryHandshakeEvidence: StoryModelSessionPolicy, @unchecked Sendable {
     private let lock = NSLock()
@@ -33,6 +46,9 @@ class StoryModelSessionPolicy: NSObject, URLSessionTaskDelegate, @unchecked Send
 
     /// Only establishment can retry, never status checks, body iteration or parsing.
     static func bytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        #if DEBUG && targetEnvironment(simulator)
+        if StoryOfflineTurnFixture.requested { throw URLError(.notConnectedToInternet) }
+        #endif
         guard let target = request.url else { throw URLError(.badURL) }
         let https = target.scheme?.lowercased() == "https"
         let extended = request.timeoutInterval > 180
@@ -540,8 +556,17 @@ public struct StoryModelTransport: Sendable {
         }
     }
 
+    /// A tool-free structured answer. Automatic tasks require separate direct-send consent.
+    static func structuredAnswer(configuration: StoryModelConfiguration, body: Data,
+                                 requireDirectApproval: Bool = false) async throws -> String {
+        let reply = try await exchange(configuration: configuration, body: body, requireDirectApproval: requireDirectApproval,
+                                       allowsTools: false, includeReasoning: false) { _ in }
+        try Task.checkCancellation()
+        return reply.text
+    }
+
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,
-                                 allowsTools: Bool, terminalGraceSeconds: Double = 4.0,
+                                 allowsTools: Bool, includeReasoning: Bool = true, terminalGraceSeconds: Double = 4.0,
                                  onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
         let request = try Self.exchangeRequest(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
@@ -573,6 +598,7 @@ public struct StoryModelTransport: Sendable {
                         defer { task.cancel() }
                         return try await withTaskCancellationHandler {
                             try await receiveReply(bytes, response: response, allowsTools: allowsTools,
+                                                   includeReasoning: includeReasoning,
                                                    protocolKind: kind, stopSequences: stops,
                                                    onFirstOutput: { firstOutput.mark() },
                                                    onTerminalSignal: { signal.yield($0) }, onPartial: onPartial)
@@ -590,6 +616,7 @@ public struct StoryModelTransport: Sendable {
     }
 
     static func receiveReply<Bytes: AsyncSequence>(_ bytes: Bytes, response: URLResponse, allowsTools: Bool,
+                                                   includeReasoning: Bool = true,
                                                    protocolKind: StoryModelProtocol = .chat, stopSequences: [String] = [],
                                                    onFirstOutput: @Sendable () -> Void = {},
                                                    onTerminalSignal: @Sendable (StoryModelReply) -> Void = { _ in },
@@ -605,6 +632,7 @@ public struct StoryModelTransport: Sendable {
             throw StoryModelTransportError.http(http.statusCode)
         }
         return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools,
+                               includeReasoning: includeReasoning,
                                protocolKind: protocolKind, stopSequences: stopSequences,
                                onFirstOutput: onFirstOutput, onTerminalSignal: onTerminalSignal, onPartial: onPartial)
     }
@@ -630,12 +658,14 @@ public struct StoryModelTransport: Sendable {
     }
 
     private static func parse<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format, allowsTools: Bool,
+                                                   includeReasoning: Bool = true,
                                                    protocolKind: StoryModelProtocol = .chat, stopSequences: [String] = [],
                                                    onFirstOutput: @Sendable () -> Void = {},
                                                    onTerminalSignal: @Sendable (StoryModelReply) -> Void = { _ in },
                                                    onPartial: @Sendable (String) async -> Void) async throws -> StoryModelReply where Bytes.Element == UInt8 {
         var parser = StoryModelSSEParser(format: format, allowsTools: allowsTools, protocolKind: protocolKind,
-                                         stopSequences: stopSequences)
+                                         stopSequences: stopSequences, includeReasoning: includeReasoning)
+        defer { StoryTaskUsage.received(parser.receivedUsage) }
         var nextPreview = ContinuousClock.now
         var pending = false
         var awaitingOutput = true

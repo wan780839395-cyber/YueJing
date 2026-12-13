@@ -99,5 +99,22 @@ struct StoryPresetImportTests {
         let upgraded = try await f.service.importStoryPreset(from: url)
         #expect(upgraded.entries.map(\.identifier) == ["scenario", "main", "chatHistory"])
         #expect(upgraded.entries[0].slot == .scenario && upgraded.entries[1] == ready.entries[0])
+
+        // Explicitly re-importing the same v5 bytes only fills the absent
+        // empty-message template, preserving the player's previous edits.
+        let newer = Data(json.replacingOccurrences(of: #""prompts":["#,
+            with: #""send_if_empty":"请继续","prompts":["#).utf8)
+        var legacy = try StoryPresetParser.parse(newer, fallbackName: "旧档")
+        #expect(legacy.chatFormat?.sendIfEmpty == "请继续")
+        legacy.snapshotRevision = 5
+        legacy.chatFormat?.sendIfEmpty = nil
+        legacy.entries[0] = ready.entries[0]
+        #expect(legacy.effectiveIgnoredFields.contains("send_if_empty"))
+        _ = try await f.store.saveStoryPreset(legacy)
+        try newer.write(to: url)
+        let reimported = try await f.service.importStoryPreset(from: url)
+        #expect(reimported.entries[0] == ready.entries[0])
+        #expect(reimported.chatFormat?.sendIfEmpty == "请继续")
+        #expect(!reimported.effectiveIgnoredFields.contains("send_if_empty"))
     }
 }

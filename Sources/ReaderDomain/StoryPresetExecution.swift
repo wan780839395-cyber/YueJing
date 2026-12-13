@@ -134,6 +134,7 @@ extension StoryPresetChatFormat {
     /// The old editor stored the whole format after a single edit. Keep that edit while
     /// importing keys the old schema did not understand.
     mutating func fillMissingTemplates(from source: Self?) {
+        sendIfEmpty = sendIfEmpty ?? source?.sendIfEmpty
         newGroupChatPrompt = newGroupChatPrompt ?? source?.newGroupChatPrompt
         newExampleChatPrompt = newExampleChatPrompt ?? source?.newExampleChatPrompt
         groupNudgePrompt = groupNudgePrompt ?? source?.groupNudgePrompt

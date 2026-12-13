@@ -1,0 +1,4 @@
+# The resource integrity index is shared by the local checks and macOS builds.
+App/Resources/YueJingTavern*.js text eol=lf linguist-vendored
+App/Resources/YueJingTavern-LICENSE.txt text eol=lf linguist-vendored
+App/Resources/YueJingTavernFrames.json text eol=lf linguist-vendored

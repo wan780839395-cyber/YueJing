@@ -3,22 +3,29 @@ import Foundation
 /// A fork restores identities and story knowledge at its chosen point. Script
 /// execution, model selection and book visibility are current player choices.
 enum StoryBranchAccess {
-    static func restoring(_ recorded: String?, current: String?) throws -> String? {
-        guard let recorded else { return nil }
-        if let current, current.utf8.elementsEqual(recorded.utf8) { return recorded }
+    static func restoring(_ recorded: String?, current: String?, standalone: Bool) throws -> String? {
+        if let current, let recorded, current.utf8.elementsEqual(recorded.utf8) { return recorded }
         let decoder = JSONDecoder()
-        let saved = try decoder.decode(StoryCharacterProfile.self, from: Data(recorded.utf8))
         let live = try current.map { try decoder.decode(StoryCharacterProfile.self, from: Data($0.utf8)) }
-        let result = restoring(saved, current: live)
+        let pure = live?.pureTavernPreference ?? standalone
+        guard recorded != nil || pure != standalone else { return nil }
+        let saved = try recorded.map { try decoder.decode(StoryCharacterProfile.self, from: Data($0.utf8)) }
+        let result = restoring(saved ?? .init(), current: live, defaultPureTavern: standalone)
         if result == saved { return recorded }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return String(decoding: try encoder.encode(result), as: UTF8.self)
     }
 
-    static func restoring(_ recorded: StoryCharacterProfile, current: StoryCharacterProfile?) -> StoryCharacterProfile {
+    static func restoring(_ recorded: StoryCharacterProfile, current: StoryCharacterProfile?,
+                          defaultPureTavern: Bool? = nil) -> StoryCharacterProfile {
         var result = recorded
+        let preference = current?.pureTavernPreference ?? defaultPureTavern
+        if result.cast == nil, let preference {
+            result.legacyPureTavern = preference == defaultPureTavern ? nil : preference
+        }
         if var cast = recorded.cast {
+            if let preference { cast.isPureTavern = preference }
             for index in cast.members.indices {
                 let saved = cast.members[index]
                 let member = current?.cast?.members.first {

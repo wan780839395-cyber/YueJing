@@ -73,7 +73,13 @@ class WorkshopUI(unittest.TestCase):
                        "view.adjustsFontForContentSizeCategory = true", "showingReplace: false"):
             self.assertIn(marker, view)
         self.assertNotIn("String(data:", source("TavernPackageReview"))
-        self.assertNotIn("view.text =", view.split("func updateUIView(", 1)[1])
+        update, configure = view.split("func updateUIView(", 1)[1].split("private func configure(", 1)
+        self.assertNotIn("view.text =", update)
+        self.assertIn("configure(view, context.coordinator)", update)
+        self.assertEqual(view.count("view.text = "), 1)
+        changed = configure.split("if cache.text?.utf8.elementsEqual(text.utf8) != true {", 1)[1].split("}", 1)[0]
+        self.assertIn("cache.text = text", changed)
+        self.assertIn("view.text = text", changed)
         review = section("TavernLibraryReview", ".task(id: file.id)", "private func save()")
         for operation in ("name = StoryTavernLibrary.suggestedName", "style = file.url", "StoryTavernLibrary.File.read"):
             self.assertLess(review.index("guard source == nil"), review.index(operation))

@@ -12,6 +12,7 @@ from pathlib import Path
 from check_story_generation_storage import DOMAIN, ORIGIN, SCHEMA, SESSION, TURN, V10, V11, V12, V13
 
 V14 = re.search(r'registerMigration\("v14-story-memory"\).*?"""(.*?)"""', SCHEMA, re.S)[1]
+V26 = re.search(r'registerMigration\("v26-story-memory-evidence"\).*?"""(.*?)"""', SCHEMA, re.S)[1]
 ROWS = (DOMAIN / 'StoryMemoryRows.swift').read_text('utf8')
 SQL = dict(re.findall(r'private static let (\w+)SQL = """(.*?)"""', ROWS, re.S))
 
@@ -29,8 +30,10 @@ class MemoryRepairSource(unittest.TestCase):
         self.assertIn('sequence: turn.sequence, configuration: configuration', preview)
         self.assertIn('completion(draft.configuration, draft.body)', confirmation)
         self.assertNotIn('endpoint: draft.endpoint', confirmation)
-        self.assertIn('turnID: turn.id, configuration: configuration', batch)
-        self.assertIn('try await repairStoryMemory(draft)', batch)
+        self.assertIn('memoryDraft(job,configuration:configuration)', batch)
+        self.assertIn('submitRepair(draft,completion:completion)', batch)
+        self.assertIn('try await submitRepair(draft,completion:completion)', confirmation)
+        self.assertIn('StoryModelTransport.structuredAnswer(configuration:config,body:body)', batch)
 
 
 class MemoryStorage(unittest.TestCase):
@@ -105,6 +108,46 @@ class MemoryStorage(unittest.TestCase):
         self.turn('a', 3, '新回合')
         self.reopen()
         self.assertEqual(self.query('pending', 'a'), [('a3', 3, '行动', '新回合', '合成模型', None)])
+
+    def test_v26_preserves_legacy_evidence_and_replays_only_verified_rows(self):
+        old = '甲拿着钥匙。'
+        tid = self.turn('a', 2, old)
+        self.apply('a', tid, old, [('possession', '钥匙', '甲', old)])
+        evidence = '林月来到石桥，林月浑身湿透。'
+        pending = self.turn('a', 3, evidence)
+        self.db.executescript('BEGIN;' + V26 + 'COMMIT;')
+        self.assertEqual(self.query('latest', 'a'), [('possession', '钥匙', '甲', 2)])
+        self.assertEqual(self.query('eventRevision', 'a'), [(1,)])
+        with self.db:
+            for kind, value in [('location', '石桥'), ('state', '浑身湿透')]:
+                self.db.execute(SQL['event'], (pending, kind, '林月', value, evidence))
+        self.reopen()
+        self.assertEqual(self.query('eventRevision', 'a'), [(3,)])
+        partial = [('a3', 3, kind, '林月', value, evidence) for kind, value in
+                   [('location', '石桥'), ('state', '浑身湿透')]]
+        self.assertEqual(self.query('partial', 'a', 3), partial)
+        self.assertEqual(self.query('partial', 'a', 2), [])
+        self.assertEqual(self.query('partial', 'b', 3), [])
+        self.assertEqual(self.query('preview', 3, 'a'), [('a3', 3, '林月来', None, 2)])
+        self.assertEqual(self.query('gaps', 8192, 'a'), [(3, evidence)])
+        for args in [(pending, 'other', '林月', '猜测', evidence),
+                     (pending, 'location', '林月', '码头', evidence),
+                     (pending, 'event', '林月', '拾起灯笼', '不存在的证据'),
+                     (tid, 'event', '甲', '拿着钥匙', old)]:
+            with self.subTest(args=args), self.assertRaises(sqlite3.IntegrityError), self.db:
+                self.db.execute(SQL['event'], args)
+        for bad in ['DELETE FROM storyMemoryEvents', "UPDATE storyMemoryEvents SET value='替换'"]:
+            with self.subTest(sql=bad), self.assertRaises(sqlite3.IntegrityError), self.db:
+                self.db.execute(bad)
+        with self.db:
+            self.db.execute(SQL['event'], (pending, 'event', '林月', '来到石桥', evidence))
+            self.db.execute(SQL['finish'], (pending,))
+        self.assertEqual(self.query('partial', 'a', 3), [])
+        self.assertEqual(len(self.query('latest', 'a')), 4)
+        with self.db:
+            self.db.execute("DELETE FROM storySessions WHERE id='a'")
+        self.assertEqual(self.db.execute('SELECT * FROM storyMemoryEvents').fetchall(), [])
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     def test_pending_insert_fault_rolls_back_turn_and_origin(self):
         self.db.execute("CREATE TEMP TRIGGER fault BEFORE INSERT ON storyMemoryJobs BEGIN SELECT RAISE(ABORT,'fault'); END")

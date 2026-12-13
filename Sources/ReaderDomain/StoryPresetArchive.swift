@@ -122,6 +122,9 @@ public extension StoryPresetVersion {
         next.summary = .init(id: summary.id, name: summary.name, canSelect: next.issues.isEmpty)
         next.scheduledTasks = scheduledTasks
         next.chatFormat = chatFormat
+        // Selecting an order keeps the old chat format. A V5 snapshot still
+        // needs its send_if_empty value on explicit reimport of the source.
+        if snapshotRevision == 5 { next.snapshotRevision = snapshotRevision }
         next.regexRules = regexRules
         next.regexConflictCount = regexConflictCount
         next.prefersBoundRegex = prefersBoundRegex

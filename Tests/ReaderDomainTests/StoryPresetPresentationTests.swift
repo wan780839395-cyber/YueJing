@@ -251,11 +251,19 @@ extension StoryPresetPresentationTests {
     @Test func portraitReadinessRequiresDrawableInformationNotJustAName() {
         var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
         #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女")) == false)
-        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", background: "山城")))
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", background: "山城")) == false)
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", age: "二十岁")))
         sheet.isProtagonist = false; sheet.outfitTokens = "青袍"
         #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", identity: "信使")) == false)
-        sheet.roleTag = "配角"; #expect(sheet.hasPortraitBasics())
-        sheet.roleTag = ""; sheet.outfitTokens = ""; sheet.appearanceTokens = "乌发"; #expect(sheet.hasPortraitBasics())
+        sheet.roleTag = "配角"; #expect(!sheet.hasPortraitBasics())
+        sheet.dossier.gender = "女"; sheet.dossier.apparentAge = "二十岁"
+        #expect(!sheet.hasPortraitBasics())
+        sheet.appearanceTokens = "身穿青袍"
+        #expect(!sheet.hasPortraitBasics())
+        sheet.roleTag = ""; sheet.outfitTokens = ""; sheet.appearanceTokens = "乌发"
+        #expect(sheet.hasPortraitBasics())
+        sheet.dossier.gender = "未知"; #expect(!sheet.hasPortraitBasics())
+        sheet.dossier.gender = "女"
         sheet.name = "  "; #expect(sheet.hasPortraitBasics() == false)
     }
 
@@ -264,10 +272,14 @@ extension StoryPresetPresentationTests {
         let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
         typealias Store = StoryCharacterVisualStore
         var sheet = StoryCharacterVisualSheet(name: "林", appearanceTokens: "silver braid")
+        sheet.dossier.gender = "女"; sheet.dossier.age = "二十岁"
         func pending(_ style: StoryImageStylePreset? = nil) -> [UUID] {
             Store.portraitCandidates(sessionID: session, profile: nil, stylePreset: style, defaults: defaults).map(\.id)
         }
         Store.upsert(sheet, sessionID: session, defaults: defaults)
+        #expect(pending().isEmpty) // Merely opening a legacy roster is not a request.
+        try Store.prepareFirstPortraits(sessionID: session, changedIDs: [sheet.id], turn: 0, defaults: defaults)
+        sheet = try #require(Store.load(sessionID: session, defaults: defaults).first)
         #expect(pending() == [sheet.id])
         let stored = try Store.beginPortrait(sheet, sessionID: session, profile: nil, stylePreset: nil, automatic: true, defaults: defaults)
         #expect(pending().isEmpty)
@@ -277,9 +289,11 @@ extension StoryPresetPresentationTests {
         sheet.favorabilityImpression = "now friendly"; sheet.notes = "new note"; sheet.favorabilityReason = "helped"
         Store.upsert(sheet, sessionID: session, defaults: defaults)
         #expect(pending().isEmpty)
-        #expect(pending(StoryImageStylePreset.builtInPresets[1]) == [sheet.id])
+        #expect(pending(StoryImageStylePreset.builtInPresets[1]).isEmpty)
         sheet.outfitTokens = "new blue coat"; Store.upsert(sheet, sessionID: session, defaults: defaults)
-        #expect(pending() == [sheet.id])
+        #expect(sheet.majorPortraitFingerprint() != sheet.lastPortraitFingerprint)
+        #expect(pending().isEmpty)
+        #expect(throws: CancellationError.self) { try Store.beginPortrait(sheet, sessionID: session, profile: nil, stylePreset: nil, automatic: true, defaults: defaults) }
     }
 }
 

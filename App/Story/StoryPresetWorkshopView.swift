@@ -368,10 +368,10 @@ struct StoryPresetWorkshopView: View {
                 YueSeal(systemImage: isSelected ? "checkmark" : "slider.horizontal.3",
                         appearance: appearance, selected: isSelected)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: summary.name)
+                    Text(verbatim: StoryLongTextDisclosure.excerpt(summary.name))
                         .font(.headline)
                         .foregroundStyle(appearance.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
                     StoryFittingRow {
                         presetStatusBadge(canSelect: summary.canSelect)
                         Text("指纹 \(Self.shortHash(summary.id))")
@@ -823,7 +823,7 @@ struct StoryPresetWorkshopView: View {
 /// read-only inspection when locked inside a live session, diagnostics, parameters, and regex rules.
 @MainActor
 struct StoryPresetDetailView: View {
-    private struct EditingEntryTarget: Identifiable {
+    private struct EntryTarget: Identifiable {
         let id = UUID()
         let index: Int
         let entry: StoryPresetEntry
@@ -842,9 +842,9 @@ struct StoryPresetDetailView: View {
     var isDeletingPreset: Bool = false
     var deleteErrorMessage: String? = nil
     var onDismissDeleteError: (() -> Void)? = nil
-    @State private var expandedIndices: Set<Int> = []
     @State private var showTechnicalFields = false
-    @State private var editingTarget: EditingEntryTarget?
+    @State private var editingTarget: EntryTarget?
+    @State private var readingTarget: EntryTarget?
     @State private var savingEntryIndex: Int?
     @State private var saveErrorMessage: String?
     @State private var toggleGeneration = UUID()
@@ -899,7 +899,6 @@ struct StoryPresetDetailView: View {
                 .disabled(savingEntryIndex != nil || isDeletingPreset)
 
                 StoryPresetOrderEditor(version: version, service: service, canEdit: canEditEntries, appearance: appearance) { saved in
-                    expandedIndices.removeAll()
                     onUpdateVersion?(saved)
                 }
                 .disabled(savingEntryIndex != nil || isDeletingPreset)
@@ -931,6 +930,9 @@ struct StoryPresetDetailView: View {
                 try await persistEntryUpdate(at: target.index, updatedEntry: updatedEntry)
             }
         }
+        .sheet(item: $readingTarget) { target in
+            StoryLongTextSheet(title: "预设条目 \(target.index + 1)", text: target.entry.content)
+        }
         .onDisappear {
             toggleGeneration = UUID()
             toggleTask?.cancel()
@@ -946,11 +948,15 @@ struct StoryPresetDetailView: View {
                 YueSeal(systemImage: isGlobalDefault ? "checkmark" : "slider.horizontal.3",
                         appearance: appearance, selected: isGlobalDefault, size: 44)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: version.summary.name)
-                        .font(AppVisualStyle.heroBookTitleFont)
-                        .foregroundStyle(appearance.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
+                    if StoryLongTextDisclosure.needsPreview(version.summary.name) {
+                        StoryLongTextDisclosure(title: "预设名称", text: version.summary.name)
+                            .accessibilityAddTraits(.isHeader)
+                    } else {
+                        Text(verbatim: version.summary.name)
+                            .font(AppVisualStyle.heroBookTitleFont)
+                            .foregroundStyle(appearance.foreground)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     Text("SHA-256 · \(StoryPresetWorkshopView.shortHash(version.summary.id))")
                         .font(.caption.monospaced())
                         .foregroundStyle(appearance.secondary)
@@ -1046,10 +1052,13 @@ struct StoryPresetDetailView: View {
                     Text("\(idx + 1).")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(appearance.sealAccent)
-                    Text(issue)
-                        .font(.caption)
-                        .foregroundStyle(appearance.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if StoryLongTextDisclosure.needsPreview(issue) {
+                        StoryLongTextDisclosure(title: "结构提示 \(idx + 1)", text: issue)
+                    } else {
+                        Text(verbatim: issue)
+                            .font(.caption)
+                            .foregroundStyle(appearance.foreground)
+                    }
                 }
             }
         }
@@ -1118,21 +1127,27 @@ struct StoryPresetDetailView: View {
                 Spacer(minLength: 0)
             }
 
-            Text("匹配：\(rule.pattern)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(appearance.foreground)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text("替换：\(rule.replacement.isEmpty ? "（清空）" : rule.replacement)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(appearance.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            regexSource("匹配", rule.pattern, color: appearance.foreground)
+            regexSource("替换", rule.replacement.isEmpty ? "（清空）" : rule.replacement, color: appearance.secondary)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
         .overlay { cardBorder(appearance.edge.opacity(rule.enabled ? 0.75 : 0.4)) }
         .opacity(rule.enabled ? 1.0 : 0.72)
+    }
+
+    @ViewBuilder
+    private func regexSource(_ label: String, _ source: String, color: Color) -> some View {
+        if StoryLongTextDisclosure.needsPreview(source) {
+            Text(label).font(.caption2.weight(.semibold)).foregroundStyle(color)
+            StoryLongTextDisclosure(title: "正则\(label)", text: source, monospaced: true)
+        } else {
+            Text(verbatim: "\(label)：\(source)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+        }
     }
 
     private func presetRegexStageLabel(_ stage: StoryRegexRule.Stage) -> String {
@@ -1206,7 +1221,6 @@ struct StoryPresetDetailView: View {
     }
 
     private func entryRow(index: Int, entry: StoryPresetEntry) -> some View {
-        let isExpanded = expandedIndices.contains(index)
         let canExpand = !entry.content.dropFirst(90).isEmpty || entry.content.contains(where: \.isNewline)
         let title = displayTitle(for: entry)
         let roleStyle = roleCapsuleStyle(for: entry)
@@ -1218,7 +1232,7 @@ struct StoryPresetDetailView: View {
             HStack(alignment: .top, spacing: 10) {
                 if isEditableEntry {
                     Button {
-                        editingTarget = EditingEntryTarget(index: index, entry: entry)
+                        editingTarget = EntryTarget(index: index, entry: entry)
                     } label: {
                         entryTitleHeader(index: index, title: title)
                     }
@@ -1265,7 +1279,7 @@ struct StoryPresetDetailView: View {
 
             if isEditableEntry {
                 Button {
-                    editingTarget = EditingEntryTarget(index: index, entry: entry)
+                    editingTarget = EntryTarget(index: index, entry: entry)
                 } label: {
                     VStack(alignment: .leading, spacing: 8) {
                         entryMetaRow(
@@ -1274,7 +1288,7 @@ struct StoryPresetDetailView: View {
                             injectionStyle: injectionStyle,
                             showsEditIndicator: true
                         )
-                        entryBodyPreview(entry: entry, isExpanded: isExpanded, editablePlaceholder: true)
+                        entryBodyPreview(entry: entry)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
@@ -1285,9 +1299,9 @@ struct StoryPresetDetailView: View {
 
                 if canExpand {
                     Button {
-                        toggleExpand(index)
+                        readingTarget = EntryTarget(index: index, entry: entry)
                     } label: {
-                        Label(isExpanded ? "收起内容" : "展开完整内容", systemImage: isExpanded ? "chevron.up" : "chevron.down")
+                        Label("查看全文", systemImage: "doc.text.magnifyingglass")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.accent)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -1314,21 +1328,8 @@ struct StoryPresetDetailView: View {
                             .foregroundStyle(appearance.foreground)
                     }
                 } else if !entry.content.isEmpty {
-                    Button {
-                        toggleExpand(index)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            entryBodyPreview(entry: entry, isExpanded: isExpanded, editablePlaceholder: false)
-                            if canExpand {
-                                Text(isExpanded ? "收起内容" : "展开完整内容")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(YuePressStyle())
+                    StoryLongTextDisclosure(title: "预设条目 \(index + 1)", text: entry.content)
+                        .tint(appearance.accent)
                 }
             }
         }
@@ -1356,7 +1357,7 @@ struct StoryPresetDetailView: View {
             Text("#\(index + 1)")
                 .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(appearance.secondary)
-            Text(title)
+            Text(verbatim: StoryLongTextDisclosure.excerpt(title))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(appearance.foreground)
                 .lineLimit(2)
@@ -1437,38 +1438,18 @@ struct StoryPresetDetailView: View {
     }
 
     @ViewBuilder
-    private func entryBodyPreview(
-        entry: StoryPresetEntry,
-        isExpanded: Bool,
-        editablePlaceholder: Bool
-    ) -> some View {
+    private func entryBodyPreview(entry: StoryPresetEntry) -> some View {
         if !entry.content.isEmpty {
-            Text(entry.content)
+            Text(verbatim: StoryLongTextDisclosure.excerpt(entry.content))
                 .font(.footnote)
                 .lineSpacing(4)
                 .foregroundStyle(entry.enabled ? appearance.foreground.opacity(0.92) : appearance.secondary)
-                .lineLimit(isExpanded ? nil : 3)
+                .lineLimit(3)
                 .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if editablePlaceholder {
+        } else {
             Text("暂无正文内容，轻点此处编辑")
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)
-        }
-    }
-
-    private func toggleExpand(_ index: Int) {
-        let update = {
-            if expandedIndices.contains(index) {
-                expandedIndices.remove(index)
-            } else {
-                expandedIndices.insert(index)
-            }
-        }
-        if reduceMotion {
-            update()
-        } else {
-            withAnimation(.easeOut(duration: 0.18), update)
         }
     }
 
@@ -1548,9 +1529,14 @@ struct StoryPresetDetailView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(appearance.secondary)
                                 Spacer(minLength: 8)
-                                Text(version.parameters[key] ?? "")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(appearance.foreground)
+                                let value = version.parameters[key] ?? ""
+                                if StoryLongTextDisclosure.needsPreview(value) {
+                                    StoryLongTextDisclosure(title: "预设参数", text: value, monospaced: true)
+                                } else {
+                                    Text(verbatim: value)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(appearance.foreground)
+                                }
                             }
                         }
                     }
@@ -1562,10 +1548,14 @@ struct StoryPresetDetailView: View {
                         Text("已忽略字段（\(displayedIgnoredFields.count)）")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(appearance.secondary)
-                        Text(displayedIgnoredFields.joined(separator: " · "))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(appearance.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        let fields = displayedIgnoredFields.joined(separator: " · ")
+                        if StoryLongTextDisclosure.needsPreview(fields) {
+                            StoryLongTextDisclosure(title: "已忽略字段", text: fields, monospaced: true)
+                        } else {
+                            Text(verbatim: fields)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(appearance.secondary)
+                        }
                     }
                 }
             }
@@ -2313,7 +2303,6 @@ private struct StoryPresetDiagnosticsCard: View {
 
     private func renderedSamplePreview(_ sample: StoryPresetSamplePreview) -> some View {
         let previewStyle = StoryResolvedStyle.resolve(recipe: .standard, base: appearance)
-        let segments = StoryFrontendBlockParser.split(sample.displayProse)
         return VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -2343,102 +2332,16 @@ private struct StoryPresetDiagnosticsCard: View {
                     )
                 }
 
-                let hasStructuredSegments = segments.contains { segment in
-                    if case .prose = segment { return false }
-                    return true
-                }
-                if sample.hasFrontendHTMLBlock || hasStructuredSegments {
-                    if sample.hasFrontendHTMLBlock {
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "rectangle.3.group")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(appearance.accent)
-                                .padding(.top, 1)
-                                .accessibilityHidden(true)
-                            Text("当前预设正则会将部分样本输出转换为前端 HTML 卡片（此处仅静态标示结构，不执行脚本）。")
-                                .font(.caption2)
-                                .foregroundStyle(appearance.foreground.opacity(0.9))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
+                StoryPresetSampleOutput(sample: sample, previewStyle: previewStyle, appearance: appearance)
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
-                            switch segment {
-                            case .prose(let text):
-                                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty {
-                                    StoryFormattedProseView(text: trimmed, style: previewStyle)
-                                }
-                            case .html(let htmlFragment):
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "chevron.left.forwardslash.chevron.right")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(appearance.accent)
-                                            .accessibilityHidden(true)
-                                        Text("前端 HTML 卡片块")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(appearance.accent)
-                                    }
-                                    Text(htmlFragment.trimmingCharacters(in: .whitespacesAndNewlines))
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(appearance.secondary)
-                                        .lineLimit(4)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.7)
-                                        .allowsHitTesting(false)
-                                }
-                            case .details(let summary, let body):
-                                StoryDetailsDisclosureCard(
-                                    summary: summary,
-                                    bodyText: body,
-                                    style: previewStyle,
-                                    accessibilityID: "story.preset.diagnostics.preview.details.\(idx)"
-                                )
-                            case .comment(let commentText):
-                                let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty {
-                                    StoryCommentCalloutCard(
-                                        text: trimmed,
-                                        style: previewStyle,
-                                        accessibilityID: "story.preset.diagnostics.preview.comment.\(idx)"
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let trimmedProse = sample.displayProse.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedProse.isEmpty {
-                        StoryFormattedProseView(text: trimmedProse, style: previewStyle)
-                    } else {
-                        Text("当前展示正则下正文输出为空。")
-                            .font(.caption)
-                            .foregroundStyle(appearance.secondary)
-                    }
-                }
-
-                if let tips = sample.extractedTips?.trimmingCharacters(in: .whitespacesAndNewlines), !tips.isEmpty {
+                if let tips = sample.extractedTips, tips.contains(where: { !$0.isWhitespace }) {
                     HStack(alignment: .top, spacing: 7) {
                         Image(systemName: "lightbulb.min")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(previewStyle.sealAccent)
                             .padding(.top, 1)
                             .accessibilityHidden(true)
-                        Text(tips)
-                            .font(.caption)
-                            .foregroundStyle(previewStyle.foreground.opacity(0.9))
-                            .fixedSize(horizontal: false, vertical: true)
+                        sampleText(tips, title: "示例提示", color: previewStyle.foreground.opacity(0.9))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -2456,18 +2359,16 @@ private struct StoryPresetDiagnosticsCard: View {
                         Text("提取到的行动选项")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(previewStyle.accent)
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(sample.extractedChoices.enumerated()), id: \.offset) { idx, choice in
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(sample.extractedChoices.indices, id: \.self) { idx in
                                 HStack(alignment: .top, spacing: 8) {
                                     Text("\(idx + 1)")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(previewStyle.accent)
                                         .frame(width: 18, height: 18)
                                         .background(previewStyle.accentSoft, in: Circle())
-                                    Text(choice)
-                                        .font(.caption)
-                                        .foregroundStyle(previewStyle.foreground.opacity(0.92))
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    sampleText(sample.extractedChoices[idx], title: "行动选项 \(idx + 1)",
+                                               color: previewStyle.foreground.opacity(0.92))
                                     Spacer(minLength: 0)
                                 }
                                 .padding(.horizontal, 10)
@@ -2500,12 +2401,20 @@ private struct StoryPresetDiagnosticsCard: View {
         .accessibilityIdentifier("story.preset.diagnostics.preview.rendered")
     }
 
+    @ViewBuilder
+    private func sampleText(_ value: String, title: String, color: Color, monospaced: Bool = false) -> some View {
+        if StoryLongTextDisclosure.needsPreview(value) {
+            StoryLongTextDisclosure(title: title, text: value, monospaced: monospaced)
+        } else {
+            Text(verbatim: value)
+                .font(monospaced ? .system(.caption2, design: .monospaced) : .caption)
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+        }
+    }
+
     private func rawSamplePreview(_ sample: StoryPresetSamplePreview) -> some View {
-        Text(sample.rawSample)
-            .font(.system(.caption2, design: .monospaced))
-            .lineSpacing(4)
-            .foregroundStyle(appearance.foreground.opacity(0.9))
-            .textSelection(.enabled)
+        sampleText(sample.rawSample, title: "原始示例", color: appearance.foreground.opacity(0.9), monospaced: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(appearance.subtleSurface.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -2544,6 +2453,109 @@ private struct StoryPresetDiagnosticsCard: View {
             return ("注意冲突", "exclamationmark.triangle.fill", appearance.sealAccent, appearance.sealSoft)
         case .inactive:
             return ("未启用", "minus.circle", appearance.secondary, appearance.surface)
+        }
+    }
+}
+
+/// Keep the frontend preview's conditional layouts out of the workshop's main
+/// view type. The full result is always inspected as inert, selectable text.
+@MainActor
+private struct StoryPresetSampleOutput: View {
+    let sample: StoryPresetSamplePreview
+    let previewStyle: StoryResolvedStyle
+    let appearance: LibraryAppearance
+
+    var body: some View {
+        // A tiny built-in sample may expand to an entire HTML front end after
+        // replacement. Do not parse a large result a second time on the UI actor.
+        let showSource = StoryLongTextDisclosure.needsPreview(sample.displayProse, preserveShortLines: true)
+        let segments = showSource ? [] : StoryFrontendBlockParser.split(sample.displayProse)
+        let hasStructuredSegments = segments.contains { segment in
+            if case .prose = segment { return false }
+            return true
+        }
+        if showSource {
+            if sample.hasFrontendHTMLBlock {
+                Text("正则生成了 HTML 卡片。这里仅展示原文，不执行脚本。")
+                    .font(.caption).foregroundStyle(appearance.secondary)
+            }
+            StoryLongTextDisclosure(title: "正则处理后的示例", text: sample.displayProse,
+                                    monospaced: sample.hasFrontendHTMLBlock)
+        } else if sample.hasFrontendHTMLBlock || hasStructuredSegments {
+            if sample.hasFrontendHTMLBlock {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text("当前预设正则会将部分样本输出转换为前端 HTML 卡片（此处仅静态标示结构，不执行脚本）。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.foreground.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+                    switch segment {
+                    case .prose(let text):
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            StoryFormattedProseView(text: trimmed, style: previewStyle)
+                        }
+                    case .html(let htmlFragment):
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                                    .accessibilityHidden(true)
+                                Text("前端 HTML 卡片块")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                            StoryLongTextDisclosure(title: "HTML 卡片", text: htmlFragment, monospaced: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.7)
+                                .allowsHitTesting(false)
+                        }
+                    case .details(let summary, let body):
+                        StoryDetailsDisclosureCard(
+                            summary: summary,
+                            bodyText: body,
+                            style: previewStyle,
+                            accessibilityID: "story.preset.diagnostics.preview.details.\(idx)"
+                        )
+                    case .comment(let commentText):
+                        let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            StoryCommentCalloutCard(
+                                text: trimmed,
+                                style: previewStyle,
+                                accessibilityID: "story.preset.diagnostics.preview.comment.\(idx)"
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            let trimmedProse = sample.displayProse.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedProse.isEmpty {
+                StoryFormattedProseView(text: trimmedProse, style: previewStyle)
+            } else {
+                Text("当前展示正则下正文输出为空。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+            }
         }
     }
 }

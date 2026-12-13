@@ -572,7 +572,7 @@ private struct StoryCastMemberFields: View {
             TextField("历史后置提示词", text: $member.card.postHistoryInstructions, axis: .vertical)
             if let depth = member.card.depthPrompt {
                 Text("深度 \(depth.depth) · \(depth.role)").font(.caption)
-                Text(depth.prompt).font(.footnote)
+                StorySelectablePassage(title: "深度提示词", text: depth.prompt).font(.footnote)
             }
             if !member.card.regexRules.isEmpty {
                 DisclosureGroup("角色卡正则 · \(member.card.regexRules.filter(\.enabled).count) / \(member.card.regexRules.count) 启用") {
@@ -599,7 +599,7 @@ private struct StoryCastMemberFields: View {
                                 set: { member.card.setScriptIncluded($0, id: script.id) }
                             ))
                         }
-                        Text(script.content).font(.caption.monospaced()).textSelection(.enabled)
+                        StorySelectablePassage(title: "脚本原文", text: script.content, monospaced: true)
                     }
                 }
                 Text("开启后，卡内启用的脚本可由宿主读取对话和操作本局数据。只允许你信任的脚本。同名脚本各自加载，请核对是否重复。实际运行情况请查看运行记录。")

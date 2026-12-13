@@ -169,7 +169,17 @@ class OwnershipWiring(unittest.TestCase):
             for boundary in ("let worldBookSnapshots =", "worldBook.references(", "initialToolState: .init("):
                 self.assertLess(occurrence, generation.index(boundary))
         self.assertIn("$0.enabled && $0.applies(to: session)", source("PresetParser"))
-        self.assertIn("!$0.isIdentityBound", source("BranchAnalysis"))
+        # Both a standalone summary and a merged one must start from the
+        # public projection. A second, unbound copy cannot reveal a guarded row.
+        stage = source("StageAnalysis")
+        ownership = source("StagePrivacy").split("static func records(", 1)[1].split("static func visible(", 1)[0]
+        self.assertIn("$0.spoilerGuard || $0.isIdentityBound || $0.triggers?.wasIdentityBound == true", ownership)
+        self.assertIn("row.sessionID == owner.id.uuidString, row.enabled", ownership)
+        self.assertIn("!guarded.contains(content)", ownership)
+        self.assertIn("scan.accepts(row.entry.triggers)", ownership)
+        self.assertLess(stage.index("local = StoryStagePrivacy.records(all, for: owner)"), stage.index('"entries": local.map'))
+        self.assertIn("let allowed = StoryStagePrivacy.records(all, for: owner)", stage)
+        self.assertIn("prepared.canShare", source("AutomaticRequest"))
         runtime = (APP / "StoryTavernBrowserRuntime.swift").read_text(encoding="utf-8")
         self.assertIn("applicableStoryWorldBookEntries(sessionID:", runtime)
         self.assertIn("applicableStoryWorldBookEntries(sessionID: sessionID, for: session)", runtime)

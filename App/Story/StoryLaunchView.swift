@@ -29,6 +29,7 @@ struct StoryLaunchView: View {
 
     @State private var route: Route = .hub
     @State private var sessions: [StorySession] = []
+    @State private var theaterEntry = StoryTheaterEntry.history
     @State private var isLoadingSessions = false
     @State private var hasLoadedSessions = false
     @State private var loadErrorMessage: String?
@@ -306,7 +307,7 @@ struct StoryLaunchView: View {
             if let service = model.service {
                 StoryTavernLaunchView(service: service, books: model.books) { created in
                     isPresentingFreeStory = false
-                    receiveNewConversation(created)
+                    receiveNewConversation(created, entry: .created)
                 }
                 .tint(appearance.accent)
             }
@@ -358,7 +359,7 @@ struct StoryLaunchView: View {
                 },
                 onSessionCreated: { created in
                     isPresentingConfigCenter = false
-                    receiveNewConversation(created)
+                    receiveNewConversation(created, entry: .created)
                 }
             )
         }
@@ -465,11 +466,11 @@ struct StoryLaunchView: View {
             onFreeStory: { isPresentingFreeStory = true }, onNewStory: { openSetup() },
             onConfigure: { isPresentingConfigCenter = true }, triggerReloadSessions: triggerReloadSessions,
             dismissDeleteError: { deleteErrorMessage = nil }, openSession: openSession,
-            requestDeleteSession: requestDeleteSession, receiveNewConversation: receiveNewConversation
+            requestDeleteSession: requestDeleteSession, receiveNewConversation: { receiveNewConversation($0, entry: .history) }
         )
     }
 
-    private func receiveNewConversation(_ session: StorySession) {
+    private func receiveNewConversation(_ session: StorySession, entry: StoryTheaterEntry) {
         guard isViewActive, isRouteActive else { return }
         loadGeneration = UUID()
         loadTask?.cancel()
@@ -478,7 +479,7 @@ struct StoryLaunchView: View {
         sessions.insert(session, at: 0)
         hasLoadedSessions = true
         loadErrorMessage = nil
-        openSession(session)
+        showSession(session, entry: entry)
     }
 
     // MARK: - Setup 4-Page Immersive Wizard
@@ -1508,6 +1509,11 @@ struct StoryLaunchView: View {
                     navigationTheme = resolved
                     shelfThemes[current.id] = resolved
                 }
+            },
+            entry: theaterEntry,
+            onTimelineCreated: { child, action, sequence in
+                guard case .session(let current) = route, current.id == active.id else { return }
+                handleForkedSession(child, entry: .changed(action, sequence))
             }
         )
         .id(active.id)
@@ -1709,6 +1715,11 @@ struct StoryLaunchView: View {
     }
 
     private func openSession(_ session: StorySession) {
+        showSession(session, entry: .history)
+    }
+
+    private func showSession(_ session: StorySession, entry: StoryTheaterEntry) {
+        theaterEntry = entry
         StoryHaptics.selection()
         focusedField = nil
         cancelActiveStart()
@@ -1725,7 +1736,7 @@ struct StoryLaunchView: View {
         }
     }
 
-    private func handleForkedSession(_ forked: StorySession) {
+    private func handleForkedSession(_ forked: StorySession, entry: StoryTheaterEntry = .history) {
         guard isRouteActive, isViewActive, deletingSessionID == nil else { return }
         pendingDeleteSession = nil
         deleteErrorMessage = nil
@@ -1733,7 +1744,7 @@ struct StoryLaunchView: View {
         sessions.insert(forked, at: 0)
         hasLoadedSessions = true
         loadErrorMessage = nil
-        openSession(forked)
+        showSession(forked, entry: entry)
     }
 
     private func returnToHub() {
@@ -2007,11 +2018,13 @@ struct StoryLaunchView: View {
                     customOpening: openingOverride
                 )
                 guard isRouteActive, isViewActive, !Task.isCancelled, activeStartRequestID == requestID else { return }
-                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
-                    sessionID: created.id,
-                    protagonistName: created.roleName,
-                    profile: created.profile
-                )
+                if !created.isPureTavern {
+                    StoryCharacterAutoPortraitCoordinator.shared.attach(service.store, sessionID: created.id)
+                    StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                        sessionID: created.id, protagonistName: created.roleName, profile: created.profile,
+                        initialCast: true, openingSession: created
+                    )
+                }
                 sessions.removeAll { $0.id == created.id }
                 StorySessionPreferences.markPlayed(created.id)
                 sessions.insert(created, at: 0)
@@ -2019,6 +2032,7 @@ struct StoryLaunchView: View {
                 loadErrorMessage = nil
                 navigationTheme = StoryWorldTheme.resolve(session: created)
                 latestSequences[created.id] = 0
+                theaterEntry = .created
                 route = .session(created)
             } catch is CancellationError {
                 return

@@ -49,7 +49,7 @@ struct StoryWorldBookImportReview: View {
                         let entry = pending.entries[index]
                         let name = entry.name ?? ""
                         DisclosureGroup(name.isEmpty ? "第 \(index + 1) 条" : name) {
-                            Text(entry.content).frame(maxWidth: .infinity, alignment: .leading)
+                            StorySelectablePassage(title: "世界书条目", text: entry.content).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }

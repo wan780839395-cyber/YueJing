@@ -106,7 +106,7 @@ struct StoryCardExtensionSheet: View {
             }
             if let text = preview[name] {
                 DisclosureGroup("查看数据 · \(text.utf8.count) 字节") {
-                    Text(text).font(.caption.monospaced()).textSelection(.enabled)
+                    StorySelectablePassage(title: "扩展数据", text: text, monospaced: true)
                 }
             } else {
                 Text("暂无数据").font(.caption).foregroundStyle(.secondary)

@@ -233,7 +233,7 @@ struct StoryPresetDependencyPanel: View {
                     .foregroundStyle(appearance.sealAccent).textSelection(.enabled)
             }
             if !scan.libraryNames.isEmpty {
-                Text("需核对库来源 · " + scan.libraryNames.sorted().joined(separator: "、"))
+                StoryPresetLibraryHints(names: scan.libraryNames)
             }
             if item.hasGzipWrapper, version.scheduledTasks.indices.contains(item.index) {
                 StoryHelperCompressedReferences(script: version.scheduledTasks[item.index])
@@ -282,7 +282,9 @@ private struct StoryHelperCompressedReferences: View {
                             Text("浏览器能力 · " + result.browserNames.sorted().joined(separator: "、"))
                         }
                         if !result.libraryNames.isEmpty {
-                            Text("库名 · " + result.libraryNames.sorted().joined(separator: "、"))
+                            Text("压缩文本提及 · " + result.libraryNames.sorted().joined(separator: "、"))
+                            Text("名称也可能来自注释或脚本自带的代码，不能据此判断缺少依赖。")
+                                .foregroundStyle(.secondary)
                         }
                     } else if failed {
                         Text("检查中断，收起后重新展开可重试。")
@@ -342,6 +344,22 @@ private struct StoryPresetTriggerProbe: View {
                     }
                 } else { Text("请输入非负整数。").font(.caption) }
             }.padding(.top, 8)
+        }
+    }
+}
+
+/// Classify references without executing either the preset or an imported library.
+private struct StoryPresetLibraryHints: View {
+    let names: Set<String>
+
+    var body: some View {
+        let supplied = names.filter(StoryTavernLibrary.providesInHost)
+        let external = names.subtracting(supplied)
+        if !supplied.isEmpty {
+            Text("剧场已内置 · " + supplied.sorted().joined(separator: "、"))
+        }
+        if !external.isEmpty {
+            Text("需核对来源 · " + external.sorted().joined(separator: "、"))
         }
     }
 }

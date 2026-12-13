@@ -378,6 +378,13 @@ struct StoryTimelineTests {
         #expect(accepted.permitsAutomaticLocalWrite)
         _ = try await f.store.updateStoryVariables(sessionID: session.id) { $0["k"] = "8" }
         await #expect(throws: StoryTurnError.self) { try await f.service.applyQuickReply(accepted) }
+        enum RejectedPath: Error { case invalidIndex }
+        await #expect(throws: RejectedPath.self) {
+            _ = try await f.store.updateStoryVariables(sessionID: session.id) { values in
+                values.removeValue(forKey: "k")
+                throw RejectedPath.invalidIndex
+            }
+        }
         #expect(try await f.store.exportStoryVariables(sessionID: session.id).values == ["k": "8"])
     }
 

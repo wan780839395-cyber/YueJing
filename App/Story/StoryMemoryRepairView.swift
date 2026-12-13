@@ -2,13 +2,40 @@ import Foundation
 import ReaderDomain
 import SwiftUI
 
+/// Immutable selection shown in the confirmation dialog. A refreshed list
+/// or a newly selected provider must never change what a tap authorizes.
+final class StoryMemoryBatchChoice: Sendable {
+    let review: StoryMemoryReview
+    let configuration: StoryModelConfiguration
+    let usesSummary: Bool
+    var requestLimit: Int { review.turns.count - review.verified.count }
+
+    init?(review: StoryMemoryReview) {
+        self.review = review
+        if let config = try? StoryModelVault.loadSummaryConfiguration() {
+            configuration = config
+            usesSummary = true
+        } else if let config = try? StoryModelVault.load() {
+            configuration = config
+            usesSummary = false
+        } else { return nil }
+    }
+
+    var stillConfigured: Bool {
+        guard let current = StoryMemoryBatchChoice(review:review) else { return false }
+        return usesSummary == current.usesSummary && configuration == current.configuration
+    }
+}
+
 /// Lightweight modal sheet for inspecting pending per-session story memory items
 /// and explicitly initiating user-confirmed memory repair without interrupting normal reading.
 @MainActor
 struct StoryMemoryRepairSheet: View {
     let sessionID: UUID
     let bookTitle: String
-    let pendingTurns: [StoryTurn]
+    let review: StoryMemoryReview?
+    private var pendingTurns: [StoryTurn] { review?.turns ?? [] }
+    private var verifiedCounts: [UUID:Int] { review?.verified ?? [:] }
     let highlightedTurnID: UUID?
     let hasModelConfig: Bool
     let isLoadingPending: Bool
@@ -18,6 +45,7 @@ struct StoryMemoryRepairSheet: View {
     let isBatchRepairing: Bool
     let batchRepairProgressText: String?
     let latestStageSummary: String?
+    let stageSummaryError: String?
     let isRunningStageSummary: Bool
     let isOtherNetworkBusy: Bool
     let statusMessage: String?
@@ -28,12 +56,12 @@ struct StoryMemoryRepairSheet: View {
     let onConfirmRepair: (StoryMemoryRepairDraft) -> Void
     let onCancelDraft: () -> Void
     let onCancelRepair: () -> Void
-    let onBatchRepairAll: () -> Void
+    let onBatchRepairAll: (StoryMemoryBatchChoice) -> Void
     let onCancelBatchRepair: () -> Void
     let onRunStageSummary: () -> Void
     let onOpenModelConfig: () -> Void
 
-    @State private var isConfirmingBatchRepair = false
+    @State private var batchChoice: StoryMemoryBatchChoice?
     @Environment(\.dismiss) private var dismiss
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
@@ -42,7 +70,7 @@ struct StoryMemoryRepairSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     Text("《\(bookTitle)》· 已保存正文不受影响，仅在确认预览后补记缺失的本局记忆，不会生成新回合。")
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
@@ -54,10 +82,15 @@ struct StoryMemoryRepairSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(appearance.sealAccent)
                                 .accessibilityHidden(true)
-                            Text(statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(appearance.foreground)
-                                .fixedSize(horizontal: false, vertical: true)
+                            if StoryLongTextDisclosure.needsPreview(statusMessage) {
+                                StoryLongTextDisclosure(title:"记忆整理结果", text:statusMessage)
+                                    .foregroundStyle(appearance.foreground)
+                            } else {
+                                Text(verbatim:statusMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(appearance.foreground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             Spacer(minLength: 0)
                         }
                         .padding(12)
@@ -98,7 +131,7 @@ struct StoryMemoryRepairSheet: View {
                     StoryContinuityAndSummarySection(
                         sessionID: sessionID,
                         latestStageSummary: latestStageSummary,
-                        stageSummaryErrorMessage: (statusMessage?.contains("未完成") == true || statusMessage?.contains("失败") == true) ? statusMessage : nil,
+                        stageSummaryErrorMessage: stageSummaryError,
                         hasModelConfig: hasModelConfig,
                         isRunningStageSummary: isRunningStageSummary,
                         isOtherBusy: isOtherNetworkBusy || isRepairing || isBatchRepairing || preparingTurnID != nil,
@@ -151,13 +184,16 @@ struct StoryMemoryRepairSheet: View {
                     }
                 )
             }
-            .alert("一键批量整理待补记幕次", isPresented: $isConfirmingBatchRepair) {
+            .alert("一键批量整理待补记幕次", isPresented: Binding(
+                get:{ batchChoice != nil }, set:{ if !$0 { batchChoice = nil } }
+            ), presenting:batchChoice) { choice in
                 Button("取消", role: .cancel) {}
                 Button("开始整理") {
-                    onBatchRepairAll()
+                    onBatchRepairAll(choice)
                 }
-            } message: {
-                Text("将先免费完成本地可判定的补记，再依次通过已配置模型（优先摘要模型档）补齐其余共 \(pendingTurns.count) 幕缺失记忆。不会改写已保存正文，可随时取消。")
+            } message: { choice in
+                let model = choice.configuration
+                Text("先在本地免费核对，再将剩余幕次的可见正文依次发给\(choice.usesSummary ? "摘要" : "正文")模型 \(model.model)（\(model.endpoint.host ?? "已配置接口")）。最多发送 \(choice.requestLimit) 次，可能产生费用。部分已核实的幕次会跳过，可单独预览。正文不会改写，可随时取消。")
             }
         }
         .accessibilityIdentifier("story.memory.sheet")
@@ -282,14 +318,15 @@ struct StoryMemoryRepairSheet: View {
     }
 
     private var pendingTurnsList: some View {
-        let canTriggerBatch = hasModelConfig
+        let canTriggerBatch = hasModelConfig && pendingTurns.count > verifiedCounts.count
+            && !isLoadingPending
             && preparingTurnID == nil
             && !isRepairing
             && !isBatchRepairing
             && !isRunningStageSummary
             && !isOtherNetworkBusy
             && pendingDraft == nil
-        return VStack(alignment: .leading, spacing: 10) {
+        return LazyVStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
                 Text("待补记幕次（共 \(pendingTurns.count) 幕）")
                     .font(.subheadline.weight(.semibold))
@@ -297,7 +334,11 @@ struct StoryMemoryRepairSheet: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Button {
-                    isConfirmingBatchRepair = true
+                    guard let review, let choice = StoryMemoryBatchChoice(review:review) else {
+                        onOpenModelConfig()
+                        return
+                    }
+                    batchChoice = choice
                 } label: {
                     Label("一键批量整理", systemImage: "wand.and.stars")
                         .font(.caption.weight(.semibold))
@@ -326,7 +367,7 @@ struct StoryMemoryRepairSheet: View {
                         Text("第 \(turn.sequence) 幕")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
                             .foregroundStyle(appearance.foreground)
-                        Text("正文已保存 · 待补记")
+                        Text(verifiedCounts[turn.id].map { "已核实 \($0) 条 · 待补齐" } ?? "正文已保存 · 待补记")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(appearance.sealAccent)
                             .padding(.horizontal, 8)
@@ -335,7 +376,13 @@ struct StoryMemoryRepairSheet: View {
                         Spacer(minLength: 4)
                     }
 
-                    Text(turn.narration.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if verifiedCounts[turn.id] != nil {
+                        Text("已核实的记忆会保留。批量整理会跳过本幕，单独确认补记会再次请求模型。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal:false, vertical:true)
+                    }
+                    Text(turn.narration.isEmpty ? "首段没有可见正文，点按预览查看可用内容。" : turn.narration)
                         .font(.footnote)
                         .lineSpacing(3)
                         .foregroundStyle(appearance.secondary)
@@ -397,7 +444,6 @@ struct StoryMemoryRepairConfirmSheet: View {
     let onConfirm: (StoryMemoryRepairDraft) -> Void
     let onCancel: () -> Void
 
-    @State private var expandedMessageIndices: Set<Int> = []
 
     private var primaryButtonForeground: Color {
         appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white
@@ -454,7 +500,10 @@ struct StoryMemoryRepairConfirmSheet: View {
             infoRow(label: "完整端点", value: draft.endpoint.absoluteString, monospaced: true)
             infoRow(label: "目标模型", value: draft.model, monospaced: true)
             infoRow(label: "补记范围", value: "仅整理第 \(draft.sequence) 幕已保存正文记忆，不生成新回合", monospaced: false)
-            infoRow(label: "发送消息", value: "共 \(draft.messages.count) 条（仅本幕补记指令与正文）", monospaced: false)
+            infoRow(label: "发送消息", value: "共 \(draft.messages.count) 条（补记指令与本幕可见正文）", monospaced: false)
+            if draft.verifiedCount > 0 {
+                infoRow(label: "继续核实", value: "本幕已核实 \(draft.verifiedCount) 条，指令会附上对应类型与对象，避免重复提取。", monospaced: false)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -523,7 +572,6 @@ struct StoryMemoryRepairConfirmSheet: View {
                 .accessibilityAddTraits(.isHeader)
 
             ForEach(Array(draft.messages.enumerated()), id: \.offset) { idx, msg in
-                let expanded = expandedMessageIndices.contains(idx)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text("#\(idx + 1)")
@@ -536,35 +584,12 @@ struct StoryMemoryRepairConfirmSheet: View {
                             .padding(.vertical, 2)
                             .background(appearance.accentSoft, in: Capsule())
                         Spacer(minLength: 0)
-                        Text("\(msg.content.count) 字")
+                        Text("\(draft.characterCounts[idx]) 字")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(appearance.secondary)
                     }
 
-                    Button {
-                        if expanded {
-                            expandedMessageIndices.remove(idx)
-                        } else {
-                            expandedMessageIndices.insert(idx)
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(msg.content)
-                                .font(.footnote)
-                                .lineSpacing(4)
-                                .foregroundStyle(appearance.foreground)
-                                .lineLimit(expanded ? nil : 3)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if msg.content.count > 90 {
-                                Text(expanded ? "收起" : "展开查看全文")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(appearance.accent)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
+                    StoryLongTextDisclosure(title:msg.role == "system" ? "补记指令" : "本幕可见正文", text:msg.content)
                 }
                 .padding(12)
                 .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))

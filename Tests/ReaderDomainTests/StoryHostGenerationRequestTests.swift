@@ -90,6 +90,25 @@ struct StoryHostGenerationRequestTests {
         let selected = try config(), gemini = try config(.gemini)
         let ok = try StoryHostGenerationRequest(["prompt": "go", "customAPI": ["url": selected.endpoint.absoluteString]])
         #expect(throws: Failure.disabled) { try ok.body(for: selected, allowCustomEndpoint: false) }
+        let binding = try #require(StoryHostGenerationRequest.modelBinding(for: selected))
+        let bound = try StoryHostGenerationRequest(["messages": messages, "modelBinding": binding,
+                                                    "customAPI": ["apiurl": selected.endpoint.absoluteString]])
+        #expect(!ok.checksBinding && bound.checksBinding)
+        for request in [ok, bound] {
+            // Permissions may change after the review body has been prepared.
+            _ = try request.body(for: selected, allowCustomEndpoint: true)
+            try request.recheckBinding(approved: selected, current: selected, allowCustomEndpoint: true)
+            #expect(throws: Failure.disabled) {
+                try request.recheckBinding(approved: selected, current: selected, allowCustomEndpoint: false)
+            }
+        }
+        let local = try StoryHostGenerationRequest(["prompt": "go"])
+        try local.recheckBinding(approved: selected, current: selected, allowCustomEndpoint: false)
+        var replacement = selected
+        replacement.credentialScope = .summary
+        #expect(throws: Failure.target) {
+            try local.recheckBinding(approved: selected, current: replacement, allowCustomEndpoint: false)
+        }
         let mismatches: [Object] = [
             ["parameters": ["model": "changed"]],
             ["parameters": ["model": "bound"], "customAPI": ["apiurl": selected.endpoint.absoluteString, "model": "other"]],
@@ -109,6 +128,80 @@ struct StoryHostGenerationRequestTests {
         #expect(throws: Failure.target) { try wrong.body(for: gemini, allowCustomEndpoint: true) }
     }
 
+    @Test func projectedProfileAssertionRejectsSameModelOtherAccountAndStaleRevision() throws {
+        var selected = try config()
+        selected.assignedProfileID = UUID()
+        selected.assignedProfileRevision = UUID()
+        let binding = try #require(StoryHostGenerationRequest.modelBinding(for: selected))
+        #expect(Set(binding.keys) == Set(["id", "revision", "kind", "model"]))
+        #expect(binding["id"] == selected.assignedProfileID?.uuidString)
+        #expect(binding["revision"] == selected.assignedProfileRevision?.uuidString)
+        let request = try StoryHostGenerationRequest(["messages": messages, "modelBinding": binding])
+        #expect(request.checksBinding)
+        let data = try request.body(for: selected, allowCustomEndpoint: false)
+        let root = try #require(try JSONSerialization.jsonObject(with: data) as? Object)
+        #expect(root["modelBinding"] == nil && root["messages"] as? [[String: String]] == messages)
+        let identifier = try #require(binding["id"])
+        #expect(!String(decoding: data, as: UTF8.self).contains(identifier))
+
+        var other = selected
+        other.assignedProfileID = UUID()
+        #expect(throws: Failure.target) { try request.body(for: other, allowCustomEndpoint: true) }
+        var changed = selected
+        changed.assignedProfileRevision = UUID()
+        #expect(throws: Failure.target) { try request.body(for: changed, allowCustomEndpoint: true) }
+        let sameNameWithoutProfile = try config()
+        #expect(throws: Failure.target) { try request.body(for: sameNameWithoutProfile, allowCustomEndpoint: false) }
+        try request.recheckBinding(approved: selected, current: selected)
+        #expect(throws: Failure.target) { try request.recheckBinding(approved: selected, current: changed) }
+        var legacy = selected
+        legacy.assignedProfileRevision = nil
+        let legacyBinding = try #require(StoryHostGenerationRequest.modelBinding(for: legacy))
+        let legacyCall = try StoryHostGenerationRequest(["messages": messages, "modelBinding": legacyBinding])
+        try legacyCall.recheckBinding(approved: legacy, current: legacy)
+        #expect(throws: Failure.target) { try legacyCall.body(for: selected, allowCustomEndpoint: false) }
+
+        let local = try #require(StoryHostGenerationRequest.modelBinding(for: sameNameWithoutProfile))
+        let localCall = try StoryHostGenerationRequest(["messages": messages, "modelBinding": local])
+        var replacement = sameNameWithoutProfile
+        replacement.credentialScope = .summary
+        #expect(throws: Failure.target) { try localCall.recheckBinding(approved: sameNameWithoutProfile, current: replacement) }
+        replacement = sameNameWithoutProfile
+        replacement.embeddingBindingID = UUID()
+        #expect(StoryHostGenerationRequest.modelBinding(for: replacement) == local)
+        #expect(throws: Failure.target) { try localCall.recheckBinding(approved: sameNameWithoutProfile, current: replacement) }
+        let bad: [Any] = [NSNull(), ["id": "unbound"], ["kind": "chat", "model": "bound", "url": "forbidden"]]
+        for assertion in bad {
+            #expect(throws: Failure.target) { try StoryHostGenerationRequest(["messages": messages, "modelBinding": assertion]) }
+        }
+    }
+
+    @Test func textCompletionUsesExactPromptOnlyOnBoundTextProtocol() throws {
+        var selected = try config(.text, stream: false)
+        selected.runtime.protocolSettings.template = .chatML
+        let templateStops = selected.runtime.protocolSettings.stops
+        let binding = try #require(StoryHostGenerationRequest.modelBinding(for: selected))
+        let literal = "<user>\n{{content}}\n<assistant> "
+        let parameters: Object = ["max_completion_tokens": 81, "stop": ["caller"]]
+        let request = try StoryHostGenerationRequest(["prompt": literal, "modelBinding": binding,
+            "textCompletion": true, "parameters": parameters])
+        let bytes = try request.body(for: selected, allowCustomEndpoint: false)
+        let body = try #require(try JSONSerialization.jsonObject(with: bytes) as? Object)
+        #expect(body["prompt"] as? String == literal && body["max_tokens"] as? Int == 81)
+        #expect(body["stop"] as? [String] == ["caller"] + templateStops)
+        #expect(body["stream"] as? Bool == false && body["modelBinding"] == nil && body["textCompletion"] == nil)
+        #expect(try StoryModelWire.encode(configuration: selected, body: bytes) == bytes)
+        let chat = try config(.chat)
+        #expect(throws: Failure.target) { try request.body(for: chat, allowCustomEndpoint: false) }
+        #expect(throws: Failure.target) { try StoryHostGenerationRequest(["prompt": literal, "textCompletion": true]) }
+        #expect(throws: Failure.messages) {
+            try StoryHostGenerationRequest(["messages": messages, "modelBinding": binding, "textCompletion": true])
+        }
+        #expect(throws: Failure.parameters) {
+            try StoryHostGenerationRequest(["prompt": literal, "modelBinding": binding, "textCompletion": 1])
+        }
+    }
+
     @Test func injectedTransportReceivesOnlyFinalReviewedBytesAndNoBranchHistory() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
@@ -117,7 +210,10 @@ struct StoryHostGenerationRequestTests {
         let stringCall = try StoryHostGenerationRequest(["prompt": "go", "systemPrompt": "brief",
                                                           "parameters": ["max_tokens": 15]])
         let ordered = try StoryHostGenerationRequest(["messages": messages])
-        for request in [stringCall, ordered] {
+        let binding = try #require(StoryHostGenerationRequest.modelBinding(for: selected))
+        let literal = try StoryHostGenerationRequest(["prompt": "already formatted\n", "textCompletion": true,
+                                                      "modelBinding": binding])
+        for request in [stringCall, ordered, literal] {
             let expected = try request.body(for: selected, allowCustomEndpoint: false)
             let stub = StoryModelTransport(configuration: selected) { target, bytes in
                 #expect(target == selected && bytes == expected)

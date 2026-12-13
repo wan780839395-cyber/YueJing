@@ -118,6 +118,47 @@ struct StoryMemoryTests {
         #expect(stillPending == [mixed] && mixed.narration == body)
     }
 
+    @Test func stageAnalysisRejectsThePreviousPersonaBeforeSendingAndOnLateReturn() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        var cast = StoryCast(playerName: "访客", characterName: "守门人", isPureTavern: false)
+        let other = StoryPersona(name: "访客")
+        cast.personas.append(other)
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "访客", premise: "",
+                                                    profile: cast.applying(to: .init()), title: "换身份")
+        let turn = try await f.service.writeStoryMessage("渡船靠岸。", kind: .assistant, session: session, after: nil)
+        let store = f.store
+        let service = f.service
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+                                             model: "summary")
+        cast.personaID = other.id
+        let switched = cast
+        do {
+            _ = try await StoryBranchAnalysis.run(turn: turn, interval: 1, sessionID: session.id, store: store,
+                                                 customPromptTemplate: nil, configuration: config, owner: session) { _,_ in
+                _ = try await service.updateStoryCast(switched, expected: session)
+                return #"{"summary":"旧身份的整理","entries":[{"content":"仅前一视角知道"}]}"#
+            }
+            Issue.record("The old persona's result was published")
+        } catch StoryTurnError.staleCount {}
+        let actual = try await store.storyCastSnapshot(session.id)
+        #expect(actual.profile?.cast?.personaID == other.id)
+        let history = await StoryTaskScheduler.shared.snapshot(sessionID:session.id,turn:turn.sequence)
+        let attempt = try #require(history.entries.first { $0.kind == .memory })
+        #expect(attempt.phase == .failed && attempt.attempts == 1)
+        #expect(try await store.savedStorySummaries(sessionID: session.id).isEmpty)
+        #expect(try await store.storyWorldBookEntries(sessionID: session.id).isEmpty)
+        do {
+            _ = try await StoryBranchAnalysis.run(turn: turn, interval: 1, sessionID: session.id, store: store,
+                                                 customPromptTemplate: nil, configuration: config, owner: session) { _,_ in
+                Issue.record("The previous persona reached the transport after switching")
+                return "{}"
+            }
+            Issue.record("A queued analysis used the previous persona")
+        } catch StoryTurnError.staleCount {}
+        #expect(try await store.storyTurns(sessionID: session.id) == [turn])
+    }
+
     @Test func visibleAnalysisOutlivesHiddenTailDeletionAndFollowsForkedPrefix() async throws {
         let fixture = try EPUBLibraryFixture()
         defer { fixture.remove() }

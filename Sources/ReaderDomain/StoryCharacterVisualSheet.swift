@@ -150,10 +150,20 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     public var name: String
     public var aliases: [String]
     public var isProtagonist: Bool
+    /// A custom persona remains distinct even after it leaves the branch's roster.
+    var personaOwnerID: UUID?
+    public var dossier = StoryPersonDossier()
+    public var portrait = StoryPortraitState()
+    /// A new value is reserved for an explicit replacement of the whole body.
+    /// An outfit, age, hair colour or other change never rotates this identity.
+    public var bodyIdentity: UUID?
+    var lastBodyEvidence: String?
+    var sceneIdentityKey: String?
     /// Core recognizable identity (ethnicity/face/hair/eyes/permanent marks). Always kept consistent across scenes.
     public var appearanceTokens: String
     /// Current standing outfit; yields automatically when the scene prompt explicitly describes a different outfit or damage.
     public var outfitTokens: String
+    var outfitConfirmedTurn: Int?
     /// Current signature weapon/artifact/props; controlled by `weaponCarryMode`.
     public var weaponAndPropsTokens: String
     public var allowSceneOutfitOverride: Bool
@@ -214,8 +224,10 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         name = try c.decode(String.self, forKey: .name)
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
         isProtagonist = try c.decodeIfPresent(Bool.self, forKey: .isProtagonist) ?? false
+        personaOwnerID = try c.decodeIfPresent(UUID.self, forKey: .personaOwnerID)
         appearanceTokens = try c.decodeIfPresent(String.self, forKey: .appearanceTokens) ?? ""
         outfitTokens = try c.decodeIfPresent(String.self, forKey: .outfitTokens) ?? ""
+        outfitConfirmedTurn = try c.decodeIfPresent(Int.self, forKey: .outfitConfirmedTurn)
         weaponAndPropsTokens = try c.decodeIfPresent(String.self, forKey: .weaponAndPropsTokens) ?? ""
         allowSceneOutfitOverride = try c.decodeIfPresent(Bool.self, forKey: .allowSceneOutfitOverride) ?? true
         weaponCarryMode = try c.decodeIfPresent(WeaponCarryMode.self, forKey: .weaponCarryMode) ?? .contextual
@@ -231,24 +243,27 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         favorabilityUpdatedAtTurn = try c.decodeIfPresent(Int.self, forKey: .favorabilityUpdatedAtTurn) ?? 0
         effectiveTurnIndex = try c.decodeIfPresent(Int.self, forKey: .effectiveTurnIndex) ?? 0
         automaticTurn = try c.decodeIfPresent(Int.self, forKey: .automaticTurn)
+        dossier = try c.decodeIfPresent(StoryPersonDossier.self, forKey: .dossier) ?? StoryPersonDossier()
+        portrait = try c.decodeIfPresent(StoryPortraitState.self, forKey: .portrait) ?? StoryPortraitState()
+        bodyIdentity = try c.decodeIfPresent(UUID.self, forKey: .bodyIdentity)
+        lastBodyEvidence = try c.decodeIfPresent(String.self, forKey: .lastBodyEvidence)
+        sceneIdentityKey = try c.decodeIfPresent(String.self, forKey: .sceneIdentityKey)
     }
 
     public func hasPortraitBasics(profile: StoryCharacterProfile? = nil) -> Bool {
-        func filled(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard filled(name) else { return false }
-        if isProtagonist {
-            let fields = profile.map { [$0.gender, $0.age, $0.identity, $0.personality, $0.background] } ?? []
-            return !combinedDescriptor.isEmpty || fields.filter(filled).count >= 2
-        }
-        return filled(appearanceTokens) || (filled(outfitTokens) && filled(roleTag))
+        dossier.isKnown && missingPortraitDetails(profile: profile).isEmpty
     }
 
+    /// A race guard for work in progress, never an automatic redraw trigger.
     public func majorPortraitFingerprint(profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
-        var fields = [name, appearanceTokens, outfitTokens, weaponAndPropsTokens, roleTag]
-        if isProtagonist { fields += [profile?.gender ?? "", profile?.identity ?? "", profile?.personality ?? ""] }
-        fields.append(stylePreset?.id ?? "default")
-        // Appended only when declared so existing portrait baselines remain valid.
-        if isProtagonist, let age = profile?.age.trimmingCharacters(in: .whitespacesAndNewlines), !age.isEmpty { fields.append(age) }
+        let identity = portraitIdentity(profile: profile)
+        var fields = [name, identity.gender, identity.age, identity.species, dossier.apparentAge,
+                      identity.appearance, outfitTokens, weaponAndPropsTokens, roleTag,
+                      bodyIdentity?.uuidString ?? "original", stylePreset?.id ?? "default", stylePreset?.promptTokens ?? ""]
+        if let profile = portraitProfile(profile) {
+            fields += [profile.identity, profile.personality, profile.appearanceNote]
+            fields += profile.traits.sorted { $0.key < $1.key }.map(\.value)
+        }
         var hash = SHA256()
         for field in fields {
             let text = field.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -276,6 +291,7 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
     public let aliases: [String]
     public let isProtagonist: Bool?
     public let appearance: String?
+    public let fields: [String: String]
     public let outfit: String?
     public let weapon: String?
     public let changeReason: String?
@@ -287,6 +303,7 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
         aliases: [String] = [],
         isProtagonist: Bool? = nil,
         appearance: String? = nil,
+        fields: [String: String] = [:],
         outfit: String? = nil,
         weapon: String? = nil,
         changeReason: String? = nil, roleTag: String? = nil, notes: String? = nil, favorabilityTier: StoryFavorabilityTier? = nil,
@@ -296,6 +313,7 @@ public struct StoryCharacterVisualUpdate: Equatable, Sendable {
         self.aliases = aliases
         self.isProtagonist = isProtagonist
         self.appearance = appearance
+        self.fields = fields
         self.outfit = outfit
         self.weapon = weapon
         self.changeReason = changeReason
@@ -330,44 +348,188 @@ public enum StoryCharacterVisualStore {
     struct PortraitKey: Hashable { let session: UUID, character: UUID }
     private static let reservations = Reservations()
 
-    public static func portraitCandidates(sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
-        lock.withLock {
-            var list = load(sessionID: sessionID, defaults: defaults), candidates: [StoryCharacterVisualSheet] = []
-            var adoptedLegacy = false
-            for i in list.indices {
-                let sheet = list[i]
-                let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
-                let key = PortraitKey(session: sessionID, character: sheet.id)
-                if reservations.active[key] != nil {
-                    // A newer profile/style request invalidates the old image without admitting a duplicate request.
-                    reservations.active[key] = fingerprint
-                    continue
-                }
-                guard sheet.hasPortraitBasics(profile: profile) else { continue }
-                if let path = sheet.referenceImagePath, !path.isEmpty {
-                    // An existing user/legacy image is not evidence of a change. Establish its baseline once.
-                    if sheet.lastPortraitFingerprint == nil { list[i].lastPortraitFingerprint = fingerprint; adoptedLegacy = true; continue }
-                    if sheet.lastPortraitFingerprint == fingerprint { continue }
-                }
-                candidates.append(sheet)
-            }
-            if adoptedLegacy { StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults) }
-            return candidates
+    // Keep invalid reservations until their own defer releases them. A late finish
+    // cannot recreate a cleared save or publish into a different timeline.
+    static func invalidatePortraitsLocked(sessionID: UUID) {
+        for key in reservations.active.keys where key.session == sessionID {
+            reservations.active[key] = ""
         }
     }
 
-    static func beginPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, automatic: Bool, defaults: UserDefaults) throws -> Bool {
-        try lock.withLock {
-            let existing = load(sessionID: sessionID, defaults: defaults).first { $0.id == sheet.id }
-            if automatic {
-                guard let existing, existing.hasPortraitBasics(profile: profile) else { throw CancellationError() }
-                let fingerprint = existing.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
-                guard fingerprint == sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset),
-                      existing.referenceImagePath?.isEmpty != false || (existing.lastPortraitFingerprint != nil && existing.lastPortraitFingerprint != fingerprint) else { throw CancellationError() }
+    /// Turn history can restore the intent which preceded an HTTP submission. The fact
+    /// of submission is branch-local and cannot be undone by moving the story clock.
+    /// Persist only person IDs, never prompts, outcomes, or billing assumptions.
+    private static func firstSubmissions(_ sessionID: UUID, _ defaults: UserDefaults) -> Set<String> {
+        Set(defaults.stringArray(forKey: storageKey(for: sessionID) + ".firstSubmissions") ?? [])
+    }
+
+    private static func restoringPortraits(_ sheets: [StoryCharacterVisualSheet], sessionID: UUID,
+                                          defaults: UserDefaults) -> [StoryCharacterVisualSheet] {
+        let submissions = firstSubmissions(sessionID, defaults)
+        var restored = sheets
+        for i in restored.indices {
+            let intent = restored[i].portrait.firstRequest
+            guard intent == .pending || intent == nil else { continue }
+            let inherited = intent == .pending && restored[i].portrait.pendingSessionID != sessionID
+            if inherited || submissions.contains(restored[i].id.uuidString) {
+                restored[i].portrait.firstRequest = .restored
+                restored[i].portrait.pendingSessionID = nil
             }
+        }
+        return restored
+    }
+
+    /// Writes only explicitly introduced characters. Inspecting a library or upgrading an old
+    /// save does not turn its entire cast into billable requests.
+    @discardableResult
+    public static func prepareFirstPortraits(sessionID: UUID, changedIDs: Set<UUID>, turn: Int,
+                                            openingSession: StorySession? = nil, newProtagonistName: String? = nil,
+                                            profile: StoryCharacterProfile? = nil, defaults: UserDefaults = .standard) throws -> Set<UUID> {
+        guard !changedIDs.isEmpty || openingSession != nil, openingSession?.isPureTavern != true,
+              profile?.pureTavernPreference != true,
+              StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) else { return [] }
+        guard openingSession == nil || openingSession?.id == sessionID else { throw StoryPortraitIssue.stale }
+        return try lock.withLock {
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            var targets = changedIDs
+            var changed = false
+            if let openingSession {
+                let roster = StoryPeople.project(session: openingSession, sheets: list)
+                var knownIDs = Set(list.map(\.id))
+                for person in roster where person.isProtagonist || person.dossier.companionship == .travelling ||
+                    person.dossier.presence == .present {
+                    // Only the opening roster is seeded. No replacement of an existing player's
+                    // draft, a hidden record, a changed body or an active portrait transaction.
+                    targets.insert(person.id)
+                    if knownIDs.insert(person.id).inserted {
+                        if person.isProtagonist {
+                            var player = StoryCharacterVisualSheet(id: person.id, name: person.name, isProtagonist: true, roleTag: "主角")
+                            player.personaOwnerID = person.personaOwnerID
+                            list.insert(player, at: 0)
+                        } else { list.append(person) }
+                        changed = true
+                    } else if !person.isProtagonist, let index = list.firstIndex(where: { $0.id == person.id }),
+                              list[index].bodyIdentity == nil, list[index].effectiveTurnIndex == 0,
+                              list[index].portrait.firstRequest == nil, list[index].portraitDisplayPath == nil,
+                              list[index].dossier != person.dossier {
+                        list[index].dossier = person.dossier
+                        changed = true
+                    }
+                }
+            } else if targets.contains(sessionID), let name = newProtagonistName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty {
+                let owner = StoryPeople.primaryOwnerID(sessionID: sessionID, name: name, profile: profile, sheets: list)
+                if owner != sessionID {
+                    targets.remove(sessionID)
+                    targets.insert(owner)
+                } else if !list.contains(where: { $0.id == owner }) {
+                    list.insert(.init(id: owner, name: name, isProtagonist: true, roleTag: "主角"), at: 0)
+                    changed = true
+                }
+            }
+            let prior = firstSubmissions(sessionID, defaults)
+            for i in list.indices where targets.contains(list[i].id) {
+                if markFirstIntent(&list[i], sessionID: sessionID, turn: turn, prior: prior) { changed = true }
+            }
+            if changed {
+                try Task.checkCancellation()
+                StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            }
+            return targets
+        }
+    }
+
+    private static func markFirstIntent(_ person: inout StoryCharacterVisualSheet, sessionID: UUID, turn: Int,
+                                        prior: Set<String>) -> Bool {
+        guard person.canStartFirstPortrait, person.portrait.firstRequest == nil else { return false }
+        if prior.contains(person.id.uuidString) {
+            person.portrait.firstRequest = .restored
+        } else {
+            person.portrait.firstRequest = .pending
+            person.portrait.pendingSessionID = sessionID
+        }
+        person.effectiveTurnIndex = max(person.effectiveTurnIndex, turn)
+        return true
+    }
+
+    /// Persist a projected opening character only after a deliberate action in the studio.
+    /// The edit itself must never race a second, automatic generation.
+    public static func prepareManualPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, turn: Int,
+                                             defaults: UserDefaults = .standard) throws -> StoryCharacterVisualSheet {
+        try lock.withLock {
+            try Task.checkCancellation()
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            guard sheet.dossier.isKnown else { throw StoryPortraitIssue.notKnown }
+            if let existing = list.first(where: { $0.id == sheet.id }) {
+                guard existing.dossier.isKnown, sheet.bodyIdentity == existing.bodyIdentity,
+                      sheet.portrait == existing.portrait, sheet.referenceImagePath == existing.referenceImagePath,
+                      sheet.majorPortraitFingerprint() == existing.majorPortraitFingerprint() else { throw StoryPortraitIssue.stale }
+                return existing
+            }
+            guard sheet.effectiveTurnIndex == 0, sheet.bodyIdentity == nil, sheet.portrait == StoryPortraitState(),
+                  sheet.referenceImagePath == nil else { throw StoryPortraitIssue.stale }
+            var person = sheet
+            person.portrait.firstRequest = .manualOnly
+            person.effectiveTurnIndex = max(0, turn)
+            list.append(person)
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            return person
+        }
+    }
+
+    public static func portraitCandidates(sessionID: UUID, profile: StoryCharacterProfile?,
+                                          stylePreset: StoryImageStylePreset?, pendingOnly: Bool = true,
+                                          defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
+        lock.withLock {
+            load(sessionID: sessionID, defaults: defaults).filter { sheet in
+                let key = PortraitKey(session: sessionID, character: sheet.id)
+                if let active = reservations.active[key] {
+                    if !sheet.isActivePortraitOwner(profile: profile) ||
+                        active != sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) {
+                        reservations.active[key] = ""
+                    }
+                    return false
+                }
+                return (!pendingOnly || (sheet.portrait.firstRequest == .pending && sheet.portrait.pendingSessionID == sessionID)) &&
+                    sheet.canStartFirstPortrait && sheet.isActivePortraitOwner(profile: profile) && sheet.hasPortraitBasics(profile: profile)
+            }
+        }
+    }
+
+    /// Recheck under the same lock that starts the reservation or records submission.
+    /// An edit can land just after the asynchronous owner check. Only a revised,
+    /// still unsubmitted intent should tell the coordinator to pick up the new data.
+    private static func validateFirstPortrait(_ queued: StoryCharacterVisualSheet, current: StoryCharacterVisualSheet?,
+                                              sessionID: UUID, profile: StoryCharacterProfile?, defaults: UserDefaults) throws {
+        guard let current, current.portrait.firstRequest == .pending, current.portrait.pendingSessionID == sessionID,
+              !firstSubmissions(sessionID, defaults).contains(current.id.uuidString), current.canStartFirstPortrait,
+              current.isActivePortraitOwner(profile: profile), current.hasPortraitBasics(profile: profile) else {
+            throw CancellationError()
+        }
+        if current.replacesQueuedPortrait(queued, sessionID: sessionID, priorProfile: profile, profile: profile) {
+            throw StoryPortraitIssue.stale
+        }
+    }
+
+    static func beginPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
+                              stylePreset: StoryImageStylePreset?, automatic: Bool, defaults: UserDefaults) throws -> Bool {
+        try lock.withLock {
+            let existing = try editableList(sessionID: sessionID, defaults: defaults).first { $0.id == sheet.id }
             let key = PortraitKey(session: sessionID, character: sheet.id)
+            let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
             guard reservations.active[key] == nil else { throw CancellationError() }
-            reservations.active[key] = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+            if automatic {
+                try validateFirstPortrait(sheet, current: existing, sessionID: sessionID, profile: profile, defaults: defaults)
+            }
+            let current = existing ?? sheet
+            guard current.dossier.isKnown else { throw StoryPortraitIssue.notKnown }
+            guard !current.portraitLocked else { throw StoryPortraitIssue.locked }
+            guard !current.portraitRequiresApproval else { throw StoryPortraitIssue.differentBody }
+            guard current.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) == fingerprint,
+                  current.referenceImagePath == sheet.referenceImagePath, current.portrait == sheet.portrait else {
+                throw CancellationError()
+            }
+            reservations.active[key] = fingerprint
             return existing != nil
         }
     }
@@ -376,22 +538,138 @@ public enum StoryCharacterVisualStore {
         _ = lock.withLock { reservations.active.removeValue(forKey: .init(session: sessionID, character: sheet.id)) }
     }
 
-    static func finishPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?, wasStored: Bool, path: String, turn: Int, defaults: UserDefaults) throws -> StoryCharacterVisualSheet {
+    private static func validatePortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID,
+                                         profile: StoryCharacterProfile?, stylePreset: StoryImageStylePreset?,
+                                         current: StoryCharacterVisualSheet?, wasStored: Bool) throws {
+        let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
+        guard reservations.active[.init(session: sessionID, character: sheet.id)] == fingerprint,
+              wasStored == (current != nil) else { throw CancellationError() }
+        guard let current else { return }
+        var expected = sheet.portrait
+        // The only state transition made by the request itself before the result.
+        if current.portrait.firstRequest == .attempted {
+            expected.firstRequest = .attempted
+            expected.pendingSessionID = nil
+        }
+        guard current.dossier.isKnown, current.portrait == expected, current.referenceImagePath == sheet.referenceImagePath,
+              current.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) == fingerprint else {
+            throw CancellationError()
+        }
+    }
+
+    /// Read-only admission check before spending a slot in the user's request budget.
+    static func checkPortraitAdmission(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
+                                       stylePreset: StoryImageStylePreset?, wasStored: Bool, automatic: Bool,
+                                       defaults: UserDefaults) throws {
+        guard !automatic || StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) else {
+            throw CancellationError()
+        }
+        try lock.withLock {
+            let current = try editableList(sessionID: sessionID, defaults: defaults).first { $0.id == sheet.id }
+            if automatic {
+                try validateFirstPortrait(sheet, current: current, sessionID: sessionID, profile: profile, defaults: defaults)
+            }
+            try validatePortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
+                                 current: current, wasStored: wasStored)
+        }
+    }
+
+    /// Called after all queue waits, immediately before each network submission. Once dispatched,
+    /// a crash or ambiguous network failure may not silently replay that billable request.
+    static func willSendPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
+                                 stylePreset: StoryImageStylePreset?, wasStored: Bool, automatic: Bool, turn: Int,
+                                 defaults: UserDefaults) throws {
+        guard !automatic || StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) else {
+            throw CancellationError()
+        }
         try lock.withLock {
             try Task.checkCancellation()
-            var list = load(sessionID: sessionID, defaults: defaults)
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
             let index = list.firstIndex { $0.id == sheet.id }
-            guard !wasStored || index != nil else { throw CancellationError() }
+            let current = index.map { list[$0] }
+            if automatic {
+                try validateFirstPortrait(sheet, current: current, sessionID: sessionID, profile: profile, defaults: defaults)
+            }
+            try validatePortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
+                                 current: current, wasStored: wasStored)
+            guard let index, list[index].portrait.firstRequest != .attempted,
+                  list[index].portraitDisplayPath == nil, list[index].bodyIdentity == nil else { return }
+            var submissions = firstSubmissions(sessionID, defaults)
+            if submissions.insert(sheet.id.uuidString).inserted {
+                defaults.set(Array(submissions), forKey: storageKey(for: sessionID) + ".firstSubmissions")
+            }
+            list[index].portrait.firstRequest = .attempted
+            list[index].portrait.pendingSessionID = nil
+            list[index].effectiveTurnIndex = max(list[index].effectiveTurnIndex, turn)
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+        }
+    }
+
+    static func finishPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
+                               stylePreset: StoryImageStylePreset?, wasStored: Bool, path: String, turn: Int,
+                               method: StoryPortraitMethod = .redesign, prompt: String? = nil,
+                               receipt: StoryImageReferenceReceipt? = nil, asCandidate: Bool = false,
+                               defaults: UserDefaults) throws -> StoryCharacterVisualSheet {
+        try lock.withLock {
+            try Task.checkCancellation()
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            let index = list.firstIndex { $0.id == sheet.id }
+            try validatePortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
+                                 current: index.map { list[$0] }, wasStored: wasStored)
             var latest = index.map { list[$0] } ?? sheet
-            let fingerprint = sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset)
-            guard reservations.active[.init(session: sessionID, character: sheet.id)] == fingerprint,
-                  latest.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset) == fingerprint, latest.referenceImagePath == sheet.referenceImagePath else { throw CancellationError() }
-            latest.referenceImagePath = path; latest.lastPortraitFingerprint = fingerprint
-            latest.automaticTurn = nil
-            latest.effectiveTurnIndex = max(latest.effectiveTurnIndex, turn)
+            let version = StoryPortraitVersion(path: path, bodyID: sheet.bodyIdentity, turn: max(turn, latest.effectiveTurnIndex),
+                                               method: method, prompt: prompt, referenceReceipt: receipt,
+                                               fingerprint: sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset))
+            if asCandidate {
+                latest.portrait.candidate = version
+                latest.portrait.firstRequest = .manualOnly
+                latest.portrait.pendingSessionID = nil
+                latest.clearPortraitFailure()
+            } else {
+                latest.activatePortrait(version)
+            }
+            // A photo does not turn the underlying plot into a player edit.
+            // Removing the event that changed this body must restore the earlier one.
+            latest.effectiveTurnIndex = version.turn
             if let index { list[index] = latest } else { list.append(latest) }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
             return latest
+        }
+    }
+
+    static func failPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
+                             stylePreset: StoryImageStylePreset?, turn: Int, method: StoryPortraitMethod,
+                             prompt: String, styling: String, error: Error, defaults: UserDefaults) {
+        guard !Task.isCancelled, !(error is CancellationError), error as? StoryPortraitIssue != .stale else { return }
+        let message = (error as? StoryPortraitIssue)?.errorDescription ?? (error as? StoryTaskProblem)?.errorDescription
+            ?? StoryAuxiliaryModelFailure.safeMessage(for: error)
+        _ = try? atomicPortraitChange(sessionID: sessionID, characterID: sheet.id, turn: turn, defaults: defaults) { latest in
+            try validatePortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
+                                 current: latest, wasStored: true)
+            latest.portrait.failureBodyID = sheet.bodyIdentity
+            latest.portrait.failureID = UUID()
+            latest.portrait.failureMessage = message
+            latest.portrait.failedMethod = method
+            latest.portrait.failedPrompt = prompt
+            latest.portrait.failedStyling = styling
+        }
+    }
+
+    /// Compare-and-set against the current person. Callers must finish file checks before taking this lock.
+    @discardableResult
+    public static func atomicPortraitChange(sessionID: UUID, characterID: UUID, turn: Int,
+                                            defaults: UserDefaults = .standard,
+                                            _ change: (inout StoryCharacterVisualSheet) throws -> Void) throws -> StoryCharacterVisualSheet {
+        try lock.withLock {
+            try Task.checkCancellation()
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            guard let i = list.firstIndex(where: { $0.id == characterID }), list[i].dossier.isKnown else {
+                throw StoryPortraitIssue.notKnown
+            }
+            try change(&list[i])
+            list[i].effectiveTurnIndex = max(list[i].effectiveTurnIndex, turn)
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            return list[i]
         }
     }
 
@@ -425,19 +703,23 @@ public enum StoryCharacterVisualStore {
 
     public static func save(_ sheets: [StoryCharacterVisualSheet], sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
-            StoryTurnHistory.save(sheets, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
+            invalidatePortraitsLocked(sessionID: sessionID)
+            let restored = restoringPortraits(sheets, sessionID: sessionID, defaults: defaults)
+            StoryTurnHistory.save(restored, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
         }
     }
 
     static func restoreAfterStoryEdit(_ sheets: [StoryCharacterVisualSheet], sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
+            invalidatePortraitsLocked(sessionID: sessionID)
             let key = storageKey(for: sessionID)
-            StoryTurnHistory.save(sheets, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
+            let restored = restoringPortraits(sheets, sessionID: sessionID, defaults: defaults)
+            StoryTurnHistory.save(restored, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
             defaults.removeObject(forKey: key + ".shifts")
         }
     }
 
-    static func snapshot(sessionID: UUID, through cutoff: Int, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
+    public static func snapshot(sessionID: UUID, through cutoff: Int, defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
         lock.withLock {
             StoryTurnHistory.values(key: storageKey(for: sessionID), through: cutoff,
                                     turn: \StoryCharacterVisualSheet.effectiveTurnIndex, defaults: defaults)
@@ -456,8 +738,6 @@ public enum StoryCharacterVisualStore {
             clean.aliases = sheet.aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             if let index = list.firstIndex(where: { $0.id == clean.id }) {
                 list[index] = clean
-            } else if let sameNameIndex = list.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
-                list[sameNameIndex] = clean
             } else {
                 if clean.isProtagonist {
                     list.insert(clean, at: 0)
@@ -467,6 +747,111 @@ public enum StoryCharacterVisualStore {
             }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
             return list
+        }
+    }
+
+    public enum EditFailure: Error, Equatable, Sendable { case changed, invalidName, unreadable }
+
+    /// The screen edits a specific snapshot, never the first matching name.
+    /// A late save must not overwrite a portrait, revelation or branch switch.
+    @discardableResult
+    public static func editPerson(sessionID: UUID, expected: StoryCharacterVisualSheet?,
+                                  replacement: StoryCharacterVisualSheet, turn: Int,
+                                  referenced: [StoryCharacterVisualSheet] = [],
+                                  initialProjection: StoryCharacterVisualSheet? = nil,
+                                  defaults: UserDefaults = .standard) throws -> StoryCharacterVisualSheet {
+        let (saved, appearanceChanged) = try lock.withLock {
+            let key = storageKey(for: sessionID)
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            var clean = replacement
+            clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.name.isEmpty else { throw EditFailure.invalidName }
+            let index = list.firstIndex { $0.id == clean.id }
+            guard index.map({ list[$0] }) == expected, isCurrentTurn(expected, turn),
+                  initialProjection == nil || initialProjection?.id == clean.id else { throw EditFailure.changed }
+            clean.effectiveTurnIndex = max(0, turn)
+            clean.automaticTurn = nil
+            // A link to a virtual player must keep its identity when the story forks.
+            // Materialize only the referenced projections, never the entire cast.
+            let targets = Dictionary(referenced.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for id in clean.dossier.relations.keys where expected?.dossier.relations[id] == nil {
+                guard id != clean.id else { throw EditFailure.changed }
+                if let present = list.first(where: { $0.id == id }) {
+                    guard present.dossier.isKnown, isCurrentTurn(present, turn) else { throw EditFailure.changed }
+                    continue
+                }
+                guard var target = targets[id], target.dossier.isKnown, isCurrentTurn(target, turn) else {
+                    throw EditFailure.changed
+                }
+                target.effectiveTurnIndex = clean.effectiveTurnIndex
+                target.automaticTurn = nil
+                list.append(target)
+            }
+            let baseline = initialProjection ?? expected
+            let changed = baseline?.dossier.identityDescription != clean.dossier.identityDescription
+                || baseline?.dossier.appearanceDescription != clean.dossier.appearanceDescription
+                || baseline?.appearanceTokens != clean.appearanceTokens || baseline?.bodyIdentity != clean.bodyIdentity
+            // The editor can immediately save again using this snapshot. Persist its pending
+            // request in the same revision so it cannot conflict with its own notification.
+            if changed, StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) {
+                _ = markFirstIntent(&clean, sessionID: sessionID, turn: turn, prior: firstSubmissions(sessionID, defaults))
+            }
+            if let index { list[index] = clean } else { list.append(clean) }
+            try Task.checkCancellation()
+            StoryTurnHistory.save(list, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
+            return (clean, changed)
+        }
+        postChanges(sessionID: sessionID, ids: [saved.id], candidates: appearanceChanged ? [saved.id] : [], defaults: defaults)
+        return saved
+    }
+
+    private static func isCurrentTurn(_ old: StoryCharacterVisualSheet?, _ turn: Int) -> Bool {
+        old.map { $0.effectiveTurnIndex <= turn } ?? true
+    }
+
+    private static func editableList(sessionID: UUID, defaults: UserDefaults) throws -> [StoryCharacterVisualSheet] {
+        let list = load(sessionID: sessionID, defaults: defaults)
+        if list.isEmpty, let raw = defaults.data(forKey: storageKey(for: sessionID)),
+           (try? JSONDecoder().decode([StoryCharacterVisualSheet].self, from: raw)) == nil {
+            throw EditFailure.unreadable
+        }
+        return list
+    }
+
+    public static let peopleDidChange = Notification.Name("YueJing.story.peopleDidChange")
+    static func notifyChanges(sessionID: UUID, ids: Set<UUID>, portraitIDs: Set<UUID> = [], defaults: UserDefaults) {
+        guard !ids.isEmpty else { return }
+        let candidates = portraitIDs.intersection(ids)
+        if !candidates.isEmpty {
+            // A completed background analysis may outlive its screen. Save intent before notifying the UI.
+            _ = try? prepareFirstPortraits(sessionID: sessionID, changedIDs: candidates, turn: 0, defaults: defaults)
+        }
+        postChanges(sessionID: sessionID, ids: ids, candidates: candidates, defaults: defaults)
+    }
+
+    private static func postChanges(sessionID: UUID, ids: Set<UUID>, candidates: Set<UUID>, defaults: UserDefaults) {
+        guard defaults === UserDefaults.standard else { return }
+        NotificationCenter.default.post(name: peopleDidChange, object: sessionID,
+                                        userInfo: ["ids": ids, "portraitIDs": candidates])
+    }
+
+    /// Computation and file staging occur off the visual-store lock. Check only touched people here,
+    /// so an unrelated card edit never gets clobbered by a late result.
+    static func commitScene(_ delta: StorySceneCast.Delta, replacing baseline: [StoryCharacterVisualSheet],
+                            sessionID: UUID, defaults: UserDefaults) throws {
+        guard !delta.ids.isEmpty else { return }
+        try lock.withLock {
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            let old = baseline.filter { delta.ids.contains($0.id) }
+            guard list.filter({ delta.ids.contains($0.id) }) == old else { throw EditFailure.changed }
+            let edits = Dictionary(delta.sheets.filter { delta.ids.contains($0.id) }.map { ($0.id, $0) },
+                                   uniquingKeysWith: { first, _ in first })
+            let existing = Set(list.map(\.id))
+            for index in list.indices {
+                if let update = edits[list[index].id] { list[index] = update }
+            }
+            list += delta.sheets.filter { !existing.contains($0.id) && delta.ids.contains($0.id) }
+            StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
         }
     }
 
@@ -490,9 +875,14 @@ public enum StoryCharacterVisualStore {
     /// each new character in every frame and in the eventual live publication.
     struct PreparedUpdate: Sendable {
         let value: StoryCharacterVisualUpdate
-        let insertionID = UUID()
+        let insertionID: UUID
         var requiredID: UUID?
-        init(_ value: StoryCharacterVisualUpdate) { self.value = value }
+        var personaOwnerID: UUID?
+        init(_ value: StoryCharacterVisualUpdate) { self.init(value, insertionID: UUID()) }
+        init(_ value: StoryCharacterVisualUpdate, insertionID: UUID) {
+            self.value = value
+            self.insertionID = insertionID
+        }
     }
 
     public static func mergeDetailed(sessionID: UUID, updates: [StoryCharacterVisualUpdate], effectiveTurnIndex: Int? = nil, defaults: UserDefaults = .standard) -> (sheets: [StoryCharacterVisualSheet], shifts: [StoryFavorabilityShiftSignal]) {
@@ -503,17 +893,26 @@ public enum StoryCharacterVisualStore {
     @discardableResult
     static func mergePrepared(sessionID: UUID, updates: [PreparedUpdate], effectiveTurnIndex: Int?, defaults: UserDefaults)
         -> (sheets: [StoryCharacterVisualSheet], shifts: [StoryFavorabilityShiftSignal]) {
-        lock.withLock {
+        var changed = Set<UUID>(), candidates = Set<UUID>()
+        let result = lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
             var shifts: [StoryFavorabilityShiftSignal] = []
             for update in updates {
-                if apply(update, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) != nil {
+                let previous = StoryPeople.uniqueIndex(id: update.requiredID, name: update.value.name, in: list).map { list[$0] }
+                if let id = apply(update, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) {
+                    changed.insert(id)
+                    if let current = list.first(where: { $0.id == id }), current.canStartFirstPortrait,
+                       previous == nil || (previous?.hasPortraitBasics() == false && current.hasPortraitBasics()) {
+                        candidates.insert(id)
+                    }
                     StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
                 }
             }
             StoryTurnHistory.write(shifts, storageKey(for: sessionID) + ".shifts", defaults)
             return (list, shifts)
         }
+        notifyChanges(sessionID: sessionID, ids: changed, portraitIDs: candidates, defaults: defaults)
+        return result
     }
 
     @discardableResult
@@ -526,7 +925,7 @@ public enum StoryCharacterVisualStore {
         let cleanOutfit = update.outfit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanWeapon = update.weapon?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let visualChange = !cleanAppearance.isEmpty || !cleanOutfit.isEmpty || !cleanWeapon.isEmpty
-        guard visualChange || update.roleTag != nil || update.notes != nil || update.favorabilityTier != nil || update.favorabilityImpression != nil else { return nil }
+        guard visualChange || !update.fields.isEmpty || update.roleTag != nil || update.notes != nil || update.favorabilityTier != nil || update.favorabilityImpression != nil else { return nil }
         let turnSequence = effectiveTurnIndex ?? update.effectiveTurnIndex
         let reason = update.changeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let formattedNote: String = {
@@ -534,19 +933,20 @@ public enum StoryCharacterVisualStore {
             return turnSequence.map { "第\($0)幕：\(reason)" } ?? reason
         }()
 
-        let index = list.firstIndex { existing in existing.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        let index = StoryPeople.uniqueIndex(id: change.requiredID, name: name, in: list)
+        if index == nil, list.contains(where: { $0.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }) { return nil }
         var current = index.map { list[$0] } ?? StoryCharacterVisualSheet(id: change.insertionID, name: name, isProtagonist: update.isProtagonist ?? false)
         if let required = change.requiredID, current.id != required { return nil }
+        if index == nil { current.personaOwnerID = change.personaOwnerID }
         let turn = turnSequence ?? current.effectiveTurnIndex
-        guard turn >= current.effectiveTurnIndex else { return nil }
-        if !cleanAppearance.isEmpty {
-            if current.appearanceTokens.isEmpty {
-                current.appearanceTokens = cleanAppearance
-            } else if current.appearanceTokens.range(of: cleanAppearance, options: .caseInsensitive) == nil {
-                current.appearanceTokens += ", " + cleanAppearance
-            }
+        guard current.dossier.isKnown, turn >= current.effectiveTurnIndex else { return nil }
+        let details = StoryAppearance.facets(in: cleanAppearance).merging(update.fields) { _, explicit in explicit }
+        for (key, value) in details {
+            guard let field = StoryPersonField(rawValue: key) else { continue }
+            current.dossier.assign(value, key: field.rawValue, origin: .story, turn: turn)
         }
-        if !cleanOutfit.isEmpty { current.outfitTokens = cleanOutfit }
+        current.appearanceTokens = StoryAppearance.updating(current.appearanceTokens, with: cleanAppearance, dossier: current.dossier)
+        if !cleanOutfit.isEmpty { current.outfitTokens = cleanOutfit; current.outfitConfirmedTurn = turn }
         if !cleanWeapon.isEmpty { current.weaponAndPropsTokens = cleanWeapon }
         for alias in update.aliases {
             let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -569,6 +969,8 @@ public enum StoryCharacterVisualStore {
 
     public static func delete(id: UUID, sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
+            let key = PortraitKey(session: sessionID, character: id)
+            if reservations.active[key] != nil { reservations.active[key] = "" }
             var list = load(sessionID: sessionID, defaults: defaults)
             list.removeAll { $0.id == id }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
@@ -577,18 +979,22 @@ public enum StoryCharacterVisualStore {
 
     public static func clear(sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
-            for suffix in ["", ".history", ".shifts"] { defaults.removeObject(forKey: storageKey(for: sessionID) + suffix) }
+            invalidatePortraitsLocked(sessionID: sessionID)
+            for suffix in ["", ".history", ".shifts", ".firstSubmissions"] {
+                defaults.removeObject(forKey: storageKey(for: sessionID) + suffix)
+            }
         }
     }
 
     public static func matchedSheets(for prompt: String, in sheets: [StoryCharacterVisualSheet]) -> [StoryCharacterVisualSheet] {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return [] }
-        return sheets.filter { sheet in
-            guard sheet.locked, !sheet.combinedDescriptor.isEmpty || sheet.referenceImagePath != nil else { return false }
-            return sheet.matchTerms.contains { term in
-                trimmedPrompt.range(of: term, options: .caseInsensitive) != nil
-            }
+        let visible = sheets.filter { $0.dossier.isKnown }
+        let claimed = StoryPeople.mentionedIDs(in: visible, context: trimmedPrompt)
+        return visible.filter { sheet in
+            guard sheet.locked, !sheet.combinedDescriptor.isEmpty || sheet.portraitDisplayPath != nil
+                    || !sheet.dossier.appearanceDescription.isEmpty || !sheet.dossier.identityDescription.isEmpty else { return false }
+            return claimed.contains(sheet.id)
         }
     }
 
@@ -614,16 +1020,17 @@ public enum StoryCharacterVisualStore {
         sheets: [StoryCharacterVisualSheet],
         explicitCharacterIDs: Set<UUID> = []
     ) -> StoryVisualConsistencyResult {
-        let trimmedBase = basePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matched = matchedSheets(for: trimmedBase, in: sheets)
+        let original = basePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = matchedSheets(for: original, in: sheets)
         var ordered: [StoryCharacterVisualSheet] = []
         var seen = Set<UUID>()
-        for sheet in sheets where explicitCharacterIDs.contains(sheet.id) && !sheet.combinedDescriptor.isEmpty {
+        for sheet in sheets where sheet.dossier.isKnown && explicitCharacterIDs.contains(sheet.id) && !sheet.combinedDescriptor.isEmpty {
             if seen.insert(sheet.id).inserted { ordered.append(sheet) }
         }
         for sheet in matched {
             if seen.insert(sheet.id).inserted { ordered.append(sheet) }
         }
+        let trimmedBase = StoryAppearance.correct(original, matching: ordered)
         guard !ordered.isEmpty else {
             return StoryVisualConsistencyResult(prompt: trimmedBase, appliedNames: [], sceneAdaptedNames: [])
         }
@@ -639,7 +1046,7 @@ public enum StoryCharacterVisualStore {
             var parts: [String] = []
             var yieldedToScene = false
 
-            let appearance = sheet.appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+            let appearance = StoryAppearance.description(of: sheet, sceneCostume: sheet.allowSceneOutfitOverride && sceneHasOutfitCue)
             if !appearance.isEmpty, trimmedBase.range(of: appearance, options: .caseInsensitive) == nil {
                 parts.append(appearance)
             }
@@ -720,7 +1127,7 @@ public enum StoryCharacterVisualStore {
             sections.append(worldLines.joined(separator: "\n"))
         }
 
-        let active = sheets.filter { $0.locked && !$0.combinedDescriptor.isEmpty }
+        let active = sheets.filter { $0.dossier.isKnown && $0.locked && (!$0.combinedDescriptor.isEmpty || !StoryAppearance.description(of: $0).isEmpty) }
         if !active.isEmpty {
             var lines = [
                 "【角色形象与动态演变视觉约束（用于生成 [img: ...] 画面描述）】",
@@ -733,9 +1140,8 @@ public enum StoryCharacterVisualStore {
                 let roleTag = sheet.isProtagonist ? "主角" : "配角"
                 let aliasPart = sheet.aliases.isEmpty ? "" : "（别名：\(sheet.aliases.joined(separator: "/"))）"
                 var details: [String] = []
-                if !sheet.appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    details.append("辨识核：\(sheet.appearanceTokens)")
-                }
+                let appearance = StoryAppearance.description(of: sheet)
+                if !appearance.isEmpty { details.append("当时形象 · \(appearance)") }
                 if !sheet.outfitTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let outfitHint = sheet.allowSceneOutfitOverride ? "当前常驻服饰（换装按剧情优先）" : "固定服饰"
                     details.append("\(outfitHint)：\(sheet.outfitTokens)")
@@ -867,10 +1273,14 @@ extension StoryCharacterVisualStore {
     static func bindReferenceImage(to sheet: StoryCharacterVisualSheet, sessionID: UUID, path: String?, turn: Int, defaults: UserDefaults) -> StoryCharacterVisualSheet {
         lock.withLock {
             var list = load(sessionID: sessionID, defaults: defaults)
-            let index = list.firstIndex { $0.id == sheet.id } ?? list.firstIndex { $0.name.caseInsensitiveCompare(sheet.name) == .orderedSame }
+            let index = list.firstIndex { $0.id == sheet.id }
             var updated = index.map { list[$0] } ?? sheet
-            updated.referenceImagePath = path
-            updated.lastPortraitFingerprint = nil
+            guard updated.dossier.isKnown, !updated.portraitLocked, !updated.portraitRequiresApproval else { return updated }
+            if let path, !path.isEmpty {
+                updated.activatePortrait(.init(path: path, bodyID: updated.bodyIdentity, turn: turn, method: .upload))
+            } else {
+                updated.detachPortrait()
+            }
             updated.effectiveTurnIndex = max(updated.effectiveTurnIndex, turn)
             if let index { list[index] = updated } else { list.append(updated) }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)
@@ -885,12 +1295,12 @@ extension StoryCharacterVisualStore {
                 prompt.range(of: term, options: .caseInsensitive)?.lowerBound
             }
             let position = hits.min() ?? prompt.endIndex
-            return (index, position, sheet.referenceImagePath)
+            return (index, position, sheet.portraitDisplayPath)
         }
         let sorted = ranked.sorted { $0.position == $1.position ? $0.index < $1.index : $0.position < $1.position }
         var seen = Set<String>()
-        let paths = Array(sorted.compactMap(\.path).filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(2))
-        return (applyConsistencyDetailed(to: prompt, sheets: matched), paths, matched)
+        let paths = sorted.compactMap(\.path).filter { !$0.isEmpty && seen.insert($0).inserted }
+        return (applyConsistencyDetailed(to: prompt, sheets: sheets), paths, matched)
     }
 
     public static func buildFavorabilityPromptBlock(sheets: [StoryCharacterVisualSheet], presentCharacters: [String], tavernVariables: [String: String]) -> String? {
@@ -900,7 +1310,7 @@ extension StoryCharacterVisualStore {
         }
         let lines: [String] = sheets.compactMap { sheet in
             let names = sheet.matchTerms.map { $0.lowercased() }
-            guard !sheet.isProtagonist, names.contains(where: present.contains),
+            guard sheet.dossier.isKnown, !sheet.isProtagonist, names.contains(where: present.contains),
                   !trackedKeys.contains(where: { key in names.contains { key.contains($0) } }) else { return nil }
             return "- \(sheet.name)：\(sheet.favorabilityTier.displayTitle)（\(sheet.favorabilityTier.promptDescription)） \(sheet.favorabilityImpression)"
         }
@@ -909,7 +1319,11 @@ extension StoryCharacterVisualStore {
 
     public static func clone(from source: UUID, to destination: UUID, maxTurnIndex: Int, defaults: UserDefaults = .standard) {
         lock.withLock {
+            invalidatePortraitsLocked(sessionID: destination)
             StoryTurnHistory.clone(from: storageKey(for: source), to: storageKey(for: destination), through: maxTurnIndex, turn: \StoryCharacterVisualSheet.effectiveTurnIndex, defaults: defaults)
+            let copied = load(sessionID: destination, defaults: defaults)
+            let guarded = restoringPortraits(copied, sessionID: destination, defaults: defaults)
+            if copied != guarded { StoryTurnHistory.write(guarded, storageKey(for: destination), defaults) }
             defaults.removeObject(forKey: storageKey(for: destination) + ".shifts")
         }
     }

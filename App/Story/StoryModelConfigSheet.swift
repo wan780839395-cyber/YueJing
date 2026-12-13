@@ -3081,6 +3081,9 @@ struct StoryImageModelConfigCard: View {
             .tint(appearance.accent)
             .accessibilityIdentifier("story.imageModel.autoGenerate")
 
+            StoryPortraitAutoToggle()
+                .tint(appearance.accent)
+
             Rectangle()
                 .fill(appearance.edge.opacity(0.4))
                 .frame(height: 0.5)

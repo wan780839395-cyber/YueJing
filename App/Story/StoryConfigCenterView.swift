@@ -10,7 +10,6 @@ struct StoryConfigCenterView: View {
     let appearance: LibraryAppearance
     var sessionID: UUID? = nil
     var onModelConfigUpdated: ((StoryModelConfiguration?) -> Void)? = nil
-    var onPresetChanged: (() -> Void)? = nil
     var onSessionCreated: ((StorySession) -> Void)? = nil
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
@@ -19,12 +18,22 @@ struct StoryConfigCenterView: View {
     @AppStorage(StoryImageRuntimeSettings.autoGenerateKey) private var autoGenerateImages = true
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
-    @State private var textModelName: String?
-    @State private var summaryModelName: String?
-    @State private var imageModelName: String?
+    private struct ModelSummary: Equatable, Sendable {
+        var text: String?
+        var summary: String?
+        var image: String?
+    }
+
+    private struct PluginSummary: Equatable, Sendable {
+        var installed = 0
+        var enabled = 0
+    }
+
+    @State private var modelSummary = ModelSummary()
+    @State private var pluginSummary = PluginSummary()
+    @State private var modelRevision = UUID()
+    @State private var pluginRevision = UUID()
     @State private var activePresetName: String?
-    @State private var installedPluginCount = 0
-    @State private var enabledPluginCount = 0
 
     @State private var isPresentingModelConfig = false
     @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
@@ -34,7 +43,6 @@ struct StoryConfigCenterView: View {
     @ObservedObject private var noticeCenter = StoryAuxiliaryModelNoticeCenter.shared
     @ObservedObject private var requestLogCenter = StoryRequestLogCenter.shared
     @State private var presetRefreshTask: Task<Void, Never>?
-    @State private var localSummariesTask: Task<Void, Never>?
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var isImportingTavernFile = false
     @State private var importFeedbackMessage: String?
@@ -46,9 +54,9 @@ struct StoryConfigCenterView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var modelSummaryText: String {
-        let configured = [textModelName, summaryModelName, imageModelName].compactMap { $0 }.count
+        let configured = [modelSummary.text, modelSummary.summary, modelSummary.image].compactMap { $0 }.count
         if configured == 0 { return "未配置" }
-        return textModelName == nil ? "缺主对话" : "已配 \(configured)/3"
+        return modelSummary.text == nil ? "缺主对话" : "已配 \(configured)/3"
     }
 
     private var presetSummaryText: String {
@@ -60,10 +68,10 @@ struct StoryConfigCenterView: View {
 
     private var extensionSummaryText: String {
         let taskPart = scheduledTasksEnabled ? "循环任务开" : "循环任务关"
-        if installedPluginCount == 0 {
+        if pluginSummary.installed == 0 {
             return taskPart
         }
-        return "扩展 \(enabledPluginCount)/\(installedPluginCount) · \(taskPart)"
+        return "扩展 \(pluginSummary.enabled)/\(pluginSummary.installed) · \(taskPart)"
     }
 
     private enum ConfigCenterRoute: Hashable {
@@ -76,7 +84,7 @@ struct StoryConfigCenterView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                LazyVStack(alignment: .leading, spacing: 24) {
                     readinessHeroSection
                     modelGroupSection
                     presetGroupSection
@@ -113,7 +121,7 @@ struct StoryConfigCenterView: View {
                     StoryReadingDisplaySubpage(appearance: appearance)
                 case .plugins:
                     StoryPluginListView(
-                        model: model,
+                        service: model.service,
                         appearance: appearance,
                         sessionID: sessionID
                     )
@@ -123,16 +131,14 @@ struct StoryConfigCenterView: View {
             }
         }
         .sheet(isPresented: $isPresentingModelConfig, onDismiss: {
-            refreshLocalSummaries()
+            modelRevision = UUID()
         }) {
             StoryModelConfigSheet(appearance: appearance) { updated in
                 onModelConfigUpdated?(updated)
-                refreshLocalSummaries()
             }
         }
         .sheet(isPresented: $isPresentingPresetWorkshop, onDismiss: {
             refreshActivePresetSummary()
-            onPresetChanged?()
         }) {
             StoryPresetWorkshopView(
                 model: model,
@@ -141,7 +147,7 @@ struct StoryConfigCenterView: View {
             )
         }
         .sheet(isPresented: $isPresentingTavernWorkshop, onDismiss: {
-            refreshLocalSummaries()
+            pluginRevision = UUID()
         }) {
             StoryTavernWorkshopView(
                 model: model,
@@ -175,29 +181,35 @@ struct StoryConfigCenterView: View {
         .sheet(isPresented: $isPresentingRequestLog) {
             StoryRequestLogSheet(appearance: appearance, sessionID: sessionID)
         }
-        .onAppear {
-            refreshLocalSummaries()
-            refreshActivePresetSummary()
+        .onAppear { refreshActivePresetSummary() }
+        .task(id: modelRevision) {
+            let revision = modelRevision
+            let next = await Self.readModelSummary()
+            guard !Task.isCancelled, revision == modelRevision, modelSummary != next else { return }
+            modelSummary = next
+        }
+        .task(id: pluginRevision) {
+            let revision = pluginRevision
+            let next = await Self.readPluginSummary()
+            guard !Task.isCancelled, revision == pluginRevision, pluginSummary != next else { return }
+            pluginSummary = next
         }
         .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in
-            refreshLocalSummaries()
+            if !isPresentingModelConfig { modelRevision = UUID() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .storyTavernSettingsDidChange)) { _ in
-            refreshLocalSummaries()
+            if !isPresentingTavernWorkshop { pluginRevision = UUID() }
             refreshActivePresetSummary()
         }
         .onDisappear {
             presetRefreshTask?.cancel()
             presetRefreshTask = nil
-            localSummariesTask?.cancel()
-            localSummariesTask = nil
             importTask?.cancel()
             importTask = nil
             pickerHandoff.reset()
         }
         .onChange(of: globalPresetID) { _ in
             refreshActivePresetSummary()
-            onPresetChanged?()
         }
         .onChange(of: globalPresetDisabled) { _ in refreshActivePresetSummary() }
         .preferredColorScheme(appearance.appAppearance == .ink ? .dark : nil)
@@ -208,9 +220,9 @@ struct StoryConfigCenterView: View {
     private var readinessHeroSection: some View {
         StoryConfigReadinessHeroCard(
             appearance: appearance,
-            textModelName: textModelName,
-            summaryModelName: summaryModelName,
-            imageModelName: imageModelName,
+            textModelName: modelSummary.text,
+            summaryModelName: modelSummary.summary,
+            imageModelName: modelSummary.image,
             activePresetName: activePresetName,
             configureModel: { isPresentingModelConfig = true }
         )
@@ -234,7 +246,7 @@ struct StoryConfigCenterView: View {
                         title: "模型接口与多角色配置",
                         subtitle: "分别配置主对话、摘要/任务与生图接口及密钥",
                         badgeText: modelSummaryText,
-                        isHighlighted: textModelName != nil || summaryModelName != nil || imageModelName != nil
+                        isHighlighted: modelSummary.text != nil || modelSummary.summary != nil || modelSummary.image != nil
                     )
                 }
                 .buttonStyle(.plain)
@@ -322,7 +334,7 @@ struct StoryConfigCenterView: View {
                         title: "扩展与循环任务",
                         subtitle: "管理兼容扩展与后台循环任务总开关",
                         badgeText: extensionSummaryText,
-                        isHighlighted: enabledPluginCount > 0 || scheduledTasksEnabled
+                        isHighlighted: pluginSummary.enabled > 0 || scheduledTasksEnabled
                     )
                 }
                 .buttonStyle(.plain)
@@ -609,33 +621,17 @@ struct StoryConfigCenterView: View {
     }
     // MARK: - Refresh Helpers
 
-    private func refreshLocalSummaries() {
-        localSummariesTask?.cancel()
-        localSummariesTask = Task {
-            let snapshot: (text: String?, summary: String?, image: String?, totalPlugins: Int, enabledPlugins: Int) = await Task.detached(priority: .userInitiated) {
-                let textConfig = try? StoryModelVault.load()
-                let summaryConfig = try? StoryModelVault.loadSummaryConfiguration()
-                let imageConfig = try? StoryImageModelVault.load()
-                let plugins = StoryDeclarativePluginSettings.loadLight()
-                return (
-                    text: Self.nonEmptyTrimmed(textConfig?.model),
-                    summary: Self.nonEmptyTrimmed(summaryConfig?.model),
-                    image: Self.nonEmptyTrimmed(imageConfig?.model),
-                    totalPlugins: plugins.count,
-                    enabledPlugins: plugins.filter(\.enabled).count
-                )
-            }.value
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                textModelName = snapshot.text
-                summaryModelName = snapshot.summary
-                imageModelName = snapshot.image
-                installedPluginCount = snapshot.totalPlugins
-                enabledPluginCount = snapshot.enabledPlugins
-                imageStyleStore.reload()
-                localSummariesTask = nil
-            }
-        }
+    nonisolated private static func readModelSummary() async -> ModelSummary {
+        let text = (try? StoryModelVault.load())?.model
+        let summary = (try? StoryModelVault.loadSummaryConfiguration())?.model
+        let image = (try? StoryImageModelVault.load())?.model
+        return ModelSummary(text: nonEmptyTrimmed(text), summary: nonEmptyTrimmed(summary),
+                            image: nonEmptyTrimmed(image))
+    }
+
+    nonisolated private static func readPluginSummary() async -> PluginSummary {
+        let plugins = StoryDeclarativePluginSettings.loadLight()
+        return PluginSummary(installed: plugins.count, enabled: plugins.lazy.filter(\.enabled).count)
     }
 
     private func refreshActivePresetSummary() {
@@ -916,82 +912,103 @@ struct StoryFateDiceSettingsRows: View {
             .accessibilityValue(showFineTuning ? "已展开" : "已收起")
 
             if showFineTuning {
-                StoryConfigRowDivider(appearance: appearance)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("执行时机")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    StoryFittingRow(spacing: 6) {
-                        ForEach(StoryFateDiceExecutionMode.allCases, id: \.rawValue) { timing in
-                            StorySettingChoice(
-                                title: timing == .inlineSingleRequest ? "合并判定" : "独立裁判",
-                                selected: fateDiceExecutionModeRaw == timing.rawValue,
-                                appearance: appearance
-                            ) { fateDiceExecutionModeRaw = timing.rawValue }
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("执行时机")
-                    .accessibilityIdentifier("\(accessibilityPrefix).executionMode")
-                    Text(isSeparatePrecheck
-                         ? "发送前先请求快速裁判模型；适合高速小模型"
-                         : "推荐：由主对话模型同时完成判定，不额外发送请求。")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-
-                StoryConfigRowDivider(appearance: appearance)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("判定方式")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    StoryFittingRow(spacing: 6) {
-                        ForEach(StoryFateDiceMode.allCases, id: \.rawValue) { mode in
-                            StorySettingChoice(
-                                title: mode == .hybrid ? "胜算与骰子" : "纯 AI 写实",
-                                selected: fateDiceModeRaw == mode.rawValue,
-                                appearance: appearance
-                            ) { fateDiceModeRaw = mode.rawValue }
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("判定方式")
-                    .accessibilityIdentifier("\(accessibilityPrefix).mode")
-                    Text(fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue
-                         ? "仅由 AI 判断局势，不加入随机骰点。" : "AI 评估胜算后，用随机骰点微调结果。")
-                        .font(.caption).foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-
-                StoryConfigRowDivider(appearance: appearance)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("战报显示")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(appearance.foreground)
-                    StoryFittingRow(spacing: 6) {
-                        ForEach(StoryFateDiceSettings.DisplayMode.allCases, id: \.rawValue) { display in
-                            StorySettingChoice(
-                                title: display == .overlay ? "浮层动画" : (display == .badgeOnly ? "仅徽章" : "关闭显示"),
-                                selected: diceDisplayRaw == display.rawValue,
-                                appearance: appearance
-                            ) { StoryFateDiceSettings.setDisplayMode(display) }
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("掷骰显示方式")
-                    .accessibilityIdentifier("\(accessibilityPrefix).showBadge")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                StoryFateDiceFineTuning(
+                    appearance: appearance,
+                    accessibilityPrefix: accessibilityPrefix,
+                    fateDiceExecutionModeRaw: $fateDiceExecutionModeRaw,
+                    fateDiceModeRaw: $fateDiceModeRaw,
+                    diceDisplayRaw: diceDisplayRaw,
+                    isSeparatePrecheck: isSeparatePrecheck
+                )
             }
         }
+    }
+}
+
+@MainActor
+private struct StoryFateDiceFineTuning: View {
+    let appearance: LibraryAppearance
+    let accessibilityPrefix: String
+    @Binding var fateDiceExecutionModeRaw: String
+    @Binding var fateDiceModeRaw: String
+    let diceDisplayRaw: String
+    let isSeparatePrecheck: Bool
+
+    var body: some View {
+        StoryConfigRowDivider(appearance: appearance)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("执行时机")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(appearance.foreground)
+            StoryFittingRow(spacing: 6) {
+                ForEach(StoryFateDiceExecutionMode.allCases, id: \.rawValue) { timing in
+                    StorySettingChoice(
+                        title: timing == .inlineSingleRequest ? "合并判定" : "独立裁判",
+                        selected: fateDiceExecutionModeRaw == timing.rawValue,
+                        appearance: appearance
+                    ) { fateDiceExecutionModeRaw = timing.rawValue }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("执行时机")
+            .accessibilityIdentifier("\(accessibilityPrefix).executionMode")
+            Text(isSeparatePrecheck
+                 ? "发送前先请求快速裁判模型；适合高速小模型"
+                 : "推荐：由主对话模型同时完成判定，不额外发送请求。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+
+        StoryConfigRowDivider(appearance: appearance)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("判定方式")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(appearance.foreground)
+            StoryFittingRow(spacing: 6) {
+                ForEach(StoryFateDiceMode.allCases, id: \.rawValue) { mode in
+                    StorySettingChoice(
+                        title: mode == .hybrid ? "胜算与骰子" : "纯 AI 写实",
+                        selected: fateDiceModeRaw == mode.rawValue,
+                        appearance: appearance
+                    ) { fateDiceModeRaw = mode.rawValue }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("判定方式")
+            .accessibilityIdentifier("\(accessibilityPrefix).mode")
+            Text(fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue
+                 ? "仅由 AI 判断局势，不加入随机骰点。" : "AI 评估胜算后，用随机骰点微调结果。")
+                .font(.caption).foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+
+        StoryConfigRowDivider(appearance: appearance)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("战报显示")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(appearance.foreground)
+            StoryFittingRow(spacing: 6) {
+                ForEach(StoryFateDiceSettings.DisplayMode.allCases, id: \.rawValue) { display in
+                    StorySettingChoice(
+                        title: display == .overlay ? "浮层动画" : (display == .badgeOnly ? "仅徽章" : "关闭显示"),
+                        selected: diceDisplayRaw == display.rawValue,
+                        appearance: appearance
+                    ) { StoryFateDiceSettings.setDisplayMode(display) }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("掷骰显示方式")
+            .accessibilityIdentifier("\(accessibilityPrefix).showBadge")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }

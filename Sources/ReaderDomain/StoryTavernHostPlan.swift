@@ -75,6 +75,8 @@ public struct StoryTavernManifest: Codable, Equatable, Sendable {
     /// Optional so a bundle saved before lifecycle support still decodes.
     public let hooks: [String: String]?
     public let repositoryAlias: String?
+    /// Only in-package translation documents. Omitted on older installations.
+    public let locales: [String: String]?
 
     public init(json: String) {
         let fields = StoryTavernHostData.object(json)
@@ -96,6 +98,20 @@ public struct StoryTavernManifest: Codable, Equatable, Sendable {
         dependencies = names("dependencies")
         optional = fields["optional"] is [Any] ? names("optional") : []
         interceptor = fields["generate_interceptor"] as? String
+        var paths: [String: String] = [:]
+        for (tag, value) in fields["i18n"] as? [String: Any] ?? [:] {
+            let language = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !language.isEmpty, language.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+                  let raw = value as? String,
+                  let path = String(raw.prefix(while: { $0 != "?" && $0 != "#" })).removingPercentEncoding,
+                  !path.hasPrefix("/"), !path.contains(":"), !path.contains("\\"),
+                  !path.contains("%"), !path.contains("?"), !path.contains("#"), !path.contains("\0"),
+                  (path as NSString).pathExtension.lowercased() == "json" else { continue }
+            let parts = path.split(separator: "/").filter { $0 != "." }
+            guard !parts.contains(".."), !parts.contains(where: { ["server", "server-plugins"].contains($0.lowercased()) }) else { continue }
+            paths[language.replacingOccurrences(of: "_", with: "-")] = parts.joined(separator: "/")
+        }
+        locales = paths.isEmpty ? nil : paths
         let supported = ["activate", "install", "update", "enable", "disable", "delete", "clean"]
         let declared = fields["hooks"] as? [String: Any] ?? [:]
         var functions: [String: String] = [:]
@@ -165,6 +181,12 @@ public enum StoryTavernHostData {
 /// Script state is branch-local. The filename uses only the session UUID, never
 /// a path or identifier supplied by the extension. Legacy installations start empty.
 public enum StoryTavernScriptState {
+    // A book can own both SQLite entries and a branch-local binding. Keep
+    // script saves and timeline restoration out of a reviewed deletion.
+    static let fileLock = NSRecursiveLock()
+    public static let chatBookKey = "yuejing.worldbook.chat"
+    public static let localBookKey = "yuejing.worldbook.local"
+
     /// Two imported characters can legitimately reuse the same TavernHelper
     /// script ID. Never borrow a prior speaker's values by looking up ID alone.
     public static func cardKey(scriptID: String, scope: String?) -> String? {
@@ -174,10 +196,12 @@ public enum StoryTavernScriptState {
     }
 
     public static func snapshot(sessionID: UUID) -> Data? {
-        try? Data(contentsOf: file(sessionID))
+        fileLock.withLock { try? Data(contentsOf: file(sessionID)) }
     }
 
     public static func restore(_ data: Data?, sessionID: UUID) {
+        fileLock.lock()
+        defer { fileLock.unlock() }
         let path = file(sessionID)
         guard let data else {
             try? FileManager.default.removeItem(at: path)
@@ -196,14 +220,35 @@ public enum StoryTavernScriptState {
     }
 
     public static func load(_ sessionID: UUID, directory: URL? = nil) -> [String: [String: Any]] {
-        guard let data = try? Data(contentsOf: file(sessionID, directory: directory)),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return [:] }
-        return object
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        return (try? read(file(sessionID, directory: directory))) ?? [:]
+    }
+
+    /// Only the first write may start from an empty file state. An unreadable
+    /// or malformed snapshot still belongs to the other scripts in the branch.
+    private static func read(_ path: URL) throws -> [String: [String: Any]] {
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return [:]
+        }
+        return try decodedState(data)
+    }
+
+    static func decodedState(_ data: Data?) throws -> [String: [String: Any]] {
+        guard let data else { return [:] }
+        guard let state = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return state
     }
 
     @MainActor public static func save(_ data: [String: Any], key: String, sessionID: UUID, directory: URL? = nil) throws {
+        fileLock.lock()
+        defer { fileLock.unlock() }
         let path = file(sessionID, directory: directory)
-        var all = load(sessionID, directory: directory)
+        var all = try read(path)
         all[key] = StoryTavernHostData.sanitized(data)
         let encoded = try JSONSerialization.data(withJSONObject: all)
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)

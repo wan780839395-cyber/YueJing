@@ -1,4 +1,4 @@
-"""Execute the production v10–v25 migrations and timeline statements. No user data or network.
+"""Execute the production v10–v27 migrations and timeline statements. No user data or network.
 Python supplies arguments and transactions. Swift Codable, GRDB and App behavior need native tests.
 """
 import re
@@ -93,6 +93,52 @@ class Timeline(unittest.TestCase):
         self.db.close()
         self.open()
 
+    def test_automatic_work_migration_only_adds_empty_local_reminders(self):
+        migrate(self.db, 25)
+        migrate(self.db, 26)
+        before = self.contents()
+        migrate(self.db, 27)
+        after = self.contents()
+        self.assertEqual(after.pop("storyAutomaticWork"), [])
+        self.assertEqual(after, before)
+        self.assertFalse(self.sql("PRAGMA foreign_key_check").fetchall())
+
+    def test_scheduled_bindings_follow_snapshot_transactions_and_stay_branch_local(self):
+        # Exercise the existing production snapshot statements. Swift tests cover
+        # the Codable envelopes, actual task admission and value selection.
+        store = (DOMAIN / 'LibraryStore.swift').read_text('utf-8')
+        read, = re.findall(r'sql: "(SELECT snapshot FROM storyVariableSnapshots [^"]+)"', store)
+        write, = re.findall(r'sql: """\s*(INSERT INTO storyVariableSnapshots\b.*?)"""', store, re.S)
+        values = {'one.summary': '旧渡口', 'weather': '雨'}
+        legacy = json.dumps(dict(sessionID='p', values=values)).encode()
+        late = json.dumps(dict(sessionID='p', values=values, scheduledKeys=['one.summary'])).encode()
+        child = json.dumps(dict(sessionID='c', values=values, scheduledKeys=['one.summary'])).encode()
+        before = json.dumps(dict(variables=values, scheduledVariableKeys=['one.summary'])).encode()
+        self.sql(write, ('p', legacy))
+        for version in range(25, 28):
+            migrate(self.db, version)
+        self.assertEqual(self.sql(read, ('p',)).fetchone(), (legacy,))
+        with self.db:
+            self.sql(write, ('p', late))
+            self.sql(SNAPSHOT, ('p', 'receipt', before))
+            self.sql(FRAME, ('p', 2, 'receipt', 0))
+        with self.assertRaises(sqlite3.IntegrityError), self.db:
+            self.sql(write, ('p', legacy))
+            self.sql(FRAME, ('p', 2, 'receipt', 0))
+        self.assertEqual(self.sql(read, ('p',)).fetchone(), (late,))
+        with self.db:
+            self.sql(FORK['session'], ('c', 3, 1, 'p'))
+            self.sql(write, ('c', child))
+            self.sql(write, ('p', legacy))
+        self.db.close()
+        self.open()
+        self.assertEqual(self.sql(BEFORE, ('p', 2)).fetchone(), (before,))
+        self.assertEqual(self.sql(read, ('p',)).fetchone(), (legacy,))
+        self.assertEqual(self.sql(read, ('c',)).fetchone(), (child,))
+        self.sql("DELETE FROM storySessions WHERE id='p'")
+        self.assertEqual(self.sql(read, ('c',)).fetchone(), (child,))
+        self.assertFalse(self.sql('PRAGMA foreign_key_check').fetchall())
+
     def contents(self):
         return {table: self.sql('SELECT * FROM ' + table + ' ORDER BY 1,2').fetchall()
                 for table, in self.sql("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -127,11 +173,52 @@ class Timeline(unittest.TestCase):
     def test_branch_comparison_shows_latest_verified_fact_and_its_quote(self):
         rows = self.sql(FACTS, ('p',)).fetchall()
         self.assertEqual(len(rows), 1)
-        kind, subject, holder, quote, sequence = rows[0]
+        kind, subject, holder, quote, sequence, state = rows[0]
+        self.assertEqual(state, 'done')
         self.assertEqual((kind, subject, sequence), ('possession','钥匙',2))
         self.assertIn(holder, quote)
         self.assertIn(quote, self.sql('SELECT narration FROM storyTurns WHERE id=?',('t2',)).fetchone()[0])
         self.assertEqual(self.sql(FACTS, ('missing',)).fetchall(), [])
+
+    def test_partial_repair_replaces_only_its_verified_slot_in_comparison_and_rolls_back(self):
+        migrate(self.db, 25)
+        # v26 must preserve a pre-existing candidate, its selected frame, and
+        # the two earlier owners without rewriting their turns.
+        with self.db:
+            self.frame()
+            self.sql(SAVE_REPLY, ('p', 2, 1, b'other-reply'))
+        prior = self.contents()
+        migrate(self.db, 26)
+        self.assertEqual(self.contents(), prior)
+        old = self.sql(FACTS, ('p',)).fetchall()
+        self.assertEqual(old, [('possession', '钥匙', '秋霖', '秋霖拿着钥匙。', 2, 'done')])
+        quote = '林月拿着钥匙。'
+        place = '林月来到石桥。'
+        with self.db:
+            self.sql(TURN, ('t3', 'p', 3, '观察', quote + place, '到达'))
+            self.sql(ORIGIN, ('t3', 'mock'))
+            self.sql(MEMORY['event'], ('t3', 'possession', '钥匙', '林月', quote))
+        current = [('possession', '钥匙', '林月', quote, 3, 'pending')]
+        self.assertEqual(self.sql(FACTS, ('p',)).fetchall(), current)
+        self.assertEqual(self.sql(MEMORY['partial'], ('p', 3)).fetchall(),
+                         [('t3', 3, 'possession', '钥匙', '林月', quote)])
+        self.assertEqual(self.sql(MEMORY['partial'], ('p', 2)).fetchall(), [])
+        self.assertEqual(self.sql(MEMORY['latest'], ('p', 2)).fetchone()[2], '秋霖')
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'), self.db:
+            self.sql(MEMORY['event'], ('t3', 'location', '林月', '石桥', place))
+            self.sql(MEMORY['finish'], ('t3',))
+            raise RuntimeError('cancelled')
+        self.db.close()
+        self.open()
+        self.assertEqual(self.sql(FACTS, ('p',)).fetchall(), current)
+        self.assertEqual(self.sql(SELECT_REPLY, ('p', 2, 1)).fetchone(), (b'other-reply',))
+        with self.db:
+            self.sql(MEMORY['event'], ('t3', 'location', '林月', '石桥', place))
+            self.sql(MEMORY['finish'], ('t3',))
+        self.assertEqual(self.sql(FACTS, ('p',)).fetchall(), [
+            ('location', '林月', '石桥', place, 3, 'done'),
+            ('possession', '钥匙', '林月', quote, 3, 'done')])
+        self.assertFalse(self.sql('PRAGMA foreign_key_check').fetchall())
 
     def test_aba_same_turn_and_cast_never_reuses_a_revision(self):
         def revision():

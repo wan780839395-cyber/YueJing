@@ -133,9 +133,12 @@ struct InteractionPerformanceTests {
 
     @Test func streamReplacementDiscardsOldPreviewAndKeepsNewestRawTextForInterruption() async throws {
         let store = StoryStreamingStore()
-        store.begin(actionText: "旧故事")
+        let previous = UUID()
+        store.begin(actionText: "旧故事", recoverableTurnID: previous)
         store.update(narration: "旧内容")
+        #expect(store.recoverableTurnID == previous)
         store.begin(actionText: "新故事")
+        #expect(store.recoverableTurnID == nil)
         store.update(narration: "第一段。")
         for index in 1...120 {
             store.update(narration: "第一段。\n第\(index)段。<small>未完成")
@@ -154,5 +157,50 @@ struct InteractionPerformanceTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(store.preview == nil && store.latestNarration.isEmpty)
         #expect(store.actionText.isEmpty && store.startedAt == nil)
+    }
+
+    @Test func transcriptBackSwipeKeepsIntentionalNavigationAndProtectsActiveTurns() {
+        let swipe = CGSize(width: 284, height: 8)
+        #expect(StorySessionTheaterView.acceptsTranscriptBackSwipe(startX: 24, translation: swipe, submitting: false))
+        #expect(!StorySessionTheaterView.acceptsTranscriptBackSwipe(startX: 24, translation: swipe, submitting: true))
+        #expect(!StorySessionTheaterView.acceptsTranscriptBackSwipe(startX: 120, translation: swipe, submitting: false))
+        #expect(!StorySessionTheaterView.acceptsTranscriptBackSwipe(startX: 12,
+            translation: CGSize(width: 98, height: -302), submitting: false))
+        #expect(!StorySessionTheaterView.acceptsTranscriptBackSwipe(startX: 12,
+            translation: CGSize(width: -110, height: 0), submitting: false))
+    }
+
+    @Test func prewarmedCardMatchesVisibleRenderAndInvalidatesOnEditOrClear() async throws {
+        let cache = StoryTurnRenderCache(), id = UUID()
+        let pipeline = try StoryRegexPipeline([.init(.display, pattern: "云朵", replacement: "白龙")])
+        let prose = "一片云朵。\n```html\n<button>向前走</button>\n```"
+        func input(_ text: String, using rules: StoryRegexPipeline) -> StoryTurnRenderCache.Input {
+            .init(turnID: id, narration: text, depth: 0, messageDepth: 0, playerText: "走近",
+                  playerDepth: 1, pipeline: rules, regexFingerprint: rules.cacheFingerprint)
+        }
+
+        let original = input(prose, using: pipeline)
+        #expect(cache.cached(original) == nil)
+        await cache.prewarm(original)
+        let prepared = try #require(cache.cached(original))
+        let visible = StoryTurnRenderCache().render(original)
+        let panel = try #require(prepared.panels.values.first)
+        #expect(prepared.panels.count == 1 && panel.isVisible && panel.cleanedHTML.contains("<button>"))
+        let illustrated = StoryInlinePanelContent("<section>[img:mountain]云海</section>")
+        #expect(illustrated.isVisible && illustrated.prompts == ["mountain"])
+        #expect(illustrated.cleanedHTML == "<section>云海</section>")
+        #expect(prepared.renderedNarration.contains("一片白龙。"))
+        #expect(prepared.segments == visible.segments)
+        #expect(prepared.displayedPlayerText == visible.displayedPlayerText)
+        #expect(cache.cached(input("另一句", using: pipeline)) == nil)
+        #expect(cache.cached(input(prose, using: StoryRegexPipeline())) == nil)
+
+        cache.clear()
+        #expect(cache.cached(original) == nil)
+        let cancelled = Task { @MainActor in await cache.prewarm(original) }
+        cancelled.cancel()
+        await cancelled.value
+        #expect(cache.cached(original) == nil)
+        #expect(cache.render(original).segments == prepared.segments)
     }
 }

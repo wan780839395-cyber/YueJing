@@ -1,0 +1,283 @@
+import Foundation
+import Testing
+@testable import ReaderDomain
+
+struct StoryWorldInferenceAutomaticTests {
+    private var settings: StoryWorldSettings {
+        var value = StoryWorldSettings()
+        value.strategy = .balanced
+        value.automaticPeople = true
+        value.automaticWorld = true
+        return value
+    }
+
+    private func actor(_ name: String, away: Bool = false) -> StoryCharacterVisualSheet {
+        var actor = StoryCharacterVisualSheet(name: name)
+        actor.dossier.firstSeenTurn = 1
+        actor.dossier.presence = away ? .away : .present
+        if away { actor.dossier.goal = "去云港寻友" }
+        return actor
+    }
+
+    private func scene(_ minutes: Int, after previous: StoryWorldFrame? = nil) -> StoryWorldFrame {
+        var stage = StorySceneRecorder.Result()
+        stage.elapsed = minutes
+        stage.important = minutes > 0
+        return .init(turn: (previous?.cursor.turn ?? 0) + 1, prior: previous, stage: stage, source: nil, settings: settings)
+    }
+
+    private func prepare(_ frame: StoryWorldFrame, _ cast: [StoryCharacterVisualSheet],
+                         work: StoryWorldInference.Work? = nil, using rules: StoryWorldSettings? = nil,
+                         automatic: Bool = true) throws -> StoryWorldRequest {
+        let options = rules ?? settings
+        let tasks = StoryWorldInference.jobs(settings: options, frame: frame, people: cast)
+        let job = try #require(work ?? tasks.first)
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        let turn = StoryTurn(id: UUID(), sequence: frame.cursor.turn, action: "继续", narration: "正文不外带")
+        return try StoryWorldInference.prepare(work: job, sessionID: UUID(),
+            configuration: .init(endpoint: endpoint, model: "offline"), settings: options, automatic: automatic,
+            frame: frame, turn: turn, revision: 0, sheets: cast)
+    }
+
+    @Test func deferredIntroductionsUseCurrentAttendanceAndOnlyUnfilledPublicFacts() throws {
+        let frame = scene(0, after: scene(0))
+        let waiting = actor("晴岚")
+        var away = actor("青松", away: true)
+        away.dossier.companionship = .travelling
+        var missing = actor("远山")
+        missing.dossier.life = .missing
+        var rumored = actor("浮云")
+        rumored.dossier.life = .rumoredDead
+        var dead = actor("旧友")
+        dead.dossier.life = .deceased
+        var hidden = actor("无名")
+        hidden.dossier.isKnown = false
+        var archived = actor("常青")
+        archived.dossier.isArchived = true
+        var locked = actor("秋叶")
+        var local = actor("林溪")
+        for key in [StoryPersonField.likes, .habits, .personality] {
+            locked.dossier.setLocked(true, for: key)
+            _ = local.dossier.assign("插件已补", key: key.rawValue, origin: .plugin, turn: frame.cursor.turn)
+        }
+        let cast = [waiting, away, missing, rumored, dead, hidden, archived, locked, local]
+        let pending = StoryWorldInference.waitingPeople(cast, ids: Set(cast.map(\.id) + [UUID()]))
+        #expect(pending == Set([waiting.id, away.id, missing.id, rumored.id]))
+        #expect(StoryWorldInference.jobs(settings: settings, frame: frame, people: cast).isEmpty)
+        let tasks = StoryWorldInference.jobs(settings: settings, frame: frame, people: cast, deferredPeople: pending)
+        #expect(tasks.count == 1 && tasks.first?.targets == [waiting.id])
+        let request = try prepare(frame, cast, work: tasks.first)
+        #expect(Set(request.actors.keys) == [waiting.id])
+        away.dossier.presence = .present
+        let next = StoryWorldInference.jobs(settings: settings, frame: scene(0, after: frame), people: [away],
+                                            deferredPeople: pending)
+        #expect(next.first?.targets == [away.id])
+    }
+
+    @Test func onlyPublicBalancedProjectionsCanShareAnAutomaticRequest() throws {
+        let frame = scene(30)
+        var present = actor("阿雨")
+        present.dossier.privateNotes = "不可发送的笔记"
+        present.dossier.innerSelf = "未公开的内心"
+        let cast = [present, actor("游商", away: true)]
+        let combined = try prepare(frame, cast)
+        #expect(combined.canShare && combined.includesPeople && combined.includesWorld)
+        #expect(!combined.input.contains("不可发送") && !combined.input.contains("未公开") && !combined.input.contains("正文不外带"))
+        let manual = try prepare(frame, cast, automatic: false)
+        #expect(!manual.canShare)
+        var privateScene = frame
+        privateScene.state.schedule(.init(title: "私下约定", dueMinute: 15, subjects: [cast[1].name],
+                                          certain: false, known: false, createdTurn: 1))
+        let split = StoryWorldInference.jobs(settings: settings, frame: privateScene, people: cast)
+        #expect(split.map(\.kind) == [.people, .world])
+        let people = try prepare(privateScene, cast, work: split.first)
+        let world = try prepare(privateScene, cast, work: split.last)
+        #expect(people.canShare && !people.input.contains("私下约定"))
+        #expect(!world.canShare && world.input.contains("私下约定"))
+        var custom = settings
+        custom.peoplePrompt = "我的个人提示"
+        let separate = StoryWorldInference.jobs(settings: custom, frame: frame, people: cast)
+        #expect(separate.map(\.kind) == [.people, .world])
+        let privateRequest = try prepare(frame, cast, work: separate.first, using: custom)
+        #expect(!privateRequest.canShare && privateRequest.instructions.contains("我的个人提示"))
+        var privateSummary = frame
+        privateSummary.stage.summary = "【幕后】仍须保密的情报"
+        let confidential = StoryWorldInference.jobs(settings: settings, frame: privateSummary, people: cast)
+        #expect(confidential.map(\.kind) == [.people, .world])
+        let isolated = try prepare(privateSummary, cast, work: confidential.first)
+        #expect(!isolated.canShare && !isolated.input.contains("仍须保密的情报"))
+        custom.strategy = .independent
+        let independent = try prepare(frame, cast, work: separate.last, using: custom)
+        #expect(!independent.canShare)
+    }
+
+    @Test func markedTextNeverBecomesAnAutomaticTraitOrPublicMessage() throws {
+        var frame = scene(30)
+        var guest = actor("晴岚")
+        guest.aliases = ["春水","<thought>私名</thought>"]
+        guest.dossier.goal = "学画；幕后：私约"
+        let other = actor("乔影", away:true)
+        let cast = [guest, other]
+        let request = try prepare(frame, cast)
+        #expect(request.input.contains("春水") && !request.input.contains("私名") && !request.input.contains("私约"))
+        let value = try StoryWorldInference.mergeAutomatic("""
+        {"people":[{"id":"\(guest.id)","fields":{"likes":"春茶","habits":"<thought>明天出门</thought>","speech":"<reasoning>不可见</reasoning>","personality":"晴天；幕后：有密令"}}],
+         "events":[{"id":"\(other.id)","cause":"赴约","outcome":"到达山门",
+                    "message":{"publicExcerpt":true,"route":"bulletin","text":"已平安","location":"<reasoning>地名</reasoning>"}}]}
+        """, for:request, frame:&frame, current:cast)
+        let person = try #require(value.delta.sheets.first { $0.id == guest.id })
+        #expect(person.dossier.likes == "春茶" && person.dossier.habits.isEmpty)
+        #expect(person.dossier.speech.isEmpty && person.dossier.personality.isEmpty)
+        #expect(frame.state.dispatches?.isEmpty != false && value.worldComplete)
+    }
+
+    @Test func badRowsDoNotSuppressValidSiblingsAndOnlyUnfinishedActorsReturn() throws {
+        var frame = scene(30)
+        let first = actor("雨青"), second = actor("千山")
+        let scout = actor("寻舟", away: true), other = actor("待月", away: true)
+        let cast = [first, second, scout, other]
+        let request = try prepare(frame, cast)
+        let result = try StoryWorldInference.mergeAutomatic("""
+        {"people":[null,{"id":"\(second.id)","fields":false},{"id":"\(scout.id)","fields":{"likes":"越权"}},
+          {"id":"\(first.id)","fields":{"likes":"桃花酥","habits":4,"gender":"不得推断","goal":"玩家不知的目标"}}],
+         "events":[{"id":"\(other.id)","cause":"访友","outcome":12},
+          {"id":"\(scout.id)","cause":"赴约","outcome":"抵达渡口","witnesses":["\(first.id)"],
+           "message":{"publicExcerpt":true,"hidden":true,"route":"letter","afterMinutes":5,"text":"不能发送的密信"}}]}
+        """, for: request, frame: &frame, current: cast)
+        #expect(result.applied == [.people, .world] && !result.worldComplete)
+        #expect(result.completedPeople == [first.id] && result.delta.ids == [first.id])
+        let dossier = try #require(result.delta.sheets.first?.dossier)
+        #expect(dossier.likes == "桃花酥" && dossier.habits.isEmpty && dossier.goal.isEmpty && dossier.gender.isEmpty)
+        #expect(frame.assists == [.people, .world] && frame.state.lastInferredMinute == nil)
+        #expect(frame.news.count == 1 && frame.news.first?.knowledge == .hidden)
+        #expect(frame.state.dispatches == nil)
+        #expect(Set(frame.state.background.keys) == [scout.id])
+        let next = scene(0, after: frame)
+        let work = StoryWorldInference.jobs(settings: settings, frame: next, people: result.delta.sheets,
+                                             deferredPeople: request.targets.subtracting(result.completedPeople), deferredWorld: true)
+        #expect(work.map(\.kind) == [.people, .world])
+        #expect(work.first?.targets == [second.id])
+        let remaining = try prepare(next, result.delta.sheets, work: work.last)
+        #expect(!remaining.canShare && Set(remaining.actors.keys) == [other.id])
+    }
+
+    @Test func malformedSectionsAreIndependentAndInvalidEventsDoNotCountAsEmpty() throws {
+        let visitor = actor("故人"), courier = actor("信使", away: true)
+        let cast = [visitor, courier]
+        var frame = scene(30)
+        let request = try prepare(frame, cast)
+        var other = frame
+        let progress = try StoryWorldInference.mergeAutomatic("""
+        {"people":{},"events":[{"id":"\(courier.id)","cause":"收到信函","outcome":"出发"}]}
+        """, for: request, frame: &frame, current: cast)
+        #expect(progress.applied == [.world] && progress.worldComplete && progress.completedPeople.isEmpty)
+        #expect(frame.state.lastInferredMinute == 30 && frame.assists == [.world])
+        for invalid in ["{}", "null", "[null]", #"[{"id":"invalid"}]"#] {
+            var copy = other
+            let fill = try StoryWorldInference.mergeAutomatic("""
+            {"people":[{"id":"\(visitor.id)","fields":{"habits":"摩挲玉戒"}}],"events":\(invalid)}
+            """, for: request, frame: &copy, current: cast)
+            #expect(fill.applied == [.people] && !fill.worldComplete && fill.completedPeople == [visitor.id])
+            #expect(copy.state == other.state && copy.assists == [.people])
+        }
+        for invalid in [#"{"events":[null]}"#, #"[{"events":[]}]"#, #"<think>{"events":[]}"#] {
+            do {
+                _ = try StoryWorldInference.mergeAutomatic(invalid, for: request, frame: &other, current: cast)
+                Issue.record("Invalid output was treated as an evaluated no-change result.")
+            } catch StoryTaskProblem.noEvidence {}
+        }
+        #expect(other.assists.isEmpty && other.state.lastInferredMinute == nil)
+    }
+
+    @Test func delayedAppointmentsRecheckTheCurrentCastAndEmptyEventsSettleOnce() throws {
+        var owner = actor("云舟", away: true)
+        owner.dossier.goal = ""
+        var prior = scene(0)
+        let publicPlan = StoryWorldPlan(title: "拜访", dueMinute: 15, subjects: [owner.name], certain: false, createdTurn: 1)
+        let hiddenPlan = StoryWorldPlan(title: "留信", dueMinute: 20, subjects: [owner.name], certain: false, known: false, createdTurn: 1)
+        prior.state.schedule(publicPlan)
+        prior.state.schedule(hiddenPlan)
+        var frame = scene(0, after: scene(30, after: prior))
+        #expect(StoryWorldInference.jobs(settings: settings, frame: frame, people: [owner]).isEmpty)
+        var here = owner
+        here.dossier.presence = .present
+        var managed = owner
+        _ = managed.dossier.assign("已经按约赴会", key: "action", origin: .plugin, turn: frame.cursor.turn)
+        for unavailable in [here, managed] {
+            let tasks = StoryWorldInference.jobs(settings: settings, frame: frame, people: [unavailable], deferredWorld: true)
+            #expect(tasks.isEmpty)
+        }
+        var repeated = frame
+        repeated.stage.changes = [.init(id: owner.id, name: owner.name, fields: ["action": "按约赴会"],
+                                        paragraph: 0, origin: .plugin)]
+        var previousAction = owner
+        _ = previousAction.dossier.assign("按约赴会", key: "action", origin: .plugin, turn: frame.cursor.turn - 1)
+        let local = StoryWorldInference.jobs(settings: settings, frame: repeated, people: [previousAction], deferredWorld: true)
+        #expect(local.isEmpty)
+        let tasks = StoryWorldInference.jobs(settings: settings, frame: frame, people: [owner], deferredWorld: true)
+        let request = try prepare(frame, [owner], work: tasks.first)
+        #expect(request.planIDs == [publicPlan.id, hiddenPlan.id])
+        let result = try StoryWorldInference.mergeAutomatic(#"{"events":[]}"#, for: request, frame: &frame, current: [owner])
+        #expect(result.worldComplete && result.applied == [.world])
+        #expect(frame.state.plans.map(\.id) == [publicPlan.id])
+        #expect(frame.state.plans.first?.lastConsideredTurn == frame.cursor.turn)
+        #expect(frame.state.lastInferredMinute == 30 && frame.news.isEmpty && frame.state.background.isEmpty)
+        let retry = StoryWorldInference.jobs(settings: settings, frame: scene(0, after: frame), people: [owner], deferredWorld: true)
+        #expect(retry.isEmpty)
+    }
+
+    @Test func aRetryCannotReplayACompletedPlanOrDuplicateAnOffstageEvent() throws {
+        let actor = self.actor("秋石", away: true)
+        var prior = scene(0)
+        let first = StoryWorldPlan(title: "到达", dueMinute: 5, subjects: [actor.name], certain: false, createdTurn: 1)
+        let second = StoryWorldPlan(title: "会友", dueMinute: 10, subjects: [actor.name], certain: false, createdTurn: 1)
+        prior.state.schedule(first)
+        prior.state.schedule(second)
+        var frame = scene(10, after: prior)
+        let request = try prepare(frame, [actor])
+        let partial = try StoryWorldInference.mergeAutomatic("""
+        {"events":[{"id":"\(actor.id)","planID":"\(first.id)","cause":"赴约","outcome":"抵达渡口"}]}
+        """, for: request, frame: &frame, current: [actor])
+        #expect(!partial.worldComplete && frame.news.count == 1)
+        var later = scene(0, after: frame)
+        let jobs = StoryWorldInference.jobs(settings: settings, frame: later, people: [actor], deferredWorld: true)
+        let retry = try prepare(later, [actor], work: jobs.first)
+        #expect(retry.planIDs == [second.id])
+        let attempted = try StoryWorldInference.mergeAutomatic("""
+        {"events":[{"id":"\(actor.id)","planID":"\(first.id)","cause":"重放","outcome":"伪造的不同结果"},
+                   {"id":"\(actor.id)","planID":"\(second.id)","cause":"套用","outcome":"抵达渡口"},
+                   {"id":"\(actor.id)","planID":"\(second.id)","cause":"见到故友","outcome":"交换了信件"}]}
+        """, for: retry, frame: &later, current: [actor])
+        #expect(attempted.applied == [.world] && later.news.count == 1)
+        #expect(later.news.first?.text.contains("交换了信件") == true)
+        #expect(later.state.plans.compactMap(\.lastConsideredTurn) == [frame.cursor.turn, later.cursor.turn])
+        let done = StoryWorldInference.jobs(settings: settings, frame: scene(0, after: later), people: [actor], deferredWorld: true)
+        #expect(done.isEmpty)
+    }
+
+    @Test func requestedKindsCurrentVisibilityAndBranchScopeAreRevalidatedBeforeMerging() throws {
+        let visitor = actor("小雨"), second = actor("望舒")
+        let cast = [visitor, second]
+        var frame = scene(0)
+        let request = try prepare(frame, cast)
+        let answer = """
+        {"people":[{"id":"\(visitor.id)","fields":{"likes":"松子"}},
+                   {"id":"\(second.id)","private":true,"fields":{"likes":"未获许可"}}],"events":[]}
+        """
+        var another = scene(0)
+        do {
+            _ = try StoryWorldInference.mergeAutomatic(answer, for: request, frame: &another, current: cast)
+            Issue.record("A reply was applied to a different branch at the same turn.")
+        } catch StoryTaskProblem.changed {}
+        var hidden = visitor
+        hidden.dossier.isKnown = false
+        do {
+            _ = try StoryWorldInference.mergeAutomatic(answer, for: request, frame: &frame, current: [hidden, second])
+            Issue.record("A private row or a now-hidden actor was accepted.")
+        } catch StoryTaskProblem.noEvidence {}
+        #expect(frame.assists.isEmpty && another.assists.isEmpty)
+        let result = try StoryWorldInference.mergeAutomatic(answer, for: request, frame: &frame, current: cast)
+        #expect(result.applied == [.people] && result.completedPeople == [visitor.id])
+        #expect(!result.worldComplete && frame.state.lastInferredMinute == nil)
+    }
+}

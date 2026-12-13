@@ -256,6 +256,86 @@ struct StoryTavernBuildManifestTests {
         } catch StoryTavernBuildManifest.Failure.invalid {}
     }
 
+    @Test func embeddedMarkupResolvesOnlyOwnedAssetsThroughPackageMount() async throws {
+        let manifest = #"{"display_name":"灯","homePage":"https://github.com/fixture/Example-Extension.git","js":"dist/main.js"}"#
+        let script = #"""
+        import {EventEmitter as Bus} from "/lib/eventemitter.js";
+        const other = import(`../../lib/eventemitter.js?v=1`);
+        import {EventEmitter as Local} from "../lib/eventemitter.js";
+        // '<script src="./comment.js"></script>'
+        const pattern = /<script src="pattern.js">/;
+        const path = "/scripts/extensions/third-party/Example-Extension/lib/path.js";
+        const escaped = "<script src=\"..\/lib\/escaped.js\"><\/script>";
+        const page = `😀<script defer src="/scripts/extensions/third-party/Example-Extension/lib/ui.js?v=2#id"><\/script>
+        <script src="/scripts/extensions/third-party/Example%2DExtension/lib/ui.js"></script>
+        <link rel="stylesheet" href="./theme.css"><iframe src="./preview.html"></iframe>
+        <img src="./absent.png"><img src="./absent.png">
+        <!-- <script src="hidden.js"></script> -->
+        <script src="./data.js" type="application/json"></script><script data-src="./dataset.js"></script>
+        <a href="./link.js">link</a><script src="./${folder}/computed.js"></script>
+        <script src="https://cdn.invalid/external.js"></script><script src="//cdn.invalid/external.js"></script>
+        <script src="/scripts/extensions/third-party/Example-Extension-other/lib/ui.js"></script>
+        <script src="../../outside.js"></script><script src="%2e%2e/encoded.js"></script>
+        <script src="../server/skip.js"></script><script src="../server-plugins/skip.js"></script>`;
+        """#
+        let preview = #"<script type="module" src="./child.mjs"></script>"#
+        let files = [
+            "manifest.json": manifest, "dist/main.js": script, "lib/eventemitter.js": "export class EventEmitter {}",
+            "dist/theme.css": "body { background: url(./paper.png) }", "dist/paper.png": "image",
+            "dist/preview.html": preview, "dist/child.mjs": #"import "../lib/dependency.js";"#,
+            "lib/ui.js": #"import "./dependency.js";"#, "lib/dependency.js": "throw Error('inert');",
+            "lib/escaped.js": "void 0;"
+        ]
+        let source = Source(files)
+        let prepared = try await StoryTavernRemoteInstaller.prepareForOpenHost(from: root) { url in
+            guard url.query == nil, url.fragment == nil else { throw URLError(.badURL) }
+            return try await source.read(url)
+        }
+        let result = try #require(prepared.first)
+        let bundle = try #require(result.bundle)
+        let mount = StoryTavernBundleMount(bundle)
+        let entry = try #require(bundle.files[bundle.entryPath])
+        let rendered = String(decoding: entry, as: UTF8.self)
+        let uiAddress = try #require(mount.address("lib/ui.js"))
+        let escapedAddress = try #require(mount.address("lib/escaped.js"))
+        let iframeAddress = try #require(mount.address("dist/preview.html"))
+        let url = try #require(URL(string: uiAddress + "?v=2#id"))
+        #expect(mount.path(for: url) == "lib/ui.js")
+        #expect(rendered.contains(uiAddress + "?v=2#id") && rendered.components(separatedBy: uiAddress).count == 3)
+        #expect(rendered.contains(escapedAddress) && rendered.contains(iframeAddress))
+        #expect(rendered.contains("https://cdn.invalid/external.js") && rendered.contains("Example-Extension-other/lib/ui.js"))
+        #expect(rendered.contains("./absent.png") && bundle.missingAssetCount == 1)
+        #expect(rendered.contains(#"from "../lib/eventemitter.js""#))
+        #expect(rendered.components(separatedBy: "window.__stScriptModule").count == 3)
+        #expect(rendered.contains("Promise.resolve(window.__stScriptModule)"))
+        #expect(bundle.files["dist/preview.html"] == Data(preview.utf8))
+        #expect(result.spec.scriptSource == script && bundle.originalManifest == Data(manifest.utf8))
+        let requests = await source.requests
+        #expect(Set(requests.keys) == Set(files.keys).union(["dist/absent.png"]))
+        #expect(requests.values.allSatisfy { $0 == 1 })
+        #expect(Set(bundle.files.keys) == Set(files.keys).subtracting(["manifest.json"]))
+
+        let missing = Source(files)
+        do {
+            _ = try await StoryTavernRemoteInstaller.prepareForOpenHost(from: root) { url in
+                if url.lastPathComponent == "ui.js" { throw StoryPluginRemoteFetchError.httpStatus(404, host: "fixture.invalid") }
+                return try await missing.read(url)
+            }
+            Issue.record("Accepted a missing embedded script")
+        } catch let error as StoryPluginRemoteFetchError {
+            #expect(error == .unavailableModule(file: "ui.js", httpStatus: 404))
+        }
+        var escaping = files
+        escaping["lib/ui.js"] = #"import "../../foreign/private.js";"#
+        let outside = Source(escaping)
+        do {
+            _ = try await StoryTavernRemoteInstaller.prepareForOpenHost(from: root) { try await outside.read($0) }
+            Issue.record("An embedded page imported a sibling package")
+        } catch StoryTavernBuildManifest.Failure.outside {}
+        let attempted = await outside.requests
+        #expect(attempted["outside"] == nil)
+    }
+
     @Test func optionalManifestsAreAssetsAndExamplesDoNotTriggerDownloads() async throws {
         let source = Source([
             "manifest.json": #"{"name":"unrelated","js":"entry.js"}"#,

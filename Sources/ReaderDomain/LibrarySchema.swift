@@ -497,6 +497,69 @@ enum LibrarySchema {
                 END;
                 """)
         }
+        // Expand the closed event vocabulary. Keep the column order, binary
+        // slot key, immutable evidence and pending → done ownership unchanged.
+        // Copy before installing the triggers so historical done rows remain
+        // byte-identical and never have to be reopened or re-interpreted.
+        migrator.registerMigration("v26-story-memory-evidence") { db in
+            try db.execute(sql: """
+                CREATE TABLE storyMemoryEventsV26 (
+                    turnID TEXT NOT NULL REFERENCES storyMemoryJobs(turnID) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('possession','promise','knowledge','location','state','event')),
+                    subject TEXT NOT NULL CHECK(length(subject)>0), value TEXT NOT NULL CHECK(length(value)>0),
+                    evidence TEXT NOT NULL CHECK(length(evidence)>0), PRIMARY KEY(turnID,kind,subject)
+                ) WITHOUT ROWID;
+                INSERT INTO storyMemoryEventsV26(turnID,kind,subject,value,evidence)
+                    SELECT turnID,kind,subject,value,evidence FROM storyMemoryEvents;
+                DROP TABLE storyMemoryEvents;
+                ALTER TABLE storyMemoryEventsV26 RENAME TO storyMemoryEvents;
+                CREATE TRIGGER storyMemoryEvent_admit BEFORE INSERT ON storyMemoryEvents
+                WHEN NOT EXISTS(SELECT 1 FROM storyMemoryJobs j JOIN storyTurns t ON t.id=j.turnID
+                    WHERE j.turnID=NEW.turnID AND j.state='pending'
+                    AND instr(CAST(t.narration AS BLOB),CAST(NEW.evidence AS BLOB))>0)
+                    OR EXISTS(SELECT 1 FROM storyMemoryEvents
+                        WHERE turnID=NEW.turnID AND kind=NEW.kind AND subject=NEW.subject)
+                BEGIN SELECT RAISE(ABORT,'invalid memory event'); END;
+                CREATE TRIGGER storyMemoryEvent_immutable BEFORE UPDATE ON storyMemoryEvents
+                BEGIN SELECT RAISE(ABORT,'immutable memory event'); END;
+                CREATE TRIGGER storyMemoryEvent_keep BEFORE DELETE ON storyMemoryEvents
+                WHEN EXISTS(SELECT 1 FROM storyMemoryJobs WHERE turnID=OLD.turnID)
+                BEGIN SELECT RAISE(ABORT,'event belongs to job'); END;
+                """)
+        }
+        // One outstanding need per branch and purpose (per identity for introductions).
+        // Keep no prompt, answer, credential, actor name or private world information here.
+        migrator.registerMigration("v27-story-automatic-work") { db in
+            try db.execute(sql: """
+                CREATE TABLE storyAutomaticWork (
+                    sessionID TEXT NOT NULL REFERENCES storySessions(id) ON DELETE CASCADE,
+                    slot TEXT NOT NULL,
+                    turnID TEXT NOT NULL REFERENCES storyTurns(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL, lastAttempt INTEGER, review TEXT NOT NULL,
+                    PRIMARY KEY(sessionID,slot)
+                ) WITHOUT ROWID;
+                CREATE INDEX storyAutomaticWork_turn ON storyAutomaticWork(turnID);
+                CREATE TRIGGER storyAutomaticWork_owner BEFORE INSERT ON storyAutomaticWork
+                WHEN NOT EXISTS (SELECT 1 FROM storyTurns WHERE id=NEW.turnID AND sessionID=NEW.sessionID)
+                BEGIN SELECT RAISE(ABORT,'invalid automatic work owner'); END;
+                CREATE TRIGGER storyAutomaticWork_origin BEFORE UPDATE OF turnID,sessionID,slot ON storyAutomaticWork
+                BEGIN SELECT RAISE(ABORT,'immutable automatic work origin'); END;
+                CREATE TRIGGER storyAutomaticWork_edit AFTER UPDATE OF action,narration,messageJSON,sequence ON storyTurns
+                WHEN OLD.action IS NOT NEW.action OR OLD.narration IS NOT NEW.narration OR
+                     OLD.messageJSON IS NOT NEW.messageJSON OR OLD.sequence<>NEW.sequence
+                BEGIN
+                    DELETE FROM storyAutomaticWork WHERE sessionID=OLD.sessionID AND EXISTS (
+                        SELECT 1 FROM storyTurns WHERE id=storyAutomaticWork.turnID AND sequence>=min(OLD.sequence,NEW.sequence)
+                    );
+                END;
+                CREATE TRIGGER storyAutomaticWork_cut AFTER DELETE ON storyTurns
+                BEGIN
+                    DELETE FROM storyAutomaticWork WHERE sessionID=OLD.sessionID AND EXISTS (
+                        SELECT 1 FROM storyTurns WHERE id=storyAutomaticWork.turnID AND sequence>OLD.sequence
+                    );
+                END;
+                """)
+        }
         return migrator
     }
 }

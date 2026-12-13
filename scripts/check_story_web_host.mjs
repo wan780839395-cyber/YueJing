@@ -11,7 +11,7 @@ const source = file => readFileSync(new URL('../App/Story/'+file+'.swift',import
 const raw = source('StoryTavernBrowserRuntime').split('static let javascript = #"""')[1].split('"""#')[0];
 const install = new vm.Script(raw,{filename:'StoryTavernBrowserRuntime.swift.js'});
 const posts=[], calls=[], captured=[], fields={};
-const box={TextDecoder,TextEncoder,atob,btoa,window:null,setTimeout,clearTimeout,Event,DOMException,
+const box={TextDecoder,TextEncoder,atob,btoa,window:null,setTimeout,clearTimeout,Event,DOMException,AbortController,
   document:{getElementById:()=>({value:'',dispatchEvent(){}})}};
 box.window=box;
 vm.createContext(box);

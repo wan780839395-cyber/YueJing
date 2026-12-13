@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -58,11 +59,11 @@ struct StoryTheaterFloatingQuickOrb: View {
     let onToggleVariables: () -> Void
     var onTriggerScriptButton: ((String) -> Void)? = nil
 
-    @State private var dockRight = true
-    @State private var verticalFraction = 0.56
+    @AppStorage("story.floatingOrb.dockRight") private var dockRight = true
+    @AppStorage("story.floatingOrb.verticalFraction") private var verticalFraction = 0.56
     @State private var center = CGPoint.zero
     @State private var origin: CGPoint?
-    @State private var persistTask: Task<Void, Never>?
+    @State private var tapReleaseTask: Task<Void, Never>?
     @State private var suppressTap = false
     @State private var isExpanded = false
     @State private var showAllScripts = false
@@ -100,7 +101,7 @@ struct StoryTheaterFloatingQuickOrb: View {
                 withTransaction(transaction) {
                     let start = origin ?? center
                     if origin == nil {
-                        persistTask?.cancel()
+                        tapReleaseTask?.cancel()
                         origin = start
                         suppressTap = true
                         isExpanded = false
@@ -121,15 +122,10 @@ struct StoryTheaterFloatingQuickOrb: View {
                     origin = nil
                     center = target
                 }
-                let delay = reduceMotion ? 0 : 400
-                persistTask = Task { @MainActor in
+                tapReleaseTask = Task { @MainActor in
                     await Task.yield()
                     guard !Task.isCancelled else { return }
                     suppressTap = false
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    guard !Task.isCancelled else { return }
-                    UserDefaults.standard.set(right, forKey: "story.floatingOrb.dockRight")
-                    UserDefaults.standard.set(fraction, forKey: "story.floatingOrb.verticalFraction")
                 }
             }
     }
@@ -171,9 +167,6 @@ struct StoryTheaterFloatingQuickOrb: View {
             .coordinateSpace(name: "story.floatingOrb.canvas")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
-                let defaults = UserDefaults.standard
-                dockRight = defaults.object(forKey: "story.floatingOrb.dockRight") as? Bool ?? true
-                verticalFraction = defaults.object(forKey: "story.floatingOrb.verticalFraction") as? Double ?? 0.56
                 center = dockPoint(in: geo.size)
             }
             .onChange(of: geo.size) { size in
@@ -186,7 +179,7 @@ struct StoryTheaterFloatingQuickOrb: View {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { center = target }
                 }
             }
-            .onDisappear { persistTask?.cancel(); origin = nil; suppressTap = false }
+            .onDisappear { tapReleaseTask?.cancel(); origin = nil; suppressTap = false }
         }
     }
 
@@ -514,46 +507,78 @@ struct StoryHandFanCharacterDeckOverlay: View {
     let onOpenProfileEditor: () -> Void
     let onOpenVisualManager: () -> Void
     let onDismiss: () -> Void
+    var onJumpToTurn: ((Int) -> Void)? = nil
 
-    private enum DeckCard: Identifiable {
-        case protagonist(StorySession, StoryCharacterVisualSheet?)
-        case supporting(StoryCharacterVisualSheet)
+    private struct DeckRequest: Equatable, Sendable {
+        let sessionID: UUID
+        let roleName: String
+        let turn: Int
+        let automaticRevision: Int
+        let portraitRevision: Int
+    }
+
+    private struct MentionRequest: Equatable {
+        let id: String?
+        let turn: Int
+        let names: [String]
+    }
+
+    private final class Subject: Sendable {
+        let sheet: StoryCharacterVisualSheet
+        let names: [String]
+        init(sheet: StoryCharacterVisualSheet, names: [String]) {
+            self.sheet = sheet
+            self.names = names
+        }
+    }
+
+    private enum DeckPanel: Identifiable {
+        case roster(UUID?)
+        case portrait(Subject)
 
         var id: String {
             switch self {
-            case .protagonist(let s, _): return "protagonist-\(s.id.uuidString)"
-            case .supporting(let sheet): return "supporting-\(sheet.id.uuidString)"
+            case .roster(let person): "roster-" + (person?.uuidString ?? "")
+            case .portrait(let subject): "portrait-" + subject.sheet.id.uuidString
+            }
+        }
+    }
+
+    private enum DeckCard: Identifiable, Sendable {
+        case protagonist(UUID, String, Subject?)
+        case supporting(Subject)
+
+        var id: String {
+            switch self {
+            case .protagonist(let id, _, _): return "protagonist-\(id.uuidString)"
+            case .supporting(let person): return "supporting-\(person.sheet.id.uuidString)"
             }
         }
 
         var displayName: String {
             switch self {
-            case .protagonist(let s, _): return s.roleName
-            case .supporting(let sheet): return sheet.name
+            case .protagonist(_, let name, _): return name
+            case .supporting(let person): return person.sheet.name
             }
         }
 
-        var imagePath: String? {
-            switch self {
-            case .protagonist(_, let sheet): return sheet?.referenceImagePath
-            case .supporting(let sheet): return sheet.referenceImagePath
-            }
-        }
+        var imagePath: String? { visualSheet?.portraitDisplayPath }
+        var visualSheet: StoryCharacterVisualSheet? { subject?.sheet }
 
-        var visualSheet: StoryCharacterVisualSheet? {
+        var subject: Subject? {
             switch self {
-            case .protagonist(_, let sheet): return sheet
-            case .supporting(let sheet): return sheet
+            case .protagonist(_, _, let person): return person
+            case .supporting(let person): return person
             }
         }
     }
 
-    @ObservedObject private var imageStyleStore = StoryImageStyleObservableStore.shared
     @ObservedObject private var autoPortraitCoordinator = StoryCharacterAutoPortraitCoordinator.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Environment(\.accessibilityReduceTransparency) private var solidBackdrop
-    @State private var visualSheets: [StoryCharacterVisualSheet] = []
+    @State private var loadedCards: [DeckCard]?
+    @State private var portraitRevision = 0
     @State private var focusedIndex: Int = 0
     @State private var latestMention: [String: Int] = [:]
     @Namespace private var cardMotion
@@ -561,10 +586,9 @@ struct StoryHandFanCharacterDeckOverlay: View {
     @State private var drawnCardID: String? = nil
     @State private var isDrawnCardFlipped: Bool = false
     @State private var fullscreenImage: UIImage? = nil
-    @State private var generatingPortraitID: UUID? = nil
-    @State private var portraitStatusMessage: String? = nil
-    @State private var loadTask: Task<Void, Never>? = nil
-    @State private var portraitTask: Task<Void, Never>? = nil
+    @State private var panel: DeckPanel?
+    @State private var pendingJump: Int?
+    @Environment(\.storyWorldGenre) private var genre
 
     private var goldAccent: Color {
         appearance.isDarkSurface
@@ -572,43 +596,35 @@ struct StoryHandFanCharacterDeckOverlay: View {
             : appearance.accent
     }
 
-    private var protagonistVisualSheet: StoryCharacterVisualSheet? {
-        visualSheets.first(where: { $0.isProtagonist })
-            ?? visualSheets.first(where: { $0.name.caseInsensitiveCompare(session.roleName) == .orderedSame })
-    }
-
-    private var supportingVisualSheets: [StoryCharacterVisualSheet] {
-        let protagonistID = protagonistVisualSheet?.id
-        return visualSheets.filter { sheet in
-            if let protagonistID, sheet.id == protagonistID { return false }
-            if sheet.isProtagonist { return false }
-            return sheet.name.caseInsensitiveCompare(session.roleName) != .orderedSame
-        }
-    }
-
+    // The player can browse immediately while the visual archive is being read.
+    // Dragging the fan only consults the prepared array and its visible window.
     private var deckCards: [DeckCard] {
-        [.protagonist(session, protagonistVisualSheet)]
-            + supportingVisualSheets.map { .supporting($0) }
+        loadedCards ?? [.protagonist(session.id, session.playerName, nil)]
     }
 
     private var safeFocusedIndex: Int {
-        guard !deckCards.isEmpty else { return 0 }
         return min(max(0, focusedIndex), deckCards.count - 1)
     }
 
     private var drawnCard: DeckCard? {
         guard let drawnCardID else { return nil }
-        return deckCards.first(where: { $0.id == drawnCardID })
+        let focused = deckCards[safeFocusedIndex]
+        return focused.id == drawnCardID ? focused : nil
     }
 
     var body: some View {
+        let request = DeckRequest(sessionID: session.id, roleName: session.playerName,
+                                  turn: turns.last?.sequence ?? 0,
+                                  automaticRevision: autoPortraitCoordinator.lastUpdatedToken,
+                                  portraitRevision: portraitRevision)
         GeometryReader { _ in
             ZStack {
                 ZStack {
                     if !solidBackdrop { Rectangle().fill(.ultraThinMaterial) }
                     Color.black.opacity(solidBackdrop ? 0.88 : 0.68)
                 }
-                .ignoresSafeArea()
+                // Keep the theater's own background under the system status bar.
+                .ignoresSafeArea(edges: [.horizontal, .bottom])
                 .onTapGesture {
                     handleScrimTap()
                 }
@@ -617,16 +633,6 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     topBar
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
-
-                    if let portraitStatusMessage {
-                        Text(portraitStatusMessage)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.62), in: Capsule())
-                            .padding(.top, 8)
-                    }
 
                     GeometryReader { space in
                         ZStack {
@@ -650,30 +656,78 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 StoryFullScreenImageViewer(image: img) {
                     fullscreenImage = nil
                 }
+                .clipped()
                 .zIndex(50)
             }
         }
-        .onAppear {
-            reloadVisualSheets()
+        .task(id: request) {
+            let cards = await Self.loadCards(request, session: session)
+            guard !Task.isCancelled else { return }
+            let selected = deckCards[safeFocusedIndex].id
+            loadedCards = cards
+            if let index = cards.firstIndex(where: { $0.id == selected }) {
+                focusedIndex = index
+            } else {
+                focusedIndex = min(focusedIndex, cards.count - 1)
+                drawnCardID = nil
+                isDrawnCardFlipped = false
+            }
         }
-        .task(id: deckCards[safeFocusedIndex].id) {
+        .task(id: MentionRequest(id: loadedCards?[safeFocusedIndex].id, turn: request.turn,
+                                 names: loadedCards?[safeFocusedIndex].subject?.names ?? [])) {
+            guard loadedCards != nil else { return }
             let card = deckCards[safeFocusedIndex]
-            guard latestMention[card.id] == nil else { return }
-            let names = ([card.displayName] + (card.visualSheet?.aliases ?? [])).filter { !$0.isEmpty }
-            let sequence = await Self.findLastMention(names: names, turns: turns)
+            guard let person = card.subject else { return }
+            let sequence = await Self.findLastMention(names: person.names, turns: turns)
             guard !Task.isCancelled else { return }
             latestMention[card.id] = sequence
         }
-        .onChange(of: autoPortraitCoordinator.lastUpdatedToken) { _ in
-            reloadVisualSheets()
+        .onChange(of: request.turn) { _ in latestMention.removeAll() }
+        .onReceive(NotificationCenter.default.publisher(for: StoryCharacterVisualStore.peopleDidChange)
+            .receive(on: DispatchQueue.main)) { event in
+            guard event.object as? UUID == session.id else { return }
+            portraitRevision &+= 1
         }
-        .onDisappear {
-            loadTask?.cancel()
-            loadTask = nil
-            portraitTask?.cancel()
-            portraitTask = nil
+        .sheet(item: $panel, onDismiss: finishPanel) { target in
+            panelContent(target).environment(\.colorScheme, .dark)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.handDeck.overlay")
+        .accessibilityAction(.escape) {
+            if fullscreenImage != nil { fullscreenImage = nil }
+            else { handleScrimTap() }
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        .overlay(alignment: .bottomTrailing) {
+            if ReadingUITestFixture.requestsHandDeck { ReadingUITestHandDeckSchemeProbe() }
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func panelContent(_ target: DeckPanel) -> some View {
+        switch target {
+        case .roster(let person):
+            StoryPeopleSheet(session: session, turns: turns, appearance: appearance, genre: genre, initialID: person,
+                             jump: onJumpToTurn == nil ? nil : requestJump)
+        case .portrait(let subject):
+            StoryPortraitStudioSheet(sessionID: session.id, sheet: subject.sheet, protagonistName: session.playerName,
+                                     profile: subject.sheet.isProtagonist ? session.profile : nil,
+                                     worldGenre: genre, appearance: appearance, sourceSession: session)
+        }
+    }
+
+    private func requestJump(_ turn: Int) {
+        pendingJump = turn
+        panel = nil
+    }
+
+    private func finishPanel() {
+        if let turn = pendingJump {
+            pendingJump = nil
+            onDismiss()
+            onJumpToTurn?(turn)
+        } else { portraitRevision &+= 1 }
     }
 
     // MARK: - Top Bar
@@ -736,14 +790,36 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     .padding(.vertical, 2)
                     .background(Color.white.opacity(0.16), in: Capsule())
             }
-            Text(drawnCard == nil ? "轻扫选牌 · 上抽细看" : (isDrawnCardFlipped ? "从顶部下滑归位" : "下滑归位"))
+            Text(deckGestureHint)
                 .font(.caption2)
                 .foregroundStyle(Color.white.opacity(0.75))
         }
     }
 
+    private var deckGestureHint: String {
+        guard let card = drawnCard else { return "轻扫选牌 · 上抽细看" }
+        if isDrawnCardFlipped { return "从顶部下滑归位" }
+        return card.imagePath?.isEmpty == false ? "双击看大图 · 下滑归位" : "双击翻面 · 下滑归位"
+    }
+
     private var deckTopActions: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
+            Button {
+                StoryHaptics.selection()
+                panel = .roster(nil)
+            } label: {
+                Label("人物册", systemImage: "person.2")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(goldAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(goldAccent.opacity(0.16), in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(StoryDeckButtonStyle())
+            .accessibilityIdentifier("story.handDeck.people")
+
             Button {
                 StoryHaptics.selection()
                 onDismiss()
@@ -788,14 +864,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
     // MARK: - Poker Hand Fan Stage
 
     nonisolated static func findLastMention(names: [String], turns: [StoryTurn]) async -> Int {
-        for turn in turns.reversed() {
-            if Task.isCancelled { return 0 }
-            let prose = StoryThinkingExtractor.extract(from: turn.narration).prose
-            if names.contains(where: { prose.localizedCaseInsensitiveContains($0) || turn.action.localizedCaseInsensitiveContains($0) }) {
-                return turn.sequence
-            }
-        }
-        return 0
+        StoryPeople.lastMention(names: names, turns: turns)
     }
 
     private func handFanStage(availableSize: CGSize) -> some View {
@@ -917,7 +986,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
     private func fanMiniCard(_ card: DeckCard, width: CGFloat, height: CGFloat, isFocused: Bool, leading: Bool) -> some View {
         let tint = cardAccent(for: card)
         return ZStack(alignment: .bottomLeading) {
-            portraitImageOrMonogram(name: card.displayName, imagePath: card.imagePath, tint: tint, maxPixelSize: Int(height * UIScreen.main.scale), onTapImage: nil)
+            portraitImageOrMonogram(name: card.displayName, imagePath: card.imagePath, tint: tint, maxPixelSize: Int(height * UIScreen.main.scale))
             if isFocused {
                 StoryPortraitTitle(name: card.displayName, badge: cardBadgeTitle(for: card), identity: "")
             } else {
@@ -960,12 +1029,19 @@ struct StoryHandFanCharacterDeckOverlay: View {
             StoryCollectible3DCard(
                 isFlipped: $isDrawnCardFlipped,
                 borderTint: tint,
-                isDarkSurface: appearance.isDarkSurface, worldMotif: style.worldMotif, highlightedOnDraw: true
+                isDarkSurface: appearance.isDarkSurface, worldMotif: style.worldMotif, highlightedOnDraw: true,
+                portraitPath: card.imagePath, onOpenPortrait: { image in
+                    guard drawnCardID == card.id, !isDrawnCardFlipped else { return }
+                    fullscreenImage = image
+                }
             ) {
                 drawnCardFront(card, tint: tint)
             } back: {
                 drawnCardBack(card, tint: tint)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("story.handDeck.back")
             }
+            .id(card.id)
             .frame(width: cardWidth)
             .matchedGeometryEffect(id: card.id, in: cardMotion, properties: reduceMotion ? [] : .frame)
             .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
@@ -980,6 +1056,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                       value.translation.height > 64, value.translation.height > abs(value.translation.width) * 1.4 else { return }
                 returnDrawnCardToHand()
             })
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("story.handDeck.drawnCard")
 
             HStack(spacing: 0) {
@@ -990,16 +1067,24 @@ struct StoryHandFanCharacterDeckOverlay: View {
                     isDrawnCardFlipped.toggle()
                 }
                 .accessibilityIdentifier("story.handDeck.flipDrawn")
-                deckAction(generatingPortraitID != nil ? "绘制中" : (card.imagePath == nil ? "绘制" : "重画"), icon: "paintbrush") {
-                    triggerPortraitGeneration(for: card)
+                deckAction(card.imagePath == nil ? "绘制" : "重画", icon: "paintbrush") {
+                    if let person = card.subject { panel = .portrait(person) }
                 }
-                .disabled(generatingPortraitID != nil)
+                .disabled(card.subject == nil)
                 .accessibilityIdentifier("story.handDeck.regeneratePortrait")
                 if isProtagonistCard(card) {
-                    deckAction("编辑", icon: "pencil") { onDismiss(); onOpenProfileEditor() }
+                    deckAction("编辑", icon: "pencil") {
+                        if let persona = session.profile?.cast?.activePersona, !persona.usesCharacterProfile {
+                            panel = .roster(persona.id)
+                        } else {
+                            onDismiss()
+                            onOpenProfileEditor()
+                        }
+                    }
                         .accessibilityIdentifier("story.handDeck.editProfile")
                 } else {
-                    deckAction("形象", icon: "person") { onDismiss(); onOpenVisualManager() }
+                    deckAction("档案", icon: "person") { panel = .roster(card.visualSheet?.id) }
+                        .accessibilityIdentifier("story.handDeck.person")
                 }
                 deckAction("归位", icon: "rectangle.stack") { returnDrawnCardToHand() }
                     .accessibilityIdentifier("story.handDeck.returnToHand")
@@ -1041,10 +1126,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 name: card.displayName,
                 imagePath: card.imagePath,
                 tint: tint,
-                maxPixelSize: Int(540 * UIScreen.main.scale),
-                onTapImage: { img in
-                    fullscreenImage = img
-                }
+                maxPixelSize: StoryLocalImageCache.cardPixels
             )
 
             StoryPortraitTitle(name: card.displayName, badge: cardBadgeTitle(for: card), identity: cardSummaryLine(for: card))
@@ -1060,16 +1142,27 @@ struct StoryHandFanCharacterDeckOverlay: View {
                                 turns: [], tint: tint, motif: style.worldMotif, knownMention: latestMention[card.id])
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 9) {
+                    if let sheet = card.visualSheet {
+                        Button("完整档案与经历") { panel = .roster(sheet.id) }
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("story.handDeck.fullProfile")
+                        StoryPortraitStatusLine(sessionID: session.id, sheet: sheet, appearance: appearance)
+                        dossierRow(label: "身份", value: sheet.dossier.identityDescription)
+                        dossierRow(label: "来历", value: sheet.dossier.describe([.faction, .realm, .identity]))
+                    }
                     switch card {
-                    case .protagonist(let s, let sheet):
-                        if let attrs = s.profile?.attributes, attrs.enabled {
+                    case .protagonist(_, _, let person):
+                        let sheet = person?.sheet
+                        let profile = session.profile?.cast?.activePersona?.usesCharacterProfile == false
+                            || sheet?.bodyIdentity != nil ? nil : session.profile
+                        if let attrs = profile?.attributes, attrs.enabled {
                             StoryAttributeRadarView(
                                 attributes: attrs,
                                 appearance: appearance,
                                 goldAccent: goldAccent
                             )
                         }
-                        let traits = (s.profile?.pickedTraits ?? []) + (s.profile?.rolledTraits ?? [])
+                        let traits = (profile?.pickedTraits ?? []) + (profile?.rolledTraits ?? [])
                         if !traits.isEmpty {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 6)], alignment: .leading, spacing: 6) {
                                 ForEach(traits) { trait in
@@ -1084,17 +1177,18 @@ struct StoryHandFanCharacterDeckOverlay: View {
                             }
                         }
                         DisclosureGroup("人物小传与档案") {
-                            if let polished = s.profile?.polishedDossier { dossierRow(label: "小传", value: polished) }
-                            if let realm = s.profile?.realm, !realm.name.isEmpty {
+                            if let polished = profile?.polishedDossier { dossierRow(label: "小传", value: polished) }
+                            if let realm = profile?.realm, !realm.name.isEmpty {
                                 dossierRow(label: "境界", value: realm.summary.isEmpty ? realm.name : "\(realm.name)（\(realm.summary)）")
                             }
-                            dossierRow(label: "身份与立场", value: s.profile?.identity ?? "")
-                            dossierRow(label: "性格与腔调", value: s.profile?.personality ?? "")
-                            dossierRow(label: "出身来历", value: s.profile?.background ?? "")
-                            dossierRow(label: "入场契机", value: s.profile?.entryHook ?? "")
+                            dossierRow(label: "身份与立场", value: sheet?.dossier.identity ?? "")
+                            dossierRow(label: "性格与腔调", value: sheet?.dossier.personality ?? "")
+                            dossierRow(label: "出身来历", value: sheet?.dossier.past ?? "")
+                            dossierRow(label: "入场契机", value: profile?.entryHook ?? "")
                             if let anchor = sheet?.appearanceAnchor { dossierRow(label: "外貌锚点", value: anchor) }
                         }.font(.caption)
-                    case .supporting(let sheet):
+                    case .supporting(let person):
+                        let sheet = person.sheet
                         dossierRow(label: "当前羁绊", value: "\(sheet.favorabilityTier.displayTitle) · \(sheet.favorabilityTier.promptDescription)")
                         dossierRow(label: "最新印象", value: sheet.favorabilityImpression)
                         dossierRow(label: "变动原因", value: sheet.favorabilityReason)
@@ -1133,15 +1227,13 @@ struct StoryHandFanCharacterDeckOverlay: View {
         name: String,
         imagePath: String?,
         tint: Color,
-        maxPixelSize: Int,
-        onTapImage: ((UIImage) -> Void)?
+        maxPixelSize: Int
     ) -> some View {
         let monogram = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
         StoryCachedLocalImageView(
             path: imagePath,
             maxPixelSize: maxPixelSize,
-            alignment: .top,
-            onTapImage: onTapImage
+            alignment: .top
         ) {
             ZStack {
                 LinearGradient(
@@ -1189,8 +1281,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
         switch card {
         case .protagonist:
             return goldAccent
-        case .supporting(let sheet):
-            switch sheet.favorabilityTier {
+        case .supporting(let person):
+            switch person.sheet.favorabilityTier {
             case .hostile: return Color(red: 0.86, green: 0.28, blue: 0.28)
             case .wary: return Color(red: 0.84, green: 0.56, blue: 0.24)
             case .stranger: return appearance.secondary
@@ -1204,27 +1296,31 @@ struct StoryHandFanCharacterDeckOverlay: View {
     private func cardBadgeTitle(for card: DeckCard) -> String {
         switch card {
         case .protagonist: return "主角"
-        case .supporting(let sheet): return sheet.favorabilityTier.displayTitle
+        case .supporting(let person): return person.sheet.favorabilityTier.displayTitle
         }
     }
 
     private func cardSubtitle(for card: DeckCard) -> String {
         switch card {
-        case .protagonist(let s, _):
-            let parts = [s.profile?.gender, s.profile?.age, s.profile?.realm?.name]
+        case .protagonist(_, _, let person):
+            let parts = [person?.sheet.dossier.gender, person?.sheet.dossier.age, person?.sheet.dossier.realm]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             return parts.isEmpty ? "本局主角 · 3:4 收藏卡" : parts.joined(separator: " · ")
-        case .supporting(let sheet):
+        case .supporting(let person):
+            let sheet = person.sheet
             let tag = sheet.roleTag.trimmingCharacters(in: .whitespacesAndNewlines)
             return tag.isEmpty ? sheet.favorabilityTier.displayTitle : "\(sheet.favorabilityTier.displayTitle) · \(tag)"
         }
     }
 
     private func cardSummaryLine(for card: DeckCard) -> String {
-        let last = card.visualSheet?.roleTag.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let identity = isProtagonistCard(card) ? (session.profile?.identity ?? "") : last
-        return identity.isEmpty ? cardSubtitle(for: card) : identity
+        if let sheet = card.visualSheet {
+            let d = sheet.dossier
+            let social = [d.faction, d.identity.isEmpty ? sheet.roleTag : d.identity].filter { !$0.isEmpty }
+            if !social.isEmpty { return social.joined(separator: " · ") }
+        }
+        return cardSubtitle(for: card)
     }
 
     private func handleScrimTap() {
@@ -1249,11 +1345,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
     }
 
     private func drawCard(_ card: DeckCard) {
+        let index = safeFocusedIndex
+        let target = deckCards[index].id == card.id ? index : deckCards.firstIndex { $0.id == card.id }
+        guard let target else { return }
         StoryHaptics.selection()
         let action = {
-            if let idx = deckCards.firstIndex(where: { $0.id == card.id }) {
-                focusedIndex = idx
-            }
+            focusedIndex = target
             isDrawnCardFlipped = false
             drawnCardID = card.id
         }
@@ -1298,91 +1395,17 @@ struct StoryHandFanCharacterDeckOverlay: View {
         }
     }
 
-    private func reloadVisualSheets() {
-        let targetSessionID = session.id
-        loadTask?.cancel()
-        loadTask = Task {
-            let loaded = await Task.detached(priority: .userInitiated) {
-                StoryCharacterVisualStore.load(sessionID: targetSessionID)
-            }.value
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                visualSheets = loaded
-                if focusedIndex >= deckCards.count {
-                    focusedIndex = max(0, deckCards.count - 1)
-                }
-            }
+    nonisolated private static func loadCards(_ request: DeckRequest, session: StorySession) async -> [DeckCard] {
+        let saved = StoryCharacterVisualStore.load(sessionID: request.sessionID)
+        let sheets = StoryPeople.project(session: session, sheets: saved)
+        let names = StoryPeople.unambiguousNames(in: sheets)
+        var cards: [DeckCard] = [.protagonist(request.sessionID, request.roleName, nil)]
+        for sheet in StoryPeople.hand(sheets) {
+            if Task.isCancelled { break }
+            let subject = Subject(sheet: sheet, names: names[sheet.id] ?? [])
+            if sheet.isProtagonist { cards[0] = .protagonist(request.sessionID, request.roleName, subject) }
+            else { cards.append(.supporting(subject)) }
         }
-    }
-
-    private func triggerPortraitGeneration(for card: DeckCard) {
-        portraitStatusMessage = nil
-        guard let config = try? StoryImageModelVault.load() else {
-            portraitStatusMessage = "请先在模型设置中配置生图模型。"
-            return
-        }
-        let targetSheet: StoryCharacterVisualSheet?
-        let targetProfile: StoryCharacterProfile?
-        switch card {
-        case .protagonist(let s, let existing):
-            targetSheet = existing ?? StoryCharacterAutoPortraitCoordinator.ensureProtagonistSheetIfNeeded(
-                sessionID: s.id,
-                protagonistName: s.roleName
-            )
-            targetProfile = s.profile
-        case .supporting(let sheet):
-            targetSheet = sheet
-            targetProfile = nil
-        }
-        guard let sheet = targetSheet else { return }
-
-        let targetSessionID = session.id
-        let stylePreset = imageStyleStore.selectedPreset
-        let stylePrompt = StoryCharacterAutoPortraitCoordinator.resolvedWorldAnchorPrompt(
-            sessionID: targetSessionID,
-            fallbackGenre: .general
-        )
-        let directory = StoryCharacterAutoPortraitCoordinator.portraitsDirectory
-        let turnIndex = max(
-            sheet.effectiveTurnIndex,
-            StoryContinuityLedgerStore.loadStateAnchor(sessionID: targetSessionID).effectiveTurnIndex
-        )
-        generatingPortraitID = sheet.id
-        portraitTask?.cancel()
-        portraitTask = Task { @MainActor in
-            let lease = StoryActiveRequestLifecycle.shared.begin(reason: "story.handDeck.portrait")
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            defer {
-                StoryActiveRequestLifecycle.shared.end(lease)
-                generatingPortraitID = nil
-                portraitTask = nil
-            }
-            do {
-                _ = try await StoryImageGenerator.generateCharacterPortrait(
-                    for: sheet,
-                    stylePrompt: stylePrompt,
-                    configuration: config,
-                    sessionID: targetSessionID,
-                    effectiveTurnIndex: turnIndex,
-                    directory: directory,
-                    profile: targetProfile,
-                    stylePreset: stylePreset,
-                    automatic: false
-                )
-                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                StoryRequestLogCenter.shared.recordSuccess(sessionID: targetSessionID, role: .portrait, durationMs: durationMs)
-                guard !Task.isCancelled else { return }
-                reloadVisualSheets()
-                StoryHaptics.success()
-                portraitStatusMessage = "已更新「\(sheet.name)」3:4 定妆照。"
-            } catch is CancellationError {
-                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                StoryRequestLogCenter.shared.recordCancelled(sessionID: targetSessionID, role: .portrait, durationMs: durationMs)
-            } catch {
-                let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                StoryRequestLogCenter.shared.recordFailure(sessionID: targetSessionID, role: .portrait, error: error, durationMs: durationMs)
-                portraitStatusMessage = "定妆照生成失败：\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
-            }
-        }
+        return cards
     }
 }

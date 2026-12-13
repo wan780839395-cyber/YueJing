@@ -170,6 +170,10 @@ public actor LibraryStore {
             try queue.write { db in try review.apply(in: db) }
         }
         correction?.publishCorrection(to: review.snapshot.speaker.id)
+        if let previous = review.snapshot.turns.last, let saved = receipt.turns.last,
+           previous.id == saved.id, !previous.narration.utf8.elementsEqual(saved.narration.utf8) {
+            try? StoryImageGalleryArchive.reconcileEdit(from: previous, to: saved, sessionID: review.snapshot.speaker.id)
+        }
         return receipt
     }
 
@@ -235,7 +239,7 @@ public actor LibraryStore {
                     throw StoryTurnError.staleCount
                 }
                 try Self.checkLocalStory(session, after: review.lastTurn, in: db)
-                let current = try Self.variables(session.id, in: db)
+                let current = try Self.storedVariables(session.id, in: db)
                 guard current.values == review.local, StoryGlobalVariablesStore.load() == review.global else {
                     throw StoryTurnError.staleCount
                 }
@@ -247,7 +251,7 @@ public actor LibraryStore {
                 }
                 if !plan.updates.isEmpty {
                     let merged = current.values.merging(plan.updates) { _, new in new }
-                    try Self.saveVariables(.init(sessionID: session.id, values: merged), in: db)
+                    try Self.saveStoredVariables(current.replacing(merged), in: db)
                 }
                 try Task.checkCancellation()
                 return added
@@ -294,6 +298,9 @@ public actor LibraryStore {
         try? StoryImageGalleryArchive.clear(sessionID: id)
         StoryWorldVisualStore.clear(sessionID: id)
         StoryCharacterVisualStore.clear(sessionID: id)
+        StoryCinemaLocationStore.clear(sessionID: id)
+        StoryWorldJournal.clear(id)
+        Task { await StoryTaskScheduler.shared.clear(sessionID: id) }
     }
 
     func forkStory(sessionID: UUID, after sequence: Int, expectedCount: Int, transcript: StoryTranscriptPlan? = nil,
@@ -307,8 +314,22 @@ public actor LibraryStore {
         let slots = try transcript?.suffix() ?? []
         var remapped: [Int: Int] = [:]
         for (index, slot) in slots.enumerated() where slot.reply { remapped[slot.turn.sequence] = sequence + index + 1 }
-        try StoryImageGalleryArchive.fork(from: sessionID, to: child, through: sequence, remapped: remapped)
+        var retainedTurns = transcript?.turns ?? []
+        if transcript == nil {
+            let owners = try StoryImageGalleryArchive.legacyTurnIDs(sessionID: sessionID, through: sequence)
+            if !owners.isEmpty {
+                retainedTurns = try queue.read { db in
+                    try owners.compactMap { id -> StoryTurn? in
+                        do { return try Self.savedTurn(sessionID: sessionID, turnID: id, in: db) }
+                        catch StoryTurnError.staleCount { return nil }
+                    }
+                }
+            }
+        }
+        try StoryImageGalleryArchive.fork(from: sessionID, to: child, through: sequence, remapped: remapped,
+                                          retainedTurns: retainedTurns)
         do {
+            try StoryWorldJournal.clone(from: sessionID, to: child, through: sequence)
             (fork, projection) = try StoryTurnError.protect {
                 try queue.write { db in
                     if let transcript {
@@ -322,6 +343,7 @@ public actor LibraryStore {
                 }
             }
         } catch {
+            StoryWorldJournal.clear(child)
             try? StoryImageGalleryArchive.clear(sessionID: child)
             throw error
         }
@@ -329,12 +351,27 @@ public actor LibraryStore {
         StoryCustomScheduledTaskStore.cloneCharacterTasks(from: sessionID, to: fork.id)
         StoryQuickReplySetStore.clone(from: sessionID, to: fork.id)
         StoryCharacterVisualStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
+        StoryCinemaLocationStore.clone(from: sessionID, to: fork.id, maxTurnIndex: sequence)
         projection.publish(to: fork.id)
         return fork
     }
 
     func storyCastSnapshot(_ sessionID: UUID) throws -> StorySession {
         try queue.read { db in try StoryWorldBookOwnership.session(sessionID, in: db) }
+    }
+
+    /// A notice may outlive an in-app persona switch. Only the owner of the
+    /// current identity can confirm a body change or start its pending portrait.
+    public func checkPortraitOwner(sessionID: UUID, person: StoryCharacterVisualSheet,
+                                   requiresEnhancements: Bool, expectedProfile: StoryCharacterProfile? = nil) throws {
+        let current = try storyCastSnapshot(sessionID)
+        if requiresEnhancements && current.isPureTavern { throw CancellationError() }
+        guard person.isProtagonist else { return }
+        let saved = StoryCharacterVisualStore.load(sessionID: sessionID)
+        guard person.id == StoryPeople.playerID(in: current, sheets: saved),
+              person.isActivePortraitOwner(profile: current.profile) else { throw StoryPortraitIssue.stale }
+        if let expectedProfile, person.majorPortraitFingerprint(profile: expectedProfile) !=
+            person.majorPortraitFingerprint(profile: current.profile) { throw StoryPortraitIssue.stale }
     }
 
     func updateStoryCast(_ cast: StoryCast, expected: StorySession) throws -> StorySession {
@@ -1386,6 +1423,78 @@ extension LibraryStore {
         }
     }
 
+    /// Forks retain the original gallery turn ID but have new database row IDs.
+    /// Check the branch-local sequence and exact displayed prose even for an empty shot.
+    public func isCurrentIllustrationSource(_ source: StoryIllustrationSource, sessionID: UUID) throws -> Bool {
+        try queue.read { db in
+            let text: String?
+            if source.sequence == 0 {
+                guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                                 arguments: [sessionID.uuidString]) else { return false }
+                let session = try StoryRows.decode(row)
+                let opening = session.profile?.cast == nil ? session.customOpening : session.displayOpening
+                text = opening?.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                guard let current = try Self.illustrationSource(sessionID, source.sequence, in: db) else { return false }
+                return source.identifies(current) && source.contentDigest == current.contentDigest
+            }
+            guard let text, !text.isEmpty else { return false }
+            return StoryIllustrationSource.digest(text) == source.contentDigest
+        }
+    }
+
+    /// The gallery only needs the active version of answers shared by several
+    /// candidate cards. Do not materialize a long transcript when opening it.
+    public func currentIllustrationSources(sessionID: UUID, sequences: Set<Int>) throws -> [Int: StoryIllustrationSource] {
+        try queue.read { db in
+            var result = [Int: StoryIllustrationSource]()
+            for number in sequences where number > 0 {
+                try Task.checkCancellation()
+                result[number] = try Self.illustrationSource(sessionID, number, in: db)
+            }
+            return result
+        }
+    }
+
+    private static func illustrationSource(_ sessionID: UUID, _ sequence: Int, in db: Database) throws -> StoryIllustrationSource? {
+        guard let row = try Row.fetchOne(db, sql: """
+            SELECT narration, id, sequence, action, messageJSON FROM storyTurns WHERE sessionID=? AND sequence=?
+            """, arguments: [sessionID.uuidString, sequence]),
+              let turnID = UUID(uuidString: row["id"]) else { return nil }
+        let turn = StoryTurn(id: turnID, sequence: row["sequence"], action: row["action"],
+                             narration: row["narration"], envelope: try StoryMessageEnvelope.decode(row["messageJSON"]))
+        guard !turn.narration.isEmpty else { return nil }
+        return StoryIllustrationSource(turn: turn)
+    }
+
+    /// Fetch only the visible ending beats used by the standalone director. The hearing
+    /// boundary can be found from message envelopes without materializing the whole novel.
+    func storyIllustrationContext(session: StorySession, before sequence: Int, includeFacts: Bool) throws
+        -> (history: [StoryTurn], firstRestricted: Int?) {
+        guard sequence > 1 else { return ([], nil) }
+        return try StoryTurnError.protect {
+            try queue.read { db in
+                let hearing = try session.firstRestrictedSequence(in: db)
+                let first = hearing.flatMap { $0 < sequence ? $0 : nil }
+                guard includeFacts else { return ([StoryTurn](), first) }
+                let rows = try Row.fetchCursor(db, sql: """
+                    SELECT id, sequence, action, narration, messageJSON
+                    FROM storyTurns WHERE sessionID=? AND sequence<? ORDER BY sequence DESC
+                    """, arguments: [session.id.uuidString, sequence])
+                var endings: [StoryTurn] = []
+                while endings.count < 2, let row = try rows.next() {
+                    try Task.checkCancellation()
+                    guard let id = UUID(uuidString: row["id"]) else { throw StoryTurnError.storage }
+                    let turn = StoryTurn(id: id, sequence: row["sequence"], action: row["action"],
+                                         narration: row["narration"], envelope: try StoryMessageEnvelope.decode(row["messageJSON"]))
+                    let heard = session.heardTurn(turn)
+                    if heard.canContinueReply { endings.append(heard) }
+                }
+                return (Array(endings.reversed()), first)
+            }
+        }
+    }
+
     func canIllustrate(sessionID: UUID, expected: StoryTurn) throws -> Bool {
         try StoryTurnError.protect { try queue.read { db in
             guard try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db) == expected else { throw StoryTurnError.staleCount }
@@ -1404,18 +1513,21 @@ extension LibraryStore {
                 try Task.checkCancellation()
                 let turn = try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db)
                 guard turn == expected, result.belongs(to: turn.narration) else { throw StoryTurnError.staleCount }
-                try db.execute(sql: """
-                    UPDATE storyTurns SET narration=? WHERE sessionID=? AND id=?
-                        AND NOT EXISTS (SELECT 1 FROM storyRecallClips WHERE turnID=storyTurns.id)
-                        AND NOT EXISTS (SELECT 1 FROM storyMemoryEvents WHERE turnID=storyTurns.id
-                            AND instr(CAST(? AS BLOB),CAST(evidence AS BLOB))=0)
-                    """, arguments: [result.text, sessionID.uuidString, turn.id.uuidString, result.text])
-                guard db.changesCount == 1 else { return nil }
+                let changed = try StoryAutomaticRows.updatingMetadata(sessionID:sessionID, from:turn.sequence, in:db) {
+                    try db.execute(sql: """
+                        UPDATE storyTurns SET narration=? WHERE sessionID=? AND id=?
+                            AND NOT EXISTS (SELECT 1 FROM storyRecallClips WHERE turnID=storyTurns.id)
+                            AND NOT EXISTS (SELECT 1 FROM storyMemoryEvents WHERE turnID=storyTurns.id
+                                AND instr(CAST(? AS BLOB),CAST(evidence AS BLOB))=0)
+                        """, arguments: [result.text, sessionID.uuidString, turn.id.uuidString, result.text])
+                }
+                guard changed else { return nil }
                 try Task.checkCancellation()
                 return try Self.savedTurn(sessionID: sessionID, turnID: turn.id, in: db)
             }
         }
         guard let updated else { throw StoryIllustrationDirector.Failure.locked }
+        StoryWorldJournal.associate(updated, with: expected, sessionID: sessionID)
         return updated
     }
 
@@ -1468,17 +1580,29 @@ extension LibraryStore {
         for case let text? in [action, narration] where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw StoryTurnError.invalidAction
         }
-        let (updated, projection) = try StoryTurnError.protect {
+        let (original, updated, projection) = try StoryTurnError.protect {
             try queue.write { db in
                 let turn = try Self.savedTurn(sessionID: sessionID, turnID: turnID, in: db)
                 if let expected, turn != expected { throw StoryTurnError.staleCount }
                 if (action != nil && turn.userText == nil) || (narration != nil && turn.assistantText == nil) {
                     throw StoryTurnError.invalidAction
                 }
-                return try StoryReplyRows.revise(turn, sessionID: sessionID, action: action, narration: narration, in: db)
+                let (updated, projection) = try StoryReplyRows.revise(turn, sessionID: sessionID, action: action, narration: narration, in: db)
+                return (turn, updated, projection)
             }
         }
         projection?.publishCorrection(to: sessionID)
+        if original.narration != updated.narration {
+            // A failed image-index migration must never undo a completed text edit.
+            try? StoryImageGalleryArchive.reconcileEdit(from: original, to: updated, sessionID: sessionID)
+        }
+        if narration != nil, projection != nil, let session = try? storyCastSnapshot(sessionID), !session.isPureTavern,
+           let current = try? worldTip(sessionID: sessionID, asReader: session), current.turn?.id == updated.id {
+            // The edit is already durable. Re-derive only the corrected tip, never replay previous
+            // plugin output, incur a new portrait charge, or copy later turns over a historical edit.
+            _ = try? StoryWorldProcessor.record(session: session, turn: updated, raw: nil, variables: [:],
+                excludedTags: [], settings: .load(), armPortraits: false)
+        }
         return updated
     }
 
@@ -1515,6 +1639,24 @@ extension LibraryStore {
 
     public func storyMemoryPending(sessionID: UUID) throws -> [StoryTurn] {
         try StoryTurnError.protect { try queue.read { try StoryMemoryRows.pending(sessionID, in: $0) } }
+    }
+
+    public func storyMemoryReview(sessionID: UUID) throws -> StoryMemoryReview {
+        try StoryTurnError.protect { try queue.read { try StoryMemoryRows.review(sessionID,in:$0) } }
+    }
+
+    func memoryRepairJobs(_ id: UUID, turnID: UUID? = nil) throws -> [StoryMemoryJob] {
+        try StoryTurnError.protect {
+            try queue.read { try StoryMemoryRows.repairJobs(id, turnID:turnID, in:$0) }
+        }
+    }
+
+    func checkMemoryRepair(_ job: StoryMemoryJob) throws {
+        try StoryTurnError.protect { try queue.read { try StoryMemoryRows.check(job,in:$0) } }
+    }
+
+    func commitMemoryRepair(_ proof: StoryMemoryEvidence, for job: StoryMemoryJob) throws {
+        try StoryTurnError.protect { try queue.write { try StoryMemoryRows.commit(proof,job:job,in:$0) } }
     }
 
     public func applyMemory(sessionID: UUID, turnID: UUID, narration: String, changes: [StoryMemoryFact]) throws {
@@ -1557,10 +1699,10 @@ extension LibraryStore {
 
     func commitStoryGeneration(_ draft: StoryGenerationDraft, text: String, variableUpdates: [String: String],
                                toolState: StoryBranchToolState, removedVariables: Set<String> = [],
-                               worldBookActivations: Set<String> = []) throws -> StoryTurn {
-        let (saved, projection) = try StoryTurnError.protect {
+                               worldBookActivations: Set<String> = [], rawSceneText: String? = nil) throws -> StoryTurn {
+        let (saved, projection, archived) = try StoryTurnError.protect {
             try queue.write { db in
-                let (turn, projection, previousHits) = try StoryGenerationRows.commit(draft, text: text, in: db)
+                let (turn, projection, previousHits, archived) = try StoryGenerationRows.commit(draft, text: text, in: db)
                 try draft.hookWrite?.apply(in: db)
                 if let values = draft.pluginValues {
                     try StoryTimelineState.writePluginValues(values, sessionID: draft.session.id, in: db)
@@ -1574,10 +1716,10 @@ extension LibraryStore {
                 }
                 if !variableUpdates.isEmpty || !removedVariables.isEmpty {
                     // A snapshot import may have occurred since preview: merge into the current row.
-                    let current = try Self.variables(draft.session.id, in: db)
+                    let current = try Self.storedVariables(draft.session.id, in: db)
                     var values = current.values.merging(variableUpdates) { _, update in update }
                     for key in removedVariables { values.removeValue(forKey: key) }
-                    try Self.saveVariables(.init(sessionID: current.sessionID, values: values), in: db)
+                    try Self.saveStoredVariables(current.replacing(values), in: db)
                 }
                 for row in toolState.entryUpdates.values {
                     guard row.sessionID == draft.session.id.uuidString else { throw StoryTurnError.staleCount }
@@ -1591,11 +1733,26 @@ extension LibraryStore {
                     }
                 }
                 try Task.checkCancellation()
-                return (turn, projection)
+                return (turn, projection, archived)
             }
         }
         if let hooks = draft.hookWrite { hooks.publish(restoring: projection) }
         else { projection?.publish(to: draft.session.id) }
+        // The story is durable here. Never fail or resend it because a supplemental projection failed.
+        if let archived, let prefix = draft.illustrationPrefix {
+            try? StoryImageGalleryArchive.reconcileContinuation(from: archived, prefix: prefix,
+                to: saved, sessionID: draft.session.id)
+        }
+        if draft.writesTurn, !draft.session.isPureTavern, draft.hearingFrom == nil {
+            let settings = draft.automaticEnvironment.settings()
+            if settings.enabled {
+                let local = settings.extraction.pluginVariables ? (try? storedStoryVariables(sessionID: draft.session.id)) : nil
+                let variables = local?.sceneValues(native: draft.pluginValues ?? [:], written: Set(variableUpdates.keys),
+                                                  removed: removedVariables) ?? [:]
+                _ = try? StoryWorldProcessor.record(session: draft.session, turn: saved, raw: rawSceneText,
+                                                   variables: variables, excludedTags: draft.disabledSceneTags, settings: settings)
+            }
+        }
         return saved
     }
 
@@ -1762,6 +1919,10 @@ extension LibraryStore {
         }
     }
 
+    func commitPluginWorldbookDeletion(_ review: StoryPluginWorldbookDeletion, scriptDirectory: URL? = nil) throws {
+        try StoryTurnError.protect { try review.commit(in: queue, directory: scriptDirectory) }
+    }
+
     public func saveStoryWorldBookEntry(_ entry: StoryWorldBookRecord) throws {
         try queue.write { db in
             var row = entry
@@ -1845,6 +2006,30 @@ extension LibraryStore {
         }
     }
 
+    /// The last change of time, place or cast can be much earlier than the current turn.
+    /// An explicitly adopted photo or a hand edit takes effect at the actual saved position.
+    public func currentStorySequence(sessionID: UUID) throws -> Int {
+        try queue.read { db in
+            guard let sequence = try Int.fetchOne(db, sql: """
+                SELECT COALESCE((SELECT MAX(t.sequence) FROM storyTurns t WHERE t.sessionID = s.id), 0)
+                FROM storySessions s WHERE s.id = ?
+                """, arguments: [sessionID.uuidString]) else { throw StoryTurnError.unavailableSession }
+            return sequence
+        }
+    }
+
+    func worldTip(sessionID: UUID, asReader session: StorySession? = nil) throws -> (turn: StoryTurn?, revision: Int) {
+        try queue.read { db in
+            if let session, try session.firstRestrictedSequence(in: db) != nil { throw StoryTaskProblem.notReady }
+            guard let revision = try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                                   arguments: [sessionID.uuidString]) else { throw StoryTurnError.unavailableSession }
+            let raw = try String.fetchOne(db, sql: "SELECT id FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC LIMIT 1",
+                                          arguments: [sessionID.uuidString])
+            let turn = try raw.flatMap(UUID.init(uuidString:)).map { try Self.savedTurn(sessionID: sessionID, turnID: $0, in: db) }
+            return (turn, revision)
+        }
+    }
+
     func storyAnalysisHistory(sessionID: UUID) throws -> (turns: [StoryTurn], revision: Int) {
         try StoryTurnError.protect {
             try queue.read { db in
@@ -1855,13 +2040,29 @@ extension LibraryStore {
         }
     }
 
+    // A persona change can leave the turn ID and history revision untouched.
+    // Check the same source both before spending a request and in the write transaction.
+    private static func validateStoryAnalysis(owner: StorySession, revision: Int, count: Int, in db: Database) throws {
+        guard owner.isSameCast(as: try StoryWorldBookOwnership.session(owner.id, in: db)),
+              try Int.fetchOne(db, sql: """
+                SELECT historyRevision FROM storySessions s
+                WHERE id=? AND COALESCE((SELECT MAX(sequence) FROM storyTurns WHERE sessionID=s.id),0)=?
+                """, arguments: [owner.id.uuidString, count]) == revision
+        else { throw StoryTurnError.staleCount }
+    }
+
+    func validateStoryAnalysis(owner: StorySession, revision: Int, count: Int) throws {
+        try queue.read { db in try Self.validateStoryAnalysis(owner: owner, revision: revision, count: count, in: db) }
+    }
+
     func applyStoryAnalysis(_ entries: [StoryBranchAnalysis.Entry], originals: [StoryWorldBookRecord],
                             sessionID: UUID, summary: StorySummaryDraft?, expectedTurn: StoryTurn,
-                            revision: Int, publication: StoryAnalysisPublication) throws {
+                            revision: Int, owner: StorySession, count: Int, publication: StoryAnalysisPublication,
+                            settlement: StoryStageSettlement? = nil) throws {
         try queue.write { db in
             try Task.checkCancellation()
-            guard try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
-                                   arguments: [sessionID.uuidString]) == revision,
+            try Self.validateStoryAnalysis(owner: owner, revision: revision, count: count, in: db)
+            guard owner.id == sessionID,
                   try Self.savedTurn(sessionID: sessionID, turnID: expectedTurn.id, in: db) == expectedTurn,
                   summary.map({ $0.turnID == expectedTurn.id && $0.sessionID == sessionID }) ?? true
             else { throw StoryTurnError.staleCount }
@@ -1903,8 +2104,10 @@ extension LibraryStore {
                 try db.execute(sql: "INSERT INTO storyAnalysisSummaries(turnID, text) VALUES (?, ?)",
                                arguments: [summary.turnID.uuidString, summary.text])
             }
+            try settlement?.finish(sessionID:sessionID, count:count, in:db)
             try Task.checkCancellation()
         }
+        if settlement != nil { NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:sessionID) }
         // No suspension, cancellation gap or projection on a rolled-back transaction.
         publication.publish(sessionID: sessionID, sequence: expectedTurn.sequence)
     }
@@ -2030,14 +2233,27 @@ extension LibraryStore {
     }
 
     static func variables(_ id: UUID, in db: Database) throws -> StoryVariableSnapshot {
+        try storedVariables(id, in: db).exported
+    }
+
+    func storedStoryVariables(sessionID: UUID) throws -> StoryStoredVariables {
+        try queue.read { try Self.storedVariables(sessionID, in: $0) }
+    }
+
+    static func storedVariables(_ id: UUID, in db: Database) throws -> StoryStoredVariables {
         guard let data = try Data.fetchOne(db, sql: "SELECT snapshot FROM storyVariableSnapshots WHERE sessionID = ?", arguments: [id.uuidString])
         else { return .init(sessionID: id, values: [:]) }
-        let snapshot = try JSONDecoder().decode(StoryVariableSnapshot.self, from: data)
+        let snapshot = try JSONDecoder().decode(StoryStoredVariables.self, from: data)
         guard snapshot.sessionID == id else { throw StoryTurnError.storage }
         return snapshot
     }
 
     static func saveVariables(_ snapshot: StoryVariableSnapshot, in db: Database) throws {
+        let old = try storedVariables(snapshot.sessionID, in: db)
+        try saveStoredVariables(old.replacing(snapshot.values), in: db)
+    }
+
+    static func saveStoredVariables(_ snapshot: StoryStoredVariables, in db: Database) throws {
         let data = try JSONEncoder().encode(snapshot)
         try db.execute(sql: """
             INSERT INTO storyVariableSnapshots(sessionID, snapshot) VALUES(?, ?)
@@ -2274,16 +2490,19 @@ extension LibraryStore {
                !Self.customScheduledTasks(scope: scope, defaultsSuiteName: defaultsSuiteName).contains(task) {
                 throw StoryTurnError.staleCount
             }
-            try self.publishTaskUpdates(updates, task: task, session: session, source: source,
-                                        latest: turns.last?.id, revision: history.revision)
+            let changed = try self.publishTaskUpdates(updates, task:task, session:session, source:source,
+                                                      latest:turns.last?.id, revision:history.revision, automatic:expectedTurn != nil)
+            if expectedTurn != nil, let turn = turns.last, !changed.isEmpty {
+                try? self.applyAutomaticVariables(changed, session:session, turn:turn, defaultsSuiteName:defaultsSuiteName)
+            }
             return updates
         }
     }
 
     private func publishTaskUpdates(_ updates: [String: String], task: StoryPresetScheduledTask, session: StorySession,
-                                    source: TaskSource, latest: UUID?, revision: Int) throws {
+                                    source: TaskSource, latest: UUID?, revision: Int, automatic: Bool) throws -> [String:String] {
         let sessionID = session.id
-        try queue.write { db in
+        return try queue.write { db in
             try Task.checkCancellation()
             guard session.isSameCast(as: try StoryWorldBookOwnership.session(sessionID, in: db)) else {
                 throw StoryTurnError.staleCount
@@ -2297,10 +2516,13 @@ extension LibraryStore {
             guard newest == latest?.uuidString,
                   try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?", arguments: [sessionID.uuidString]) == revision
             else { throw StoryTurnError.staleCount }
-            guard !updates.isEmpty else { return }
-            let current = try Self.variables(sessionID, in: db).values
-            try Self.saveVariables(.init(sessionID: sessionID, values: current.merging(updates) { _, new in new }), in: db)
-            guard task.archiveCallEnabled, task.archiveAutoSync else { return }
+            guard !updates.isEmpty else { return [:] }
+            let current = try Self.storedVariables(sessionID, in: db)
+            let changed = updates.filter { current.values[$0.key] != $0.value }
+            let merged = current.values.merging(updates) { _, new in new }
+            let stored = current.replacing(merged, scheduled: automatic ? Set(changed.keys) : [])
+            try Self.saveStoredVariables(stored, in: db)
+            guard task.archiveCallEnabled, task.archiveAutoSync else { return changed }
             for (tag, rule) in task.archiveEntries.sorted(by: { $0.key < $1.key }) where rule.enabled {
                 guard let text = updates["\(task.name).\(tag)"] else { continue }
                 let id = "xb:\(sessionID.uuidString):\(source.archiveNamespace):\(task.id.utf8.count):\(task.id):\(tag)"
@@ -2331,6 +2553,7 @@ extension LibraryStore {
                 try row.save(db)
             }
             try Task.checkCancellation()
+            return changed
         }
     }
 
@@ -2339,17 +2562,20 @@ extension LibraryStore {
     }
 
     public func importStoryVariables(_ snapshot: StoryVariableSnapshot) throws {
+        // Both WebKit hosts and script buttons save complete dictionaries here.
+        // An unrelated edit must not turn an unchanged task value into a new scene.
         try queue.write { try Self.saveVariables(snapshot, in: $0) }
     }
 
     /// A host command and a Quick Reply can arrive together. Merge on the database queue so
     /// that changing one key never replaces a different key saved between two actor hops.
-    public func updateStoryVariables(sessionID: UUID, mutate: @Sendable (inout [String: String]) -> Void) throws -> [String: String] {
+    public func updateStoryVariables(sessionID: UUID, mutate: @Sendable (inout [String: String]) throws -> Void) throws -> [String: String] {
         try queue.write { db in
             try Task.checkCancellation()
-            var values = try Self.variables(sessionID, in: db).values
-            mutate(&values)
-            try Self.saveVariables(.init(sessionID: sessionID, values: values), in: db)
+            let stored = try Self.storedVariables(sessionID, in: db)
+            var values = stored.values
+            try mutate(&values)
+            try Self.saveStoredVariables(stored.replacing(values), in: db)
             try Task.checkCancellation()
             return values
         }
@@ -2467,6 +2693,157 @@ extension LibraryStore {
             config.regex = try request.regex.addingNativeRules(rules.map { try $0.rule() })
             config.branchVariables[id, default: [:]].merge(local) { _, committed in committed }
             return config
+        }
+    }
+}
+
+// MARK: - Post-commit automatic assistance
+
+extension LibraryStore {
+    func registerAutomaticWork(owner: StorySession, turn: StoryTurn, rules: [StoryStageRule],
+                               settings: StoryWorldSettings?) throws -> StoryAutomaticBatch? {
+        let id = owner.id
+        let previous = try queue.read { db in try StoryAutomaticRows.load(id, in:db) }
+        let due = rules.filter { $0.interval > 0 && $0.isCurrent() }
+        let considerScene = settings.map {
+            $0.enabled && $0.strategy != .lean && (($0.people && $0.automaticPeople) || ($0.world && $0.automaticWorld))
+        } == true
+        guard considerScene || due.contains(where: { turn.sequence.isMultiple(of:$0.interval) }) ||
+                previous.contains(where: { $0.kind == .memory }) else { return nil }
+
+        let tip = try worldTip(sessionID:id)
+        guard tip.turn == turn else { throw StoryTurnError.staleCount }
+        var jobs: [StoryWorldInference.Work] = []
+        var absent = Set<String>(), archived = Set<String>()
+        // Resolve a delayed introduction from current local facts, even when the person
+        // has left the scene. Never revive a hidden or retired identity from a queue row.
+        if considerScene, let settings, let scene = try? automaticScene(sessionID:id, after:turn,
+            settings:settings, owner:owner, pending:Set(previous.compactMap(\.personID)),
+            deferredWorld:previous.contains(where: { $0.kind == .world })) {
+            jobs = scene.jobs
+            let active = Set(jobs.flatMap(\.targets))
+            for ticket in previous {
+                if let person = ticket.personID, settings.people && settings.automaticPeople {
+                    if !scene.waiting.contains(person) { archived.insert(ticket.slot) }
+                    else if !active.contains(person) { absent.insert(ticket.slot) }
+                }
+                if ticket.kind == .world, settings.world, settings.automaticWorld,
+                   !jobs.contains(where: { $0.purposes.contains(.world) }) { archived.insert(ticket.slot) }
+            }
+        }
+        let enabledSlots = Set(due.map(\.slot))
+        for ticket in previous where ticket.kind == .memory && !enabledSlots.contains(ticket.slot) {
+            archived.insert(ticket.slot)
+        }
+        let batch = StoryAutomaticBatch.plan(owner:owner, turn:turn, revision:tip.revision, settings:settings,
+                                            rules:due, previous:previous, work:jobs)
+        guard !batch.tickets.isEmpty || !absent.isEmpty || !archived.isEmpty else { return nil }
+        try queue.write { db in
+            try Self.validateStoryAnalysis(owner:owner, revision:tip.revision, count:turn.sequence, in:db)
+            try StoryAutomaticRows.register(batch, archived:archived, absent:absent, in:db)
+        }
+        NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:id)
+        if previous.contains(where: \.isSceneFailure) {
+            NotificationCenter.default.post(name:LibraryService.storyAssistanceDidChange, object:id)
+        }
+        return batch.tickets.isEmpty ? nil : batch
+    }
+
+    func currentAutomaticWork(_ batch: StoryAutomaticBatch) throws -> Set<String> {
+        try queue.read { db in
+            try Self.validateStoryAnalysis(owner:batch.owner, revision:batch.revision, count:batch.turn.sequence, in:db)
+            return try StoryAutomaticRows.current(batch, in:db)
+        }
+    }
+
+    func cancelAutomaticWork(_ batch: StoryAutomaticBatch, slots: Set<String>) throws {
+        try queue.write { db in try StoryAutomaticRows.cancel(batch, slots:slots, in:db) }
+        NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:batch.sessionID)
+        NotificationCenter.default.post(name:LibraryService.storyAssistanceDidChange, object:batch.sessionID)
+    }
+
+    func retireAutomaticScene(_ request: StoryWorldRequest, changed: Set<UUID>) throws {
+        guard !request.automatic else { return }
+        var slots = changed.intersection(request.targets).map(StoryAutomaticTicket.person)
+        if request.includesWorld { slots.append("world") }
+        guard !slots.isEmpty else { return }
+        try queue.write { db in
+            for slot in slots {
+                try db.execute(sql: "DELETE FROM storyAutomaticWork WHERE sessionID=? AND slot=?",
+                               arguments:[request.sessionID.uuidString, slot])
+            }
+        }
+        NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:request.sessionID)
+        NotificationCenter.default.post(name:LibraryService.storyAssistanceDidChange, object:request.sessionID)
+    }
+
+    func settleAutomaticWork(_ batch: StoryAutomaticBatch, slots: Set<String>,
+                             status: StoryAutomaticStatus?, attempted: Bool) throws {
+        guard !slots.isEmpty else { return }
+        try queue.write { db in
+            try StoryAutomaticRows.settle(batch, slots:slots, status:status, attempted:attempted, in:db)
+        }
+        NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:batch.sessionID)
+        // Avoid a second cast projection in every active theater on routine deferrals.
+        if batch.tickets.contains(where: { ticket in
+            slots.contains(ticket.slot) && (ticket.kind == .people || ticket.kind == .world) &&
+                (ticket.status.isFailure || status?.isFailure == true)
+        }) {
+            NotificationCenter.default.post(name:LibraryService.storyAssistanceDidChange, object:batch.sessionID)
+        }
+    }
+
+    func skipDeferredStage(_ stage: StoryPendingAssistance.Stage) throws {
+        try queue.write { db in
+            let owner = try StoryWorldBookOwnership.session(stage.sessionID, in:db)
+            guard try owner.firstRestrictedSequence(in:db) == nil else { throw StoryTaskProblem.changed }
+            try StoryAutomaticRows.skip(stage, in:db)
+        }
+        NotificationCenter.default.post(name:StoryTaskScheduler.didChange, object:stage.sessionID)
+    }
+
+    func validateAssistanceTickets(_ retry: StoryPendingAssistance.Retry) throws {
+        let rows = try queue.read { db in try StoryAutomaticRows.load(retry.sessionID, in:db) }
+        let bySlot = Dictionary(uniqueKeysWithValues:rows.map { ($0.slot, $0) })
+        guard !retry.tickets.isEmpty, retry.tickets.allSatisfy({ $0.isSceneFailure && bySlot[$0.slot] == $0 }) else {
+            throw StoryTaskProblem.changed
+        }
+    }
+
+    func pendingStoryAssistance(sessionID id: UUID, failuresOnly: Bool = false) throws -> [StoryPendingAssistance] {
+        let rows = try queue.read { db -> [StoryAutomaticTicket] in
+            let all = try StoryAutomaticRows.load(id, in:db)
+            if failuresOnly && !all.contains(where:\.isSceneFailure) { return [] }
+            let owner = try StoryWorldBookOwnership.session(id, in:db)
+            guard try owner.firstRestrictedSequence(in:db) == nil else { return [] }
+            if owner.isPureTavern { return failuresOnly ? [] : all.filter { $0.kind == .memory } }
+            return failuresOnly ? all.filter(\.isSceneFailure) : all
+        }
+        guard !rows.isEmpty else { return [] }
+        let pending = Set(rows.compactMap(\.personID))
+        var visible = Set<UUID>()
+        if !pending.isEmpty {
+            let owner = try storyCastSnapshot(id)
+            let people = StoryPeople.project(session:owner, sheets:StoryCharacterVisualStore.load(sessionID:id))
+            visible = StoryWorldInference.waitingPeople(people, ids:pending)
+        }
+        let known = rows.filter { row in row.personID.map(visible.contains) ?? true }
+        let groups = Dictionary(grouping:known, by:\.kind)
+        var seen = Set<StoryTaskKind>()
+        return known.compactMap { first in
+            guard seen.insert(first.kind).inserted else { return nil }
+            let failed = groups[first.kind, default:[]].filter(\.isSceneFailure)
+            let row = failed.first ?? first
+            var blocked: StoryPendingAssistance.Stage?
+            if row.kind == .memory, row.status == .context, let review = row.review {
+                blocked = .init(sessionID:id, slot:row.slot, origin:row.origin, review:review)
+            }
+            var item = StoryPendingAssistance(kind:row.kind, sinceTurn:row.since,
+                                              detail:row.status.detail, blockedStage:blocked)
+            if row.isSceneFailure, let token = row.review, let review = UUID(uuidString:token) {
+                item.retry = .init(sessionID:id, review:review, tickets:failed.filter { $0.review == token })
+            }
+            return item
         }
     }
 }

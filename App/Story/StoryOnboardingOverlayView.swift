@@ -19,7 +19,6 @@ struct StoryOnboardingOverlayView: View {
     @StateObject private var openingStream = StoryStreamingStore()
     @State private var errorMessage: String?
     @State private var activeTask: Task<Void, Never>?
-    @State private var atmospherePulse = 0
     @State private var inferredGenre: StoryWorldGenre = .general
 
     var body: some View {
@@ -79,7 +78,7 @@ struct StoryOnboardingOverlayView: View {
     // MARK: - Backdrop
 
     private var backdropLayer: some View {
-        StoryStyledAtmosphereCanvas(style: style, pulseToken: atmospherePulse)
+        StoryStyledAtmosphereCanvas(style: style)
             .ignoresSafeArea()
             .allowsHitTesting(false)
     }
@@ -209,7 +208,6 @@ struct StoryOnboardingOverlayView: View {
             HStack(spacing: 10) {
                 Button {
                     StoryHaptics.selection()
-                    atmospherePulse += 1
                     generateCustomOpening()
                 } label: {
                     Label("重试编撰序幕", systemImage: "arrow.clockwise")
@@ -350,12 +348,13 @@ struct StoryOnboardingOverlayView: View {
                 guard !Task.isCancelled else { return }
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
                 StoryRequestLogCenter.shared.recordSuccess(sessionID: session.id, role: .opening, durationMs: durationMs)
-                StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
-                    sessionID: updated.id,
-                    protagonistName: updated.roleName,
-                    profile: updated.profile,
-                    worldGenre: inferredGenre
-                )
+                if !updated.isPureTavern {
+                    StoryCharacterAutoPortraitCoordinator.shared.attach(service.store, sessionID: updated.id)
+                    StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
+                        sessionID: updated.id, protagonistName: updated.roleName, profile: updated.profile,
+                        worldGenre: inferredGenre, initialCast: true, openingSession: updated
+                    )
+                }
                 onOpeningReady(updated)
             } catch is CancellationError {
                 let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)

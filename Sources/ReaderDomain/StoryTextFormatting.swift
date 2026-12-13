@@ -1,5 +1,31 @@
 import Foundation
 
+/// Filter only C0/C1 noise. Formatting whitespace (including NEL), emoji
+/// joiners, combining marks, literal escape sequences and all visible text stay.
+/// Run after protocol/HTML/image parsing. Never rewrite the stored model output.
+public enum StoryProseControls {
+    private static func noise(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0...8, 14...31, 127...132, 134...159: true
+        default: false
+        }
+    }
+
+    public static func containsNoise(_ raw: String) -> Bool {
+        raw.unicodeScalars.contains(where: noise)
+    }
+
+    public static func cleaned(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars
+        guard let first = scalars.firstIndex(where: noise) else { return raw }
+        var result = String(scalars[..<first])
+        for scalar in scalars[first...] where !noise(scalar) {
+            result.unicodeScalars.append(scalar)
+        }
+        return result
+    }
+}
+
 public struct StoryThinkingSplit: Equatable, Sendable {
     public let thinking: String?
     public let prose: String

@@ -83,7 +83,10 @@ MEMBER_LIMIT = 64 * 1024 * 1024
 KNOWN = {
     'host': 'getContext getVariables replaceVariables getChatMessages setChatMessages getWorldbook getLorebookEntries getTavernRegexes getRegexedString getPreset getScriptId getCharaFilename registerMacro MacroRegistry registerSlashCommand SlashCommandParser triggerSlash setExtensionPrompt generateRaw getTokenCountAsync getApiUrl doExtrasFetch Mvu'.split(),
     'browser': 'indexedDB localStorage sessionStorage Worker SharedWorker BroadcastChannel WebSocket EventSource XMLHttpRequest fetch clipboard MutationObserver ResizeObserver'.split(),
-    'libraries': 'DOMPurify showdown JSON5 YAML jsyaml Vue React moment jQuery lodash toastr zod localforage JSZip'.split(),
+    'libraries': ('lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability '
+                  'isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle '
+                  'chalk yaml chevrotain gzipSync gzip sha256 jQuery JSZip JSON5 marked zod Vue React '
+                  'YAML jsyaml diff_match_patch toastr Cropper').split(),
 }
 IDENTIFIERS = re.compile(rb'(?<![A-Za-z0-9_$])(' +
                          b'|'.join(k.encode('ascii') for family in KNOWN.values() for k in family)
@@ -195,7 +198,15 @@ class Samples(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         text = (root / 'Sources/ReaderDomain/StoryPresetCompressedScan.swift').read_text('utf8')
         for family, names in KNOWN.items():
-            self.assertIn('private static let ' + family + ' = "' + ' '.join(names) + '"', text)
+            if family != "libraries":
+                self.assertIn('private static let ' + family + ' = "' + ' '.join(names) + '"', text)
+                continue
+            # The scanner shares the actual library names with the workshop.
+            library = (root / 'Sources/ReaderDomain/StoryTavernLibrary.swift').read_text('utf8')
+            bundled = re.search(r'static let bundled = "([^"]+)"', library)[1].split()
+            optional = re.search(r'static let suggestions = bundled \+ \[([^]]+)\]', library)[1]
+            aliases = re.search(r'let libraries = \(StoryTavernLibrary.suggestions \+ \[([^]]+)\]', text)[1]
+            self.assertEqual(names, bundled + re.findall(r'"(\w+)"', optional + aliases))
         self.assertIn('StoryTavernHelperGzip.inflateLiteral', text)
         self.assertNotIn('evaluateScript', text)
         self.assertIn('StoryPresetCompressedScan.analyze(script)',

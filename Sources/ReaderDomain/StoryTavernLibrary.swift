@@ -25,8 +25,36 @@ public struct StoryTavernLibrary: Codable, Sendable, Equatable {
     private static let prefix = "yj-shared-library::"
     public static func isLibrary(_ id: String) -> Bool { id.hasPrefix(prefix) }
 
-    public static let suggestions = "lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle chalk yaml chevrotain gzipSync gzip sha256 JSZip JSON5 jQuery marked zod Vue React"
+    /// Installed with the App. The same names can still be overridden per page.
+    public static let bundled = "lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle chalk yaml chevrotain gzipSync gzip sha256 jQuery"
         .split(separator: " ").map(String.init)
+    public static let suggestions = bundled + ["JSZip", "JSON5", "marked", "zod", "Vue", "React"]
+
+    /// Applies to the main document, not to dependencies of a child frame.
+    public static func providesInHost(_ name: String) -> Bool {
+        bundled.contains(name) || ["_", "lodash / _", "YAML", "diff_match_patch", "$", "toastr", "Cropper"].contains(name)
+    }
+
+    // Hints for the workshop, never a reason to install, enable, or reject a
+    // package. Bundles can also provide their own globals. Skip comments, literal
+    // code examples, and lookalike object properties when collecting these uses.
+    private static let sharedCalls = try! NSRegularExpression(
+        pattern: #"(?<![\w$])(?:_\s*\.\s*(?:debounce|throttle|cloneDeep|isEqual|merge|groupBy|uniqBy)|Popper\s*\.\s*createPopper|hljs\s*\.\s*highlight(?:Element|Block|Auto)?)\s*\("#
+    )
+
+    static func referencedNames(in source: String) -> [String] {
+        let matches = sharedCalls.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        let text = source as NSString
+        let names: Set<String> = Set(StoryTavernModuleSyntax.code(in: source, candidates: matches).compactMap { match in
+            switch text.character(at: match.range.location) {
+            case 95: return "lodash"
+            case 80: return "Popper"
+            case 104: return "hljs"
+            default: return nil
+            }
+        })
+        return suggestions.filter(names.contains)
+    }
 
     public static func suggestedName(for filename: String) -> String? {
         let stem = filename.lowercased().split(whereSeparator: { ".-@".contains($0) }).first.map(String.init)

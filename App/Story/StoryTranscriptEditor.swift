@@ -96,8 +96,7 @@ struct StoryTranscriptEditor: View {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("原第 \(line.turn.sequence) 幕 · \(line.byline(in: session))")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Text(verbatim: line.text)
-                                .lineLimit(4)
+                            StorySelectablePassage(title: "原第 \(line.turn.sequence) 幕", text: line.text)
                                 .foregroundStyle(line.excluded ? Color.secondary : Color.primary)
                             if line.excluded { Text("不发送").font(.caption).foregroundStyle(.secondary) }
                         }

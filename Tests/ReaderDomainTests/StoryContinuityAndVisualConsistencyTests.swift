@@ -402,9 +402,14 @@ extension StoryContinuityAndVisualConsistencyTests {
         #expect(shifted.shifts.map(\.currentTier) == [.friendly])
         #expect(Store.lastFavorabilityShifts(sessionID: id, defaults: defaults) == shifted.shifts)
         #expect(shifted.sheets.first?.favorabilityImpression == "可靠")
-        let bound = Store.bindReferenceImage(sessionID: id, characterID: old.id, name: old.name, referenceImagePath: "portrait.png", effectiveTurnIndex: 3, defaults: defaults)
+        let dir = try EPUBTestSupport.makeWorkspace(prefix: "YueJing-identity-")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let photo = dir.appendingPathComponent("portrait.png")
+        try EPUBTestSupport.pngData().write(to: photo)
+        let bound = Store.bindReferenceImage(sessionID: id, characterID: old.id, name: old.name, referenceImagePath: photo.path, effectiveTurnIndex: 3, defaults: defaults)
         let context = Store.resolveSceneVisualContext(for: "Qing in the garden", sheets: [bound])
-        #expect(context.referenceImagePaths == ["portrait.png"] && context.matchedSheets == [bound])
+        #expect(context.referenceImagePaths == [photo.path] && context.matchedSheets == [bound])
+        #expect(bound.portraitReferencePath == photo.path)
         let friend = StoryCharacterVisualSheet(name: "莲", favorabilityTier: .trusted)
         let prompt = try #require(Store.buildFavorabilityPromptBlock(sheets: [bound, friend], presentCharacters: ["Qing", "莲"], tavernVariables: ["Qing.好感度": "5"]))
         #expect(prompt.contains("莲") && !prompt.contains("青"))
@@ -422,7 +427,9 @@ extension StoryContinuityAndVisualConsistencyTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
-        let reference = dir.appendingPathComponent("old.png"), bytes = Data([1, 2, 3])
+        let reference = dir.appendingPathComponent("old.png"), bytes = try EPUBTestSupport.pngData(width: 2, height: 2)
+        let returned = try EPUBTestSupport.pngData(width: 3, height: 4)
+        let response = try JSONSerialization.data(withJSONObject: ["data": [["b64_json": returned.base64EncodedString()]]])
         try bytes.write(to: reference)
         let sheet = StoryCharacterVisualSheet(name: "青", appearanceAnchor: "silver hair", referenceImagePath: reference.path)
         let config = StoryImageModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/images/generations")!, model: "fixture")
@@ -437,36 +444,57 @@ extension StoryContinuityAndVisualConsistencyTests {
             func add(_ size: String) { seen.append(size) }
         }
         let fallback = Sizes()
-        _ = try await StoryImageGenerator.generateCharacterPortrait(for: .init(name: "Test"), stylePrompt: "ink", configuration: config, sessionID: UUID(), effectiveTurnIndex: 0, directory: dir, defaults: defaults) { request in
-            let data = try #require(request.httpBody)
-            let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let size = try #require(body["size"] as? String)
-            await fallback.add(size)
-            if size == "768x1024" { throw StoryModelTransportError.http(400) }
-            return Data(#"{"data":[{"b64_json":"BAUG"}]}"#.utf8)
-        }
+        _ = try await StoryImageGenerator.generateCharacterPortrait(
+            for: .init(name: "Test"), stylePrompt: "ink", configuration: config, sessionID: UUID(),
+            effectiveTurnIndex: 0, directory: dir, defaults: defaults, allowSizeFallback: true,
+            fetch: { request in
+                #expect(request.httpMethod == "POST" && request.url == config.endpoint)
+                #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                let data = try #require(request.httpBody)
+                let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let size = try #require(body["size"] as? String)
+                await fallback.add(size)
+                if size == "768x1024" { throw StoryModelTransportError.http(400) }
+                return response
+            }
+        )
         #expect(await fallback.seen == ["768x1024", "1024x1024"])
         let denied = Sizes()
         do {
-            _ = try await StoryImageGenerator.generateCharacterPortrait(for: .init(name: "Denied"), stylePrompt: "ink", configuration: config, sessionID: UUID(), effectiveTurnIndex: 0, directory: dir, defaults: defaults) { _ in
-                await denied.add("call"); throw StoryModelTransportError.http(403)
-            }
+            _ = try await StoryImageGenerator.generateCharacterPortrait(
+                for: .init(name: "Denied"), stylePrompt: "ink", configuration: config, sessionID: UUID(),
+                effectiveTurnIndex: 0, directory: dir, defaults: defaults,
+                fetch: { request in
+                    #expect(request.httpMethod == "POST" && request.url == config.endpoint)
+                    #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                    await denied.add("call")
+                    throw StoryModelTransportError.http(403)
+                }
+            )
             Issue.record("Unexpected success for denied portrait")
         } catch StoryModelTransportError.http(403) { }
         #expect(await denied.seen == ["call"])
-        let result = try await StoryImageGenerator.generateCharacterPortrait(for: sheet, stylePrompt: "ink", configuration: config, sessionID: id, effectiveTurnIndex: 5, directory: dir, defaults: defaults) { request in
-            let data = try #require(request.httpBody)
-            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let refs = json["reference_images"] as? [String] ?? []
-            #expect(json["size"] as? String == "768x1024")
-            await attempts.record(refs)
-            #expect((json["prompt"] as? String)?.contains("silver hair") == true)
-            if !refs.isEmpty { throw StoryModelTransportError.http(422) }
-            return Data(#"{"data":[{"b64_json":"BAUG"}]}"#.utf8)
-        }
+        let result = try await StoryImageGenerator.generateCharacterPortrait(
+            for: sheet, stylePrompt: "ink", configuration: config, sessionID: id, effectiveTurnIndex: 5,
+            directory: dir, defaults: defaults, method: .retainIdentity, allowTextFallback: true,
+            fetch: { request in
+                #expect(request.httpMethod == "POST" && request.url == config.endpoint)
+                #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                let data = try #require(request.httpBody)
+                let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let refs = json["reference_images"] as? [String] ?? []
+                #expect(json["size"] as? String == "768x1024")
+                await attempts.record(refs)
+                #expect((json["prompt"] as? String)?.contains("silver hair") == true)
+                if !refs.isEmpty { throw StoryModelTransportError.http(422) }
+                return response
+            }
+        )
         let attachments = await attempts.attachments
-        #expect(attachments == [["data:image/png;base64,AQID"], []])
-        #expect(result.imageData == Data([4, 5, 6]))
+        #expect(attachments == [["data:image/png;base64," + bytes.base64EncodedString()], []])
+        #expect(result.imageData == returned)
+        let receipt = try #require(result.updatedSheet.portrait.accepted?.referenceReceipt)
+        #expect(receipt.requested == 1 && receipt.sent == 1 && !receipt.accepted && receipt.rejectedStatus == 422)
         #expect(StoryImageGenerator.loadReferenceImageData(from: [result.savedPath, reference.path]) == [result.imageData, bytes])
         #expect(result.updatedSheet.referenceImagePath == result.savedPath && result.updatedSheet.effectiveTurnIndex == 5)
         #expect(StoryCharacterVisualStore.load(sessionID: id, defaults: defaults) == [result.updatedSheet])

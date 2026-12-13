@@ -295,9 +295,11 @@ public struct StoryPluginTranscriptReview: Sendable {
             correction = projection
             if let updated, updated != edited.envelope {
                 let json = try JSONEncoder().encode(updated)
-                try db.execute(sql: "UPDATE storyTurns SET messageJSON=? WHERE sessionID=? AND id=?",
-                               arguments: [json, id.uuidString, edited.id.uuidString])
-                guard db.changesCount == 1 else { throw StoryTurnError.staleCount }
+                let changed = try StoryAutomaticRows.updatingMetadata(sessionID:id, from:edited.sequence, in:db) {
+                    try db.execute(sql: "UPDATE storyTurns SET messageJSON=? WHERE sessionID=? AND id=?",
+                                   arguments: [json, id.uuidString, edited.id.uuidString])
+                }
+                guard changed else { throw StoryTurnError.staleCount }
             }
         case .remove(let original):
             guard try StoryReplyRows.alternatives(original.sequence, sessionID: id, in: db).isEmpty else {

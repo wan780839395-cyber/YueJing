@@ -35,6 +35,8 @@ class Integration(unittest.TestCase):
         self.fixture.setUp()
         self.db = self.fixture.db
         self.sql = self.db.execute
+        for version in (25, 26, 27):
+            history.migrate(self.db, version)
 
     def test_migrated_database_can_prepare_every_static_story_statement(self):
         files = set()
@@ -49,6 +51,221 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.sql('PRAGMA integrity_check').fetchone(), ('ok',))
         self.assertFalse(self.sql('PRAGMA foreign_key_check').fetchall())
         print(f'Prepared {total} static story queries across {len(files)} source files.')
+
+    @staticmethod
+    def store_method(method):
+        source = (history.DOMAIN / 'LibraryStore.swift').read_text('utf-8')
+        return source.split('func ' + method + '(', 1)[1].split('    }\n\n', 1)[0]
+
+    def store_query(self, method, prefix):
+        block = self.store_method(method)
+        matches = [query for path, _, query in statements()
+                   if path == 'LibraryStore.swift' and query in block and query.startswith(prefix)]
+        self.assertEqual(len(set(matches)), 1, method)
+        return matches[0]
+
+    def test_pending_work_recovers_oldest_origin_and_rejects_late_receipts(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        retry = production('AutomaticWork', 'UPDATE storyAutomaticWork SET status=')
+        finish = production('AutomaticWork', 'DELETE FROM storyAutomaticWork WHERE sessionID=? AND slot=? AND review=')
+        with self.db:
+            self.sql(put, ('p', 'person.1', 't1', 'queued', 'r1'))
+            self.sql(put, ('p', 'world', 't1', 'queued', 'r1'))
+            self.sql(retry, ('partial', 1, 'p', 'world', 'r1'))
+            self.sql(put, ('p', 'world', 't2', 'queued', 'r2'))
+            self.sql(put, ('p', 'person.1', 't2', 'queued', 'r2'))
+            self.sql(put, ('p', 'stage.hash', 't2', 'queued', 'r2'))
+            self.sql(retry, ('budget', None, 'p', 'world', 'r2'))
+            self.sql(finish, ('p', 'person.1', 'r2'))
+            self.assertEqual(self.sql(finish, ('p', 'world', 'r1')).rowcount, 0)
+            self.assertEqual(self.sql(retry, ('changed', 2, 'p', 'world', 'r1')).rowcount, 0)
+        self.db.close()
+        self.fixture.open()
+        self.db = self.fixture.db
+        self.sql = self.db.execute
+        self.assertEqual(self.sql(read, ('p',)).fetchall(), [
+            ('world', 'budget', 1, 1, 't1', 'r2'), ('stage.hash', 'queued', None, 2, 't2', 'r2')])
+        with self.assertRaisesRegex(RuntimeError, 'cancel'), self.db:
+            self.sql(finish, ('p', 'world', 'r2'))
+            raise RuntimeError('cancel')
+        self.assertEqual(len(self.sql(read, ('p',)).fetchall()), 2)
+        with self.db:
+            self.sql(finish, ('p', 'stage.hash', 'r2'))
+            self.sql(finish, ('p', 'world', 'r2'))
+        self.assertEqual(self.sql(read, ('p',)).fetchall(), [])
+
+    def test_capacity_skip_protects_newer_reviews_siblings_and_committed_story(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        skip = production('AutomaticWork', 'DELETE FROM storyAutomaticWork WHERE status=?')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        before = self.sql('SELECT * FROM storyTurns ORDER BY sequence').fetchall()
+        with self.db:
+            self.sql(put, ('p', 'stage.3.a', 't1', 'context', 'v1'))
+            self.sql(put, ('p', 'world', 't1', 'budget', 'v1'))
+            self.sql(put, ('p', 'stage.5.b', 't2', 'context', 'v2'))
+            self.sql(put, ('p', 'stage.3.a', 't2', 'queued', 'v2'))
+            for group, key, origin, rev in [('p', 'stage.3.a', 't1', 'v1'), ('p', 'stage.3.a', 't1', 'v2'),
+                                             ('q', 'stage.5.b', 't2', 'v2'), ('p', 'stage.5.b', 't1', 'v2')]:
+                self.assertEqual(self.sql(skip, ('context', group, key, origin, rev)).rowcount, 0)
+            accepted = ('context', 'p', 'stage.5.b', 't2', 'v2')
+            self.assertEqual(self.sql(skip, accepted).rowcount, 1)
+            self.assertEqual(self.sql(skip, accepted).rowcount, 0)
+        self.assertEqual([r[0] for r in self.sql(read, ('p',))], ['stage.3.a', 'world'])
+        self.assertEqual(before, self.sql('SELECT * FROM storyTurns ORDER BY sequence').fetchall())
+
+    def test_waiting_cancellation_follows_the_same_need_across_review_only(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        live = production('AutomaticWork', 'SELECT slot FROM storyAutomaticWork')
+        cancel = production('AutomaticWork', 'DELETE FROM storyAutomaticWork WHERE sessionID=? AND slot=? AND turnID=')
+        slots = lambda token: {row[0] for row in self.sql(live, ('p', token))}
+        with self.db:
+            self.sql(put, ('p', 'person.1', 't1', 'queued', 'older'))
+            self.sql(put, ('p', 'person.1', 't2', 'queued', 'newer'))
+            self.sql(put, ('p', 'world', 't2', 'queued', 'newer'))
+            self.assertEqual(slots('older'), set())
+            self.assertEqual(slots('newer'), {'person.1', 'world'})
+            self.assertEqual(self.sql(cancel, ('p', 'person.1', 't1')).rowcount, 1)
+            self.assertEqual(slots('newer'), {'world'})
+            self.sql(put, ('p', 'person.1', 't2', 'queued', 'other'))
+            self.assertEqual(self.sql(cancel, ('p', 'person.1', 't1')).rowcount, 0)
+            self.assertEqual(slots('other'), {'person.1'})
+
+    def test_pending_work_is_branch_owned_and_follows_replacement_and_rewind(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        absent = production('AutomaticWork', 'UPDATE storyAutomaticWork SET review=')
+        with self.db:
+            self.sql(history.INSERT, ('q', None, None, '另一分支', 'original', '小满', '', '', 3))
+            self.sql(history.TURN, ('q1', 'q', 1, '行动', '另一条线', '另一条线'))
+            self.sql(put, ('q', 'world', 'q1', 'queued', 'qreview'))
+            self.sql(put, ('p', 'world', 't1', 'queued', 'r1'))
+            self.sql(put, ('p', 'stage.hash', 't2', 'queued', 'r1'))
+            self.sql(put, ('p', 'person.1', 't2', 'queued', 'r1'))
+            self.sql(absent, ('r2', 'absent', 'p', 'person.1'))
+        with self.assertRaises(sqlite3.IntegrityError), self.db:
+            self.sql(put, ('p', 'wrong-branch', 'q1', 'queued', 'r2'))
+        with self.assertRaises(sqlite3.IntegrityError), self.db:
+            self.sql("UPDATE storyAutomaticWork SET turnID='q1' WHERE sessionID='p'")
+        self.assertIn(('person.1', 'absent', None, 2, 't2', 'r2'), self.sql(read, ('p',)).fetchall())
+        with self.db:
+            self.sql("UPDATE storyTurns SET action=action WHERE id='t2'")
+            self.assertEqual(len(self.sql(read, ('p',)).fetchall()), 3)
+            self.sql("UPDATE storyTurns SET action='回头' WHERE id='t2'")
+            self.assertEqual(self.sql(read, ('p',)).fetchall(), [('world', 'queued', None, 1, 't1', 'r1')])
+            self.sql(put, ('p', 'person.2', 't2', 'queued', 'r3'))
+            self.sql("DELETE FROM storyTurns WHERE id='t2'")
+            self.assertEqual(self.sql(read, ('p',)).fetchall(), [('world', 'queued', None, 1, 't1', 'r1')])
+            self.sql("DELETE FROM storySessions WHERE id='p'")
+        self.assertEqual(self.sql(read, ('p',)).fetchall(), [])
+        self.assertEqual(self.sql(read, ('q',)).fetchall(), [('world', 'queued', None, 1, 'q1', 'qreview')])
+        self.assertFalse(self.sql("PRAGMA foreign_key_check").fetchall())
+
+    def test_director_or_variable_only_edits_restore_reminders_without_authorizing_old_inputs(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        live = production('AutomaticWork', 'SELECT slot FROM storyAutomaticWork')
+        restore = production('AutomaticWork', 'INSERT OR IGNORE INTO storyAutomaticWork(')
+        annotate = self.store_query('attachStoryIllustration', 'UPDATE storyTurns SET narration=')
+        variable = production('MessageVariables', 'UPDATE storyTurns SET messageJSON=')
+        for name in ('MessageVariables', 'PluginTranscript'):
+            self.assertIn('StoryAutomaticRows.updatingMetadata(', history.source(name))
+        self.assertIn('StoryAutomaticRows.updatingMetadata(', self.store_method('attachStoryIllustration'))
+        with self.db:
+            self.sql(history.TURN, ('t3', 'p', 3, '翻页', '雨声', '雨声'))
+            self.sql(put, ('p', 'world', 't2', 'budget', 'r0'))
+            self.sql(put, ('p', 'person.1', 't3', 'budget', 'r0'))
+        for index, (query, args) in enumerate([
+                (annotate, ('雨声 [img: rain]', 'p', 't3', '雨声 [img: rain]')),
+                (variable, (b'{"variables":{"color":"blue"}}', 'p', 't3', 3))]):
+            with self.db:
+                held = [row for row in self.sql(read, ('p',)) if row[3] >= 3]
+                self.assertEqual(self.sql(query, args).rowcount, 1)
+                self.assertEqual(self.sql(read, ('p',)).fetchall(), [('world', 'budget', None, 2, 't2', 'r0')])
+                for slot, _, attempt, _, origin, _ in held:
+                    self.sql(restore, ('p', slot, origin, 'changed', attempt, 'r' + str(index + 1)))
+                self.assertEqual(self.sql(live, ('p', 'r0')).fetchall(), [('world',)])
+                self.assertEqual(self.sql(live, ('p', 'r' + str(index + 1))).fetchall(), [('person.1',)])
+        self.assertFalse(self.sql(live, ('p', 'r1')).fetchall())
+        self.assertEqual(self.sql(read, ('p',)).fetchall()[-1], ('person.1', 'changed', None, 3, 't3', 'r2'))
+
+    def test_pending_work_before_the_edit_is_kept_but_later_slots_are_retired(self):
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        self.sql(history.TURN, ('t3', 'p', 3, '继续', '旧线', '旧线'))
+        for index in range(1, 4):
+            self.sql(put, ('p', 'person.' + str(index), 't' + str(index), 'queued', 'r1'))
+        with self.db:
+            self.sql("UPDATE storyTurns SET messageJSON=? WHERE id='t2'", (b'{}',))
+        self.assertEqual(self.sql(read, ('p',)).fetchall(), [('person.1', 'queued', None, 1, 't1', 'r1')])
+        with self.db:
+            self.sql(put, ('p', 'world', 't3', 'queued', 'r2'))
+            self.sql("DELETE FROM storyTurns WHERE id='t2'")
+        self.assertEqual(self.sql(read, ('p',)).fetchall(), [('person.1', 'queued', None, 1, 't1', 'r1')])
+
+    def test_portrait_position_follows_local_turns_and_distinguishes_empty_from_deleted(self):
+        position = self.store_query('currentStorySequence', 'SELECT COALESCE')
+        self.sql(history.INSERT, ('q', None, None, '空档', 'original', '小满', '', '', 3))
+        self.assertEqual(self.sql(position, ('q',)).fetchone(), (0,))
+        self.assertEqual(self.sql(position, ('p',)).fetchone(), (2,))
+        self.sql(history.TURN, ('other-3', 'q', 3, '行动', '另一条线', '另一条线'))
+        self.assertEqual(self.sql(position, ('q',)).fetchone(), (3,))
+        self.assertEqual(self.sql(position, ('p',)).fetchone(), (2,))
+        self.sql("DELETE FROM storyTurns WHERE sessionID='q'")
+        self.assertEqual(self.sql(position, ('q',)).fetchone(), (0,))
+        self.sql("DELETE FROM storySessions WHERE id='q'")
+        self.assertIsNone(self.sql(position, ('q',)).fetchone())
+
+    def test_stage_analysis_uses_the_original_revision_and_entire_committed_tail(self):
+        validation = self.store_query('validateStoryAnalysis', 'SELECT historyRevision')
+        self.sql(history.INSERT, ('j', None, None, '整理', 'original', '小满', '', '', 3))
+        self.sql(history.TURN, ('j1', 'j', 1, '过桥', '雨桥', '雨桥'))
+        self.sql(history.TURN, ('j2', 'j', 2, '歇息', '山门', '山门'))
+        original = self.sql(validation, ('j', 2)).fetchone()[0]
+        self.assertIsNone(self.sql(validation, ('j', 1)).fetchone())
+        self.sql("UPDATE storyTurns SET narration='旧线已被改写' WHERE sessionID='j' AND sequence=1")
+        changed = self.sql(validation, ('j', 2)).fetchone()[0]
+        self.assertGreater(changed, original)
+        self.sql(history.TURN, ('j3', 'j', 3, '动作', '下一幕', '下一幕'))
+        self.assertIsNone(self.sql(validation, ('j', 2)).fetchone())
+        self.assertIsNotNone(self.sql(validation, ('j', 3)).fetchone())
+        self.assertIsNone(self.sql(validation, ('missing', 0)).fetchone())
+
+    def test_queued_shot_and_world_job_can_detect_same_slot_rewrites_and_rewind(self):
+        check = self.store_method('isCurrentIllustrationSource')
+        self.assertIn('Self.illustrationSource(sessionID, source.sequence, in: db)', check)
+        self.assertIn('source.identifies(current) && source.contentDigest == current.contentDigest', check)
+        prose = self.store_query('illustrationSource', 'SELECT narration')
+        revision = self.store_query('worldTip', 'SELECT historyRevision')
+        tip = self.store_query('worldTip', 'SELECT id FROM storyTurns')
+        self.sql(history.INSERT, ('q', None, None, '分支', 'original', '小满', '', '', 3))
+        self.sql(history.TURN, ('q1', 'q', 1, '继续', '雨桥', '雨桥'))
+        self.sql(history.TURN, ('q2', 'q', 2, '继续', '山门', '山门'))
+        old = self.sql(revision, ('q',)).fetchone()[0]
+        self.assertEqual(self.sql(tip, ('q',)).fetchone(), ('q2',))
+        self.assertEqual(self.sql(prose, ('q', 1)).fetchone(), ('雨桥', 'q1', 1, '继续', None))
+        self.sql("UPDATE storyTurns SET narration='雪桥' WHERE id='q1'")
+        self.assertGreater(self.sql(revision, ('q',)).fetchone()[0], old)
+        self.assertEqual(self.sql(prose, ('q', 1)).fetchone(), ('雪桥', 'q1', 1, '继续', None))
+        self.sql("UPDATE storyTurns SET messageJSON=? WHERE id='q1'", (b'{"speakerName":"new speaker"}',))
+        self.assertEqual(self.sql(prose, ('q', 1)).fetchone(),
+                         ('雪桥', 'q1', 1, '继续', b'{"speakerName":"new speaker"}'))
+        self.assertEqual(self.sql(prose, ('p', 1)).fetchone()[:3], ('小满拿着钥匙。', 't1', 1))
+        self.assertEqual(self.sql(tip, ('q',)).fetchone(), ('q2',))
+        self.sql("DELETE FROM storyTurns WHERE id='q2'")
+        self.assertEqual(self.sql(tip, ('q',)).fetchone(), ('q1',))
+        self.assertIsNone(self.sql(prose, ('q', 2)).fetchone())
+        self.assertEqual(self.sql(tip, ('p',)).fetchone(), ('t2',))
+
+    def test_director_reads_preceding_moments_in_order_and_never_the_future_or_a_neighbor(self):
+        preceding = self.store_query('storyIllustrationContext', 'SELECT id, sequence')
+        self.sql(history.INSERT, ('q', None, None, '分支', 'original', '小满', '', '', 3))
+        self.sql(history.TURN, ('q1', 'q', 1, '继续', '不在此线', '不在此线'))
+        self.sql(history.TURN, ('t3', 'p', 3, '继续', '未来', '未来'))
+        self.assertEqual([row[0] for row in self.sql(preceding, ('p', 3))], ['t2', 't1'])
+        self.assertEqual([row[0] for row in self.sql(preceding, ('p', 2))], ['t1'])
+        self.assertEqual(self.sql(preceding, ('p', 1)).fetchall(), [])
+        self.assertEqual([row[0] for row in self.sql(preceding, ('q', 99))], ['q1'])
 
     def test_extension_metadata_projection_and_tip_follow_cutoff_not_activity_at_tip(self):
         get = production('TavernChatMetadata', 'SELECT chatHeader,browserMetadata')

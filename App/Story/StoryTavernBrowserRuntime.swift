@@ -188,6 +188,23 @@ final class StoryWorldbookApprovals {
     }
 
     func confirmPrimary(_ review: StoryPluginWorldbookBinding, sessionID: UUID) async -> Bool {
+        await confirm(title: "核对讲者主书", message: review.message, sessionID: sessionID,
+                      kind: .speakerBook, action: "仅在本局绑定")
+    }
+
+    func confirmDeletion(_ review: StoryPluginWorldbookDeletion, sessionID: UUID) async -> Bool {
+        await confirm(title: "删除整本世界书？", message: review.message, sessionID: sessionID,
+                      kind: .worldbookDeletion, action: "删除本局这本书")
+    }
+
+    func confirmImport(_ notice: StoryPluginContentImport.Notice, session: StorySession) async -> Bool {
+        let message = "本局 \(session.bookTitle) · \(session.characterName)\n\n" + notice.message
+        return await confirm(title: notice.title, message: message, sessionID: session.id,
+                             kind: .contentImport, action: notice.action)
+    }
+
+    private func confirm(title: String, message: String, sessionID: UUID,
+                         kind: StoryHostPopupRequest.Kind, action: String) async -> Bool {
         let request = UUID()
         waiting.insert(request)
         let accepted: Bool = await withTaskCancellationHandler {
@@ -195,8 +212,8 @@ final class StoryWorldbookApprovals {
                 guard !Task.isCancelled else { continuation.resume(returning: false); return }
                 StoryHostPopupCenter.shared.enqueue(.init(
                     id: request, sessionID: sessionID, presentWhenInteractive: true,
-                    title: "核对讲者主书", message: review.message, kind: .speakerBook,
-                    defaultInput: "", okTitle: "仅在本局绑定", cancelTitle: "不修改"
+                    title: title, message: message, kind: kind,
+                    defaultInput: "", okTitle: action, cancelTitle: kind == .contentImport ? "取消" : "不修改"
                 ) { ok, _ in continuation.resume(returning: ok) })
             }
         } onCancel: {
@@ -228,7 +245,7 @@ enum StoryTavernBrowserRuntime {
             return #"<meta http-equiv="Content-Security-Policy" content="default-src https: blob: data: yuejing-st:; script-src 'unsafe-inline' 'unsafe-eval' https: blob: data: yuejing-st:; style-src 'unsafe-inline' https: blob: data: yuejing-st:; connect-src https: wss: blob: data: yuejing-st:; form-action https:; base-uri 'none'">"#
         }
         if allowExternal { return "" }
-        return #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: yuejing-st:; worker-src blob:; style-src 'unsafe-inline' blob: yuejing-st:; img-src data: blob: yuejing-st:; font-src data: blob: yuejing-st:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">"#
+        return #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: yuejing-st:; worker-src blob:; frame-src about: blob: data: yuejing-st:; style-src 'unsafe-inline' blob: yuejing-st:; img-src data: blob: yuejing-st:; font-src data: blob: yuejing-st:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">"#
     }
 
     static func permitsChildNavigation(to url: URL?, externalOnBoot: Bool) -> Bool {
@@ -257,6 +274,8 @@ enum StoryTavernBrowserRuntime {
         let shared = quickReplies.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
         return payload([
             "quickReplies": shared,
+            "builtinScripts": StoryTavernFrameLibrary.scriptAddresses,
+            "chatAlias": state[StoryTavernCharacterReview.titleKey]?["name"] as? String ?? "",
             "session": sessionID.uuidString, "preset": preset.summary.id, "automatic": enabled, "manual": !automatic,
             "extras": extras,
             "toolMode": StoryTavernToolModeSettings.isEnabled(),
@@ -297,8 +316,8 @@ enum StoryTavernBrowserRuntime {
 
     // Script IDs have structured array keys. This binding is branch state
     // outside their namespace, including when a new book has no entries yet.
-    private static let chatBookKey = "yuejing.worldbook.chat"
-    private static let localBookKey = "yuejing.worldbook.local"
+    private static let chatBookKey = StoryTavernScriptState.chatBookKey
+    private static let localBookKey = StoryTavernScriptState.localBookKey
 
     @MainActor private static func bookBridge(rows: [StoryWorldBookRecord], sessionID: UUID,
                                                workspace: StoryTavernHookWorkspace?) -> StoryTavernWorldbookBridge {
@@ -406,6 +425,18 @@ enum StoryTavernBrowserRuntime {
         return try StoryPluginWorldbookBinding(bridge: bridge, session: session, name: name, replacing: previous)
     }
 
+    @MainActor static func deletionReview(
+        _ request: [String: Any], service: LibraryService, session: StorySession
+    ) async throws -> StoryPluginWorldbookDeletion {
+        guard Set(request.keys).isSubset(of: ["type", "callId", "pageID", "session", "name"]),
+              let name = request["name"] as? String,
+              request["session"] as? String == session.id.uuidString else { throw ConfigurationError.unavailable }
+        let rows = try await visibleBooks(service, sessionID: session.id, session: session)
+        try Task.checkCancellation()
+        let bridge = bookBridge(rows: rows, sessionID: session.id, workspace: nil)
+        return try StoryPluginWorldbookDeletion(bridge: bridge, session: session, name: name)
+    }
+
     @MainActor static func worldbook(_ service: LibraryService?, sessionID: UUID, name: String,
                                      entries: [[String: Any]]?, session: StorySession? = nil,
                                      workspace: StoryTavernHookWorkspace? = nil, bindChatBook: Bool = false,
@@ -509,8 +540,12 @@ enum StoryTavernBrowserRuntime {
         }
     }
 
-    static func issue(_ kind: String?) -> String {
-        switch kind {
+    static func issue(_ kind: String?, reason: String? = nil) -> String {
+        if kind == "load", let reason,
+           ["missingLodash", "missingPopper", "missingHighlight"].contains(reason) {
+            return issue(reason)
+        }
+        return switch kind {
         case "binding": "该任务尚未授权本机模型"
         case "library": "共享库加载失败或未提供指定导出。请核对浏览器版本、文件格式与导出名。"
         case "dependency": "缺少已启用的扩展依赖，或存在循环依赖"
@@ -524,6 +559,9 @@ enum StoryTavernBrowserRuntime {
         case "interceptor": "未找到清单声明的拦截器，或拦截器运行失败"
         case "command": "此快捷命令尚无宿主处理器"
         case "macro": "插件宏执行异常。旧版宏失败时可能返回空文本。"
+        case "missingLodash": "此页面没有找到内置 lodash 的全局变量 _。请重新打开面板。若启用了自选库，请核对它的导出名和加载顺序。"
+        case "missingPopper": "此页面没有找到内置 Popper。请重新打开面板，并核对是否有同名自选库覆盖。"
+        case "missingHighlight": "此页面没有找到内置代码高亮组件 hljs。请重新打开面板，并核对是否有同名自选库覆盖。"
         case "load": "扩展入口或任务脚本加载失败"
         case "tool": "工具注册或执行失败"
         case "request": "请求处理脚本失败，已停止本次请求"
@@ -644,18 +682,42 @@ enum StoryTavernBrowserRuntime {
       'use strict';
       const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
       const helper = window.TavernHelper;
+      // A panel may attach classic scripts programmatically. Match the same
+      // exact unversioned URLs as HTML, without changing fetch, requests
+      // with an integrity hash, modules, worker URLs or any other scripts.
+      const scriptPrototype=window.HTMLScriptElement?.prototype;
+      const srcProperty=scriptPrototype && Object.getOwnPropertyDescriptor(scriptPrototype,'src');
+      if (config.builtinScripts && srcProperty?.configurable && srcProperty.set) {
+        const embedded=new Map(Object.entries(config.builtinScripts));
+        Object.defineProperty(scriptPrototype,'src',{...srcProperty,set(value){
+          const local=typeof value==='string' && embedded.get(value);
+          const classic=local && ['', 'text/javascript', 'application/javascript'].includes(this.type.trim().toLowerCase());
+          srcProperty.set.call(this,classic && !this.hasAttribute('integrity') ? local : value);
+        }});
+      }
       const getContext = window.SillyTavern.getContext.bind(window.SillyTavern);
+      // Present rich dialogs in the visible WebView. When only the background
+      // page exists, ordinary prompts still use the session's native queue.
+      let panelPresented=!!config.manual;
+      const onPanelDismiss=new Set();
+      function setPanelPresented(value) {
+        panelPresented=!!value;
+        if(!panelPresented)for(const close of [...onPanelDismiss])close();
+      }
+      window.addEventListener?.('pagehide',()=>setPanelPresented(false));
+      const contextExtras = Object.create(null);
       const ctx = getContext(), events = ctx.eventSource, types = ctx.event_types || {};
       // The installer projects named ES imports to lexical bindings. Refresh
       // those imports from module getters, without searching script bodies
       // for references or passing a host object into extension callbacks.
       const bindingListeners=new Map(['this_chid','name1','name2','user_avatar','is_group_generating','online_status',
-        'streamingProcessor','is_send_press','isChatSaving'].map(key=>[key,new Set()]));
+        'streamingProcessor','is_send_press','isChatSaving','shouldWIAddPrompt'].map(key=>[key,new Set()]));
       const refreshingBindings=new Set();
       const taskBindingStops=new Map();
       window.addEventListener?.('pagehide',event=>{
         if (event?.persisted) return;
         for (const listeners of bindingListeners.values()) listeners.clear();
+        for(const stops of taskBindingStops.values())for(const stop of stops)stop();
         taskBindingStops.clear();
       },{once:true});
       function watchHostValue(key,read) {
@@ -790,13 +852,20 @@ enum StoryTavernBrowserRuntime {
       const reservedMetadata=new Set(['variables','world_info','lastInContextMessageId','integrity','__proto__','prototype','constructor']);
       const customMetadata=obj=>Object.fromEntries(Object.entries(obj).filter(([k])=>!reservedMetadata.has(k)));
       const readMetadata=()=>copy(customMetadata(metadata));
+      let refreshPanelNotices, discardSwipePreview;
       let checkpoint={revision:'',data:{}},queuedMetadata=null,metadataWrite=null,metadataEpoch=0;
       function decodeMetadata(raw) {
         if (typeof raw?.revision!=='string' || typeof raw.json!=='string') return null;
         const data=JSON.parse(raw.json);
         return dictionary(data)?{revision:raw.revision,data:customMetadata(data)}:null;
       }
-      const showMetadata=data=>showValues(metadata,data,reservedMetadata);
+      let refreshBranchTags;
+      const showMetadata=data=>{
+        showValues(metadata,data,reservedMetadata);
+        refreshPanelNotices?.();
+        refreshBranchTags?.(data);
+        refreshHostBindings('shouldWIAddPrompt');
+      };
       window.__yjReceiveMetadata=raw=>{
         if (!raw || raw.revision===checkpoint.revision) return;
         const incoming=decodeMetadata(raw);
@@ -1211,6 +1280,7 @@ enum StoryTavernBrowserRuntime {
         });
         chat.length=0;
         for (const row of next) chat.push(row);
+        discardSwipePreview?.();
         captureTranscript();
         window.__yjSyncChatDOM?.(chat);
       };
@@ -1441,39 +1511,262 @@ enum StoryTavernBrowserRuntime {
       Object.assign(helper,unscoped);
       Object.assign(window,unscoped);
       function variableScope(type) {
-        const get=key=>unscoped.getVariable(key,{type});
-        const set=(key,value)=>unscoped.setVariable(key,value,{type});
+        const get=(key,args)=>typedVariable(type,key,args);
+        const set=(key,value,args)=>args?.index===undefined ? unscoped.setVariable(key,value,{type}) :
+          setTypedVariable(type,key,value,args);
         const add=(key,value)=>{
-          const before=get(key) ?? 0;
+          const before=get(key);
+          if(typeof before==='string' && before.trimStart().startsWith('[')){
+            let list;
+            try{list=JSON.parse(before);}catch(_){}
+            if(Array.isArray(list)){list.push(value);set(key,JSON.stringify(list));return list;}
+          }
           return set(key,Number.isFinite(Number(value)) && Number.isFinite(Number(before))?
-            Number(before)+Number(value):String(before)+String(value));
+            Number(before)+Number(value):String(before||'')+String(value));
         };
-        return {get,set,add,has:key=>get(key)!==undefined,increment:key=>add(key,1),decrement:key=>add(key,-1),
-          delete:key=>unscoped.deleteVariable(key,{type}).delete_occurred};
+        const inc=key=>add(key,1),dec=key=>add(key,-1);
+        const del=key=>unscoped.deleteVariable(key,{type}).delete_occurred;
+        const has=key=>!!usableKey(key) && unscoped.getVariable(key,{type})!==undefined;
+        return {get,set,add,has,inc,dec,del,increment:inc,decrement:dec,delete:del};
       }
       const variables={local:variableScope('chat'),global:variableScope('global')};
-      const eventOn = (name,fn) => {
-        const stop = events.on(name,fn);
-        const off = typeof stop === 'function' ? stop : ()=>events.off(name,fn);
-        off.stop = off;
-        return off;
-      };
-      const eventOnce = (name,fn) => {
-        const stop = events.once(name,fn);
-        const off = typeof stop === 'function' ? stop : ()=>events.off(name,fn);
-        off.stop = off;
-        return off;
-      };
-      events.makeLast = (name,fn)=>{events.off(name,fn);return events.on(name,fn);};
-      const eventAPI = {
-        eventOn,eventOnce, eventEmit:(...args)=>events.emit(...args),
-        eventRemoveListener:(name,fn)=>events.off(name,fn),
-        eventMakeFirst:(name,fn)=>{events.off(name,fn);return events.makeFirst(name,fn);},
-        eventMakeLast:events.makeLast, eventClearEvent:name=>events.off(name),
-        getButtonEvent:name=>'xb_script_btn_' + String(name || '')
-      };
-      // Manual host emit() delegates to its original helper, so retain that method.
-      if (!window.__stEventSource) delete eventAPI.eventEmit;
+      // Native pages share a single registry across the context, imported
+      // modules and helper globals. A standalone emitter owns its own table.
+      const nativeEventHost=!!events.__yjBusMode;
+      function canonicalEventName(value) {
+        const name=value==null?'':String(value);
+        if(name==='chat_changed')return 'chat_id_changed';
+        if(name==='generation_after_commands')return 'GENERATION_AFTER_COMMANDS';
+        return name;
+      }
+      function EventEmitter(replay=[]) {
+        installEmitter(this,replay,null);
+      }
+      function installEmitter(source,replay,mode) {
+        const table=source.events ||= Object.create(null);
+        const entries=new Map(), cached=new Map(), replayNames=new Set(replay);
+        const trusted=mode?new Set(Object.values(types)):null;
+        const startup=name=>name==='app_ready' || name==='app_initialized';
+        const replayable=name=>replayNames.has(name) && (!mode || startup(name));
+        const keyOf=mode?canonicalEventName:value=>value==null?'':String(value);
+        const relayName=key=>key==='chat_id_changed'?'chat_changed':
+          key==='GENERATION_AFTER_COMMANDS'?'generation_after_commands':key;
+        const trace=(key,count,failed)=>{
+          if(!mode || !count || key==='stream_token_received')return;
+          post({type:'eventReceipt',event:trusted.has(key)?relayName(key):'custom',listeners:count,failed});
+        };
+        function subscribe(name,handler,placement) {
+          const key=keyOf(name);
+          if(!key || typeof handler!=='function')return noop;
+          const list=table[key] ||= [];
+          if(!entries.has(key))entries.set(key,new Set());
+          const group=entries.get(key);
+          const reorder=placement==='first' || placement==='last';
+          if(reorder || mode) {
+            const active=[...group].find(row=>row.fn===handler &&
+              (reorder || row.once===(placement==='once')));
+            if(active) {
+              if(reorder) {
+                const index=list.indexOf(active.invoke);
+                if(index!==-1)list.splice(index,1);
+                if(placement==='first')list.unshift(active.invoke);else list.push(active.invoke);
+              }
+              return active.stop;
+            }
+          }
+          const item={fn:handler,once:placement==='once',invoke:handler};
+          function stop() {
+            if(!group.delete(item))return;
+            const index=list.indexOf(item.invoke);
+            if(index!==-1)list.splice(index,1);
+            if(!group.size && entries.get(key)===group)entries.delete(key);
+          }
+          item.stop=stop.stop=stop.unsubscribe=stop;
+          Object.defineProperty(stop,'active',{get:()=>group.has(item)});
+          if(item.once) {
+            let called=false;
+            item.invoke=function(...args) {
+              if(called)return;
+              called=true;
+              stop();
+              return handler.apply(source,args);
+            };
+            item.invoke.listener=handler;
+          }
+          group.add(item);
+          if(placement==='first')list.unshift(item.invoke);else list.push(item.invoke);
+          if(replayable(key) && cached.has(key)) {
+            const failed=()=>trace(key,1,1);
+            try {Promise.resolve(item.invoke.apply(source,cached.get(key))).catch(failed);}
+            catch (_) {failed();}
+          }
+          return stop;
+        }
+        function remove(name,handler,firstOnly=false) {
+          const key=keyOf(name), group=entries.get(key);
+          if(!group)return;
+          if(handler!=null && typeof handler!=='function')return;
+          for(const entry of [...group]) {
+            if(handler && entry.fn!==handler && entry.invoke!==handler && entry.fn.listener!==handler)continue;
+            entry.stop();
+            if(firstOnly)break;
+          }
+          if(handler==null)delete table[key];
+        }
+        function noop() {}
+        noop.stop=noop.unsubscribe=noop;
+        const relayed=new Set(['message_received','message_sent','message_swiped','message_deleted',
+          'message_edited','message_updated','character_message_rendered','user_message_rendered',
+          'generation_started','generation_ended','chat_id_changed']);
+        function announce(key,args) {
+          if(replayable(key))cached.set(key,args);
+          if(mode!=='resident')return;
+          // Private lifecycle events stay local. The inline reader receives
+          // a message index or an opaque chat identifier, never prompt data.
+          if(relayed.has(key)) {
+            const arg=args[0];
+            post({type:'inlineEvent',event:relayName(key),args:typeof arg==='number'||typeof arg==='string'?[arg]:[]});
+          } else if(key && !trusted.has(key) && !Object.values(types).includes(key)) {
+            try {post({type:'inlineEvent',event:key,args});} catch (_) {}
+          }
+        }
+        async function deliver(name,args) {
+          const key=keyOf(name), list=(table[key] || []).slice();
+          let failed=0;
+          for(const fn of list) {
+            try {await fn.apply(source,args);} catch (_) {failed++;}
+          }
+          trace(key,list.length,failed);
+        }
+        // Despite its historical name emitAndWait starts every listener in
+        // the same turn. Only the error receipt waits for returned promises.
+        function emitAndWait(name,...args) {
+          const key=keyOf(name), list=(table[key] || []).slice(), pending=[];
+          let failed=0;
+          for(const fn of list) {
+            try {
+              const result=fn.apply(source,args);
+              if(result && typeof result.then==='function')pending.push(Promise.resolve(result).catch(()=>{failed++;}));
+            } catch (_) {failed++;}
+          }
+          announce(key,args);
+          if(pending.length)void Promise.all(pending).then(()=>trace(key,list.length,failed));
+          else trace(key,list.length,failed);
+        }
+        Object.assign(source,{autoFireAfterEmit:replayNames,autoFireLastArgs:cached,
+          on:(name,fn)=>subscribe(name,fn,'on'),once:(name,fn)=>subscribe(name,fn,'once'),
+          makeFirst:(name,fn)=>subscribe(name,fn,'first'),makeLast:(name,fn)=>subscribe(name,fn,'last'),
+          off:(name,fn)=>remove(name,fn),removeListener:(name,fn)=>{if(typeof fn==='function')remove(name,fn,true);},
+          async emit(name,...args) {
+            const key=keyOf(name);
+            await deliver(key,args);
+            announce(key,args);
+            if(mode==='manual')return true;
+          },emitAndWait});
+        // Incoming relay is a page implementation detail. Scoped script
+        // facades must not copy an unguarded delivery route.
+        if(mode==='resident')Object.defineProperty(source,'deliver',{value:deliver});
+      }
+      if(events.__yjBusMode) {
+        const mode=events.__yjBusMode;
+        delete events.__yjBusMode;
+        Object.assign(types,{APP_INITIALIZED:'app_initialized',APP_READY:'app_ready',
+          CHAT_CHANGED:'chat_id_changed',GENERATION_AFTER_COMMANDS:'GENERATION_AFTER_COMMANDS',
+          CHAT_LOADED:'chatLoaded',CHARACTER_DELETED:'characterDeleted',
+          CHARACTER_MANAGEMENT_DROPDOWN:'charManagementDropdown',SMOOTH_STREAM_TOKEN_RECEIVED:'stream_token_received'});
+        // Standard names also identify non-public events. Accept subscription
+        // without inventing a native action for features that are not present.
+        for(const token of [
+          'MESSAGE_SENT MESSAGE_RECEIVED MESSAGE_SWIPED MESSAGE_UPDATED MESSAGE_EDITED MESSAGE_DELETED',
+          'MESSAGE_FILE_EMBEDDED MESSAGE_SWIPE_DELETED MESSAGE_REASONING_EDITED MESSAGE_REASONING_DELETED',
+          'MORE_MESSAGES_LOADED IMPERSONATE_READY GENERATION_STARTED GENERATION_STOPPED GENERATION_ENDED',
+          'SD_PROMPT_PROCESSING EXTENSION_SETTINGS_LOADED EXTENSIONS_FIRST_LOAD GROUP_UPDATED MOVABLE_PANELS_RESET',
+          'SETTINGS_LOADED SETTINGS_UPDATED SETTINGS_LOADED_BEFORE SETTINGS_LOADED_AFTER MAIN_API_CHANGED',
+          'CHATCOMPLETION_MODEL_CHANGED CHATCOMPLETION_SOURCE_CHANGED CHAT_COMPLETION_SETTINGS_READY',
+          'CHAT_COMPLETION_PROMPT_READY TEXT_COMPLETION_SETTINGS_READY OAI_PRESET_IMPORT_READY OAI_PRESET_EXPORT_READY',
+          'OAI_PRESET_CHANGED_BEFORE OAI_PRESET_CHANGED_AFTER PRESET_CHANGED PRESET_RENAMED PRESET_DELETED PRESET_RENAMED_BEFORE',
+          'WORLDINFO_SETTINGS_UPDATED WORLDINFO_UPDATED WORLD_INFO_ACTIVATED WORLDINFO_SCAN_DONE WORLDINFO_ENTRIES_LOADED WORLDINFO_FORCE_ACTIVATE',
+          'CHARACTER_EDITOR_OPENED CHARACTER_EDITED CHARACTER_PAGE_LOADED CHARACTER_GROUP_OVERLAY_STATE_CHANGE_BEFORE',
+          'CHARACTER_GROUP_OVERLAY_STATE_CHANGE_AFTER CHARACTER_FIRST_MESSAGE_SELECTED CHARACTER_DUPLICATED CHARACTER_RENAMED',
+          'CHARACTER_RENAMED_IN_PAST_CHAT CHARACTER_MESSAGE_RENDERED FORCE_SET_BACKGROUND OPEN_CHARACTER_LIBRARY',
+          'CHAT_CREATED CHAT_DELETED CHAT_RENAMED GROUP_CHAT_DELETED GROUP_CHAT_CREATED GENERATE_AFTER_COMBINE_PROMPTS',
+          'GROUP_MEMBER_DRAFTED GROUP_WRAPPER_STARTED GROUP_WRAPPER_FINISHED ONLINE_STATUS_CHANGED STREAM_REASONING_DONE',
+          'FILE_ATTACHMENT_DELETED MEDIA_ATTACHMENT_DELETED IMAGE_SWIPED ITEMIZED_PROMPTS_LOADED ITEMIZED_PROMPTS_SAVED ITEMIZED_PROMPTS_DELETED',
+          'CONNECTION_PROFILE_LOADED CONNECTION_PROFILE_CREATED CONNECTION_PROFILE_DELETED CONNECTION_PROFILE_UPDATED',
+          'TOOL_CALLS_RENDERED TOOL_CALLS_PERFORMED SECRET_WRITTEN SECRET_DELETED SECRET_ROTATED SECRET_EDITED',
+          'PERSONA_CHANGED PERSONA_CREATED PERSONA_UPDATED PERSONA_RENAMED PERSONA_DELETED TTS_JOB_STARTED TTS_AUDIO_READY TTS_JOB_COMPLETE'
+        ].join(' ').split(' '))types[token] ??= token.toLowerCase();
+        installEmitter(events,[types.APP_INITIALIZED,types.APP_READY],mode);
+      }
+      window.__stScriptModule.EventEmitter=EventEmitter;
+      function helperEvents(active,receiver=()=>events) {
+        const scoped=typeof active==='function', owned=new Map();
+        const enabled=()=>!scoped || active();
+        const unsubscribe=(name,fn)=>{
+          if(nativeEventHost)name=canonicalEventName(name);
+          const group=owned.get(name);
+          if(group)for(const [callback,record] of [...group])if(!fn || callback===fn)record.stop();
+          if(!scoped && (!group || fn && !group.has(fn)))events.off?.(name,fn);
+        };
+        function subscribe(name,fn,method) {
+          function empty(){}
+          empty.stop=empty.unsubscribe=empty;
+          if(nativeEventHost)name=canonicalEventName(name);
+          if(!enabled() || typeof fn!=='function' || !name)return empty;
+          if(!owned.has(name))owned.set(name,new Map());
+          const group=owned.get(name);
+          const existing=group.get(fn);
+          if(existing && existing.unsubscribe?.active!==false) {
+            if(method==='makeFirst' || method==='makeLast') {
+              const result=events[method]?.(name,existing.wrapped);
+              if(typeof result==='function')existing.unsubscribe=result;
+            }
+            return existing.stop;
+          }
+          const record={};
+          function stop() {
+            if(group.get(fn)!==record)return;
+            group.delete(fn);
+            if(!group.size && owned.get(name)===group)owned.delete(name);
+            if(record.unsubscribe)record.unsubscribe();
+            else events.off?.(name,record.wrapped);
+          }
+          record.stop=stop.stop=stop.unsubscribe=stop;
+          record.wrapped=scoped || method==='once'?function(...args) {
+            if(!enabled() || (method==='once' && group.get(fn)!==record))return;
+            if(method==='once')stop();
+            return fn.apply(receiver(),args);
+          }:fn;
+          if(record.wrapped!==fn)record.wrapped.listener=fn;
+          group.set(fn,record);
+          const register=events[method] || events.on;
+          const result=register.call(events,name,record.wrapped);
+          if(typeof result==='function')record.unsubscribe=result;
+          return stop;
+        }
+        const getButtonEvent=name=>'xb_script_btn_' + String(name || '');
+        return {
+          eventOn:(name,fn)=>subscribe(name,fn,'on'),eventOnce:(name,fn)=>subscribe(name,fn,'once'),
+          eventMakeFirst:(name,fn)=>subscribe(name,fn,'makeFirst'),eventMakeLast:(name,fn)=>subscribe(name,fn,'makeLast'),
+          eventOnButton:(name,fn)=>subscribe(getButtonEvent(name),fn,'on'),getButtonEvent,
+          eventEmit:(...args)=>enabled()?events.emit(...args):Promise.resolve(),
+          eventEmitAndWait:(...args)=>{
+            if(!enabled())return;
+            if(typeof events.emitAndWait==='function')events.emitAndWait(...args);
+            else void Promise.resolve(events.emit(...args)).catch(()=>report('event','host'));
+          },
+          eventOff:unsubscribe,eventRemoveListener:(name,fn)=>{if(typeof fn==='function')unsubscribe(name,fn);},
+          eventClearEvent:name=>unsubscribe(name),
+          eventClearListener:fn=>{
+            if(typeof fn!=='function')return;
+            for(const group of owned.values())group.get(fn)?.stop();
+          },
+          eventClearAll:()=>{
+            for(const group of [...owned.values()])for(const {stop} of [...group.values()])stop();
+          }
+        };
+      }
+      const eventAPI=helperEvents();
       Object.assign(helper,eventAPI);
       Object.assign(window,eventAPI,{tavern_events:types,iframe_events:types,eventSource:events,event_types:types});
       const refs = tasks.map(task=>({task,scope:task.scope || 'preset'}));
@@ -1550,7 +1843,7 @@ enum StoryTavernBrowserRuntime {
         for (const row of [edits,edits.x?.LittleWhiteBox,edits.LittleWhiteBox]) {
           if (!row || typeof row!=='object') continue;
           for (const k of ['id','name','commands','browserSource','scope','helper','assignedProfileID',
-                           'automaticModelCallsAllowed','requiresModelBinding','hasModel','autoRuns']) delete row[k];
+                           'automaticModelCallsAllowed','requiresModelBinding','hasModel','modelBinding','autoRuns']) delete row[k];
           if (!target.autoEnabled && row.autoEnabled) return false;
         }
         merge(target,edits);
@@ -2184,11 +2477,9 @@ enum StoryTavernBrowserRuntime {
       };
       helper.triggerSlash = window.triggerSlash = window.STscript = window.stscript = s=>slash(s,null);
       Object.assign(window,slashAPI);
-      // Imported macros have page lifetime. Both generations of the upstream
-      // registration API write the same case-insensitive table.
-      // Library providers load using ordinary extension ordering. A missing
-      // library stays absent so plugins can use their own fallback. Never
-      // synthesize a sanitizer, a renderer, or a network-backed module.
+      // The bundled browser libraries are lazy. A local library explicitly
+      // enabled by the player wins and retains its original load ordering.
+      const bundled=window.__yjTavernLibraries;
       const libraryNames=['lodash','Fuse','DOMPurify','hljs','localforage','Handlebars','css','Bowser',
         'DiffMatchPatch','Readability','isProbablyReaderable','SVGInject','showdown','moment','seedrandom',
         'Popper','droll','morphdom','slideToggle','chalk','yaml','chevrotain','gzipSync','gzip','sha256',
@@ -2200,26 +2491,31 @@ enum StoryTavernBrowserRuntime {
         if (own(supplied,key)) return supplied[key];
         if (!knownLibraries.has(key)) return undefined;
         const alias=libraryAliases[key];
-        return window[key] ?? (alias ? window[alias] : undefined);
+        return window[key] ?? (alias ? window[alias] : undefined) ?? bundled?.get(key);
       };
+      const hasLibrary=key=>own(supplied,key) || bundled?.has(key) || resolveLibrary(key)!=null;
       const libraries=new Proxy(supplied,{
         get:(_,key)=>resolveLibrary(key),
         set:(_,key,value)=>Reflect.set(supplied,key,value),
-        has:(_,key)=>own(supplied,key) || resolveLibrary(key)!=null,
+        has:(_,key)=>hasLibrary(key),
         ownKeys:()=>[...new Set([...Reflect.ownKeys(supplied),
-          ...libraryNames.filter(key=>Object.isExtensible(supplied) && resolveLibrary(key)!=null)])],
+          ...libraryNames.filter(key=>Object.isExtensible(supplied) && hasLibrary(key))])],
         getOwnPropertyDescriptor(_,key){
           return Object.getOwnPropertyDescriptor(supplied,key) ??
-            (Object.isExtensible(supplied) && resolveLibrary(key)!=null?
+            (Object.isExtensible(supplied) && hasLibrary(key)?
               {configurable:true,enumerable:true,get:()=>resolveLibrary(key)}:undefined);
         }
       });
       function initLibraryShims(target=window) {
         for (const key of libraryNames) {
-          const value=resolveLibrary(key);
-          if (value==null) continue;
           const name=libraryAliases[key] || key;
-          if (!(name in target)) target[name]=value;
+          if (name in target) continue;
+          if (bundled?.has(key)) {
+            bundled.expose(target,name,target===window ? ()=>bundled.get(key) : ()=>resolveLibrary(key));
+          } else {
+            const value=resolveLibrary(key);
+            if (value!=null) target[name]=value;
+          }
         }
       }
       window.SillyTavern.libs=libraries;
@@ -2544,16 +2840,7 @@ enum StoryTavernBrowserRuntime {
       }
       function installFrame(frame,scoped,args) {
         const target=frame.realm;
-        for(const name of ['eventOn','eventOnce','eventMakeFirst','eventMakeLast']) {
-          const register=scoped[name];
-          if (typeof register!=='function') continue;
-          scoped[name]=(...values)=>{
-            if (!frame.active()) return ()=>{};
-            const stop=register(...values);
-            if (typeof stop==='function') frame.stops.add(stop);
-            return stop;
-          };
-        }
+        frame.stops.add(scoped.eventClearAll);
         const exported={...scoped,...args};
         for(const key of ['window','globalThis','parent']) delete exported[key];
         for(const [key,value] of Object.entries(exported)) {
@@ -2581,44 +2868,29 @@ enum StoryTavernBrowserRuntime {
           '__stAuthorsNoteModule',
           '__stToolsModule',
           '__stPopupModule',
+          '__stFormatterModule',
+          '__stLoaderModule',
+          '__stActionLoaderModule',
+          '__stMutexModule',
           '__stPowerUserModule',
           '__stUtilsModule',
+          '__stI18nModule',
+          '__stTokenizersModule',
+          '__stReasoningModule',
+          '__stSSEModule',
+          '__stTemplatesModule',
           '__stRegexModule',
           '__stSlashModule',
           '__stMacrosModule']) {
           if (key in window) target[key]=window[key];
         }
         initLibraryShims(target);
-        target.eventSource={...events,on:scoped.eventOn,once:scoped.eventOnce,
-          makeFirst:scoped.eventMakeFirst,makeLast:scoped.eventMakeLast};
-        const frameModules=new Map();
+        target.eventSource=args.eventSource;
+        installScopedImports(args,frame);
         target.__yjWatchHostValue=(key,read)=>{
           if (!frame.active()) return;
           const stop=watchHostValue(key,read);
           if (stop) frame.stops.add(stop);
-        };
-        for(const [key,props] of Object.entries({
-          __stScriptModule:{getContext:args.getContext,eventSource:target.eventSource,
-            processCommands:args.getContext().processCommands,
-            generateQuietPrompt:args.generateQuietPrompt,executeSlashCommands:args.executeSlashCommands,
-            executeSlashCommandsWithOptions:args.executeSlashCommandsWithOptions},
-          __stExtensionsModule:{getContext:args.getContext},
-          __stRequestModule:{ChatCompletionService:args.getContext().ChatCompletionService},
-          __stContextModule:{getContext:args.getContext,default:args.getContext},
-          __stSlashModule:{executeSlashCommands:args.executeSlashCommands,executeSlashCommandsWithOptions:args.executeSlashCommandsWithOptions}
-        })) {
-          const shared=window[key];
-          if(!shared)continue;
-          const module=Object.defineProperties({},Object.getOwnPropertyDescriptors(shared));
-          Object.assign(module,props);
-          target[key]=module;
-          frameModules.set(shared,module);
-        }
-        target.__yjImportHost=async address=>{
-          if(!frame.active())throw new DOMException('Aborted','AbortError');
-          const result=await window.__yjImportHost(address);
-          if(!frame.active())throw new DOMException('Aborted','AbortError');
-          return frameModules.get(result) || result;
         };
         if (window.fetch) target.fetch=(...values)=>frame.active()?window.fetch(...values):
           Promise.reject(new DOMException('Aborted','AbortError'));
@@ -2630,14 +2902,58 @@ enum StoryTavernBrowserRuntime {
           try {Object.defineProperty(target,key,{configurable:true,get:()=>window[key]});} catch (_) {}
         }
       }
+      function installScopedImports(args,frame) {
+        // Parent aliases and static and dynamic imports must retain the same
+        // service and task identity as the script's own getContext().
+        const modules=new Map(), current=args.getContext();
+        for(const [key,props] of Object.entries({
+          __stScriptModule:{getContext:args.getContext,eventSource:current.eventSource,
+            processCommands:current.processCommands,generateRawData:current.generateRawData,
+            sendGenerationRequest:current.sendGenerationRequest,sendStreamingRequest:current.sendStreamingRequest,
+            generateQuietPrompt:args.generateQuietPrompt,executeSlashCommands:args.executeSlashCommands,
+            executeSlashCommandsWithOptions:args.executeSlashCommandsWithOptions},
+          __stExtensionsModule:{getContext:args.getContext},
+          __stRequestModule:{ChatCompletionService:current.ChatCompletionService,
+            TextCompletionService:current.TextCompletionService},
+          __stOpenAIModule:{sendOpenAIRequest:completionSender(current.ChatCompletionService)},
+          __stContextModule:{getContext:args.getContext,default:args.getContext},
+          __stSlashModule:{executeSlashCommands:args.executeSlashCommands,executeSlashCommandsWithOptions:args.executeSlashCommandsWithOptions}
+        })) {
+          const shared=window[key];
+          if(!shared)continue;
+          const module=Object.defineProperties({},Object.getOwnPropertyDescriptors(shared));
+          Object.assign(module,props);
+          args[key]=module;
+          if(frame)frame.realm[key]=module;
+          modules.set(shared,module);
+        }
+        args.__yjImportHost=async address=>{
+          if(frame && !frame.active())throw abortError();
+          const result=await window.__yjImportHost(address);
+          if(frame && !frame.active())throw abortError();
+          return modules.get(result) || result;
+        };
+        if(frame)frame.realm.__yjImportHost=args.__yjImportHost;
+      }
       async function execute(item,src) {
         if (item.manual) window.__xbManualRunTasks['task:'+item.id] = Date.now();
         {
           const aliases=variableAPI(item);
           const frame=helperFrame(item,src);
-          const owner=frame?{...item,frameActive:frame.active}:item;
+          // A display-only helper needs no request controller. All requests
+          // opened by one frame share its cancellation lifetime.
+          let lifetime;
+          const owner=frame?{...item,frameActive:frame.active,get frameSignal() {
+            if(!lifetime) {
+              lifetime=new AbortController();
+              if(frame.active())frame.stops.add(()=>lifetime.abort());
+              else lifetime.abort();
+            }
+            return lifetime.signal;
+          }}:item;
           const script=(s,options)=>frame && !frame.active()?Promise.reject(new Error('Inactive script')):slash(s,owner,options);
           const scopedChatService=chatServiceFor(owner);
+          const scopedModels=contextModelAPI(scopedChatService,owner,frame?.realm.document);
           const generateRaw=opts=>{
             if (frame && !frame.active()) return Promise.reject(new Error('Inactive script'));
             if (Array.isArray(opts?.prompt))return structuredGeneration(opts,owner);
@@ -2648,13 +2964,20 @@ enum StoryTavernBrowserRuntime {
             return taskGeneration({type:'generateRaw',taskID:item.id,scope:item.scope,prompt:o.prompt || o.user_input || o.quiet_prompt || '',
                          systemPrompt:o.system_prompt || o.systemPrompt || '',messages},item,o.id,frame?.active);
           };
-          const scoped={...helper,...aliases,triggerSlash:script,generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
+          let listenerActive=frame?.active || (()=>true);
+          const listeners=item.commands || item.helper?helperEvents(()=>listenerActive(),()=>source):null;
+          const source=listeners?{...events,on:listeners.eventOn,once:listeners.eventOnce,
+            off:listeners.eventOff,removeListener:listeners.eventRemoveListener,
+            makeFirst:listeners.eventMakeFirst,makeLast:listeners.eventMakeLast,
+            emit:listeners.eventEmit,emitAndWait:listeners.eventEmitAndWait}:events;
+          const scoped={...helper,...aliases,...listeners,triggerSlash:script,generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
           const ownSlash={executeSlashCommands:script,processCommands:message=>processCommands(message,script),
               executeSlashCommandsWithOptions:(s,options)=>frame && !frame.active()?
                 Promise.reject(new Error('Inactive script')):slashResult(s,owner,options)};
-          const context=()=>({...baseContext(),...aliases,...ownSlash,ChatCompletionService:scopedChatService,eventSource:frame?.realm.eventSource || events,
+          const context=()=>({...baseContext(),...aliases,...ownSlash,...scopedModels,
+                             ChatCompletionService:scopedChatService,eventSource:source,
                              generateRaw,generateQuietPrompt:generateRaw});
-          const args={...aliases,...ownSlash,TavernHelper:scoped,STscript:script,stscript:script,triggerSlash:script,
+          const args={...aliases,...ownSlash,...listeners,eventSource:source,TavernHelper:scoped,STscript:script,stscript:script,triggerSlash:script,
                       getContext:context,SillyTavern:{...window.SillyTavern,getContext:context},
                       generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
           // Script callbacks keep their own helper across awaits. The shared window
@@ -2663,10 +2986,12 @@ enum StoryTavernBrowserRuntime {
             // Scheduled scripts are compiled again for each run. Release the
             // previous run's imported bindings without retiring other tasks
             // or the persistent extension modules on this page.
-            if (!frame && item.commands) {
+            if (!frame) {
               const key=contextKey(item.scope,item.id), stops=new Set();
               for (const stop of taskBindingStops.get(key) || []) stop();
               taskBindingStops.set(key,stops);
+              listenerActive=()=>taskBindingStops.get(key)===stops;
+              stops.add(listeners.eventClearAll);
               args.__yjWatchHostValue=(name,read)=>{
                 if (taskBindingStops.get(key)!==stops) return;
                 const stop=watchHostValue(name,read);
@@ -2680,15 +3005,22 @@ enum StoryTavernBrowserRuntime {
                 return existing && existing!==sharedStatus?existing:localStatus;
               }});
             }
-            const viewFor = realm => new Proxy(realm,{
-              get(target,key) {
-                if (frame && (key==='top' || (target===window && ['window','globalThis','self'].includes(key)))) return args.parent;
-                if (own(args,key)) return args[key];
-                const value=Reflect.get(target,key,target);
-                return typeof value==='function' && !value.prototype ? value.bind(target) : value;
-              },
-              set(target,key,value) {return Reflect.set(target,key,value,target);}
-            });
+            // Keep callback identity across repeated reads of window.fn. A
+            // fresh bound function per access defeats both off and dedup.
+            const viewFor = realm => {
+              const bindings=new WeakMap();
+              return new Proxy(realm,{
+                get(target,key) {
+                  if (frame && (key==='top' || (target===window && ['window','globalThis','self'].includes(key)))) return args.parent;
+                  if (own(args,key)) return args[key];
+                  const value=Reflect.get(target,key,target);
+                  if(typeof value!=='function' || value.prototype)return value;
+                  if(!bindings.has(value))bindings.set(value,value.bind(target));
+                  return bindings.get(value);
+                },
+                set(target,key,value) {return Reflect.set(target,key,value,target);}
+              });
+            };
             args.window=viewFor(frame?.realm || window);
             args.globalThis=args.window;
             if (frame) args.parent=viewFor(window);
@@ -2696,6 +3028,7 @@ enum StoryTavernBrowserRuntime {
           }
           try {
             if (frame) installFrame(frame,scoped,args);
+            else if(item.commands || item.helper)installScopedImports(args,null);
             const gzip=item.helper && /\bDecompressionStream\b/.test(src) && /\bgzip\b/.test(src);
             if (gzip) {
               try {await setupGzip(frame,item);}
@@ -2718,12 +3051,14 @@ enum StoryTavernBrowserRuntime {
         }
       }
 
-      function registerFunctionTool(def) {
+      function registerFunctionTool(def,description,parameters,action) {
+        if(typeof def==='string')def={name:def,description,parameters,action};
         if (!def || !def.name || typeof def.action !== 'function') throw new Error('Missing tool handler');
         tools.set(String(def.name),def);
       }
       function unregisterFunctionTool(name) {return tools.delete(String(name));}
-      const toolAPI={registerFunctionTool,unregisterFunctionTool,isToolCallingSupported:()=>config.toolMode!==false,
+      const toolAPI={registerFunctionTool,unregisterFunctionTool,
+                     isToolCallingSupported:settings=>config.toolMode!==false && settings?.function_calling!==false,
                      getFunctionTools:()=>Array.from(tools.values())};
       const localPrompts=Object.create(null), trackedPrompts=new Set();
       function changeExtensionPrompt(id,action,item) {
@@ -2887,6 +3222,7 @@ enum StoryTavernBrowserRuntime {
       // original speaker. Never consult a plugin-edited group membership.
       const roster=characters.map(row=>({row,avatar:row.avatar,name:row.name}));
       let selectedID=chid, selectedName, groupGeneration=null;
+      let characterRevision=0, characterPageRetired=false, confirmedUserName, receiveCharacterEpoch;
       function rosterMember(index) {
         const entry=roster[index];
         if (entry && characters[index]===entry.row && entry.row.avatar===entry.avatar &&
@@ -2894,17 +3230,19 @@ enum StoryTavernBrowserRuntime {
       }
       const selectedCharacter=()=>rosterMember(selectedID)?.row;
       function hasBoundCharacterSelection() {
-        return selectedID===chid && (!roster.length || !!rosterMember(chid));
+        return !characterPageRetired && selectedID===chid && (!roster.length || !!rosterMember(chid));
       }
       function currentCharacterName() {
         return selectedName ?? getContext().name2 ?? roster[chid]?.name ?? '';
       }
       function resetCharacterSelection() {
+        characterRevision++;
         selectedID=chid;
         selectedName=undefined;
-        refreshHostBindings('this_chid','name2');
+        refreshHostBindings('this_chid','name2','shouldWIAddPrompt');
       }
       function setCharacterId(value) {
+        characterRevision++;
         if (value===undefined) {
           selectedID=undefined;
           selectedName='';
@@ -2918,7 +3256,7 @@ enum StoryTavernBrowserRuntime {
           selectedID=index===chid?chid:String(index);
           selectedName=index===chid?undefined:entry.name;
         }
-        refreshHostBindings('this_chid','name2');
+        refreshHostBindings('this_chid','name2','shouldWIAddPrompt');
       }
       function setCharacterName(value) {
         const entry=rosterMember(selectedID);
@@ -2973,11 +3311,15 @@ enum StoryTavernBrowserRuntime {
             return Promise.reject(new Error('No write permission for this character field'));
           const deleted=value===UNSET_VALUE;
           const next=deleted?undefined:copy(value);
+          const selection=characterRevision;
           const before=pendingFields.get(key) || Promise.resolve();
           const operation=before.then(async()=>{
+            if(selection!==characterRevision || !hasBoundCharacterSelection())
+              throw new Error('The character changed before the field was submitted');
             const reply=await call({type:'writeCardField',avatar:fixedAvatar,fingerprint:signature,
               field:key,revision:own(revisions,key)?revisions[key]:'',deleted,...(deleted?{}:{value:next})});
-            if(!reply?.revision)throw new Error('Field not saved');
+            if(!reply?.revision || selection!==characterRevision || !hasBoundCharacterSelection())
+              throw new Error('The character field was not confirmed for this page');
             revisions[key]=reply.revision;
             if(reply.deleted)delete data[key];
             else data[key]=copy(reply.value);
@@ -2991,6 +3333,13 @@ enum StoryTavernBrowserRuntime {
       const worldInfo={globalSelect:catalog.global,charLore:[]};
       const worldInfoCache=new Map(), awaitingBinding=new Set();
       const loadedWorldbooks=new WeakMap(), convertedWorldbooks=new WeakSet();
+      function setWorldInfoButtonClass(id,forceValue) {
+        if (id===undefined && forceValue===undefined) return;
+        const world=characters[id]?.data?.extensions?.world;
+        const active=forceValue===undefined?!!world && catalog.names.includes(world):!!forceValue;
+        for(const key of ['set_character_world','world_button'])
+          document.getElementById?.(key)?.classList?.toggle('world_set',active);
+      }
       // This is the local speaker's projection, not a server character
       // editor. Its controls never choose the native target or carry a card.
       const speakerBookAvatar=config.catalog?.speakerBookAvatar;
@@ -3032,6 +3381,7 @@ enum StoryTavernBrowserRuntime {
           node.setAttribute('data-chid',String(chid));
           if (typeof window.$==='function') window.$(node)?.data?.('chid',String(chid));
         }
+        setWorldInfoButtonClass(chid);
         return true;
       }
       function select_selected_character(id,{switchMenu=true}={}) {
@@ -3096,7 +3446,7 @@ enum StoryTavernBrowserRuntime {
             token.name!==boundChatBook || token.name!==metadata[METADATA_KEY] || !!groupId!==group) return null;
         if (group ? request?.id!==config.session :
             !token.avatar || token.avatar!==characters[chid]?.avatar || request?.avatar_url!==token.avatar ||
-              request?.file_name!==config.session) return null;
+              (request?.file_name!==config.session && (!config.chatAlias || request?.file_name!==config.chatAlias))) return null;
         bindingReceipt=null;
         const result=await readCatalog();
         if (result?.confirmedChatBinding!==token.name || result.chat?.[0]!==token.name ||
@@ -3130,6 +3480,41 @@ enum StoryTavernBrowserRuntime {
         await events.emit(types.WORLDINFO_UPDATED,name,data);
         return true;
       }
+      const deletingBooks=new Set();
+      async function deleteWorldInfo(name) {
+        if (typeof name!=='string' || !name || !catalog.names.includes(name) || !config.session ||
+            !hasBoundCharacterSelection() || config.manual || readOnlyHistory || deletingBooks.has(name) ||
+            saving.has(name) || [catalog.global,catalog.character,catalog.persona].some(group=>group.includes(name)))
+          return false;
+        deletingBooks.add(name);
+        try {
+          // Only the active native panel can review an entire book. The
+          // receipt names the committed target. No JS flags bypass that review.
+          const result=await call({type:'deleteWorldInfo',session:config.session,name});
+          if (result?.deleted!==name) return false;
+          worldInfoCache.delete(name);
+          awaitingBinding.delete(name);
+          if (bindingReceipt?.name===name) bindingReceipt=null;
+          if (boundChatBook===name) boundChatBook='';
+          if (metadata[METADATA_KEY]===name) metadata[METADATA_KEY]='';
+          try {
+            const latest=await readCatalog();
+            if (!Array.isArray(latest?.names)) throw new Error('World book list unavailable');
+            applyCatalog(latest);
+          } catch (_) {
+            // A refresh failure cannot undo the native commit.
+            for (const list of [catalog.names,catalog.chat]) {
+              const at=list.indexOf(name);
+              if (at>=0) list.splice(at,1);
+            }
+            report('worldbookRefresh','host');
+          }
+          try {await events.emit(types.WORLDINFO_SETTINGS_UPDATED);}
+          catch (_) {report('worldbookRefresh','host');}
+          return true;
+        } catch (_) {return false;}
+        finally {deletingBooks.delete(name);}
+      }
       async function deleteWorldInfoEntry(data,uid) {
         if (!dictionary(data?.entries) || !Object.hasOwn(data.entries,uid)) return false;
         const row=data.entries[uid];
@@ -3153,6 +3538,7 @@ enum StoryTavernBrowserRuntime {
       const saving=new Set();
       async function writeEntries(name,entries,replace=false,loaded=null,deleting=new Map()) {
         name=bookName(name);
+        if (deletingBooks.has(name)) throw new Error('World book deletion under review');
         if (!name || !Array.isArray(entries) || entries.some(x=>!x || typeof x!=='object')) throw new Error('Invalid world book');
         const request={type:'upsertWorldbookEntries',name,entries};
         if (replace) {
@@ -3294,8 +3680,10 @@ enum StoryTavernBrowserRuntime {
       }
       async function charUpdatePrimaryWorld(name) {
         if (!hasBoundCharacterSelection()) throw new Error('Only the projected speaker has a character binding');
+        const selection=characterRevision;
         const result=await readCatalog();
-        if (!Array.isArray(result?.character) || !name || !result.names?.includes(name))
+        if (selection!==characterRevision || !hasBoundCharacterSelection() ||
+            !Array.isArray(result?.character) || !name || !result.names?.includes(name))
           throw new Error('World book unavailable');
         const previous=result.character[0] || '';
         if (previous===name) { applyCatalog(result); return; }
@@ -3304,9 +3692,10 @@ enum StoryTavernBrowserRuntime {
           throw new Error('Read-only character binding. Change the character book in the workshop');
         if ((catalog.character[0] || '')!==previous) throw new Error('Character binding changed. Refresh the world book list');
         const saved=await call({type:'bindCharacterWorldbook',name,previous,avatar:speakerBookAvatar,session:config.session});
-        if (!canRequestPrimary() || saved?.name!==name) throw new Error('Speaker book binding was not confirmed');
+        if (selection!==characterRevision || !canRequestPrimary() || saved?.name!==name)
+          throw new Error('Speaker book binding was not confirmed');
         const latest=await readCatalog();
-        if (!canRequestPrimary() || latest?.speakerBookAvatar!==speakerBookAvatar ||
+        if (selection!==characterRevision || !canRequestPrimary() || latest?.speakerBookAvatar!==speakerBookAvatar ||
             latest.character?.[0]!==name || !latest.names?.includes(name))
           throw new Error('Speaker book changed after review');
         applyCatalog(latest);
@@ -3326,7 +3715,51 @@ enum StoryTavernBrowserRuntime {
         applyCatalog(current);
         return '';
       }
+      const authorNoteKey='2_floating_prompt';
+      if (!dictionary(settings.note)) settings.note={allowWIScan:false};
+      function shouldIncludeAuthorNote() {
+        if (!config.session || (selectedID===undefined && !groupId)) return false;
+        const interval=Number(metadata.note_interval ?? settings.note?.defaultInterval ?? 1);
+        if (interval===1) return true;
+        if (!Number.isInteger(interval) || interval<=0) return false;
+        const chat=getContext().chat;
+        if (!Array.isArray(chat)) return false;
+        const count=chat.reduce((total,message)=>total+(message?.is_user?1:0),0);
+        return count>0 && count%interval===0;
+      }
+      // World-book contributions are scoped to this scan. Keep the underlying
+      // note for the next scan and never save the expanded version as metadata.
+      let composedNote;
+      function composeWorldNote(target,world) {
+        const current=target[authorNoteKey];
+        const source=composedNote && current===composedNote.result ? composedNote.source : current;
+        const note=settings.note || {};
+        const text=source?.value ?? metadata.note_prompt ?? note.default ?? '';
+        const chunks=[...(world.anBefore || []),text,...(world.anAfter || [])];
+        const value=shouldIncludeAuthorNote()?chunks.filter(part=>part!=='').join('\n'):'';
+        const result=value ? {...source,value,position:source?.position ?? metadata.note_position ?? note.defaultPosition ?? 1,
+          depth:source?.depth ?? metadata.note_depth ?? note.defaultDepth ?? 4,
+          role:source?.role ?? metadata.note_role ?? note.defaultRole ?? 0,
+          scan:source?.scan ?? note.allowWIScan ?? false} : undefined;
+        if (result) target[authorNoteKey]=result;
+        else delete target[authorNoteKey];
+        if (target===localPrompts) composedNote={source,result};
+      }
+      async function getWorldInfoPrompt(chat,maxContext,isDryRun=false,globalScanData) {
+        const scan=await checkWorldInfo(chat,maxContext,isDryRun,globalScanData);
+        const output={worldInfoString:scan.worldInfoBefore+scan.worldInfoAfter,
+          worldInfoBefore:scan.worldInfoBefore,worldInfoAfter:scan.worldInfoAfter,
+          worldInfoExamples:scan.EMEntries,worldInfoDepth:scan.WIDepthEntries,
+          anBefore:scan.ANBeforeEntries,anAfter:scan.ANAfterEntries,outletEntries:scan.outletEntries};
+        if (!isDryRun) {
+          composeWorldNote(localPrompts,output);
+          if (scan.allActivatedEntries.size && types.WORLD_INFO_ACTIVATED)
+            await events.emit(types.WORLD_INFO_ACTIVATED,Array.from(scan.allActivatedEntries));
+        }
+        return output;
+      }
       async function checkWorldInfo(chat,maxContext,isDryRun,globalScanData={}) {
+        refreshHostBindings('shouldWIAddPrompt');
         const size=Number(maxContext ?? getContext().maxContext);
         if (!Array.isArray(chat) || chat.some(item=>typeof item!=='string') || !Number.isFinite(size) || size<=0)
           throw new TypeError('Expected newest-first messages and a positive context window');
@@ -3384,6 +3817,102 @@ enum StoryTavernBrowserRuntime {
         data.entries[uid]=entry;
         return entry;
       }
+      function duplicateWorldInfoEntry(data,uid) {
+        if (!dictionary(data?.entries) || !own(data.entries,uid) || !dictionary(data.entries[uid])) return;
+        const fields=copy(data.entries[uid]);
+        // A duplicated entry must never claim the original native identity or
+        // carry the reviewed deletion / read-only state of the source row.
+        for (const key of ['id','uid','readonly','world','_yjNew','_yjRevision']) delete fields[key];
+        const row=createWorldInfoEntry(data.name,data);
+        if (!row) return;
+        Object.assign(row,fields);
+        return row;
+      }
+      function getFreeWorldName(name,{stripIndex=true}={}) {
+        const base=String(name ?? 'New World');
+        const stem=stripIndex ? base.replace(/\s*\(\d+\)$/,'') : base;
+        const occupied=new Set(catalog.names);
+        let index=1;
+        while (occupied.has(stem+' ('+index+')')) index++;
+        return stem+' ('+index+')';
+      }
+      function splitKeywordsAndRegexes(input) {
+        const result=[];
+        let part='', inExpression=false, escaped=false;
+        for (const ch of String(input ?? '')) {
+          if (ch===',' && !inExpression) {
+            const value=part.trim();
+            if (value.startsWith('/') && !window.__stWorldInfoModule.parseRegexFromString(value)) {
+              result.push(...value.split(',').map(v=>v.trim()).filter(Boolean));
+            } else if (value) result.push(value);
+            part=''; escaped=false;
+            continue;
+          }
+          if (ch==='/' && !escaped && (inExpression || !part.trim())) inExpression=!inExpression;
+          escaped=ch==='\\' && !escaped;
+          part+=ch;
+        }
+        if (part.trim()) result.push(part.trim());
+        return result;
+      }
+      function sortWorldInfoEntries(rows,{customSort}={}) {
+        const selected=document.getElementById?.('world_info_sort_order')?.selectedOptions?.[0]?.dataset;
+        const field=customSort?.sortField ?? selected?.field ?? 'order';
+        const rule=customSort?.sortRule ?? selected?.rule;
+        const sign=(customSort?.sortOrder ?? selected?.order)==='asc'?1:-1;
+        const priority=row=>row.disable?2:row.constant?0:1;
+        function compare(lhs,rhs) {
+          if (rule==='custom') return lhs.displayIndex-rhs.displayIndex;
+          if (rule==='priority') return priority(lhs)-priority(rhs);
+          const a=lhs[field], b=rhs[field];
+          if (typeof a==='string' && typeof b==='string')
+            return sign*(rule==='length'?a.length-b.length:a.localeCompare(b));
+          return sign*(Number(a)-Number(b));
+        }
+        return rows.sort((a,b)=>compare(a,b) || b.order-a.order || a.uid-b.uid);
+      }
+      async function getSortedEntries() {
+        const selected=characterRevision;
+        const snapshot=JSON.stringify(catalog);
+        const used=new Set();
+        const parts={};
+        for (const [field,source] of [['globalLore','global'],['chatLore','chat'],
+            ['personaLore','persona'],['characterLore','character']]) {
+          const rows=parts[field]=[];
+          for (const name of [...catalog[source]]) {
+            if (used.has(name)) continue;
+            used.add(name);
+            const book=await loadWorldInfo(name);
+            if (!book || selected!==characterRevision || snapshot!==JSON.stringify(catalog))
+              throw new Error('World book selection changed during loading');
+            for (const row of Object.values(book.entries)) rows.push({...row,world:name});
+          }
+        }
+        await events.emit(types.WORLDINFO_ENTRIES_LOADED,parts);
+        if (selected!==characterRevision || snapshot!==JSON.stringify(catalog))
+          throw new Error('World book selection changed during processing');
+        const result=[];
+        for (const scope of ['chatLore','personaLore','characterLore','globalLore']) {
+          for (const row of parts[scope].sort((a,b)=>b.order-a.order)) {
+            const decorators=[];
+            let content=String(row.content ?? '');
+            if (content.startsWith('@@')) {
+              const lines=content.split('\n');
+              let fallback=false;
+              for (const [i,line] of lines.entries()) {
+                if (!line.startsWith('@@')) { content=lines.slice(i).join('\n');break; }
+                if (line.startsWith('@@@') && !fallback) continue;
+                const candidate=line.replace(/^@@@/,'@@');
+                fallback=!/^@@(?:activate|dont_activate)/.test(candidate);
+                if (!fallback) decorators.push(candidate);
+              }
+            }
+            const entry={...row,decorators,content};
+            result.push({...entry,hash:window.__stUtilsModule.getStringHash(JSON.stringify(entry))});
+          }
+        }
+        return copy(result);
+      }
       const originalWIDataKeyMap={key:'keys',keysecondary:'secondary_keys',order:'insertion_order',
         comment:'comment',constant:'constant',content:'content',enabled:'enabled',selective:'selective',selectiveLogic:'selectiveLogic'};
       for (const field of Object.keys(newWorldInfoEntryTemplate).concat('displayIndex')) {
@@ -3395,7 +3924,8 @@ enum StoryTavernBrowserRuntime {
       const allowedSourceKeys=new Set([...Object.values(originalWIDataKeyMap),'extensions.useProbability','character_filter']);
       function setWIOriginalDataValue(data,uid,path,value) {
         if (!allowedSourceKeys.has(path) || !Array.isArray(data?.originalData?.entries)) return;
-        const row=data.originalData.entries.find(item=>String(item?.uid)===String(uid));
+        if (uid==null) return;
+        const row=data.originalData.entries.find(item=>String(item?.uid ?? item?.id)===String(uid));
         if (!dictionary(row)) return;
         const [key,child]=path.split('.');
         if (child) {
@@ -3403,9 +3933,18 @@ enum StoryTavernBrowserRuntime {
           row[key][child]=copy(value);
         } else row[key]=copy(value);
       }
-      const getWorldInfoSettings=()=>({world_info:worldInfo,world_info_depth:4,world_info_min_activations:0,
+      function deleteWIOriginalDataValue(data,uid) {
+        const entries=data?.originalData?.entries;
+        if (uid==null || !Array.isArray(entries)) return;
+        const index=entries.findIndex(item=>String(item?.uid ?? item?.id)===String(uid));
+        if (index>=0) entries.splice(index,1);
+      }
+      const worldDefaults={world_info_depth:4,world_info_min_activations:0,world_info_min_activations_depth_max:0,
         world_info_budget:25,world_info_budget_cap:0,world_info_recursive:true,world_info_case_sensitive:false,
-        world_info_match_whole_words:false,yjReadOnlyBindings:!canRequestPrimary(),yjReadOnlyScan:true,
+        world_info_match_whole_words:false,world_info_include_names:true,world_info_overflow_alert:false,
+        world_info_use_group_scoring:false,world_info_character_strategy:1,world_info_max_recursion_steps:0};
+      const getWorldInfoSettings=()=>({world_info:worldInfo,...worldDefaults,
+        yjReadOnlyBindings:!canRequestPrimary(),yjReadOnlyScan:true,
         yjReadOnlyGlobalBindings:true,yjLocalSpeakerBinding:canRequestPrimary()});
       const worldList=value=>{
         const text=String(value ?? '').trim();
@@ -3496,7 +4035,8 @@ enum StoryTavernBrowserRuntime {
         {primary:null,additional:[]};
       const worldAPI={
         loadWorldInfo,saveWorldInfo,updateWorldInfoList,createWorldInfoEntry,getWorldInfoSettings,
-        createNewWorldInfo,deleteWorldInfoEntry,convertCharacterBook,checkWorldInfo,
+        createNewWorldInfo,deleteWorldInfo,deleteWorldInfoEntry,convertCharacterBook,checkWorldInfo,getWorldInfoPrompt,
+        setWorldInfoButtonClass,deleteWorldbook:deleteWorldInfo,deleteLorebook:deleteWorldInfo,
         reloadEditor,charUpdatePrimaryWorld,onWorldInfoChange,
         getWorldbook, getLorebookEntries:getWorldbook,getWorldbookNames:()=>catalog.names.slice(),
         getGlobalWorldbookNames:()=>catalog.global.slice(),getCharWorldbookNames:charBooks,getCharLorebooks:charBooks,
@@ -3569,6 +4109,40 @@ enum StoryTavernBrowserRuntime {
         const updated=await fn(draft);
         return replacePreset(name,updated ?? draft);
       };
+      // OpenAI-compatible is a transport format, not a guarantee that the model
+      // uses one of these vocabularies. Keep estimates separate from token IDs.
+      const tokenizers=Object.freeze({NONE:0,GPT2:1,OPENAI:2,LLAMA:3,NERD:4,NERD2:5,API_CURRENT:6,
+        MISTRAL:7,YI:8,API_TEXTGENERATIONWEBUI:9,API_KOBOLD:10,CLAUDE:11,LLAMA3:12,GEMMA:13,JAMBA:14,
+        QWEN2:15,COMMAND_R:16,NEMO:17,DEEPSEEK:18,COMMAND_A:19,BEST_MATCH:99});
+      function getTokenizerModel() {
+        return String(getChatCompletionModel() || '');
+      }
+      function encodingName(type,model) {
+        if (type===tokenizers.GPT2) return 'r50k_base';
+        if (![tokenizers.OPENAI,tokenizers.API_CURRENT,tokenizers.BEST_MATCH].includes(type)) return;
+        const id=String(model ?? getTokenizerModel()).toLowerCase().replace(/^openai\//,'');
+        if (/^(?:o200k_base|gpt-4o|chatgpt-4o|gpt-4\.[15]|gpt-5(?:\.\d+)?|o[134])(?:-|$)/.test(id)) return 'o200k_base';
+        if (/^(?:cl100k_base|gpt-3\.5|gpt-35|gpt-4|text-embedding-(?:ada-002|3))(?:-|$)/.test(id)) return 'cl100k_base';
+        if (/^(?:gpt2|r50k_base|davinci|ada|babbage|curie)$/.test(id)) return 'r50k_base';
+      }
+      const vocabulary=(type,model)=>window.__yjTokenizers?.[encodingName(type,model)];
+      function getTextTokens(type, text, model) {
+        const codec=vocabulary(type,model);
+        if (!codec || typeof text!=='string') return [];
+        const ids=codec.encode(text,{disallowedSpecial:new Set()});
+        Object.defineProperty(ids,'chunks',{get:()=>ids.map(i=>codec.decode([i]))});
+        return ids;
+      }
+      function decodeTextTokens(type, ids, model) {
+        const codec=vocabulary(type,model);
+        if (!codec || !Array.isArray(ids)) return {text:'',chunks:[]};
+        return {text:codec.decode(ids),chunks:ids.map(i=>codec.decode([i]))};
+      }
+      function getTokenCount(text,padding=0) {
+        const codec=typeof text==='string' && vocabulary(tokenizers.BEST_MATCH);
+        const n=codec?codec.encode(text,{disallowedSpecial:new Set()}).length:estimateCount(text);
+        return n+(Number(padding)||0);
+      }
       function estimateCount(input) {
         const text=typeof input==='string'?input:JSON.stringify(input ?? '');
         let total=0, ascii=0;
@@ -3578,9 +4152,11 @@ enum StoryTavernBrowserRuntime {
         }
         return total+Math.ceil(ascii/4);
       }
-      const getTokenCountAsync=async (text,padding=0)=>estimateCount(text)+(Number(padding)||0);
+      const getTokenCountAsync=async (text,padding=0)=>getTokenCount(text,padding);
       const chatSources=Object.freeze(Object.fromEntries(['openai','custom','claude','makersuite','vertexai',
-        'cohere','deepseek','xai','groq','openrouter','mistralai'].map(source=>[source.toUpperCase(),source])));
+        'cohere','deepseek','xai','groq','openrouter','mistralai','ai21','perplexity','electronhub','chutes',
+        'nanogpt','aimlapi','pollinations','moonshot','fireworks','cometapi','azure_openai','zai','siliconflow',
+        'workers_ai','minimax'].map(source=>[source.toUpperCase(),source])));
       function getChatCompletionModel(settings) {
         const state=settings || getContext().chatCompletionSettings || window.__stOpenAIModule?.oai_settings || {};
         const source=state.chat_completion_source || 'openai';
@@ -3697,7 +4273,7 @@ enum StoryTavernBrowserRuntime {
         window.setPreset=helper.setPreset=rejectRewindEdit;
         window.loadPreset=helper.loadPreset=async()=>rejectRewindEdit();
       }
-      async function localRequest(path,input,init) {
+      async function localRequest(path,input,init,model) {
         const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
         if (String(init?.method || input?.method || 'GET').toUpperCase()!=='POST') return json({error:'method'},405);
         if (path.endsWith('/status')) return json({error:'offline',configured:!!getChatCompletionModel()},503);
@@ -3705,7 +4281,23 @@ enum StoryTavernBrowserRuntime {
           let body=init?.body;
           if (body==null && input?.clone) body=await input.clone().text();
           const data=typeof body==='string'?JSON.parse(body):body;
-          if (path.endsWith('/count')) return json({token_count:estimateCount(data),estimated:true});
+          if (path.startsWith('/api/tokenizers/')) {
+            const type=path.includes('/gpt2/')?tokenizers.GPT2:tokenizers.OPENAI;
+            const text=typeof data==='string'?data:data?.text;
+            const codec=vocabulary(type,model);
+            if (path.endsWith('/count')) {
+              if (!codec || typeof text!=='string') return json({token_count:estimateCount(data),estimated:true});
+              return json({token_count:getTextTokens(type,text,model).length,estimated:false,encoding:encodingName(type,model)});
+            }
+            if (!codec) return json({error:'tokenizer_unavailable'},422);
+            if (path.endsWith('/decode') && Array.isArray(data?.ids))
+              return json(decodeTextTokens(type,data.ids,model));
+            if (path.endsWith('/encode') && typeof text==='string') {
+              const ids=getTextTokens(type,text,model);
+              return json({ids,chunks:ids.chunks,count:ids.length});
+            }
+            return json({error:'invalid_tokenizer_input'},400);
+          }
           if(path==='/api/settings/get'){
             if(config.manual || readOnlyHistory || !config.session || !checkpoint.revision || !hasBoundCharacterSelection())
               return json({error:'settings_unavailable'},403);
@@ -3727,7 +4319,8 @@ enum StoryTavernBrowserRuntime {
               'X-Yuejing-Scope':'chat_worldbook_binding_only'}});
             if(config.manual || readOnlyHistory || !hasBoundCharacterSelection() || !checkpoint.revision ||
                 !config.session || group!==!!groupId || (group?data?.id!==config.session:
-                !bookAvatar || data?.file_name!==config.session || data?.avatar_url!==bookAvatar ||
+                !bookAvatar || (data?.file_name!==config.session && (!config.chatAlias || data?.file_name!==config.chatAlias)) ||
+                data?.avatar_url!==bookAvatar ||
                 bookAvatar!==characters[chid]?.avatar))
               return json({error:'chat_scope'},403);
             const revision=checkpoint.revision;
@@ -3745,7 +4338,20 @@ enum StoryTavernBrowserRuntime {
                 headers:{'Content-Type':'application/json','X-Yuejing-Scope':'active_speaker_projection'}});
             } catch (_) {return json({error:'chat_read_unavailable'},403);}
           }
+          if (path==='/api/worldinfo/list') {
+            // Re-check the same native scope as updateWorldInfoList. Listing
+            // does not change the editor selection or the chat binding.
+            const selection=characterRevision;
+            const current=await readCatalog();
+            if (!Array.isArray(current?.names) || selection!==characterRevision)
+              return json({error:'catalog_changed'},409);
+            return json([...new Set(current.names.filter(name=>typeof name==='string' && name))]
+              .sort((a,b)=>a.localeCompare(b)).map(name=>({file_id:name,name,extensions:{}})));
+          }
           if (!data?.name || typeof data.name!=='string') return json({error:'name'},400);
+          if (path==='/api/worldinfo/delete') {
+            return await deleteWorldInfo(data.name)?json({ok:true}):json({error:'not_deleted'},403);
+          }
           if (path.endsWith('/get')) {
             const book=await loadWorldInfo(data.name);
             return book?json(book):json({error:'book_not_available'},404);
@@ -3806,8 +4412,23 @@ enum StoryTavernBrowserRuntime {
         const local=address.replace(/^https?:\/\/localhost(?=\/)/i,'').replace(/^\.\//,'/');
         const route='/'+local.split(/[?#]/)[0].replace(/^\//,'');
         if (path===null) {
-          if (['/api/worldinfo/get','/api/worldinfo/edit','/api/chats/get','/api/chats/group/get',
-               '/api/tokenizers/openai/count','/api/backends/chat-completions/status','/api/settings/get'].includes(route))
+          // Extensions choose event and macro contracts from the ST API level.
+          // This local read identifies the adapter, never a remote server build.
+          if (route==='/version' && !extrasOnly) {
+            const method=String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+            const signal=init?.signal ?? input?.signal;
+            if (signal?.aborted) return Promise.reject(new DOMException('Aborted','AbortError'));
+            const payload={pkgVersion:'1.19.1',agent:'YueJing',compatibility:true};
+            const read=method==='GET' || method==='HEAD';
+            return Promise.resolve(new Response(method==='HEAD'?null:JSON.stringify(read?payload:{error:'method'}),
+              {status:read?200:405,headers:{'Content-Type':'application/json','X-Yuejing-Scope':'tavern-api'}}));
+          }
+          if (/^\/api\/tokenizers\/(?:openai|gpt2)\/(?:encode|decode|count)$/.test(route)) {
+            const model=new URL(local,'https://localhost/').searchParams.get('model') ?? undefined;
+            return localRequest(route,input,init,model);
+          }
+          if (['/api/worldinfo/list','/api/worldinfo/get','/api/worldinfo/edit','/api/worldinfo/delete','/api/chats/get','/api/chats/group/get',
+               '/api/backends/chat-completions/status','/api/settings/get'].includes(route))
             return localRequest(route,input,init);
           return null;
         }
@@ -4161,13 +4782,15 @@ enum StoryTavernBrowserRuntime {
           const vars={user:live.name1,char:currentCharacterName(),persona:powerUser.persona_description,original};
           const content=String(prompt?.content ?? '').replace(/\{\{(user|char|persona|original)\}\}/gi,
             (token,key)=>vars[key.toLowerCase()] ?? token);
-          return {...prompt,content};
+          return new Prompt({...prompt,content});
         },
+        isValidName(name){return typeof name==='string' && /^[a-zA-Z0-9_]{1,64}$/.test(name);},
+        sanitizeName(name){return String(name).replace(/[^a-zA-Z0-9_]/g,'_').slice(0,64);},
         async tryGenerate() {return Generate('quiet',{},true);},
         setChatCompletion(completion) {
-          this.messages=copy(completion.getMessages());
+          this.messages=completion.getMessages();
           this.overriddenPrompts=[...(completion.getOverriddenPrompts?.() ?? [])];
-          this.estimatedTokens=this.messages.reduce((sum,message)=>sum+estimateCount(message),0);
+          this.estimatedTokens=this.messages.getTokens();
         },
         async render() {
           const next=promptCollection();
@@ -4237,13 +4860,14 @@ enum StoryTavernBrowserRuntime {
         const prop=fieldName(name,args);
         if (!usableKey(prop)) return '';
         const all=unscoped.getVariables({type});
-        let value=own(all,prop)?all[prop]:undefined;
+        let value=own(all,prop)?all[prop]:prop.includes('.')?unscoped.getVariable(prop,{type}):undefined;
         if(args?.index!==undefined) {
           const index=String(args.index);
           if(!usableKey(index)) return '';
           try {
             const parsed=typeof value==='string'?JSON.parse(value):value;
             value=own(parsed,index)?parsed[index]:undefined;
+            if(value===null)return 'null';
           } catch (_) {}
         }
         if(typeof value==='object' && value!==null)return stringify(value);
@@ -4263,21 +4887,81 @@ enum StoryTavernBrowserRuntime {
           const number=/^(?:0|[1-9]\d*)$/.test(index);
           if(owner==null || owner==='')owner=number?[]:{};
           if(!owner || typeof owner!=='object' || (Array.isArray(owner) && !number))throw new Error('Invalid collection');
-          if(args.as==='number' && !Number.isFinite(Number(value)))throw new Error('Invalid number');
           if(Array.isArray(owner) && Number(index)>owner.length)throw new Error('Index beyond current list');
-          owner[index]=args.as==='number'?Number(value):args.as==='boolean'?/^(?:true|1|yes|on)$/i.test(value):
-            args.as==='string'?String(value):value;
+          let item=value;
+          switch(args.as){
+            case 'int':case 'float':case 'number':
+              item=args.as==='int'?parseInt(value,10):args.as==='float'?parseFloat(value):Number(value);
+              if(!Number.isFinite(item))throw new Error('Invalid number');
+              break;
+            case 'bool':case 'boolean':item=/^(?:true|1|yes|on)$/i.test(value);break;
+            case 'string':case 'str':item=String(value);break;
+            case 'null':item=null;break;
+            case 'list':case 'array':case 'object':case 'dictionary':case 'dict':
+              item=typeof value==='string'?JSON.parse(value):value;
+              if(!item || typeof item!=='object' || (['list','array'].includes(args.as) && !Array.isArray(item)))throw new Error('Invalid collection');
+              break;
+          }
+          owner[index]=item;
           all[key]=JSON.stringify(owner);
         }
         unscoped.replaceVariables(all,{type});
         return value;
       }
-      const variableModule={
-        getLocalVariable:(name,args)=>typedVariable('chat',name,args),
-        setLocalVariable:(name,value,args)=>setTypedVariable('chat',name,value,args),
-        getGlobalVariable:(name,args)=>typedVariable('global',name,args),
-        setGlobalVariable:(name,value,args)=>setTypedVariable('global',name,value,args)
-      };
+      function resolveVariable(name,scope){
+        if(scope?.existsVariable?.(name))return scope.getVariable(name);
+        for(const api of [variables.local,variables.global])if(api.has(name))return api.get(name);
+        return name;
+      }
+      function parseBooleanOperands(args){
+        const operand=value=>{
+          if(value===undefined || value==='')return value;
+          if(typeof value==='string' && value.trim() && Number.isFinite(Number(value)))return Number(value);
+          return resolveVariable(String(value),args._scope)??'';
+        };
+        return {a:operand(args.a??args.left??args.first??args.x),b:operand(args.b??args.right??args.second??args.y),rule:args.rule};
+      }
+      function evalBoolean(rule,a,b){
+        if(a===undefined)throw new Error('Missing operand');
+        if(b===undefined){
+          if(rule!==undefined && rule!=='not')throw new Error('Missing right operand');
+          const truth=!!a && !/^(?:0|false|no|off)$/i.test(String(a));
+          return rule==='not'?!truth:truth;
+        }
+        if(typeof a==='number' && typeof b==='number'){
+          if(rule==='gt')return a>b;
+          if(rule==='gte')return a>=b;
+          if(rule==='lt')return a<b;
+          if(rule==='lte')return a<=b;
+        }
+        const left=stringify(a).toLowerCase(),right=stringify(b).toLowerCase();
+        switch(rule??'eq'){
+          case 'eq':return left===right;
+          case 'neq':return left!==right;
+          case 'in':return left.includes(right);
+          case 'nin':return !left.includes(right);
+          default:throw new Error('Invalid comparison');
+        }
+      }
+      function getVariableMacros(){
+        return ['local','global'].flatMap(scope=>['set','add','inc','dec','get'].map(action=>{
+          const suffix=scope==='local'?'var':'globalvar',binary=action==='set'||action==='add';
+          const regex=new RegExp('[{][{]'+action+suffix+'::'+(binary?'([^:}]+)::([^}]*)':'([^}]+)')+'[}][}]','gi');
+          return {regex,replace:(_,name,value)=>{
+            const api=variables[scope],key=name.trim();
+            if(!binary)return api[action](key);
+            api[action](key,value);
+            return '';
+          }};
+        }));
+      }
+      const variableModule={resolveVariable,getVariableMacros,parseBooleanOperands,evalBoolean};
+      for(const [type,word] of [['local','Local'],['global','Global']]){
+        const api=variables[type];
+        for(const [method,action] of Object.entries({get:'get',set:'set',add:'add',exists:'has',increment:'inc',decrement:'dec'}))
+          variableModule[method+word+'Variable']=api[action];
+        variableModule['delete'+word+'Variable']=key=>{api.del(key);return '';};
+      }
       const accountState=()=>dictionary(settings.accountStorage)?settings.accountStorage:{};
       const accountStorage={
         getItem(key){const state=accountState();return own(state,key)?String(state[key]):null;},
@@ -4298,6 +4982,235 @@ enum StoryTavernBrowserRuntime {
       const promptRoles={SYSTEM:0,USER:1,ASSISTANT:2};
       const personaPositions={IN_PROMPT:0,AFTER_CHAR:1,TOP_AN:2,BOTTOM_AN:3,AT_DEPTH:4};
       const promptPositions={RELATIVE:0,ABSOLUTE:1};
+      // One object graph per preparation. Identifiers and token estimates
+      // stay available for inspection but are not sent as model parameters.
+      class Prompt {
+        constructor(fields={}) {
+          for(const key of ['identifier','role','content','name','system_prompt','position','enabled',
+            'injection_position','injection_depth','forbid_overrides','marker'])
+            this[key]=fields[key];
+          this.extension=fields.extension ?? false;
+          this.injection_order=fields.injection_order ?? 100;
+          this.injection_trigger=Array.isArray(fields.injection_trigger)?fields.injection_trigger.slice():[];
+        }
+      }
+      function localAttachment(value,kind) {
+        if(!window.__stUtilsModule.isDataURL(value) ||
+           !value.toLowerCase().startsWith('data:'+kind+'/') || value.endsWith(','))
+          throw new TypeError('Only local '+kind+' data URLs can be attached');
+        return value;
+      }
+      class Message {
+        static tokensPerImage=85;
+        constructor(role,content,identifier) {
+          this.role=role || 'system';
+          this.content=Array.isArray(content)?copy(content):content;
+          this.identifier=identifier;
+          this.tokens=0;
+          this.name=undefined;
+          this.signature=this.reasoning=this.tool_call=null;
+        }
+        static async createAsync(role,content,identifier) {
+          const entry=new Message(role,content,identifier);
+          if(entry.content)entry.recount();
+          return entry;
+        }
+        static fromPromptAsync(prompt) {
+          return Message.createAsync(prompt.role,prompt.content,prompt.identifier);
+        }
+        recount() {
+          const multipart=Array.isArray(this.content);
+          const content=multipart?this.content.filter(part=>part?.type==='text').map(part=>part.text).join(''):this.content;
+          const payload=this.tool_calls?{role:this.role,tool_calls:this.tool_calls}:{role:this.role,content};
+          if(this.name)payload.name=this.name;
+          if(this.reasoning)payload.reasoning=this.reasoning;
+          this.tokens=estimateCount(payload);
+          if(multipart)this.tokens+=this.attachmentTokens ??
+            this.content.filter(part=>part?.type==='image_url').length*Message.tokensPerImage;
+        }
+        getTokens(){return this.tokens;}
+        async setName(name) {
+          this.name=name;
+          this.recount();
+        }
+        async setToolCalls(invocations,includeSignature,includeReasoning=false) {
+          this.tool_calls=invocations.map(item=>{
+            const call={type:'function',id:item.id,function:{name:item.name,arguments:copy(item.parameters)}};
+            if(includeSignature && item.signature)call.signature=item.signature;
+            return call;
+          });
+          this.reasoning=includeReasoning?invocations.find(item=>typeof item.reasoning==='string' && item.reasoning)?.reasoning || null:null;
+          this.recount();
+        }
+        ensureContentIsArray() {
+          if(!Array.isArray(this.content))
+            this.content=typeof this.content==='string'?[{type:'text',text:this.content}]:[];
+          return this.content;
+        }
+        async getImageTokenCost(dataURL,quality) {
+          if(quality==='low')return Message.tokensPerImage;
+          const {width,height}=await window.__stUtilsModule.getImageSizeFromDataURL(localAttachment(dataURL,'image'));
+          if(!(width>0 && height>0))throw new Error('Image has no size');
+          if(quality==='auto' && Math.max(width,height)<=512)return Message.tokensPerImage;
+          const tiles=dimension=>Math.ceil(Math.round(dimension*768/Math.min(width,height))/512);
+          return Message.tokensPerImage+170*tiles(width)*tiles(height);
+        }
+        async addImage(dataURL) {
+          const url=localAttachment(dataURL,'image'),detail=chatSettings().inline_image_quality || 'auto';
+          const cost=await this.getImageTokenCost(url,detail).catch(()=>Message.tokensPerImage);
+          this.ensureContentIsArray().push({type:'image_url',image_url:{url,detail}});
+          this.attachmentTokens=(this.attachmentTokens || 0)+cost;
+          this.tokens+=cost;
+        }
+        async addTimedMedia(kind,value) {
+          const url=localAttachment(value,kind);
+          const element=document.createElement(kind);
+          const duration=await new Promise((resolve,reject)=>{
+            element.preload='metadata';
+            element.onloadedmetadata=()=>resolve(element.duration);
+            element.onerror=()=>reject(new Error('Could not decode local '+kind));
+            element.src=url;
+          });
+          if(!Number.isFinite(duration) || duration<0)throw new Error('Unknown media duration');
+          const cost=Math.ceil(duration)*(kind==='audio'?32:263);
+          const key=kind+'_url',source={url};
+          if(kind==='video')source.detail=chatSettings().inline_image_quality || 'auto';
+          this.ensureContentIsArray().push({type:key,[key]:source});
+          this.attachmentTokens=(this.attachmentTokens || 0)+cost;
+          this.tokens+=cost;
+        }
+        addAudio(value){return this.addTimedMedia('audio',value);}
+        addVideo(value){return this.addTimedMedia('video',value);}
+      }
+      class MessageCollection {
+        constructor(identifier,...items) {
+          this.identifier=identifier;
+          this.collection=[];
+          for(const item of items)this.add(item);
+        }
+        add(item) {
+          if(!(item instanceof Message || item instanceof MessageCollection) || item===this)
+            throw new TypeError('Expected a Message or nested MessageCollection');
+          this.collection.push(item);
+        }
+        getCollection(){return this.collection;}
+        getItemByIdentifier(id){return this.collection.find(item=>item?.identifier===id);}
+        hasItemWithIdentifier(id){return !!this.getItemByIdentifier(id);}
+        getTokens(){return this.collection.reduce((sum,item)=>sum+item.getTokens(),0);}
+        flatten() {
+          // Indexed inserts use prompt-order slots, including gaps.
+          return this.collection.flatMap(item=>item instanceof MessageCollection?item.flatten():[item]);
+        }
+        getChat() {
+          const rows=[];
+          for(const item of this.flatten()) {
+            if(!item.content && !item.tool_calls)continue;
+            const row={role:item.role,content:item.content};
+            for(const key of ['name','tool_calls','signature','reasoning'])if(item[key])row[key]=item[key];
+            if(item.role==='tool')row.tool_call_id=item.identifier;
+            rows.push(row);
+          }
+          return rows;
+        }
+        // Earlier readers of promptManager.messages saw a flat array.
+        some(fn){return this.flatten().some(fn);}
+        map(fn){return this.flatten().map(fn);}
+        [Symbol.iterator](){return this.flatten()[Symbol.iterator]();}
+      }
+      class ChatCompletion {
+        constructor() {
+          this.messages=new MessageCollection('root');
+          this.overriddenPrompts=[];
+          this.loggingEnabled=false;
+          this.tokenBudget=0;
+        }
+        getMessages(){return this.messages;}
+        getChat(){return this.messages.getChat();}
+        setOverriddenPrompts(ids){this.overriddenPrompts=[...(ids || [])];}
+        getOverriddenPrompts(){return this.overriddenPrompts;}
+        setTokenBudget(context,response) {
+          this.tokenBudget=Number(context)-Number(response);
+        }
+        getTotalTokenCount(){return this.messages.getTokens();}
+        decreaseTokenBudgetBy(tokens){this.tokenBudget-=tokens;}
+        increaseTokenBudgetBy(tokens){this.tokenBudget+=tokens;}
+        reserveBudget(item){this.decreaseTokenBudgetBy(typeof item==='number'?item:item.getTokens());}
+        freeBudget(item){this.increaseTokenBudgetBy(typeof item==='number'?item:item.getTokens());}
+        canAfford(item){return this.tokenBudget>=item.getTokens();}
+        canAffordAll(items){return this.tokenBudget>=items.reduce((n,item)=>n+item.getTokens(),0);}
+        checkTokenBudget(item,id) {
+          if(!this.canAfford(item))throw Object.assign(new Error('Token budget exceeded for '+id),{name:'TokenBudgetExceeded'});
+        }
+        validateMessage(item) {
+          if(!(item instanceof Message))throw new TypeError('Expected a Message');
+        }
+        validateMessageCollection(item) {
+          if(!(item instanceof MessageCollection))throw new TypeError('Expected a MessageCollection');
+        }
+        has(id){return this.messages.hasItemWithIdentifier(id);}
+        findMessageIndex(id) {
+          const index=this.messages.collection.findIndex(item=>item?.identifier===id);
+          if(index<0)throw Object.assign(new Error('Unknown message collection '+id),{name:'IdentifierNotFoundError'});
+          return index;
+        }
+        add(group,position=null) {
+          this.validateMessageCollection(group);
+          this.checkTokenBudget(group,group.identifier);
+          if(position==null || position===-1)this.messages.add(group);
+          else this.messages.collection[position]=group;
+          this.reserveBudget(group);
+          return this;
+        }
+        insert(entry,id,position='end') {
+          this.validateMessage(entry);
+          this.checkTokenBudget(entry,entry.identifier);
+          const list=this.messages.collection[this.findMessageIndex(id)].collection;
+          if(!entry.content && !entry.tool_calls)return;
+          const index=position==='start'?0:position==='end'?list.length:position;
+          if(!Number.isInteger(index))throw new TypeError('Expected start, end or a message index');
+          list.splice(index,0,entry);
+          this.reserveBudget(entry);
+        }
+        insertAtStart(entry,id){this.insert(entry,id,'start');}
+        insertAtEnd(entry,id){this.insert(entry,id,'end');}
+        removeLastFrom(id) {
+          const removed=this.messages.collection[this.findMessageIndex(id)].collection.pop();
+          if(removed)this.freeBudget(removed);
+        }
+        async squashSystemMessages() {
+          const boundaries=new Set(['newMainChat','newChat','groupNudge']);
+          const adjacent=item=>item && item.role==='system' && typeof item.content==='string' &&
+            !boundaries.has(item.identifier) && !item.name && !item.tool_calls;
+          const output=[];
+          // Count each merged block once, including long runs of world
+          // entries. Preserve the pre-merge messages held by inspectors.
+          let lines=[];
+          function finish() {
+            if(lines.length>1) {
+              const first=output.at(-1);
+              const merged=new Message('system',lines.join('\n'),first.identifier);
+              merged.recount();
+              output[output.length-1]=merged;
+            }
+            lines=[];
+          }
+          for(const entry of this.messages.flatten()) {
+            if(entry.role==='system' && !entry.content && !entry.tool_calls)continue;
+            if(adjacent(entry)) {
+              if(!lines.length)output.push(entry);
+              lines.push(entry.content);
+            } else {
+              finish();
+              output.push(entry);
+            }
+          }
+          finish();
+          this.messages.collection=output;
+        }
+        enableLogging(){this.loggingEnabled=true;}
+        disableLogging(){this.loggingEnabled=false;}
+        log(text){if(this.loggingEnabled)window.console?.debug?.('[ChatCompletion]',text);}
+      }
       class PromptCollection {
         constructor(...rows){this.overriddenPrompts=[];this.collection=[];this.add(...rows);}
         add(...rows){this.collection.push(...rows);}
@@ -4309,7 +5222,75 @@ enum StoryTavernBrowserRuntime {
       }
       const extensionTypes=Object.fromEntries(items.filter(row=>row.manifest && row.folder)
         .map(row=>['third-party/'+row.folder,'local']));
-      const tagMap=Object.fromEntries(characters.filter(c=>c.avatar).map(c=>[c.avatar,(c.tags||[]).slice()]));
+      // Imported tags belong to this branch. Keep the card projection and
+      // shared extension preferences untouched, including on failed writes.
+      const tagMap={}, tags=[], tagKey='yuejing_character_tags';
+      let previousTags=Symbol();
+      const tagOptions=Object.freeze({ASK:1,NONE:2,ALL:3,ONLY_EXISTING:4});
+      const tagSources=roster.filter(entry=>entry.avatar).map(({avatar,row})=>({
+        avatar,names:Array.isArray(row.tags)?row.tags.slice():[]
+      }));
+      const tagNames=values=>Array.isArray(values)?values.filter(t=>typeof t==='string' && t.trim()).map(t=>t.trim()):[];
+      refreshBranchTags=data=>{
+        const index=new Map(), saved=data?.[tagKey];
+        if(sameJSON(previousTags,saved))return;
+        previousTags=copy(saved);
+        tags.length=0;
+        for(const key of Object.keys(tagMap))delete tagMap[key];
+        for(const {avatar,names} of tagSources) {
+          const ids=new Set(), extra=dictionary(saved) && own(saved,avatar)?saved[avatar]:[];
+          for(const name of tagNames(names).concat(tagNames(extra))) {
+            const key=name.toLowerCase();
+            if(!index.has(key)) {
+              const tag={id:name,name,folder_type:'NONE',sort_order:tags.length+1,
+                is_hidden_on_character_card:false,color:'',color2:''};
+              tags.push(tag);
+              index.set(key,tag);
+            }
+            ids.add(index.get(key).id);
+          }
+          Object.defineProperty(tagMap,avatar,{value:[...ids],enumerable:true,configurable:true,writable:true});
+        }
+      };
+      refreshBranchTags(checkpoint.data);
+      async function importTags(character,{importSetting=null}={}) {
+        const option=importSetting ?? powerUser.tag_import_setting ?? tagOptions.ASK;
+        if(option===tagOptions.NONE)return;
+        if(!Object.values(tagOptions).includes(option))throw new Error('Invalid tag import mode');
+        const avatar=character?.avatar, speaker=rosterMember(chid);
+        const revision=checkpoint.revision, owner=characterRevision;
+        const active=()=>speaker && avatar && speaker.avatar===avatar && hasBoundCharacterSelection() &&
+          !readOnlyHistory && !config.manual && !!config.session && revision && revision===checkpoint.revision &&
+          owner===characterRevision && !metadataWrite && !transcriptSaving && !queuedMetadata;
+        if(!active())throw new Error('Tag import requires the current speaker and branch');
+        const existing=new Map(tags.map(tag=>[tag.name.toLowerCase(),tag]));
+        const names=new Map();
+        for(const name of tagNames(character.tags)) {
+          if(name==='ROOT' || name==='TAVERN')continue;
+          const key=name.toLowerCase(), match=existing.get(key);
+          if(match ? tagMap[avatar]?.includes(match.id) : option===tagOptions.ONLY_EXISTING)continue;
+          if(!names.has(key))names.set(key,match?.name || name);
+        }
+        if(!names.size)return;
+        const added=[...names.values()];
+        if(option===tagOptions.ASK) {
+          if(typeof helper.callGenericPopup!=='function')throw new Error('Tag confirmation is unavailable');
+          const answer=await helper.callGenericPopup(htmlEscape(added.join('、')),popupTypes.CONFIRM,'',
+            {title:'导入本局角色标签',okButton:'导入',cancelButton:'取消'});
+          if(answer!==true && answer!==popupResults.AFFIRMATIVE)return;
+        }
+        if(!active())throw new Error('Tag selection changed');
+        const saved=checkpoint.data[tagKey];
+        if((saved!==undefined && !dictionary(saved)) || !sameJSON(metadata[tagKey],saved))
+          throw new Error('Tag metadata changed');
+        const prior=saved && own(saved,avatar)?tagNames(saved[avatar]):[];
+        const desired={...saved,[avatar]:prior.concat(added)};
+        metadata[tagKey]=desired;
+        if(!await queueMetadata(false) || !sameJSON(checkpoint.data[tagKey],desired))
+          throw new Error('Tags were not saved');
+        refreshBranchTags(checkpoint.data);
+        return true;
+      }
       const getTagKeyForEntity=value=>{
         if(value===groupId && groupId)return groupId;
         if(value?.avatar && own(tagMap,value.avatar))return value.avatar;
@@ -4318,7 +5299,7 @@ enum StoryTavernBrowserRuntime {
       const findChar=({name=null,allowAvatar=true,insensitive=true,filteredByTags=null,preferCurrentChar=true}={})=>{
         const matches=c=>(!name || (allowAvatar && name===c.avatar) ||
           (insensitive ? String(c.name).localeCompare(String(name),undefined,{sensitivity:'base'})===0 : c.name===name)) &&
-          (!filteredByTags || filteredByTags.every(t=>c.tags?.includes(t)));
+          (!filteredByTags || filteredByTags.every(t=>tagMap[c.avatar]?.includes(t) || c.tags?.includes(t)));
         const current=selectedCharacter();
         return preferCurrentChar && current && matches(current) ? current : characters.find(matches);
       };
@@ -4328,12 +5309,13 @@ enum StoryTavernBrowserRuntime {
       types.PERSONA_CHANGED='persona_changed';
       let personaGrant=null;
       const currentUserAvatar=()=>personaGrant?.active || '';
-      const currentUserName=()=>personaGrant?.committed?.name ?? getContext().name1;
+      const currentUserName=()=>confirmedUserName ?? personaGrant?.committed?.name ?? getContext().name1;
       function receiveSharedPersonas(projection) {
+        characterRevision++;
         personaGrant=null;
         powerUser.personas=Object.create(null);
         powerUser.persona_descriptions=Object.create(null);
-        if (!config.manual && config.session && !readOnlyHistory && projection?.grant && Array.isArray(projection.users)) {
+        if (!characterPageRetired && !config.manual && config.session && !readOnlyHistory && projection?.grant && Array.isArray(projection.users)) {
           const users=new Map();
           for (const row of projection.users) {
             if (typeof row?.avatar!=='string' || !row.avatar || typeof row.name!=='string' ||
@@ -4357,6 +5339,7 @@ enum StoryTavernBrowserRuntime {
         if (!user || readOnlyHistory) throw new Error('Share the persona from the current panel first');
         if (grant.busy) throw new Error('A persona change is already being reviewed');
         if (avatar===grant.active) return;
+        characterRevision++;
         grant.busy=true;
         try {
           const result=await call({type:'switchSharedPersona',grant:grant.id,avatar});
@@ -4372,6 +5355,19 @@ enum StoryTavernBrowserRuntime {
       const getCurrentUserHandle=()=>ctx.userHandle || 'default-user';
       // The plugin already owns these bytes. The only native receipt is for
       // the approved gallery copy. Do not exchange storage paths or names.
+      // Interactive extension panels use the real jQuery toast objects so
+      // close handlers, progress updates and explicit clear/remove keep working.
+      // A background task still needs the app's native notice bridge.
+      const toastUI=window.__yjToastUI;
+      const integratedToast=window.toastr && toastUI && window.toastr!==toastUI;
+      if(integratedToast) {
+        for(const key of ['clear','remove','subscribe','getContainer'])
+          if(typeof toastUI[key]==='function')window.toastr[key]=toastUI[key].bind(toastUI);
+        Object.defineProperty(window.toastr,'options',{configurable:true,enumerable:true,
+          get:()=>toastUI.options,set:value=>{toastUI.options=value;}});
+        Object.assign(window.toastr,{version:toastUI.version});
+        onPanelDismiss.add(()=>toastUI.remove());
+      }
       // Some extensions include the entire returned address in a toast.
       // Strip inline image bytes before that text reaches the native UI.
       if (window.toastr) for (const kind of ['info','success','warning','error']) {
@@ -4380,6 +5376,8 @@ enum StoryTavernBrowserRuntime {
         window.toastr[kind]=function(message,...rest) {
           const text=typeof message!=='string'?message:
             message.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi,'[图片数据已省略]');
+          if(integratedToast && panelPresented && typeof toastUI[kind]==='function')
+            return toastUI[kind](text,...rest);
           return notify.call(this,text,...rest);
         };
       }
@@ -4557,13 +5555,14 @@ enum StoryTavernBrowserRuntime {
         if(document.body?.dataset)document.body.dataset.generating='true';
       }
       function stopGeneration() {
-        const script=scriptGeneration;
+        const script=scriptGeneration, raw=rawControllers.size>0;
+        for(const controller of rawControllers)controller.abort();
         script?.controller.abort();
         const bound=externalController;
         externalController=null;
         bound?.abort();
         if(script)return true;
-        return !!streamingProcessor?.onStopStreaming() || !!helper.stopGeneration?.() || !!bound;
+        return !!streamingProcessor?.onStopStreaming() || !!helper.stopGeneration?.() || !!bound || raw;
       }
       const setExternalAbortController=controller=>{
         if(controller!=null && typeof controller.abort!=='function')throw new Error('Expected an AbortController');
@@ -4573,6 +5572,121 @@ enum StoryTavernBrowserRuntime {
       const popupResults={AFFIRMATIVE:1,NEGATIVE:0,CANCELLED:null};
       for(let i=1;i<=9;i++)popupResults['CUSTOM'+i]=1000+i;
       const chatSettings=()=>getContext().chatCompletionSettings || window.__stOpenAIModule?.oai_settings || {};
+      // Only the current page's projection is available. Never look up
+      // removed chat rows, other characters' thoughts or proxy credentials.
+      function setOpenAIMessages(rows) {
+        const state=chatSettings(), speaker=currentCharacterName(), user=getContext().name1;
+        const source=state.chat_completion_source, model=getChatCompletionModel(state);
+        const mode=state.names_behavior ?? 0, output=[];
+        for(let index=rows.length-1;index>=0;index--) {
+          const entry=rows[index];
+          if(!entry || entry.hidden || entry.is_hidden || entry.extra?.[Symbol.for('ignore')])continue;
+          const extra=entry.is_hearing_projection?{}:entry.extra || {};
+          const narrator=extra.type==='narrator';
+          const role=narrator?'system':entry.is_user?'user':'assistant';
+          if(typeof entry.mes!=='string')throw new TypeError('Expected a text chat message');
+          const name=entry.name;
+          const showName=mode===2?!narrator:mode===0 && name!==user && (groupId || entry.force_avatar && !narrator);
+          const content=(showName && name?name+': ':'')+entry.mes.replace(/\r/g,'');
+          const media=Array.isArray(extra.media)?copy(extra.media):undefined;
+          const same=source && model && source===extra.api && model===extra.model && (!groupId || name===speaker);
+          const invocations=Array.isArray(extra.tool_invocations)?copy(extra.tool_invocations):undefined;
+          if(!same && invocations)for(const item of invocations) {
+            delete item.reasoning;
+            delete item.signature;
+          }
+          output.push({name,role,content,media,invocations,mediaDisplay:getMediaDisplay(entry),
+            mediaIndex:getMediaIndex(entry),
+            signature:same?extra.reasoning_signature:null,reasoning:same?String(extra.reasoning ?? ''):''});
+        }
+        return output;
+      }
+      function setOpenAIMessageExamples(blocks) {
+        return blocks.map(block=>parseExampleIntoIndividual(block.replace(/<START>/i,'{Example Dialogue:}')));
+      }
+      function setupChatCompletionPromptManager() {
+        // Initialisation already binds the active projection. Calling this
+        // once per history row must not save settings or start a preview.
+        return window.__stOpenAIModule.promptManager ?? promptFacade;
+      }
+      const ephemeralStops=new Set();
+      function addEphemeralStoppingString(value) {
+        if(typeof value==='string' && value)ephemeralStops.add(value);
+      }
+      function flushEphemeralStoppingStrings(){ephemeralStops.clear();}
+      function getCustomStoppingStrings(limit) {
+        let permanent;
+        try {permanent=JSON.parse(powerUser.custom_stopping_strings || '[]');} catch {permanent=[];}
+        const values=Array.isArray(permanent)?permanent.filter(value=>typeof value==='string' && value):[];
+        const expanded=powerUser.custom_stopping_strings_macro?values.map(value=>baseChatReplace(value)):values;
+        const combined=expanded.concat(Array.from(ephemeralStops));
+        return limit>0?combined.slice(0,limit):combined;
+      }
+      function getStreamingReply(chunk,state={},options={}) {
+        const active=chatSettings();
+        const source=options.chatCompletionSource ?? active.chat_completion_source;
+        const show=options.overrideShowThoughts ?? active.show_thoughts;
+        const text=value=>typeof value==='string'?value:'';
+        const thought=value=>{
+          if(show && text(value))state.reasoning=(state.reasoning || '')+value;
+        };
+        const image=url=>{
+          if(window.__stUtilsModule.isDataURL(url) && /^data:image\//i.test(url))(state.images ??= []).push(url);
+        };
+        if(source==='claude') {
+          thought(chunk?.delta?.thinking);
+          return text(chunk?.delta?.text);
+        }
+        if(source==='cohere') {
+          const message=chunk?.delta?.message;
+          return text(message?.content?.text) || text(message?.tool_plan);
+        }
+        if(source==='makersuite' || source==='vertexai') {
+          let answer='';
+          for(const part of chunk?.candidates?.[0]?.content?.parts || []) {
+            if(part.thoughtSignature && typeof part.text==='string')state.signature=part.thoughtSignature;
+            if(part.thought)thought(part.text);
+            else {
+              answer+=text(part.text);
+              if(part.inlineData)image('data:'+part.inlineData.mimeType+';base64,'+part.inlineData.data);
+            }
+          }
+          return answer;
+        }
+        const choice=chunk?.choices?.[0],delta=choice?.delta,message=choice?.message;
+        const answer=delta?.content ?? message?.content ?? choice?.text;
+        if(source==='openrouter') {
+          thought(delta?.reasoning ?? delta?.reasoning_content ?? message?.reasoning ?? message?.reasoning_content);
+          for(const item of delta?.images || [])if(item?.type==='image_url')image(item.image_url?.url);
+          for(const part of [delta,message])for(const detail of part?.reasoning_details || []) {
+            if(detail?.type!=='reasoning.encrypted' || !detail.data)continue;
+            const key=detail.id;
+            if(key && !usableKey(key))continue;
+            if(key)(state.toolSignatures ??= Object.create(null))[key]=detail.data;
+            if(!/^(?:tool|call)_/.test(key))state.signature=detail.data;
+          }
+        } else if(source==='mistralai' && Array.isArray(answer)) {
+          for(const part of answer)for(const item of part.thinking || [])thought(item.text);
+          return answer.map(part=>text(part.text)).join('');
+        } else if(source==='deepseek' || source==='xai')thought(delta?.reasoning_content);
+        else if(source!=='openai')thought(delta?.reasoning_content ?? delta?.reasoning);
+        return text(answer);
+      }
+      function tryParseStreamingError(response,line,{quiet=false}={}) {
+        // The caller owns HTTP failure and stream cancellation. A notice
+        // must never contain the response, flagged input or transport data.
+        if(quiet)return;
+        let payload;
+        try {payload=JSON.parse(line);} catch {return;}
+        if(!payload?.error && !payload?.detail && !payload?.message && !payload?.quota_error)return;
+        const status=Number.isInteger(response?.status) && response.status>=400?' (HTTP '+response.status+')':'';
+        const reason=payload.quota_error?'模型服务额度不足':
+          textMentionsModeration(payload.error)?'模型服务拒绝了本次内容':'模型服务返回错误';
+        window.toastr?.error?.(reason+status);
+      }
+      function textMentionsModeration(error) {
+        return typeof error?.message==='string' && error.message.includes('requires moderation');
+      }
       function parseExampleIntoIndividual(example,appendNamesForGroup=true) {
         const live=getContext(), user=live.name1, current=currentCharacterName();
         const names=[...new Set([user,current,...(groupId?characters.map(person=>person.name):[])].filter(Boolean))];
@@ -4612,7 +5726,7 @@ enum StoryTavernBrowserRuntime {
         if(!prepared && (!order.length || !Array.isArray(state.prompts)))throw new Error('No active text prompt order');
         const variables={char:input.name2 || currentCharacterName(),user:live.name1 || '',description:input.charDescription,
           personality:input.charPersonality,scenario:input.scenario,persona:powerUser.persona_description,
-          lastchatmessage:input.cyclePrompt};
+          lastchatmessage:type==='continue'?String(input.cyclePrompt??'').trim():input.cyclePrompt};
         const expand=(value,original='')=>String(value??'').replace(/\{\{(user|char|persona|description|scenario|personality|lastChatMessage|original)\}\}/gi,
           (_,key)=>key.toLowerCase()==='original'?original:String(variables[key.toLowerCase()]??''));
         const world=value=>value && state.wi_format?String(state.wi_format).replace(/\{0\}/g,()=>String(value)):value;
@@ -4626,9 +5740,12 @@ enum StoryTavernBrowserRuntime {
           if(!['system','user','assistant'].includes(role))throw new Error('Unsupported text prompt role');
           return role;
         };
-        const row=(role,content,name)=>{
+        const row=(role,content,identifier,name)=>{
           if(typeof content!=='string')throw new TypeError('Expected a text prompt');
-          return {role:asRole(role),content,...(name?{name:String(name)}:{})};
+          const message=new Message(asRole(role),content,identifier);
+          if(name)message.name=promptFacade.sanitizeName(name);
+          if(content || name)message.recount();
+          return message;
         };
         const history=(input.messages || []).map((value,index)=>{
           if(!value?.role || value.tool_calls || value.function_call || value.invocations?.length || value.media?.length)
@@ -4636,25 +5753,25 @@ enum StoryTavernBrowserRuntime {
           if(typeof value.content!=='string')throw new TypeError('Expected a text prompt');
           const prompt={...value,identifier:'chatHistory-'+(input.messages.length-index)};
           const preparedRow=manager.preparePrompt?.(prompt) ?? prompt;
-          return row(preparedRow.role,preparedRow.content,state.names_behavior===1?preparedRow.name:null);
+          return row(preparedRow.role,preparedRow.content,prompt.identifier,state.names_behavior===1?preparedRow.name:null);
         });
         const templates=new Map((prepared ?? state.prompts).map(p=>[p.identifier,p]));
         const positions=[], depthRows=[], lead=[], follow=[], tail=[];
         const depth=(item,content,priority)=>{
           const at=Number(item.depth??item.injection_depth??0);
           if(!Number.isSafeInteger(at) || at<0 || !Number.isFinite(priority))throw new Error('Invalid prompt depth or order');
-          depthRows.push({at,priority,...row(item.role,content)});
+          depthRows.push({at,priority,role:asRole(item.role),content,identifier:item.identifier});
         };
         const injections=input.extensionPrompts ?? extensionPrompts;
-        for(const item of Object.values(injections)){
+        for(const [identifier,item] of Object.entries(injections)){
           if(!item?.value || item.position===promptTypes.NONE)continue;
           if(typeof item.filter==='function' && !await item.filter())continue;
-          if(item.position===promptTypes.IN_CHAT || item.position==='in_chat')depth(item,item.value,100);
-          else if(item.position===promptTypes.BEFORE_PROMPT || item.position==='before_prompt')lead.push(row(item.role,item.value));
-          else if(item.position===promptTypes.IN_PROMPT || item.position==='after_prompt')follow.push(row(item.role,item.value));
+          if(item.position===promptTypes.IN_CHAT || item.position==='in_chat')depth({...item,identifier},item.value,100);
+          else if(item.position===promptTypes.BEFORE_PROMPT || item.position==='before_prompt')lead.push(row(item.role,item.value,identifier));
+          else if(item.position===promptTypes.IN_PROMPT || item.position==='after_prompt')follow.push(row(item.role,item.value,identifier));
         }
-        const add=(list,content,role='system')=>{if(content)list.push(row(role,content));};
-        const seen=new Set();
+        const add=(list,id,content,role='system')=>{if(content)list.push(row(role,content,id));};
+        const seen=new Set(),overrides=new Set(collection?.overriddenPrompts || []);
         for(const entry of order) {
           const id=entry.identifier;
           if(seen.has(id))continue;
@@ -4671,31 +5788,42 @@ enum StoryTavernBrowserRuntime {
           const content=marker?slots[id]:override?expand(override,expand(template.content)):expand(template.content);
           const block=[];
           if(id==='main')block.push(...lead);
-          add(block,content,template.role);
+          if(override)overrides.add(id);
+          add(block,id,content,template.role);
           if(id==='main')block.push(...follow);
           if(template.injection_position===promptPositions.ABSOLUTE){
-            for(const value of block)depth({...template,role:value.role},value.content,Number(template.injection_order??100));
+            for(const value of block)depth({...template,role:value.role,identifier:value.identifier},value.content,Number(template.injection_order??100));
           } else positions.push(...block);
         }
-        if(input.bias)add(positions,expand(input.bias),'assistant');
-        if(type==='impersonate')add(tail,expand(state.impersonation_prompt));
-        if(type==='continue' && input.cyclePrompt)add(tail,expand(state.continue_nudge_prompt));
-        add(tail,expand(input.quietPrompt));
+        if(input.bias)add(positions,'bias',expand(input.bias),'assistant');
+        if(type==='impersonate')add(tail,'impersonate',expand(state.impersonation_prompt));
+        add(tail,'quietPrompt',expand(input.quietPrompt));
+        const continuation=[];
+        if(type==='continue' && state.continue_prefill && history.length){
+          // The reply being extended is a reserved control message. Its
+          // placement precedes depth calculations and cannot trigger a
+          // synthetic user row for its own assistant prefix.
+          const prior=history.shift();
+          const prefix=prior.role==='assistant' && state.chat_completion_source==='claude'?
+            expand(state.assistant_prefill):'';
+          tail.push(row(prior.role,[prefix,prior.content].filter(Boolean).join('\n\n'),'continuePrefill',prior.name));
+        }
         const examples=[];
         if(positions.includes('dialogueExamples'))for(const values of input.messageExamples || []){
           if(!Array.isArray(values))throw new TypeError('Expected blocks of dialogue examples');
           if(!values.length)continue;
           const block=[];
-          add(block,expand(state.new_example_chat_prompt));
-          for(const value of values)block.push(row('system',value.content,value.name));
+          add(block,'newChat',expand(state.new_example_chat_prompt));
+          for(const [index,value] of values.entries())
+            block.push(row('system',value.content,'dialogueExamples '+examples.length+'-'+index,value.name));
           examples.push(block);
         }
         // The API supplies newest-first history. Attach depth N immediately
         // before the last N messages, without iterating through empty depths.
         const historyStart=[], historyEnd=[], recent=[];
         if(positions.includes('chatHistory')){
-          add(historyStart,expand(groupId?state.new_group_chat_prompt:state.new_chat_prompt));
-          if(groupId && type!=='impersonate')add(historyEnd,expand(state.group_nudge_prompt));
+          add(historyStart,'newMainChat',expand(groupId?state.new_group_chat_prompt:state.new_chat_prompt));
+          if(groupId && type!=='impersonate')add(historyEnd,'groupNudge',expand(state.group_nudge_prompt));
           const rank=['system','user','assistant'];
           depthRows.sort((a,b)=>a.at-b.at || b.priority-a.priority || rank.indexOf(a.role)-rank.indexOf(b.role));
           const grouped=[];
@@ -4708,38 +5836,66 @@ enum StoryTavernBrowserRuntime {
           let cursor=0;
           for(const injected of grouped){
             while(cursor<history.length && cursor<injected.at)recent.push(history[cursor++]);
-            recent.push(row(injected.role,injected.content));
+            recent.push(row(injected.role,injected.content,injected.identifier));
           }
           while(cursor<history.length)recent.push(history[cursor++]);
+          if(type==='continue' && input.cyclePrompt && !state.continue_prefill){
+            // Preserve injection depths, then move the newest actual reply
+            // and its nudge out of the history available for truncation.
+            const prior=history.find((_,i)=>!input.messages[i].injected);
+            if(prior)continuation.push(...recent.splice(recent.indexOf(prior),1));
+            add(continuation,'continueNudge',expand(state.continue_nudge_prompt));
+            if(continuation.length)positions.push('continueNudge');
+          }
         } else if(history.length)throw new Error('Chat history is disabled in the active prompt order');
-        const cost=items=>items.reduce((sum,value)=>sum+estimateCount(value),0);
+        const cost=items=>items.reduce((sum,value)=>sum+(value instanceof Message?value.getTokens():estimateCount(value)),0);
         const windowSize=Number(state.openai_max_context), reserve=Number(state.openai_max_tokens);
-        let remaining=windowSize>0?windowSize-(reserve>0?reserve:0):Infinity;
-        remaining-=cost(positions.filter(item=>typeof item!=='string'))+cost(historyStart)+cost(historyEnd)+cost(tail);
-        if(remaining<0)throw new Error('Estimated mandatory prompts exceed the context window');
+        const completion=new ChatCompletion();
+        completion.setTokenBudget(windowSize>0?windowSize:Infinity,reserve>0?reserve:0);
+        completion.setOverriddenPrompts(overrides);
+        completion.reserveBudget(cost(positions.filter(item=>typeof item!=='string'))+cost(historyStart)+
+          cost(historyEnd)+cost(continuation)+cost(tail));
+        if(completion.tokenBudget<0)throw new Error('Estimated mandatory prompts exceed the context window');
         const kept=[], dialogue=[];
-        const keepHistory=()=>{
+        const keepHistory=async()=>{
+          // Inspect the newest history row after injections, before trimming.
+          // This literal belongs only to this prompt, ahead of any group nudge.
+          const text=state.send_if_empty;
+          if(recent[0]?.role==='assistant' && typeof text==='string' && text){
+            const replacement=await Message.createAsync('user',text,'emptyUserMessageReplacement');
+            if(completion.canAfford(replacement)){
+              completion.reserveBudget(replacement);
+              historyEnd.unshift(replacement);
+            }
+          }
           for(const message of recent){
-            const n=estimateCount(message);
-            if(n>remaining)break;
-            remaining-=n;kept.push(message);
+            if(!completion.canAfford(message))break;
+            completion.reserveBudget(message);
+            kept.push(message);
           }
         };
         const keepExamples=()=>{
           for(const block of examples){
-            const n=cost(block);
-            if(n>remaining)break;
-            remaining-=n;
-            for(const message of block)dialogue.push(message);
+            if(!completion.canAffordAll(block))break;
+            for(const message of block){
+              completion.reserveBudget(message);
+              dialogue.push(message);
+            }
           }
         };
-        if(powerUser.pin_examples){keepExamples();keepHistory();}else{keepHistory();keepExamples();}
-        const chat=positions.flatMap(value=>value==='chatHistory'?historyStart.concat(kept.reverse(),historyEnd):
-          value==='dialogueExamples'?dialogue:[value]).concat(tail);
-        if(manager===promptFacade)manager.setChatCompletion({
-          getMessages:()=>chat,getOverriddenPrompts:()=>collection?.overriddenPrompts || []
-        });
-        const ready={chat,dryRun:!!dryRun};
+        if(powerUser.pin_examples){keepExamples();await keepHistory();}else{await keepHistory();keepExamples();}
+        for(const item of positions.concat(tail)) {
+          const block=new MessageCollection(typeof item==='string'?item:item.identifier);
+          const entries=item==='chatHistory'?historyStart.concat(kept.reverse(),historyEnd):
+            item==='dialogueExamples'?dialogue:item==='continueNudge'?continuation:[item];
+          for(const entry of entries)block.add(entry);
+          // Convert the tentative reservation to the real collection debit.
+          completion.freeBudget(block);
+          completion.add(block);
+        }
+        manager.setChatCompletion?.(completion);
+        if(!dryRun && state.squash_system_messages)await completion.squashSystemMessages();
+        const ready={chat:completion.getChat(),dryRun:!!dryRun};
         if(types.CHAT_COMPLETION_PROMPT_READY)await events.emit(types.CHAT_COMPLETION_PROMPT_READY,ready);
         if(!Array.isArray(ready.chat))throw new Error('Expected prepared chat messages');
         return [ready.chat,{estimated:true,total:cost(ready.chat),droppedHistoryAndInjections:recent.length-kept.length}];
@@ -4817,6 +5973,13 @@ enum StoryTavernBrowserRuntime {
         const payload={type:'generatePluginTurn',session:config.session,revision:checkpoint.revision,
           generationType:mode,forceGroup:!!groupId,tip:last?.sequence===0?null:(last?.turn_id ?? null),
           action:mode==='normal'?String(document.getElementById?.('send_textarea')?.value || ''):''};
+        // Manual empty submission is a proposed player message, distinct
+        // from the prompt-only replacement. Keep the editor and chat intact
+        // until the theater reviews and commits the proposal.
+        if(mode==='normal' && payload.action==='' && !options.depth && scriptAPI.main_api==='openai'){
+          const text=chatSettings().send_if_empty;
+          if(typeof text==='string')payload.action=text.trim();
+        }
         const unsaved=transcriptEdit(chat);
         if(unsaved) {
           const patch=JSON.parse(unsaved);
@@ -4896,16 +6059,23 @@ enum StoryTavernBrowserRuntime {
           }));
           const budget=Number(state.openai_max_context ?? context.maxContext)-Number(state.openai_max_tokens || 0);
           const lore=catalog.global.length || catalog.persona.length || catalog.character.length || metadata[METADATA_KEY];
-          const world=lore && budget>0?await checkWorldInfo(messages.map(row=>row.content),budget,true,{
+          const world=lore && budget>0?await getWorldInfoPrompt(messages.map(row=>row.content),budget,dryRun,{
             trigger:mode,personaDescription:powerUser.persona_description,characterDescription:current.description,
             characterPersonality:current.personality,scenario:current.scenario
           }):{};
           assertActive();
           const prompts={...extensionPrompts};
-          for(const [i,value] of (world.WIDepthEntries || []).entries())
+          if (dryRun || !lore || budget<=0) composeWorldNote(prompts,world);
+          for(const [i,value] of (world.worldInfoDepth || []).entries())
             prompts['__yj_world_depth_'+i]={position:promptTypes.IN_CHAT,depth:value.depth,
               role:value.role,value:value.entries.join('\n')};
-          const examples=parseMesExamples(current.mes_example).map(text=>parseExampleIntoIndividual(text));
+          const exampleBlocks=parseMesExamples(current.mes_example);
+          for (const entry of world.worldInfoExamples || []) {
+            const blocks=parseMesExamples(baseChatReplace(entry.content));
+            if (entry.position===0) exampleBlocks.unshift(...blocks);
+            else exampleBlocks.push(...blocks);
+          }
+          const examples=exampleBlocks.map(text=>parseExampleIntoIndividual(text));
           const [chatPrompt]=await prepareOpenAIMessages({type:mode,messages,messageExamples:examples,
             extensionPrompts:prompts,charDescription:current.description,charPersonality:current.personality,
             scenario:current.scenario,name2:context.name2,quietPrompt:options.quiet_prompt,
@@ -4925,7 +6095,7 @@ enum StoryTavernBrowserRuntime {
           if(scriptGeneration===ticket)scriptGeneration=null;
         }
       }
-      const callPopup=(html,type,input,opts)=>helper.callGenericPopup(html,type,input,opts);
+      const callPopup=(html,type,input,opts)=>contextExtras.callGenericPopup(html,type,input,opts);
       function baseChatReplace(text,name1Override=null,name2Override=null){
         if(!text || typeof text!=='string')return text;
         const live=getContext(), user=name1Override ?? live.name1, char=name2Override ?? currentCharacterName();
@@ -4956,17 +6126,65 @@ enum StoryTavernBrowserRuntime {
       const parameterKeys=['model','max_tokens','max_completion_tokens','temperature','top_p','top_k',
         'presence_penalty','frequency_penalty','reasoning_effort','stop','repetition_penalty','seed'];
       const abortError=()=>new DOMException('Aborted','AbortError');
-      function createGenerationParameters(settings,model,type,messages) {
+      function createGenerationParameters(settings,model,type,messages,options={}) {
         const state=settings || chatSettings();
         if(!Array.isArray(messages))throw new TypeError('Expected chat messages');
         const data={messages:copy(messages),model:model || getChatCompletionModel(state),
-          chat_completion_source:state.chat_completion_source || 'openai',stream:!!state.stream_openai};
+          chat_completion_source:state.chat_completion_source || 'openai',stream:!!state.stream_openai && type!=='quiet'};
+        if(state.n>1 && !['quiet','impersonate','continue'].includes(type))data.n=state.n;
         for(const [key,alias] of Object.entries({max_tokens:'openai_max_tokens',temperature:'temp_openai',
           top_p:'top_p_openai',top_k:'top_k_openai',presence_penalty:'pres_pen_openai',frequency_penalty:'freq_pen_openai'})){
           const value=state[alias] ?? state[key];
           if(typeof value==='number' && Number.isFinite(value))data[key]=value;
         }
-        return {generate_data:data};
+        const stops=getCustomStoppingStrings();
+        if(stops.length)data.stop=stops;
+        if(options.jsonSchema)data.json_schema=copy(options.jsonSchema);
+        if(options.tools?.length)data.tools=copy(options.tools);
+        if(options.tool_choice)data.tool_choice=copy(options.tool_choice);
+        return {generate_data:data,stream:data.stream,canMultiSwipe:false};
+      }
+      // StoryHostGenerationRequest admits text, with no remote attachment
+      // loader. Building a multipart preview does not authorise sending it.
+      const independentInputs={text:value=>typeof value==='string'};
+      function isImageInliningSupported() {
+        return scriptAPI.main_api==='openai' && !!chatSettings().media_inlining && own(independentInputs,'image_url');
+      }
+      const requestRoute=Symbol('approved completion binding');
+      function completionSender(service,selectBinding=null) {
+        return async function sendOpenAIRequest(type,messages,signal,options={}) {
+          if(signal?.aborted)throw abortError();
+          const state=chatSettings(), binding=selectBinding?.();
+          const {generate_data:data}=createGenerationParameters(state,binding?.model || getChatCompletionModel(state),type,messages,options);
+          const source=data.chat_completion_source;
+          if(binding && options.parameters) {
+            if(options.parameters.max_completion_tokens!=null && options.parameters.max_tokens==null)delete data.max_tokens;
+            Object.assign(data,options.parameters);
+          }
+          if(options.responseLength!=null)data.max_tokens=options.responseLength;
+          if(typeof options.stream==='boolean')data.stream=options.stream;
+          if(types.CHAT_COMPLETION_SETTINGS_READY)await events.emit(types.CHAT_COMPLETION_SETTINGS_READY,data);
+          if(binding) {
+            if(typeof options.stream==='boolean' && data.stream!==options.stream)throw new Error('Completion mode changed');
+            if(data.chat_completion_source!==source || Object.keys(data).some(k=>data[k]!=null && !parameterKeys.includes(k) &&
+                !['messages','chat_completion_source','stream','n','tools','json_schema','tool_choice'].includes(k)))
+              throw new Error('Unsupported completion setting or provider change');
+            data[requestRoute]={binding};
+          }
+          if(signal?.aborted)throw abortError();
+          if(!Array.isArray(data.messages) || data.messages.some(row=>!row || !independentInputs.text(row.content) ||
+             Object.keys(row).some(key=>key!=='role' && key!=='content')))
+            throw new TypeError('Independent requests only accept a role and plain text per message');
+          const reply=await service.sendRequest(data,false,signal);
+          if(typeof reply!=='function')return reply;
+          return async function* readCompletion() {
+            const state={reasoning:'',images:[],signature:'',toolSignatures:{}};
+            for await(const update of reply()) {
+              Object.assign(state,update.state);
+              yield {...update,state,toolCalls:update.toolCalls ?? [],logprobs:update.logprobs ?? null};
+            }
+          };
+        };
       }
       const rejectedControls=['proxy_password','custom_key','api_key','apiKey','key','password','headers','cookie',
         'authorization','custom_include_body','custom_exclude_body','custom_include_headers','custom_headers'];
@@ -4993,10 +6211,14 @@ enum StoryTavernBrowserRuntime {
           data.json_schema || data.response_format && data.response_format.type!=='text' || Number(data.n??1)!==1)
           throw new Error('Use the main conversation for tool, schema or multi-candidate requests');
         const target=requestedEndpoint(data);
-        if(!Array.isArray(data.messages) || !data.messages.length)throw new Error('Expected chat messages');
-        const rows=data.messages.map(message=>{
-          if(!message || !['user','assistant','system'].includes(message.role) || typeof message.content!=='string' ||
-             message.tool_calls || message.function_call)
+        const route=data[requestRoute];
+        if(route?.text) {
+          if(route.binding?.kind!=='text' || typeof data.prompt!=='string' || !data.prompt.trim() || data.messages!=null)
+            throw new TypeError('Expected an exact text prompt and a text profile');
+        } else if(!Array.isArray(data.messages) || !data.messages.length)throw new Error('Expected chat messages');
+        const rows=route?.text?undefined:data.messages.map(message=>{
+          if(!message || !['user','assistant','system'].includes(message.role) || !independentInputs.text(message.content) ||
+              message.tool_calls || message.function_call || route && Object.keys(message).some(key=>!['role','content'].includes(key)))
             throw new TypeError('Expected chat messages with a role and text');
           return {role:message.role,content:message.content};
         });
@@ -5006,8 +6228,14 @@ enum StoryTavernBrowserRuntime {
           if(parameters.model && parameters.model!==data.custom_api.model)throw new Error('Conflicting requested models');
           parameters.model=data.custom_api.model;
         }
-        const payload={type:'generateRaw',messages:rows,parameters,
-          taskID:owner?.commands?owner.id:'',scope:owner?.scope || 'preset'};
+        const payload={type:'generateRaw',parameters,taskID:owner?.commands?owner.id:'',scope:owner?.scope || 'preset'};
+        if(route?.binding) {
+          if(target || parameters.model!=null && parameters.model!==route.binding.model)
+            throw new Error('The request conflicts with the approved profile');
+          payload.modelBinding=copy(route.binding);
+        }
+        if(route?.text)Object.assign(payload,{prompt:data.prompt,textCompletion:true});
+        else payload.messages=rows;
         if(target)payload.customAPI={apiurl:String(target),model:data.model || data.custom_api?.model};
         return payload;
       }
@@ -5044,10 +6272,23 @@ enum StoryTavernBrowserRuntime {
             if(signal?.aborted || !active())throw abortError();
             const payload=makeGeneration(input,owner);
             if(!input.stream) {
-              const output=await call(payload,undefined,signal);
-              if(signal?.aborted || !active())throw abortError();
-              const content=String(output??'');
-              return extract ? {content} : {choices:[{message:{role:'assistant',content}}]};
+              const lifetime=owner?.frameSignal, linked=lifetime?new AbortController():null;
+              const cancel=()=>linked.abort();
+              if(lifetime) {
+                lifetime.addEventListener('abort',cancel,{once:true});
+                signal?.addEventListener('abort',cancel,{once:true});
+              }
+              try {
+                const output=await call(payload,undefined,linked?.signal ?? signal);
+                if(signal?.aborted || !active())throw abortError();
+                const content=String(output??'');
+                return extract ? {content} : {choices:[{message:{role:'assistant',content}}]};
+              } finally {
+                if(lifetime) {
+                  lifetime.removeEventListener('abort',cancel);
+                  signal?.removeEventListener('abort',cancel);
+                }
+              }
             }
             let started=false;
             return async function* readChat() {
@@ -5057,6 +6298,7 @@ enum StoryTavernBrowserRuntime {
               const stop=new AbortController();
               const cancel=()=>stop.abort();
               signal?.addEventListener('abort',cancel,{once:true});
+              owner?.frameSignal?.addEventListener('abort',cancel,{once:true});
               let pending=[],wake=null,done=false,failure,last='';
               function advance(text) {
                 if(!done && typeof text==='string' && text!==last && text) {
@@ -5089,6 +6331,7 @@ enum StoryTavernBrowserRuntime {
                 }
               } finally {
                 signal?.removeEventListener('abort',cancel);
+                owner?.frameSignal?.removeEventListener('abort',cancel);
                 if(!done)cancel();
               }
             };
@@ -5096,10 +6339,400 @@ enum StoryTavernBrowserRuntime {
         };
       }
       const ChatCompletionService=chatServiceFor(null);
+      // These entries describe the names understood by extensions. A provider
+      // entry conveys no network access or authority to select a credential.
+      const CONNECT_API_MAP=(()=>{
+        const map=Object.create(null);
+        const add=(name,selected,button,info={})=>{map[name]=Object.freeze({selected,button,...info});};
+        for(const source of Object.values(chatSources))add(source,'openai','#api_button_openai',{source});
+        for(const type of ['ooba','mancer','vllm','aphrodite','tabby','koboldcpp','togetherai','llamacpp',
+          'ollama','infermaticai','dreamgen','openrouter','featherless','huggingface','generic'])
+          add(type==='openrouter'?'openrouter-text':type,'textgenerationwebui','#api_button_textgenerationwebui',{type});
+        add('kobold','kobold','#api_button');
+        map.horde=Object.freeze({selected:'koboldhorde'});
+        add('novel','novel','#api_button_novel');
+        map.oai=map.openai;
+        map.google=map.makersuite;
+        map.kcpp=map.koboldcpp;
+        return Object.freeze(map);
+      })();
+      // Public defaults are metadata only. sendText still requires the active
+      // native text protocol and rejects server overrides.
+      const textCompletionSettings={type:'generic',server_urls:Object.assign(Object.create(null),{
+        mancer:'https://neuro.mancer.tech',togetherai:'https://api.together.xyz',infermaticai:'https://api.totalgpt.ai',
+        dreamgen:'https://dreamgen.com',openrouter:'https://openrouter.ai/api',featherless:'https://api.featherless.ai/v1'
+      })};
+      function getTextGenServer(type=null) {
+        const address=textCompletionSettings.server_urls?.[type ?? textCompletionSettings.type];
+        if(typeof address!=='string' || !address)return '';
+        try {
+          const url=new URL(address);
+          if(['https:','http:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash)
+            return address;
+        } catch (_) {}
+        return '';
+      }
+      function extractMessageFromData(data,api=null) {
+        if(typeof data==='string')return data;
+        const choice=data?.choices?.[0];
+        let value;
+        switch(api ?? scriptAPI.main_api) {
+          case 'kobold':value=data?.results?.[0]?.text;break;
+          case 'koboldhorde':value=data?.text;break;
+          case 'novel':value=data?.output;break;
+          case 'textgenerationwebui':
+            value=choice?.text ?? choice?.message?.content ?? data?.content ?? data?.response ?? data?.[0]?.content;
+            break;
+          case 'openai':
+            if(Array.isArray(data?.content))
+              return data.content.filter(part=>part?.type==='text').map(part=>part.text).join('\n\n');
+            value=choice?.message?.content ?? choice?.text ?? data?.text ?? data?.message?.content?.[0]?.text ?? data?.message?.tool_plan;
+            break;
+        }
+        if(Array.isArray(value))return value.filter(part=>!part?.thought && part?.type!=='thinking').map(part=>part?.text || '').join('');
+        return typeof value==='string'?value:'';
+      }
+      function textPrompt(messages,template,overrides,options={}) {
+        if(typeof messages==='string')return messages;
+        if(!Array.isArray(messages) || messages.some(m=>!m || !['system','assistant','user'].includes(m.role) ||
+          typeof m.content!=='string' || Object.keys(m).some(key=>!['role','content','name','ignoreInstruct'].includes(key))))
+          throw new TypeError('Expected text messages for the instruct template');
+        if(typeof template==='string') {
+          if(!template || template!==powerUser.instruct?.preset)throw new Error('Instruct preset unavailable');
+          template=powerUser.instruct;
+        }
+        if(!template && !Object.keys(overrides || {}).length)return messages.map(row=>row.content).join('\n\n');
+        const format={...template,...overrides};
+        const separator=format.wrap?'\n':'';
+        const expand=(value,name)=>format.macro?baseChatReplace(String(value || '').replace(/\{\{name\}\}/gi,()=>name)):value || '';
+        return messages.map((row,i)=>{
+          if(row.ignoreInstruct)return row.content;
+          const user=row.role==='user', system=row.role==='system';
+          const last=i===messages.length-1, prefill=last && !options.raw && row.role==='assistant';
+          const name=row.name ?? row.role;
+          let result='';
+          if(!prefill) {
+            const key=user || system && format.system_same_as_user?'input':system?'system':'output';
+            const prefix=expand(format[key+'_sequence'],name);
+            const suffix=expand(format[key+'_suffix'],name) || separator;
+            const includeName=!system && (format.names_behavior==='always' || format.names_behavior==='force' && groupId && !user);
+            result=(prefix?prefix+separator:'')+(includeName?name+': ':'')+row.content+suffix;
+          }
+          if(last) {
+            const name=options.name || 'assistant';
+            const sequence=expand((options.quietToLoud?format.last_output_sequence:format.last_system_sequence) || format.output_sequence,name);
+            const bias=prefill?row.content:options.prefill || '';
+            const include=options.quietToLoud && (format.names_behavior==='always' || format.names_behavior==='force' && groupId);
+            let ending=sequence+(include?separator+name+':':'');
+            if(bias)ending+=include?bias:separator+bias.trimStart();
+            if(format.wrap)ending=ending.trimEnd();
+            if(!include && (!prefill || bias.endsWith('\n')))ending+=separator;
+            result+=ending;
+          }
+          return result;
+        }).join('');
+      }
+      types.GENERATE_AFTER_COMBINE_PROMPTS ??= 'generate_after_combine_prompts';
+      types.CONNECTION_PROFILE_CREATED ??= 'connection_profile_created';
+      types.CONNECTION_PROFILE_UPDATED ??= 'connection_profile_updated';
+      types.CONNECTION_PROFILE_DELETED ??= 'connection_profile_deleted';
+      const rawControllers=new Set(),profileMenus=new WeakMap();
+      const providedProfiles=ctx.savedModelProfiles ?? settings.connectionManager?.profiles;
+      const projectedProfiles=(Array.isArray(providedProfiles)?providedProfiles:[]).filter(Boolean)
+        .map(({id,name,model,role})=>({id,name,model,role}));
+      function contextModelAPI(service,owner,modelDocument=window.document) {
+        function selection(required=true) {
+          if(owner?.frameActive && !owner.frameActive())throw abortError();
+          const task=!!owner?.commands && !config.manual;
+          const binding=task?owner.automaticModelCallsAllowed && owner.modelBinding:chatSettings().yj_model_binding;
+          if(!binding || !['text','chat','gemini'].includes(binding.kind) || !binding.model || task && !binding.id) {
+            if(!required)return null;
+            throw new Error('No approved model binding for this script');
+          }
+          return copy(binding);
+        }
+        function parameters(data,accepted) {
+          const output={};
+          for(const [key,value] of Object.entries(data || {})) {
+            if(value==null)continue;
+            if(parameterKeys.includes(key))output[key]=copy(value);
+            else if(!accepted.includes(key))throw new Error('Unsupported completion setting: '+key);
+          }
+          return output;
+        }
+        function presetValues() {
+          const state=chatSettings();
+          const {generate_data:data}=createGenerationParameters(state,null,'quiet',[]);
+          return Object.fromEntries(parameterKeys.filter(k=>k!=='model' && data[k]!=null).map(k=>[k,data[k]]));
+        }
+        async function sendText(input,extract,signal,binding) {
+          if(signal?.aborted)throw abortError();
+          if(binding.kind!=='text' || input.api_type && input.api_type!=='generic' || input.api_server)
+            throw new Error('A matching approved text profile without a server override is required');
+          const fields=parameters(input,['prompt','stream','api_type','api_server','max_new_tokens','stopping_strings']);
+          if(input.max_new_tokens!=null) {
+            if(fields.max_tokens!=null && input.max_new_tokens!==fields.max_tokens)throw new Error('Conflicting output lengths');
+            fields.max_tokens=input.max_new_tokens;
+          }
+          if(input.stopping_strings!=null) {
+            if(fields.stop!=null && JSON.stringify(fields.stop)!==JSON.stringify(input.stopping_strings))
+              throw new Error('Conflicting stop strings');
+            fields.stop=copy(input.stopping_strings);
+          }
+          const reply=await service.sendRequest({model:binding.model,...fields,prompt:input.prompt,stream:!!input.stream,
+            [requestRoute]:{binding,text:true}},false,signal);
+          if(typeof reply==='function')return reply;
+          const content=extractMessageFromData(reply,'textgenerationwebui');
+          return extract?{content,reasoning:extractReasoningFromData(reply,{mainApi:'textgenerationwebui'})}:{choices:[{text:content}]};
+        }
+        class TextCompletionService {
+          static TYPE='textgenerationwebui';
+          static createRequestData(input={}) {
+            const data={stream:false,max_new_tokens:input.max_tokens,...input,api_server:input.api_server ?? getTextGenServer(input.api_type)};
+            return Object.fromEntries(Object.entries(data).filter(([,value])=>value!==undefined));
+          }
+          static constructPrompt(prompt,instructPreset,instructSettings) {
+            return textPrompt(prompt,instructPreset,instructSettings);
+          }
+          static async processRequest(data,options={},extract=true,signal=null) {
+            if(options.presetName && options.presetName!==getLoadedPresetName())throw new Error('Preset not active');
+            const prepared=this.createRequestData({...options.presetName?presetValues():{},...data});
+            prepared.prompt=this.constructPrompt(prepared.prompt,options.instructName,options.instructSettings);
+            return this.sendRequest(prepared,extract,signal);
+          }
+          static async sendRequest(input,extract=true,signal=null) {
+            return sendText(input,extract,signal,selection());
+          }
+        }
+        function managerAvailable() {
+          return settings.connectionManager?.enabled!==false && !settings.disabledExtensions?.includes('connection-manager');
+        }
+        function activeProfile(binding) {
+          if(!managerAvailable())throw new Error('Connection Manager unavailable');
+          if(!binding.id)return null;
+          const match=projectedProfiles.find(p=>p.id===binding.id && p.model===binding.model && ['chat','summary'].includes(p.role));
+          if(!match)return null;
+          const source=owner?.commands && !config.manual?'custom':chatSettings().chat_completion_source;
+          const api=binding.kind==='text'?'generic':binding.kind==='gemini'?'makersuite':
+            CONNECT_API_MAP[source]?.source || 'custom';
+          return {...match,api};
+        }
+        function profileFor(binding,id) {
+          const profile=activeProfile(binding);
+          if(!profile || profile.id!==id)throw new Error('Profile is not bound to this script');
+          return profile;
+        }
+        class ConnectionManagerRequestService {
+          static defaultSendRequestParams={stream:false,signal:null,extractData:true,includePreset:true,includeInstruct:true,instructSettings:{}};
+          static getAllowedTypes(){return {openai:'Chat Completion',textgenerationwebui:'Text Completion'};}
+          static getSupportedProfiles() {
+            if(!managerAvailable())throw new Error('Connection Manager unavailable');
+            const binding=selection(false);
+            const match=binding && activeProfile(binding);
+            return match?[match]:[];
+          }
+          static getProfile(id){return profileFor(selection(),id);}
+          static getProfileIcon(id=settings.connectionManager?.selectedProfile) {
+            if(!managerAvailable() || !id)return null;
+            const profile=this.getSupportedProfiles().find(row=>row.id===id);
+            if(!profile || !modelDocument?.createElement)return null;
+            // There is no remote icon directory. Supply a local generic glyph
+            // with the actual provider and model as its accessible label.
+            const icon=modelDocument.createElement('img');
+            icon.className='icon-svg';
+            icon.alt=icon.title=profile.api+' - '+profile.model;
+            const shape=profile.api==='generic'?'M4 6h16M4 12h16M4 18h10':'M3 4h18v12H9l-6 4Z';
+            icon.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'+
+              '<path d="'+shape+'" fill="none" stroke="currentColor" stroke-width="2"/></svg>');
+            return icon;
+          }
+          static handleDropdown(selector,initial,onChange,onCreate,onUpdate,onDelete) {
+            const element=typeof selector==='string'?modelDocument?.querySelector?.(selector):
+              selector?.addEventListener?selector:selector?.[0];
+            if(!element?.addEventListener || !element.replaceChildren)throw new Error('Profile dropdown unavailable');
+            const doc=element.ownerDocument ?? modelDocument;
+            profileMenus.get(element)?.();
+            let visible;
+            const render=(profile,id)=>{
+              visible=profile;
+              const empty=doc.createElement('option');
+              empty.value='';
+              empty.textContent='选择连接配置';
+              empty.dataset.i18n='Select a Connection Profile';
+              element.replaceChildren(empty);
+              if(profile) {
+                const group=doc.createElement('optgroup'), option=doc.createElement('option');
+                group.label=this.getAllowedTypes()[CONNECT_API_MAP[profile.api].selected];
+                option.value=profile.id;
+                option.textContent=profile.name;
+                group.appendChild(option);
+                element.appendChild(group);
+              }
+              element.value=profile && id===profile.id?id:'';
+            };
+            render(this.getSupportedProfiles()[0],initial);
+            const change=()=>onChange?.(visible && element.value===visible.id && this.isProfileSupported(visible)?{...visible}:undefined);
+            element.addEventListener('change',change);
+            // A notification may refresh an option, but can never add a
+            // profile outside the current native binding.
+            const refresh=async (before,after,notify)=>{
+              if(!managerAvailable() || owner?.frameSignal?.aborted)return;
+              const next=after && this.isProfileSupported(after)?this.getProfile(after.id):null;
+              if(!next && (!visible || before?.id!==visible.id))return;
+              const selected=!!visible && element.value===visible.id;
+              if(next && typeof after.name==='string')next.name=after.name;
+              render(next,selected?next?.id:'');
+              if(selected)await change();
+              await notify?.();
+            };
+            const listeners=[
+              [types.CONNECTION_PROFILE_CREATED,value=>refresh(null,value,()=>onCreate?.(value))],
+              [types.CONNECTION_PROFILE_UPDATED,(prev,value)=>refresh(prev,value,()=>onUpdate?.(prev,value))],
+              [types.CONNECTION_PROFILE_DELETED,value=>refresh(value,null,()=>onDelete?.(value))]
+            ];
+            const detach=()=>{
+              element.removeEventListener('change',change);
+              for(const [key,listener] of listeners)(events.off || events.removeListener)?.call(events,key,listener);
+              owner?.frameSignal?.removeEventListener('abort',detach);
+              profileMenus.delete(element);
+            };
+            profileMenus.set(element,detach);
+            for(const [key,listener] of listeners)events.on(key,listener);
+            owner?.frameSignal?.addEventListener('abort',detach,{once:true});
+            return detach;
+          }
+          static isProfileSupported(profile) {
+            if(!profile?.id || !managerAvailable())return false;
+            const active=this.getSupportedProfiles()[0];
+            return !!active && active.id===profile.id && active.model===profile.model && (!profile.api || profile.api===active.api);
+          }
+          static validateProfile(profile) {
+            if(!this.isProfileSupported(profile))throw new Error('Profile is not bound to this script');
+            return CONNECT_API_MAP[this.getProfile(profile.id).api];
+          }
+          static constructPrompt(prompt,id,overrides=null) {
+            const entry=CONNECT_API_MAP[this.getProfile(id).api];
+            return entry.selected==='openai'?prompt:textPrompt(prompt,null,overrides);
+          }
+          static async sendRequest(id,prompt,maxTokens,custom={},overrides={}) {
+            const options={...this.defaultSendRequestParams,...custom};
+            if(Object.keys(options).some(key=>!['stream','signal','extractData','includePreset','includeInstruct','instructSettings'].includes(key)))
+              throw new Error('Unsupported connection profile option');
+            if(options.signal?.aborted)throw abortError();
+            const binding=selection();
+            const profile=profileFor(binding,id);
+            const extra=parameters(overrides,[]);
+            if(extra.model!=null && extra.model!==profile.model)throw new Error('Cannot override the bound model');
+            const values={...(options.includePreset?presetValues():{}),model:profile.model,stream:!!options.stream,
+              ...(maxTokens==null?{}:{max_tokens:maxTokens}),...extra};
+            if(extra.max_completion_tokens!=null && extra.max_tokens==null)delete values.max_tokens;
+            if(binding.kind==='text') {
+              const text=textPrompt(prompt,null,options.includeInstruct?options.instructSettings:null);
+              return sendText({...values,prompt:text},options.extractData,options.signal,binding);
+            }
+            const messages=typeof prompt==='string'?[{role:'user',content:prompt}]:prompt;
+            const reply=await service.sendRequest({...values,messages,[requestRoute]:{binding}},false,options.signal);
+            if(!options.extractData || typeof reply==='function')return reply;
+            return {content:extractMessageFromData(reply,'openai'),
+              reasoning:extractReasoningFromData(reply,{mainApi:'openai',ignoreShowThoughts:true})};
+          }
+        }
+        async function dispatch(stream,type,data={},options={}) {
+          const api=options.api ?? data.api ?? scriptAPI.main_api;
+          const signal=options.signal ?? data.signal ?? (stream?streamingProcessor?.abortController?.signal:null) ??
+            externalController?.signal ?? scriptGeneration?.controller.signal;
+          if(signal?.aborted)throw abortError();
+          const binding=selection();
+          const settings=parameters(options,['api','signal','responseLength','tools','jsonSchema','tool_choice']);
+          if(api==='textgenerationwebui') {
+            if(options.tools?.length || options.jsonSchema || options.tool_choice)
+              throw new Error('Text requests do not support tools or schemas');
+            const {api:requested,signal:source,...input}=data;
+            if(options.responseLength!=null)settings.max_tokens=options.responseLength;
+            return sendText({...input,...settings,stream},false,signal,binding);
+          }
+          if(api!=='openai')throw new Error('Generation API unavailable');
+          const fields=parameters(data,['prompt','signal','stream','api']);
+          return completionSender(service,()=>binding)(type,data.prompt,signal,
+            {...options,stream,parameters:{...fields,...settings}});
+        }
+        async function generateRawData(options={}) {
+          const {prompt='',systemPrompt='',prefill='',responseLength,signal,api=scriptAPI.main_api,
+            instructOverride,quietToLoud,jsonSchema}=options;
+          if(signal?.aborted)throw abortError();
+          const binding=selection();
+          const controls=parameters(options,['prompt','systemPrompt','api','instructOverride','quietToLoud','responseLength',
+            'prefill','signal','jsonSchema']);
+          if(responseLength>0)controls.max_tokens=responseLength;
+          if(api!=null && !['openai','textgenerationwebui'].includes(api))throw new Error('Generation API unavailable');
+          const text=api==='textgenerationwebui';
+          if(text && (binding.kind!=='text' || jsonSchema))throw new Error('Expected a text profile and a plain text prompt');
+          const substitute=value=>{
+            if(typeof value!=='string')throw new TypeError('Expected plain text');
+            return baseChatReplace(value);
+          };
+          const rows=typeof prompt==='string'?[{role:'user',content:prompt.trim()}]:prompt;
+          if(!Array.isArray(rows) || !rows.length && !systemPrompt)throw new TypeError('Expected chat messages');
+          const messages=rows.map(row=>{
+            if(!row || !['user','assistant','system'].includes(row.role) ||
+               Object.keys(row).some(key=>!['role','content'].includes(key) && !(text && key==='name')))
+              throw new TypeError('Expected a role and plain text per message');
+            return {...row,content:substitute(row.content)};
+          });
+          const system=substitute(systemPrompt ?? '').trim(), bias=substitute(prefill ?? '');
+          const controller=new AbortController(), cancel=()=>controller.abort();
+          rawControllers.add(controller);
+          signal?.addEventListener('abort',cancel,{once:true});
+          const stopped=types.GENERATION_STOPPED;
+          if(stopped)events.on(stopped,cancel);
+          try {
+            if(text) {
+              const who=role=>role==='user'?currentUserName():role==='assistant'?currentCharacterName():'';
+              const instruct=!instructOverride && powerUser.instruct?.enabled?powerUser.instruct:null;
+              let value;
+              if(instruct) {
+                const story=system?substitute(instruct.story_string_prefix || '')+system+
+                  substitute(instruct.story_string_suffix || (instruct.wrap?'\n':'')):'';
+                const turns=messages.map(row=>({...row,name:row.name ?? who(row.role)}));
+                value=story+textPrompt(turns,instruct,null,{name:currentCharacterName(),prefill:bias,quietToLoud,raw:true});
+              } else {
+                const lines=messages.map(row=>{
+                  const name=row.name ?? who(row.role);
+                  return (name?name+': ':'')+row.content;
+                });
+                if(system)lines.unshift(system);
+                value=lines.join('\n')+'\n'+bias;
+              }
+              const combined={prompt:value,dryRun:false};
+              if(types.GENERATE_AFTER_COMBINE_PROMPTS)await events.emit(types.GENERATE_AFTER_COMBINE_PROMPTS,combined);
+              return await sendText({...presetValues(),...controls,prompt:combined.prompt},false,controller.signal,binding);
+            }
+            if(system)messages.unshift({role:'system',content:system});
+            if(bias)messages.push({role:'assistant',content:bias});
+            const prepared={chat:messages,dryRun:false};
+            if(types.CHAT_COMPLETION_PROMPT_READY)await events.emit(types.CHAT_COMPLETION_PROMPT_READY,prepared);
+            return await completionSender(service,()=>binding)('quiet',prepared.chat,controller.signal,
+              {jsonSchema,stream:false,parameters:controls});
+          } finally {
+            rawControllers.delete(controller);
+            signal?.removeEventListener('abort',cancel);
+            if(stopped)(events.off || events.removeListener)?.call(events,stopped,cancel);
+          }
+        }
+        return {TextCompletionService,ConnectionManagerRequestService,generateRawData,
+          sendGenerationRequest:(type,data,options)=>dispatch(false,type,data,options),
+          sendStreamingRequest:(type,data,options)=>dispatch(true,type,data,options)};
+      }
+      Object.assign(contextExtras,{CONNECT_API_MAP,getTextGenServer,textCompletionSettings,extractMessageFromData},
+        contextModelAPI(ChatCompletionService,null));
+      Object.defineProperties(contextExtras,{
+        maxContext:{enumerable:true,get:()=>chatSettings().openai_max_context ?? ctx.maxContext},
+        chatCompletionSettings:{enumerable:true,get:chatSettings}
+      });
       helper.generateRaw=window.generateRaw=scriptGenerate;
       const baseContext = () => {
         const live=getContext();
-        return {...live,...toolAPI,...slashAPI,...macroAPI,...templateAPI,...sharedAPI,...scriptAPI,
+        return {...contextExtras,...live,...toolAPI,...slashAPI,...macroAPI,...templateAPI,...sharedAPI,...scriptAPI,
           get streamingProcessor(){return streamingProcessor;},get onlineStatus(){return hostOnlineStatus();},
           ChatCompletionService,mainApi:scriptAPI.main_api,extensionTypes,characters,worldInfo,modules:extrasModules,
           getApiUrl,doExtrasFetch,
@@ -5107,9 +6740,10 @@ enum StoryTavernBrowserRuntime {
           promptManager:live.promptManager || window.promptManager || promptFacade,
           eventTypes:types,event_types:types,extensionPrompts,setExtensionPrompt,getChatMessages,
           setChatMessages:helper.setChatMessages,setChatMessage:helper.setChatMessage,
-          chatId:config.session,chatName:config.session,currentChatId:config.session,
+          chatId:config.session,chatName:config.chatAlias || config.session,currentChatId:config.session,
           getCurrentChatId:()=>config.session,chatMetadata:metadata,powerUserSettings:powerUser,extensionSettings:settings,
           saveSettings:window.SillyTavern.saveSettings,saveSettingsDebounced:window.SillyTavern.saveSettingsDebounced,
+          callGenericPopup:contextExtras.callGenericPopup ?? helper.callGenericPopup,
           generate:Generate,generateRaw:helper.generateRaw,generateQuietPrompt:helper.generateQuietPrompt,
           substituteParams:helper.substituteParams || live.substituteParams};
       };
@@ -5133,20 +6767,31 @@ enum StoryTavernBrowserRuntime {
       window.__stSlashModule=slashAPI;
       window.__stToolsModule=toolAPI;
       window.__stPopupModule={callGenericPopup:helper.callGenericPopup,POPUP_TYPE:popupTypes,POPUP_RESULT:popupResults};
-      window.__stPowerUserModule={power_user:baseContext().powerUserSettings};
+      window.__stPowerUserModule={power_user:baseContext().powerUserSettings,
+        addEphemeralStoppingString,flushEphemeralStoppingStrings,getCustomStoppingStrings};
       window.__stUtilsModule={delay:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
         debounce:(fn,ms=0)=>{let timer;return function(...args){clearTimeout(timer);timer=setTimeout(()=>fn.apply(this,args),ms);};},
         uuidv4:freshUUID,escapeRegex:s=>String(s).replace(/[.*+?^$()|[\]\\]/g,'\\$&')};
       Object.assign(window.__stWorldInfoModule ||= {},{world_info:worldInfo,world_names:catalog.names,
         selected_world_info:catalog.global,loadWorldInfo,saveWorldInfo,updateWorldInfoList,getWorldInfoSettings,
-        createNewWorldInfo,deleteWorldInfoEntry,convertCharacterBook,checkWorldInfo,
+        createNewWorldInfo,deleteWorldInfo,deleteWorldInfoEntry,convertCharacterBook,checkWorldInfo,getWorldInfoPrompt,
+        setWorldInfoButtonClass,
         reloadEditor,charUpdatePrimaryWorld,onWorldInfoChange,
         METADATA_KEY,worldInfoCache,newWorldInfoEntryTemplate,createWorldInfoEntry,getFreeWorldEntryUid,
-        originalWIDataKeyMap,setWIOriginalDataValue});
+        originalWIDataKeyMap,setWIOriginalDataValue,deleteWIOriginalDataValue,duplicateWorldInfoEntry,
+        sortWorldInfoEntries,splitKeywordsAndRegexes,getFreeWorldName,getSortedEntries});
       if (window.__stOpenAIModule) {
         const openai_settings=[],openai_setting_names=Object.create(null);
         function refreshActivePreset(){
           const name=getLoadedPresetName();
+          // Older projections may omit this optional string. Keep the
+          // read default out of saved presets, and let a later real value
+          // participate normally in refreshModelSettings' key replacement.
+          const live=window.__stOpenAIModule.oai_settings;
+          if(live && !own(live,'send_if_empty') && Object.isExtensible(live))
+            Object.defineProperty(live,'send_if_empty',{configurable:true,get(){return '';},set(value){
+              Object.defineProperty(this,'send_if_empty',{configurable:true,enumerable:true,writable:true,value});
+            }});
           for(const key of Object.keys(openai_setting_names))delete openai_setting_names[key];
           openai_settings.length=0;
           // Other presets' private prompts never enter this page implicitly.
@@ -5156,11 +6801,15 @@ enum StoryTavernBrowserRuntime {
           }
         }
         Object.assign(window.__stOpenAIModule,{getChatCompletionModel,chat_completion_sources:chatSources,
+          openai_max_stop_strings:4,
           openai_setting_names,openai_settings,refreshActivePreset,createGenerationParameters,
-          parseExampleIntoIndividual,prepareOpenAIMessages});
+          parseExampleIntoIndividual,prepareOpenAIMessages,ChatCompletion,Message,MessageCollection,
+          setOpenAIMessages,setOpenAIMessageExamples,setupChatCompletionPromptManager,
+          getStreamingReply,tryParseStreamingError,isImageInliningSupported,
+          proxies:Object.freeze([Object.freeze({name:'None',url:'',password:''})]),
+          sendOpenAIRequest:completionSender(ChatCompletionService)});
         refreshActivePreset();
         window.__stOpenAIModule.promptManager ??= window.promptManager || getContext().promptManager || promptFacade;
-        window.__stOpenAIModule.sendOpenAIRequest=async (_type,messages)=>helper.generateRaw({ordered_prompts:messages});
       }
       window.__stContextModule={getContext:baseContext,default:baseContext};
       Object.assign(window.__stExtensionsModule,{extensionTypes,UNSET_VALUE,...cardFieldAPI});
@@ -5168,20 +6817,1132 @@ enum StoryTavernBrowserRuntime {
       window.__stUserModule={getCurrentUserHandle};
       window.__stGroupModule={selected_group:groupId,groups,get is_group_generating(){return groupGeneration!==null;},saveGroupChat,editGroup,generateGroupWrapper};
       window.__stTimeModule={getMessageTimeStamp:messageTime};
+      // Characters in this document are the visible cast of one branch.
+      // A name, array index or DOM attribute is never a native authority.
+      {
+        types.CHARACTER_DELETED ??= 'characterDeleted';
+        types.CHARACTER_EDITED ??= 'character_edited';
+        types.CHAT_CHANGED ??= 'chat_id_changed';
+        types.CHAT_LOADED ??= 'chatLoaded';
+        types.CHAT_RENAMED ??= 'chat_renamed';
+        types.MESSAGE_SWIPED ??= 'message_swiped';
+        if(cardOwner && config.chatAlias && !groupId)cardOwner.chat=config.chatAlias;
+        const fields=['name','description','personality','scenario','first_mes','mes_example','alternate_greetings','tags'];
+        const originalCard=Object.fromEntries(fields.map(key=>[key,copy(cardOwner?.[key])]));
+        let changing=false, scheduled=null, reading=null, characterEpoch;
+        const memberAt=id=>/^(0|[1-9]\d*)$/.test(String(id))?rosterMember(Number(id)):undefined;
+        const busy=()=>!!(personaGrant?.busy || groupGeneration || scriptGeneration || currentGeneration || pendingRow || sendPressed ||
+          transcriptSaving || queuedChatSave || metadataWrite || queuedMetadata || pendingMessages.size || pendingFields.size);
+        function ownerPage(editing=false) {
+          return panelPresented && !!characterEpoch && !characterPageRetired && !config.manual && !readOnlyHistory && !!config.session &&
+            selectedID===chid && !!speakerBookAvatar && roster[chid]?.avatar===speakerBookAvatar &&
+            characters[chid]===cardOwner && cardOwner?.avatar===speakerBookAvatar &&
+            (editing || hasBoundCharacterSelection());
+        }
+        function requireOwner(editing=false) {
+          if(!ownerPage(editing) || busy() || changing || reading)
+            throw new Error('Use the current idle character panel for this operation');
+        }
+        function notice(error) {
+          window.toastr?.warning?.(error?.message || '角色操作未完成');
+          report('cardFields','host');
+        }
+        function cancelSave() {
+          const ticket=scheduled;
+          if(!ticket)return false;
+          scheduled=null;
+          clearTimeout(ticket.timer);
+          ticket.resolve(false);
+          return true;
+        }
+        receiveCharacterEpoch=epoch=>{
+          if(epoch===characterEpoch || characterPageRetired)return;
+          characterRevision++;
+          characterEpoch=epoch;
+          cancelSave();
+        };
+        onPanelDismiss.add(()=>receiveCharacterEpoch(null));
+        async function change(operation,data) {
+          requireOwner(operation==='edit');
+          cancelSave();
+          changing=true;
+          const generation=++characterRevision;
+          try {
+            const receipt=await call({type:'changeProjectedCharacter',session:config.session,epoch:characterEpoch,
+              operation,avatar:speakerBookAvatar,...data});
+            if(receipt?.saved!==true || receipt.operation!==operation || receipt.session!==config.session)
+              throw new Error('The current character change was not confirmed');
+            // The previous document must not receive the next speaker's data.
+            const current=generation===characterRevision && ownerPage(operation==='edit');
+            if(operation==='rename') {
+              if(!current || receipt.name!==data.name)throw new Error('Chat name changed during review');
+              return true;
+            }
+            characterPageRetired=true;
+            receiveSharedPersonas(null);
+            if(!current)throw new Error('Character page changed during review');
+            return true;
+          } finally {changing=false;}
+        }
+        async function deleteCharacter(key,{deleteChats=true}={}) {
+          // Native history is a shared timeline. A card cannot grant deletion
+          // of it or of all other games that use the same archived character.
+          if(deleteChats!==false)throw new Error('请保留聊天记录并使用 deleteChats: false 仅移除本分支角色');
+          const keys=[...new Set(Array.isArray(key)?key:[key])];
+          if(!keys.length)return false;
+          const rows=keys.map(avatar=>{
+            const index=roster.findIndex(item=>item.avatar===avatar), member=rosterMember(index);
+            if(!member || !avatar)throw new Error('Only visible members can be removed');
+            return {id:index,character:member.row};
+          });
+          await change('remove',{targets:keys});
+          for(const item of rows)await events.emit(types.CHARACTER_DELETED,item);
+          return true;
+        }
+        async function setUserName(value,{toastPersonaNameChange=true}={}) {
+          if(typeof value!=='string' || !value.trim())throw new Error('A player name is required');
+          const name=value.trim();
+          if(name===currentUserName())return;
+          await change('user',{name});
+          confirmedUserName=name;
+          refreshHostBindings('name1');
+          const label=window.document?.getElementById?.('your_name');
+          if(label)label.textContent=name;
+          if(toastPersonaNameChange && powerUser.persona_show_notifications)window.toastr?.success?.('本局玩家名已更新');
+        }
+        function changedFields() {
+          const changes={};
+          for(const key of fields) {
+            const original=originalCard[key], candidates=[cardOwner[key],cardOwner.data?.[key]];
+            if(key==='name' && bookForm?.name)candidates.push(bookForm.name.value);
+            for(const next of candidates) {
+              if(sameJSON(original,next))continue;
+              const list=key==='alternate_greetings' || key==='tags';
+              if(list ? !Array.isArray(next) || next.some(item=>typeof item!=='string') : typeof next!=='string')
+                throw new Error('Invalid character field '+key);
+              if(own(changes,key) && !sameJSON(changes[key],next))throw new Error('Conflicting character edits for '+key);
+              changes[key]=copy(next);
+            }
+          }
+          return changes;
+        }
+        async function flushTicket(ticket) {
+          if(!ticket || scheduled!==ticket)return false;
+          scheduled=null;
+          clearTimeout(ticket.timer);
+          try {
+            requireOwner(true);
+            if(ticket.selection!==characterRevision || ticket.chat!==transcriptEpoch ||
+               !sameJSON(ticket.changes,changedFields()) || ticket.world!==(bookForm?.world?.value ?? ''))
+              throw new Error('The projected character changed before saving');
+            const changed=Object.keys(ticket.changes).length!==0;
+            const primary=bookForm && (catalog.character[0] || '')!==ticket.world;
+            if(primary && changed)throw new Error('Save the world book separately from the character');
+            if(primary) {
+              await charUpdatePrimaryWorld(ticket.world);
+              if(ticket.selection!==characterRevision || ticket.chat!==transcriptEpoch)
+                throw new Error('The active panel changed during world book review');
+            }
+            else if(changed) {
+              await change('edit',{changes:ticket.changes});
+              await events.emit(types.CHARACTER_EDITED,{detail:{id:chid,character:cardOwner}});
+            }
+            ticket.resolve(!!(primary || changed));
+          } catch (error) {ticket.reject(error);}
+          return ticket.done;
+        }
+        function saveCharacterDebounced() {
+          let changes;
+          try {requireOwner(true);changes=changedFields();}
+          catch(error) {cancelSave();notice(error);return Promise.resolve(false);}
+          if(scheduled && (scheduled.selection!==characterRevision || scheduled.chat!==transcriptEpoch))cancelSave();
+          const ticket=scheduled || {selection:characterRevision,chat:transcriptEpoch};
+          if(!scheduled) {
+            scheduled=ticket;
+            ticket.done=new Promise((resolve,reject)=>Object.assign(ticket,{resolve,reject}));
+            ticket.done.catch(notice);
+          }
+          ticket.changes=changes;
+          ticket.world=bookForm?.world?.value ?? '';
+          clearTimeout(ticket.timer);
+          const arm=Symbol();
+          ticket.arm=arm;
+          ticket.timer=setTimeout(()=>{
+            if(ticket.arm===arm)flushTicket(ticket).catch(()=>{});
+          },1000);
+          return ticket.done;
+        }
+        saveCharacterDebounced.cancel=cancelSave;
+        saveCharacterDebounced.flush=()=>flushTicket(scheduled);
+        async function readCurrent() {
+          if(!hasBoundCharacterSelection() || readOnlyHistory || config.manual || !config.session ||
+             !checkpoint.revision || busy() || changing)throw new Error('No idle projected chat is available');
+          const revision=checkpoint.revision, chat=transcriptEpoch, selection=characterRevision;
+          if(!reading) {
+            const request=call({type:'readPluginTranscript',session:config.session,revision});
+            reading={request,revision,chat,selection};
+          }
+          const ticket=reading;
+          try {
+            const result=await ticket.request;
+            const header=decodeMetadata(result?.metadata);
+            if(ticket.revision!==revision || ticket.chat!==chat || ticket.selection!==selection ||
+               !hasBoundCharacterSelection() || characterRevision!==selection || busy() || changing ||
+               revision!==checkpoint.revision || chat!==transcriptEpoch || header?.revision!==revision ||
+               result?.saved!==false || typeof result.chatJSON!=='string')throw new Error('The shared chat changed');
+            const rows=JSON.parse(result.chatJSON);
+            if(!Array.isArray(rows) || rows.some(row=>!dictionary(row)))throw new Error('Invalid native chat receipt');
+            return {rows,header,variables:result.variables,chat,selection,revision};
+          } finally {if(reading===ticket)reading=null;}
+        }
+        async function getPastCharacterChats(id=null) {
+          // Group chats are not private conversations with each member.
+          const entry=memberAt(id ?? selectedID);
+          if(!entry || entry.row!==cardOwner || groupId || !config.session || !hasBoundCharacterSelection())return [];
+          // Hidden automatic tasks may read the snapshot already lent to this
+          // page. Never open a second branch or include pending player input.
+          const rows=panelPresented && !config.manual && !readOnlyHistory && !busy() && !changing && checkpoint.revision?
+            (await readCurrent()).rows:
+            transcriptBase.filter(line=>!line.system && !line.hidden && !pendingUser(line.row))
+              .map(line=>({name:line.name,is_user:line.user,mes:line.text,send_date:line.date}));
+          const last=rows[rows.length-1];
+          const bytes=new TextEncoder().encode(rows.map(row=>JSON.stringify(row)).join('\n')).length;
+          return [{file_name:currentName()+'.jsonl',file_size:(bytes/1024).toFixed(2)+'kb',
+            chat_items:rows.length,mes:last?.mes ?? last?.message ?? '',last_mes:last?.send_date ?? ''}];
+        }
+        function assertCleanChat() {
+          const rows=getContext().chat;
+          if(transcriptEdit(rows) || transcriptVariables().length || !sameJSON(readMetadata(),checkpoint.data) ||
+             rows.some(row=>!readOnlyMessage(row) && !sameJSON(messageData(row),messageBases.get(row) || {})))
+            throw new Error('Save local chat edits before reloading');
+        }
+        let reloading, notifyingChat=false;
+        function reloadCurrentChat() {
+          if(notifyingChat)return Promise.resolve(false);
+          if(reloading)return reloading;
+          const operation=(async()=>{
+            assertCleanChat();
+            const snapshot=await readCurrent();
+            if(snapshot.selection!==characterRevision || snapshot.chat!==transcriptEpoch ||
+               snapshot.revision!==checkpoint.revision || busy() || changing || !hasBoundCharacterSelection())
+              throw new Error('Cannot replace a different chat');
+            assertCleanChat();
+            if(dictionary(snapshot.variables) && typeof config.acceptChatVariables==='function') {
+              config.acceptChatVariables(storedVariables(snapshot.variables,'chat'));
+              refreshVariables('chat');
+            }
+            checkpoint=snapshot.header;
+            showMetadata(checkpoint.data);
+            window.__yjReplaceChat(snapshot.rows);
+            paintNotices();
+            swipe.refresh();
+            const detail={id:chid,character:cardOwner};
+            notifyingChat=true;
+            try {
+              await events.emit(types.CHAT_LOADED,{detail});
+              await events.emit(types.CHAT_CHANGED,config.session);
+            } finally {notifyingChat=false;}
+          })();
+          reloading=operation;
+          const finish=()=>{if(reloading===operation)reloading=null;};
+          operation.then(finish,finish);
+          return operation;
+        }
+        function element(tag,className,text) {
+          const node=document.createElement(tag);
+          if(className)node.className=className;
+          if(text!=null)node.textContent=text;
+          if(tag==='button')node.type='button';
+          return node;
+        }
+        let swipePreview;
+        discardSwipePreview=()=>{
+          swipePreview?.remove();
+          swipePreview=undefined;
+        };
+        function showSwipeButtons() {
+          swipeHidden=countersHidden=false;
+          discardSwipePreview();
+          const rows=getContext().chat, row=rows?.[rows.length-1];
+          const last=window.document?.getElementById?.('chat')?.querySelector?.('.last_mes');
+          if(!last || !row)return;
+          const index=last.getAttribute('mesid');
+          if(index!=null && String(rows.length-1)!==index)return;
+          const choices=Array.isArray(row.swipes)?row.swipes:[];
+          const local=!row.is_system && !row.is_user && !readOnlyMessage(row) &&
+            !readOnlyHistory && choices.length>0 && Number.isInteger(row.swipe_id) &&
+            choices.every(item=>typeof item==='string') && row.swipe_id>=0 && row.swipe_id<choices.length;
+          const native=swipeAllowed(), supported=local || native;
+          const positionLabel=index=>local?(index+1)+'\u200b/\u200b'+choices.length:'第 '+(index+1)+' 项';
+          let preview=last.querySelector('[data-yj-swipe]');
+          preview?.remove();
+          for(const node of last.querySelectorAll?.('.swipe_left,.swipe_right,.swipes-counter') || []) {
+            node.hidden=!supported;
+            if(supported) {
+              node.style.display='';
+              if(node.classList.contains('swipes-counter'))node.textContent=positionLabel(row.swipe_id);
+            }
+          }
+          if(!supported || last.querySelector('.swipes-counter'))return;
+          // Alternative texts stay in the native review unless the extension
+          // already supplied local previews. Nothing here triggers generation.
+          preview=swipePreview=element('div');
+          preview.setAttribute('data-yj-swipe','preview');
+          let position=row.swipe_id;
+          const previous=element('button','swipe_left','‹'), next=element('button','swipe_right','›');
+          const count=element('span','swipes-counter'), text=element('div','yj-swipe-preview');
+          const choose=element('button','','申请切换');
+          previous.setAttribute('aria-label','上一个候选');
+          next.setAttribute('aria-label','下一个候选');
+          function paint() {
+            previous.disabled=position===0;
+            next.disabled=local && position===choices.length-1;
+            previous.hidden=next.hidden=local && choices.length<2;
+            count.textContent=positionLabel(position);
+            text.textContent=!local || position===row.swipe_id?'':'候选预览  '+choices[position];
+            choose.hidden=!native || !local || position===row.swipe_id;
+          }
+          previous.addEventListener('click',()=>{
+            if(!local)swipe.left(null,{message:row}).catch(notice);
+            else if(position>0){position--;paint();}
+          });
+          next.addEventListener('click',()=>{
+            if(!local)swipe.right(null,{message:row}).catch(notice);
+            else if(position+1<choices.length){position++;paint();}
+          });
+          choose.addEventListener('click',()=>swipe.to(null,position>row.swipe_id?'right':'left',
+            {message:row,forceSwipeId:position}).catch(notice));
+          for(const node of [previous,count,next,text,choose])preview.appendChild(node);
+          (last.querySelector('.mes_buttons') || last).appendChild(preview);
+          paint();
+        }
+        function panel() {
+          if(!window.document?.body || !document.createElement)throw new Error('Character controls need the extension panel');
+          let root=document.getElementById('right-nav-panel');
+          if(!root) {
+            root=element('details');
+            root.id='right-nav-panel';
+            root.style.cssText='margin:12px 0;padding:12px;border:1px solid #8886;border-radius:14px';
+            root.appendChild(element('summary','',config.chatAlias?'在场角色 · '+config.chatAlias:'在场角色')).id='yj-character-title';
+            root.open=true;
+            document.body.appendChild(root);
+          }
+          return root;
+        }
+        const favKey=avatar=>'cast.favourite.'+config.session+'.'+avatar;
+        const isFavourite=entry=>{
+          const value=entry.row.fav ?? entry.row.data?.extensions?.fav ?? accountStorage.getItem(favKey(entry.avatar));
+          return value===true || value==='true';
+        };
+        function characterButton(entry,id,small) {
+          const item=element('button',small?'avatar':'character_select');
+          item.style.cssText='display:inline-flex;align-items:center;gap:8px;padding:4px;min-width:44px;'+
+            'min-height:44px;text-align:left;color:inherit;background:transparent;border:0;overflow-wrap:anywhere';
+          item.setAttribute('chid',String(id));
+          item.setAttribute('aria-label',entry.name);
+          item.setAttribute('aria-pressed',String(String(selectedID)===String(id)));
+          item.title=entry.name;
+          const image=element('img');
+          image.width=36; image.height=36; image.alt='';
+          image.style.cssText='border-radius:10px;object-fit:cover';
+          image.src=getThumbnailUrl('avatar',entry.avatar);
+          item.appendChild(image);
+          if(!small)item.appendChild(element('span','ch_name',entry.name));
+          item.addEventListener('click',()=>selectCharacterById(id).catch(notice));
+          return item;
+        }
+        async function favsToHotswap() {
+          const root=panel();
+          let hot=root.querySelector('.hotswap');
+          if(!hot)hot=root.appendChild(element('div','hotswap'));
+          const buttons=[];
+          roster.forEach((_,id)=>{
+            const entry=rosterMember(id);
+            if(entry && isFavourite(entry))buttons.push(characterButton(entry,id,true));
+          });
+          if(!buttons.length)buttons.push(element('small','',hot.getAttribute('no_favs') || '尚未收藏在场角色'));
+          hot.replaceChildren(...buttons);
+        }
+        async function printCharacters(fullRefresh=false) {
+          const root=panel();
+          let list=document.getElementById('rm_print_characters_block');
+          if(!list) {
+            list=element('div');
+            list.id='rm_print_characters_block';
+            root.appendChild(list);
+          }
+          const offset=fullRefresh?0:list.scrollTop;
+          const nodes=[];
+          roster.forEach((_,id)=>{
+            const entry=rosterMember(id);
+            if(!entry)return;
+            const line=element('div','yj-character');
+            line.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px';
+            line.appendChild(characterButton(entry,id,false));
+            const fav=element('button','fav_button',isFavourite(entry)?'★':'☆');
+            fav.style.cssText='min-width:44px;min-height:44px;border:0;background:transparent;color:inherit;font-size:22px';
+            fav.setAttribute('aria-label','收藏 '+entry.name);
+            fav.setAttribute('aria-pressed',String(isFavourite(entry)));
+            fav.disabled=!!(readOnlyHistory || config.manual || !config.session || !entry.avatar);
+            fav.addEventListener('click',()=>{
+              if(fav.disabled || characterPageRetired || rosterMember(id)!==entry)return;
+              const value=!isFavourite(entry);
+              accountStorage.setItem(favKey(entry.avatar),String(value));
+              entry.row.fav=value;
+              printCharacters().catch(notice);
+            });
+            line.appendChild(fav);
+            nodes.push(line);
+          });
+          list.replaceChildren(...nodes);
+          list.scrollTop=offset;
+          await favsToHotswap();
+        }
+        async function selectCharacterById(id,{switchMenu=true}={}) {
+          const member=memberAt(id);
+          if(!member)throw new RangeError('The selected character is outside the visible cast');
+          if(busy() || changing || reading || scheduled || characterPageRetired)
+            throw new Error('Finish the current operation before switching characters');
+          if(member.row!==cardOwner) {
+            await change('select',{target:member.avatar});
+            setCharacterId(id);
+            return;
+          }
+          resetCharacterSelection();
+          if(speakerBookAvatar)syncSpeakerBookForm();
+          if(switchMenu) {
+            await printCharacters();
+            panel().open=true;
+            document.getElementById('rm_print_characters_block')?.querySelector?.('[aria-pressed="true"]')?.focus?.();
+          }
+        }
+        const currentName=()=>config.chatAlias || config.session;
+        const fileMatches=name=>typeof name==='string' && [config.session,currentName()].some(
+          item=>item && (name===item || name===item+'.jsonl'));
+        async function renameChat(oldFileName,newName) {
+          if(!fileMatches(oldFileName))throw new Error('Open the current chat before renaming it');
+          if(typeof newName!=='string')throw new Error('Enter a chat name');
+          const name=newName.trim().replace(/\.jsonl$/i,'').trim();
+          if(!name || /[\\/\u0000-\u001F]/.test(name) || name==='.' || name==='..')
+            throw new Error('Invalid chat name');
+          requireOwner();
+          if(name===currentName())return name;
+          const previous=currentName();
+          await change('rename',{previous,name});
+          config.chatAlias=name;
+          if(!groupId)cardOwner.chat=name;
+          const title=window.document?.getElementById?.('yj-character-title');
+          if(title)title.textContent='在场角色 · '+name;
+          await events.emit(types.CHAT_RENAMED,{avatarId:groupId?undefined:speakerBookAvatar,groupId,
+            oldFileName:previous+'.jsonl',newFileName:name+'.jsonl'});
+          return name;
+        }
+        function updateChatMetadata(values,reset=false) {
+          if(!dictionary(values) || readOnlyHistory || characterPageRetired || !hasBoundCharacterSelection() ||
+             config.manual || !config.session)throw new Error('Chat metadata is not editable');
+          const patch=copy(customMetadata(values));
+          if(!sameJSON(customMetadata(values),patch))throw new Error('Expected JSON metadata');
+          // The caller explicitly saves after changing the live object. The
+          // native owner retains variables, book bindings and integrity data.
+          showMetadata(reset?patch:{...readMetadata(),...patch});
+        }
+        async function openCharacterChat(name) {
+          if(groupId || !fileMatches(name) || !hasBoundCharacterSelection())
+            throw new Error('Only the active character chat is shared');
+          return reloadCurrentChat();
+        }
+        async function openGroupChat(group,chat) {
+          requireGroup(group);
+          if(!fileMatches(chat))throw new Error('Only the current group branch is shared');
+          return reloadCurrentChat();
+        }
+        function editableChat() {
+          if(busy() || changing || reading || characterPageRetired || !hasBoundCharacterSelection() ||
+             config.manual || readOnlyHistory || !config.session || !checkpoint.revision)
+            throw new Error('Use the current idle chat panel');
+          assertCleanChat();
+          return getContext().chat;
+        }
+        async function deleteMessage(id,swipeDeletionIndex) {
+          const rows=editableChat(), item=rows.at(-1);
+          if(swipeDeletionIndex!=null || !item || ![rows.length-1,String(rows.length-1)].includes(id) ||
+             item.sequence===0 || readOnlyMessage(item) || item.is_system || !item.turn_id)
+            throw new Error('Remove only a final standalone plugin message after native approval');
+          // The transcript reviewer also checks ownership and compares the
+          // expected native tip. Announce deletion only after its receipt.
+          const epoch=transcriptEpoch;
+          rows.pop();
+          try {
+            if(!await saveChat())throw new Error('Message was not removed');
+          } catch(error) {
+            if(epoch===transcriptEpoch && rows.length===transcriptBase.length-1)restoreTranscript(rows);
+            throw error;
+          }
+          swipe.refresh();
+          await events.emit(types.MESSAGE_DELETED ?? 'message_deleted',rows.length);
+        }
+        async function saveReply(options,...legacy) {
+          const input=dictionary(options)?options:{type:options,getMessage:legacy[0],fromStreaming:legacy[1],
+            title:legacy[2],swipes:legacy[3],reasoning:legacy[4],imageUrls:legacy[5],reasoningSignature:legacy[6]};
+          const {type='normal',getMessage,fromStreaming=false,title='',swipes=[],reasoning='',imageUrls=[],
+            reasoningSignature=null}=input;
+          const rows=editableChat(), last=rows.at(-1);
+          if(typeof getMessage!=='string' || !getMessage.trim() || !['normal','append','continue','appendFinal'].includes(type) ||
+             typeof title!=='string' || typeof reasoning!=='string' || !Array.isArray(swipes) || swipes.length ||
+             !Array.isArray(imageUrls) || imageUrls.length || reasoningSignature!=null)
+            throw new Error('Use the native generation flow for multiple candidates, media or signed reasoning');
+          const extra={};
+          if(title)extra.title=title;
+          if(reasoning)extra.reasoning=reasoning;
+          if(type==='normal') {
+            await createChatMessages([{role:'assistant',name:currentCharacterName(),mes:getMessage,extra}]);
+          } else {
+            if(!last?.turn_id || last.is_user || last.is_system || !last.sequence || readOnlyMessage(last))
+              throw new Error('No editable final reply');
+            const epoch=transcriptEpoch;
+            last.mes=last.message=type==='appendFinal'?getMessage:(last.mes ?? last.message)+getMessage;
+            if(Object.keys(extra).length)last.extra={...last.extra,...extra};
+            try {
+              if(!await saveChat())throw new Error('Reply was not saved');
+            } catch(error) {
+              if(epoch===transcriptEpoch)restoreTranscript(rows);
+              throw error;
+            }
+          }
+          const index=rows.length-1;
+          if(!fromStreaming) {
+            await events.emit(types.MESSAGE_RECEIVED ?? 'message_received',index,type);
+            await events.emit(types.CHARACTER_MESSAGE_RENDERED ?? 'character_message_rendered',index,type);
+          }
+          swipe.refresh();
+          return {type,getMessage};
+        }
+        const noticeKey='yuejing_panel_notices';
+        function paintNotices() {
+          if(!window.document?.body)return;
+          const notes=metadata[noticeKey];
+          let area=document.getElementById?.('yj-system-notices');
+          if(!area && Array.isArray(notes) && notes.length && document.body && document.createElement) {
+            area=element('section','yj-system-notices');
+            area.id='yj-system-notices';
+            area.setAttribute('role','status');
+            area.setAttribute('aria-label','插件提示');
+            document.body.appendChild(area);
+          }
+          if(!area)return;
+          const visible=(Array.isArray(notes)?notes:[]).flatMap(note=>{
+            if(typeof note?.mes!=='string')return [];
+            const row=element('div','mes is_system');
+            row.appendChild(element('strong','ch_name','插件提示'));
+            row.appendChild(element('div','mes_text',note.mes));
+            return [row];
+          });
+          area.replaceChildren(...visible);
+          area.hidden=!visible.length;
+        }
+        async function sendSystemMessage(type,text,extra={}) {
+          if(typeof text!=='string' || !text.trim() || !dictionary(extra) || typeof type!=='string' ||
+             !window.document?.body || !document.createElement)throw new Error('Provide a text notice for this panel');
+          const notes=metadata[noticeKey] ?? [];
+          if(!config.session || !checkpoint.revision || !hasBoundCharacterSelection() || readOnlyHistory ||
+             config.manual || changing || !Array.isArray(notes))throw new Error('Panel notices unavailable');
+          const next=notes.concat({type,mes:text,extra:copy(extra)});
+          metadata[noticeKey]=next;
+          if(!await queueMetadata(false) || !sameJSON(checkpoint.data[noticeKey],next))
+            throw new Error('Panel notice was not saved');
+          // Display these next to the transcript. They must never become
+          // assistant replies, the user's input or privileged model prompts.
+          paintNotices();
+        }
+        refreshPanelNotices=paintNotices;
+        if(window.document?.body)paintNotices();
+        else window.__yjHostDOMReady?.then(paintNotices);
+        async function writeExtensionFieldBulk(avatars,key,value,{filterPath}={}) {
+          if(avatars!=null && !Array.isArray(avatars))throw new TypeError('Expected a list of avatars');
+          const result={updated:[],failed:[],skipped:[]};
+          const targets=[...new Set(avatars?.length?avatars:roster.map(item=>item.avatar))];
+          if(!targets.length)return result;
+          if(typeof key!=='string' || !usableKey(key) || value===undefined || !hasBoundCharacterSelection() ||
+             config.manual || readOnlyHistory || changing ||
+             (filterPath!=null && !/^data\.extensions\.[^.\[\]]+$/.test(filterPath)))
+            throw new Error('Only shared character extension fields can be updated');
+          const filter=filterPath?.slice('data.extensions.'.length) ?? (value===UNSET_VALUE?key:null);
+          for(const avatar of targets) {
+            // Other group members are name projections. Do not discover or
+            // infer their field values from a condition supplied by a page.
+            if(!avatar || avatar!==cardSettings?.avatar || avatar!==cardOwner?.avatar ||
+               !hasBoundCharacterSelection() || !cardFieldAPI.writeExtensionField) {
+              result.failed.push(avatar);
+              continue;
+            }
+            if(filter && !own(cardOwner.data.extensions,filter)) {
+              result.skipped.push(avatar);
+              continue;
+            }
+            try {
+              await cardFieldAPI.writeExtensionField(chid,key,value);
+              const live=cardOwner.data.extensions;
+              if(!hasBoundCharacterSelection() || (value===UNSET_VALUE?own(live,key):!sameJSON(live[key],value)))
+                throw new Error('Field changed during write');
+              result.updated.push(avatar);
+            } catch (_) {result.failed.push(avatar);}
+          }
+          return result;
+        }
+        function shouldSendOnEnter() {
+          const preference=Number(powerUser.send_on_enter ?? 0);
+          if(preference!==0)return preference===1;
+          return !(window.__stTimeModule.isMobile?.() ?? true);
+        }
+        function getCharacterSource(id=selectedID) {
+          const entry=memberAt(id);
+          if(!entry || characterPageRetired || entry.row!==cardOwner)return '';
+          const data=entry.row.data?.extensions || {};
+          const segments=value=>String(value).split('/').map(encodeURIComponent).join('/');
+          if(typeof data.chub?.full_path==='string' && data.chub.full_path)
+            return 'https://chub.ai/characters/'+segments(data.chub.full_path);
+          if(typeof data.pygmalion_id==='string' && data.pygmalion_id)
+            return 'https://pygmalion.chat/'+encodeURIComponent(data.pygmalion_id);
+          if(typeof data.github_repo==='string' && data.github_repo)
+            return 'https://github.com/'+segments(data.github_repo);
+          if(typeof data.source_url==='string' && data.source_url) {
+            try {
+              const url=new URL(data.source_url);
+              if(['https:','http:'].includes(url.protocol) && !url.username && !url.password)return data.source_url;
+            } catch (_) {}
+          }
+          const realm=data.risuai?.source?.[0];
+          return typeof realm==='string' && realm.startsWith('risurealm:')?
+            'https://realm.risuai.net/character/'+encodeURIComponent(realm.slice(10)):'';
+        }
+        async function unshallowGroupMembers(id) {
+          requireGroup(id);
+          for(let i=0;i<roster.length;i++) {
+            const item=rosterMember(i);
+            if(!item || (item.row.shallow && item.row!==cardOwner))
+              throw new Error('Full cards of other speakers are not shared');
+            // The cast payload is already the complete authorized projection.
+            if(item.row===cardOwner && item.row.shallow) {
+              if(!config.catalog?.card)throw new Error('No character card shared');
+              for(const key of fields) {
+                if(!own(originalCard,key))continue;
+                item.row[key] ??= copy(originalCard[key]);
+                item.row.data[key] ??= copy(originalCard[key]);
+              }
+              item.row.shallow=false;
+            }
+          }
+        }
+        let swipeHidden=false, countersHidden=false, swipeState='none';
+        function swipeAllowed() {
+          const row=getContext().chat?.at(-1);
+          return !swipeHidden && swipeState==='none' && !changing && !reading && !busy() && !scheduled &&
+            ownerPage() && !!checkpoint.revision && !!row?.turn_id && row.sequence>0 && !row.is_user &&
+            !row.is_system && !row.is_hidden && !readOnlyMessage(row);
+        }
+        async function swipeTo(_event,direction,options={}) {
+          const rows=getContext().chat, last=rows?.at(-1);
+          if(!['left','right'].includes(direction) || !swipeAllowed() ||
+             (options.message!=null && options.message!==last) ||
+             (options.forceMesId!=null && options.forceMesId!==rows.length-1))
+            throw new Error('Only the current editable final reply can be changed');
+          const ordinal=options.forceSwipeId;
+          if(ordinal!=null && (!Number.isSafeInteger(ordinal) || ordinal<0))
+            throw new RangeError('Invalid candidate number');
+          if(ordinal===last.swipe_id)return;
+          assertCleanChat();
+          swipeState='swiping';
+          try {
+            await change('swipe',{revision:checkpoint.revision,tip:last.turn_id,direction,
+              ...(ordinal==null?{}:{ordinal})});
+            await events.emit(types.MESSAGE_SWIPED,rows.length-1);
+          } finally {swipeState='none';}
+        }
+        function hideSwipeButtons({hideCounters=false}={}) {
+          swipeHidden=true;
+          countersHidden=!!hideCounters;
+          const parent=window.document?.getElementById?.('chat');
+          for(const node of parent?.querySelectorAll?.('.swipe_left,.swipe_right,.swipes-counter') || [])
+            node.hidden=countersHidden || !node.classList.contains('swipes-counter');
+          if(swipePreview)swipePreview.hidden=countersHidden;
+        }
+        const swipe={
+          left:(event,options)=>swipeTo(event,'left',options),
+          right:(event,options)=>swipeTo(event,'right',options),to:swipeTo,
+          show:showSwipeButtons,hide:hideSwipeButtons,isAllowed:swipeAllowed,state:()=>swipeState,
+          refresh(){if(swipeHidden)hideSwipeButtons({hideCounters:countersHidden});else showSwipeButtons();}
+        };
+        const createCharacterData={avatar:null,alternate_greetings:[],extensions:{},extra_books:[],talkativeness:0.5,
+          depth_prompt_depth:4,depth_prompt_role:'system'};
+        for(const key of ['name','description','creator_notes','post_history_instructions','character_version',
+          'system_prompt','tags','creator','personality','first_message','scenario','mes_example','world','depth_prompt_prompt'])
+          createCharacterData[key]='';
+        Object.assign(contextExtras,{renameChat,deleteMessage,updateChatMetadata,openCharacterChat,openGroupChat,
+          sendSystemMessage,saveReply,writeExtensionFieldBulk,shouldSendOnEnter,createCharacterData,
+          getCharacterSource,unshallowGroupMembers,swipe});
+        Object.defineProperty(contextExtras,'menuType',{enumerable:true,get:()=>{
+          const active=window.document?.getElementById?.('right-nav-panel');
+          if(active?.open)return groupId?'group_edit':'characters';
+          return bookForm && hasBoundCharacterSelection()?'character_edit':'';
+        }});
+        Object.assign(window.__stGroupModule,{openGroupChat,unshallowGroupMembers});
+        window.__stExtensionsModule.writeExtensionFieldBulk=writeExtensionFieldBulk;
+        window.__stTimeModule.shouldSendOnEnter=shouldSendOnEnter;
+        Object.assign(scriptAPI,{renameChat,deleteMessage,updateChatMetadata,openCharacterChat,sendSystemMessage,
+          saveReply,getCharacterSource,hideSwipeButtons,refreshSwipeButtons:swipe.refresh,isSwipingAllowed:swipeAllowed,
+          swipe_left:swipe.left,swipe_right:swipe.right});
+        // The built-in list works offline. Installed extensions can pass the
+        // full array of Font Awesome aliases, including their own local icons.
+        const symbols={star:'★',heart:'♥',bookmark:'🔖',book:'📖',dragon:'🐉',cat:'🐈',dog:'🐕',crow:'🐦',
+          'wand-magic-sparkles':'🪄',feather:'🪶',moon:'☾',sun:'☀',cloud:'☁',fire:'🔥',snowflake:'❄',
+          crown:'♛',gem:'♦',dice:'🎲',person:'♙',user:'👤',users:'👥',comments:'💬',pen:'✎',scroll:'📜',
+          folder:'📁','folder-open':'📂',file:'📄',image:'🖼',camera:'📷',music:'♫',bell:'🔔',clock:'◷',
+          calendar:'📅',map:'🗺',compass:'🧭',house:'⌂',gear:'⚙',code:'</>',terminal:'>_','puzzle-piece':'🧩',
+          plus:'+',minus:'−',check:'✓',xmark:'×','magnifying-glass':'🔎',link:'🔗',lock:'🔒',key:'🔑',gift:'🎁'};
+        function showFontAwesomePicker(customList=null) {
+          if(!panelPresented || characterPageRetired)return Promise.resolve(null);
+          if((customList!=null && !Array.isArray(customList)) || !window.document?.body || !document.createElement)
+            return Promise.reject(new Error('Icon picker requires an interactive document and an icon list'));
+          // Discover aliases already available from the extension's own CSS.
+          // Inaccessible sheets are never fetched or copied into the host.
+          const local=[], known=new Set();
+          if(customList==null)for(const sheet of document.styleSheets || []) {
+            let rules;
+            try {rules=sheet.cssRules;} catch (_) {continue;}
+            for(const rule of rules || []) {
+              if(!rule.selectorText)continue;
+              const names=[...rule.selectorText.matchAll(/\.(fa-[\w-]+)::?before\b/g)].map(match=>match[1]);
+              if(!names.length || known.has(names[0]))continue;
+              for(const name of names)known.add(name);
+              local.push(names);
+            }
+          }
+          const source=customList ?? local.concat(Object.keys(symbols).filter(name=>!known.has('fa-'+name)).map(name=>['fa-'+name]));
+          const dialog=element('dialog','faPicker-container');
+          dialog.setAttribute('aria-label','选择图标');
+          dialog.style.cssText='max-width:90vw;max-height:80vh;overflow:auto;padding:1em;border:0;border-radius:16px';
+          const input=element('input','text_pole faQuery');
+          input.type='search'; input.placeholder='搜索图标'; input.setAttribute('aria-label',input.placeholder);
+          const grid=element('div','faPicker');
+          grid.style.cssText='display:grid;grid-template-columns:repeat(auto-fill,minmax(78px,1fr));gap:6px;margin-top:10px';
+          const clear=element('button','','不使用图标'), cancel=element('button','','取消');
+          for(const item of [input,clear,cancel,grid])dialog.appendChild(item);
+          return new Promise(resolve=>{
+            let finished=false;
+            const close=value=>{
+              if(finished)return;
+              finished=true;
+              onPanelDismiss.delete(leave);
+              dialog.remove();
+              resolve(value);
+            };
+            const leave=()=>close(null);
+            onPanelDismiss.add(leave);
+            dialog.addEventListener('cancel',leave);
+            dialog.addEventListener('close',leave);
+            cancel.addEventListener('click',leave);
+            clear.addEventListener('click',()=>close(''));
+            const choices=[];
+            for(const item of source) {
+              const names=Array.isArray(item)?item:[item];
+              if(!names.length || !names.every(name=>typeof name==='string' && /^fa-[\w-]+$/.test(name)))continue;
+              const primary=names[0], label=primary.slice(3);
+              const button=element('button','menu_button');
+              button.title=names.join(', ');
+              button.setAttribute('aria-label',primary);
+              button.style.cssText='min-height:48px;overflow-wrap:anywhere';
+              button.appendChild(element('span','fa-solid '+primary,known.has(primary)?'':symbols[label] || ''));
+              button.appendChild(element('small','',label));
+              button.addEventListener('click',()=>close(primary));
+              choices.push({button,label:button.title.toLowerCase()});
+              grid.appendChild(button);
+            }
+            input.addEventListener('input',()=>{
+              const filter=input.value.trim().toLowerCase();
+              for(const {button,label} of choices)button.hidden=!label.includes(filter);
+            });
+            document.body.appendChild(dialog);
+            if(typeof dialog.showModal==='function')dialog.showModal();
+            else dialog.setAttribute('open','');
+            input.focus?.();
+          });
+        }
+        // Some extensions set the player name without awaiting the result.
+        function setReviewedUserName(...args) {
+          const operation=setUserName(...args);
+          operation.catch(notice);
+          return operation;
+        }
+        Object.assign(scriptAPI,{deleteCharacter,getPastCharacterChats,printCharacters,reloadCurrentChat,
+          saveCharacterDebounced,selectCharacterById,setUserName:setReviewedUserName,showSwipeButtons});
+        window.__stTimeModule.favsToHotswap=favsToHotswap;
+        window.__stUtilsModule.showFontAwesomePicker=showFontAwesomePicker;
+      }
       window.__stPersonaModule={get user_avatar(){return currentUserAvatar();},getUserAvatars,setUserAvatar,
         persona_description_positions:personaPositions};
-      window.__stPromptModule={INJECTION_POSITION:promptPositions,PromptCollection};
+      window.__stPromptModule={INJECTION_POSITION:promptPositions,Prompt,PromptCollection};
       window.__stPresetModule={getPresetManager};
       window.__stStorageModule={accountStorage};
-      window.__stTagsModule={tag_map:tagMap,getTagKeyForEntity};
-      window.__stAuthorsNoteModule={NOTE_MODULE_NAME:'2_floating_prompt'};
+      window.__stTagsModule={tags,tag_map:tagMap,getTagKeyForEntity,importTags,tag_import_setting:tagOptions};
+      Object.assign(contextExtras,{tags,tagMap,importTags,reloadWorldInfoEditor:reloadEditor,
+        getWorldInfoNames:()=>catalog.names.slice()});
+      const remoteAtInstall=window.__stAllowExternalNet===true;
+      let importingContent=false;
+      async function importFromExternalUrl(raw,{preserveFileName=null}={}) {
+        if(typeof raw!=='string' || !/^https:\/\//i.test(raw) || /[\x00-\x1f\\]/.test(raw))
+          throw new Error('请提供角色卡或世界书的 HTTPS 直链。阅境没有外部 UUID 查询服务。');
+        const target=new URL(raw);
+        if(!target.hostname || target.username || target.password || target.hash || target.pathname==='/')
+          throw new Error('请使用无需登录的 HTTPS 文件直链');
+        if(preserveFileName!=null && (typeof preserveFileName!=='string' || /[\/\\:\x00-\x1f]/.test(preserveFileName)))
+          throw new Error('仅可指定文件名');
+        if(!remoteAtInstall || window.__stAllowExternalNet!==true)
+          throw new Error('插件外部联网已关闭。可从「故事配置」的「角色卡与世界书导入」选择本地文件。');
+        if(!config.session || config.manual || readOnlyHistory || !hasBoundCharacterSelection() || importingContent)
+          throw new Error('请在当前角色的扩展面板空闲时导入');
+        importingContent=true;
+        try {
+          const request={type:'importFromExternalUrl',session:config.session,url:target.href};
+          if(preserveFileName)request.preserveFileName=preserveFileName;
+          const result=await call(request);
+          if(result?.session!==config.session || !['character','lorebook'].includes(result.imported))
+            throw new Error('未收到本局导入凭据');
+          if(result.imported==='lorebook') {
+            try {await updateWorldInfoList();}
+            catch (_) {report('worldbookRefresh','host');}
+          }
+        } finally {importingContent=false;}
+      }
+      contextExtras.importFromExternalUrl=window.__stUtilsModule.importFromExternalUrl=importFromExternalUrl;
+      window.__stAuthorsNoteModule={NOTE_MODULE_NAME:authorNoteKey,
+        metadata_keys:{prompt:'note_prompt',interval:'note_interval',depth:'note_depth',position:'note_position',role:'note_role'},
+        get shouldWIAddPrompt(){return shouldIncludeAuthorNote();}};
       window.__stConstantsModule={IGNORE_SYMBOL:Symbol.for('ignore'),inject_ids:{
         STORY_STRING:'__STORY_STRING__',QUIET_PROMPT:'QUIET_PROMPT',DEPTH_PROMPT:'DEPTH_PROMPT',
         DEPTH_PROMPT_INDEX:index=>'DEPTH_PROMPT_'+index,CUSTOM_WI_DEPTH:'customDepthWI',
         CUSTOM_WI_DEPTH_ROLE:(depth,role)=>'customDepthWI_'+depth+'_'+role,CUSTOM_WI_OUTLET:key=>'customWIOutlet_'+key
       }};
-      window.__stRequestModule={ChatCompletionService};
-      Object.assign(window.__stScriptModule,scriptAPI);
+      // Work on the caller's message. Rendering a file or changing the
+      // gallery selection does not edit the native transcript or upload it.
+      function getMediaDisplay(message) {
+        return (message?.extra?.media_display || powerUser.media_display)==='gallery'?'gallery':'list';
+      }
+      function getMediaIndex(message) {
+        const extra=message?.extra, index=extra?.media_index;
+        return Array.isArray(extra?.media) && Number.isInteger(index) && index>=0 && index<extra.media.length?index:0;
+      }
+      {
+        const mediaElements={image:'img',audio:'audio',video:'video'};
+        const formats={IMAGE:'image',VIDEO:'video',AUDIO:'audio',getFromMime(value) {
+          const type=String(value).split('/')[0];
+          return own(mediaElements,type) && String(value).includes('/')?type:null;
+        }};
+        Object.assign(window.__stConstantsModule,{MEDIA_TYPE:formats,MEDIA_DISPLAY:{LIST:'list',GALLERY:'gallery'},
+          SCROLL_BEHAVIOR:{ADJUST:'adjust',KEEP:'keep',NONE:'none'}});
+        function ensureMessageMediaIsArray(message) {
+          const extra=message?.extra;
+          if(!dictionary(extra))return;
+          function migrate(key,target,read,write) {
+            const field=Object.getOwnPropertyDescriptor(extra,key);
+            if(field?.get || (field && !(field.writable && field.configurable && field.enumerable)))return;
+            if(field) {
+              if(!Array.isArray(extra[target]))extra[target]=[];
+              write(field.value);
+            }
+            Object.defineProperty(extra,key,{enumerable:false,configurable:false,
+              get(){if(Array.isArray(this[target]))return read(this[target]);},set(){}});
+          }
+          migrate('file','files',list=>list[0],file=>{if(file)extra.files.push(file);});
+          if(Array.isArray(extra.image_swipes)) {
+            if(!Array.isArray(extra.media))extra.media=[];
+            for(const url of extra.image_swipes)if(typeof url==='string' && url) {
+              extra.media.push({type:'image',url});
+              extra.media_display='gallery';
+            }
+            delete extra.image_swipes;
+          }
+          for(const type of ['image','video']) {
+            migrate(type,'media',list=>list.find(item=>item?.type===type)?.url,url=>{
+              if(typeof url!=='string' || !url)return;
+              extra.media.push({type,url});
+              if(type!=='image')return;
+              const seen=new Set();
+              extra.media=extra.media.filter(item=>{
+                if(seen.has(item?.url))return false;
+                seen.add(item?.url);
+                return true;
+              });
+              if(extra.media_display==='gallery')extra.media_index=extra.media.findIndex(item=>item?.url===url);
+            });
+          }
+        }
+        function approvedSource(item) {
+          if(!item || !own(mediaElements,item.type) || typeof item.url!=='string')
+            throw new Error('Unsupported message attachment');
+          // Don't parse or lowercase an entire base64 image on every redraw.
+          const prefix='data:'+item.type+'/';
+          if(item.url.slice(0,prefix.length).toLowerCase()===prefix)return item.url;
+          const url=new URL(item.url);
+          if(url.protocol==='blob:' || url.protocol==='yuejing-st:')return url.href;
+          if(remoteAtInstall && window.__stAllowExternalNet===true && url.protocol==='https:' &&
+             !url.username && !url.password)return url.href;
+          throw new Error('This media source is unavailable on the current page');
+        }
+        function afterLoad(nodes,done,layoutOnly=false) {
+          let count=nodes.length;
+          for(const node of nodes) {
+            const image=node.tagName==='IMG', event=image?'load':layoutOnly?'loadedmetadata':'loadeddata';
+            function finish(result) {
+              node.removeEventListener(event,finish);
+              node.removeEventListener('error',finish);
+              if(result?.type==='error')node.classList.add('error');
+              if(--count===0)done();
+            }
+            if(image?node.complete:node.readyState>=(layoutOnly?1:2) || !!node.error)finish();
+            else {
+              node.addEventListener(event,finish);
+              node.addEventListener('error',finish);
+            }
+          }
+        }
+        let scrollRequest=0;
+        function scrollOnMediaLoad() {
+          const chat=document.getElementById?.('chat'), request=++scrollRequest, started=Date.now();
+          if(!chat?.querySelectorAll)return;
+          const nodes=chat.querySelectorAll('.mes_block img,.mes_block video,.mes_block audio'), top=chat.scrollTop;
+          afterLoad(nodes,()=>{
+            if(request===scrollRequest && chat.scrollTop===top && Date.now()-started<=1000 && document.getElementById('chat')===chat)
+              scriptAPI.scrollChatToBottom({waitForFrame:true});
+          });
+        }
+        const displays=new WeakMap(), renders=new WeakMap();
+        function appendMediaToMessage(message,element,behavior='adjust') {
+          ensureMessageMediaIsArray(message);
+          const row=element?.querySelector?element:element?.[0] || element?.get?.(0);
+          if(!row?.querySelector || row.ownerDocument!==document)throw new Error('Expected a local message element');
+          const extra=message?.extra || {}, media=Array.isArray(extra.media)?extra.media:[];
+          const files=Array.isArray(extra.files)?extra.files:[];
+          const display=getMediaDisplay(message), selected=getMediaIndex(message);
+          const indices=display==='gallery' && media.length?[selected]:Array.from(media.keys());
+          const sources=indices.map(index=>approvedSource(media[index]));
+          const signature=[display,selected,media.length,extra.inline_image,
+            indices.map((index,i)=>[media[index].type,sources[i],media[index].title]),
+            files.map(file=>[file?.name,file?.size])];
+          const previous=renders.get(row);
+          if(indices.length && previous?.media===media && previous.extra===extra && sameJSON(previous.signature,signature) &&
+             previous.nodes.every(node=>row.contains(node) && !node.classList.contains('error')))return;
+          const chat=document.getElementById?.('chat'), start=chat?.scrollTop, height=chat?.scrollHeight;
+          const render={media,extra,signature,nodes:[]};
+          renders.set(row,render);
+          function adjust() {
+            if(!chat || !chat.contains(row) || renders.get(row)!==render || behavior==='none' || chat.scrollTop!==start)return;
+            chat.scrollTop=behavior==='keep'?start:start+(chat.scrollHeight-height);
+          }
+          function add(parent,type,css,text) {
+            const node=document.createElement(type);
+            node.className=css;
+            if(text!=null)node.textContent=String(text);
+            parent.appendChild(node);
+            return node;
+          }
+          function wrapper(css) {
+            const existing=row.querySelector('.'+css);
+            if(existing){existing.replaceChildren();return existing;}
+            return add(row.querySelector('.mes_block') || row,'div',css);
+          }
+          const area=wrapper('mes_media_wrapper'), docs=wrapper('mes_file_wrapper'), nodes=render.nodes;
+          if(media.length)row.setAttribute('data-media-display',display);
+          else row.removeAttribute('data-media-display');
+          const content=row.querySelector('.mes_text'), hide=media.length>0 && extra.inline_image===false;
+          if(content) {
+            content.classList.toggle('inline_media',hide);
+            if(hide && !displays.has(content)) {
+              displays.set(content,content.style.display);
+              content.style.display='none';
+            } else if(!hide && displays.has(content)) {
+              content.style.display=displays.get(content);
+              displays.delete(content);
+            }
+          }
+          for(const [index,file] of files.entries()) {
+            const box=add(docs,'div','mes_file_container');
+            box.dataset.index=String(index);
+            add(box,'span','mes_file_name',file?.name);
+            if(Number.isFinite(file?.size))add(box,'span','mes_file_size',' '+file.size+' B');
+          }
+          for(const [position,index] of indices.entries()) {
+            const item=media[index], type=mediaElements[item.type];
+            const box=add(area,'div','mes_'+type+'_container');
+            box.dataset.index=String(index);
+            const player=add(box,type,'mes_'+type);
+            player.style.maxWidth='100%';
+            if(type==='img')player.alt=String(item.title || '');
+            else {player.controls=true;player.preload='metadata';}
+            player.src=sources[position];
+            nodes.push(player);
+            if(display==='gallery') {
+              box.classList.add('img_swipes');
+              const nav=add(box,'div','mes_img_swipes');
+              function arrow(delta,css,label) {
+                const button=add(nav,'button',css,label);
+                button.type='button';
+                button.disabled=media.length<2;
+                button.onclick=()=>{
+                  if(renders.get(row)!==render)return;
+                  const next=(index+media.length+delta)%media.length;
+                  try {
+                    approvedSource(media[next]);
+                    extra.media_index=next;
+                    appendMediaToMessage(message,row,'keep');
+                  } catch(error){window.toastr?.warning?.(error.message);}
+                };
+              }
+              arrow(-1,'mes_img_swipe_left','上一项');
+              add(nav,'span','mes_img_swipe_counter',(selected+1)+'/'+media.length);
+              arrow(1,'mes_img_swipe_right','下一项');
+            }
+          }
+          if(nodes.length)afterLoad(nodes,adjust,true);
+          else adjust();
+        }
+        const api={appendMediaToMessage,ensureMessageMediaIsArray,getMediaDisplay,getMediaIndex,scrollOnMediaLoad};
+        Object.assign(contextExtras,api);
+        Object.assign(window.__stScriptModule,api);
+      }
+      {
+        // Scraped files stay on this page until an interactive export or a
+        // reviewed addition to the current branch's native data bank.
+        const scrapers=new Set(), debugActions=new Set();
+        const usable=()=>config.session && !config.manual && !readOnlyHistory && hasBoundCharacterSelection();
+        function field(parent,type,label) {
+          const element=document.createElement(type);
+          if(type==='button')element.type='button';
+          if(label!=null)element.textContent=String(label);
+          parent.appendChild(element);
+          return element;
+        }
+        function showFiles(parent,files) {
+          if(!Array.isArray(files) || !files.every(file=>file instanceof Blob && typeof file.name==='string'))
+            throw new Error('Expected files from the data bank scraper');
+          parent.replaceChildren();
+          if(!files.length)return;
+          field(parent,'p','采集结果暂存在本页。可导出文件，或把选中的文本加入本局资料库。');
+          const revision=characterRevision;
+          for(const file of files) {
+            const line=field(parent,'details');
+            const current=()=>usable() && line.isConnected && revision===characterRevision;
+            field(line,'summary',file.name+' · '+file.size+' B');
+            const download=field(line,'button','导出文件');
+            download.onclick=event=>{
+              if(event.isTrusted && current())safeDownload(file,file.name,file.type);
+            };
+            if(/^text\/|^application\/json\b/i.test(file.type) || /\.(?:txt|md|json|jsonl|csv)$/i.test(file.name)) {
+              const preview=field(line,'button','查看文本');
+              const save=field(line,'button','存入本局资料库');
+              const status=field(line,'span');
+              status.setAttribute('role','status');
+              let reading;
+              async function read() {
+                const data=new Uint8Array(await file.arrayBuffer());
+                const encoding=data[0]===255 && data[1]===254?'utf-16le':data[0]===254 && data[1]===255?'utf-16be':'utf-8';
+                const text=new TextDecoder(encoding,{fatal:true}).decode(data);
+                if(!text.trim() || text.includes('\0'))throw new Error('无有效正文');
+                return text;
+              }
+              async function content() {
+                try {return await (reading ??= read());}
+                catch (_) {reading=null;throw new Error('请选择 UTF-8 或带字节序标记的 UTF-16 文本');}
+              }
+              preview.onclick=async event=>{
+                if(!event.isTrusted || !current() || preview.disabled)return;
+                preview.disabled=true;
+                try {
+                  const text=await content();
+                  if(current())field(line,'pre',text).style.whiteSpace='pre-wrap';
+                } catch (error) {preview.disabled=false;status.textContent=error.message;}
+              };
+              save.onclick=async event=>{
+                if(!event.isTrusted || save.disabled)return;
+                save.disabled=true;
+                status.textContent=' 等待确认…';
+                try {
+                  if(!current())throw new Error('角色已切换，请重新采集');
+                  const text=await content();
+                  if(!current())throw new Error('角色已切换，请重新采集');
+                  const result=await call({type:'saveDataBankText',session:config.session,name:file.name,text});
+                  if(result?.imported!=='dataBank' || result?.session!==config.session)
+                    throw new Error('未收到本局资料库保存凭据');
+                  save.textContent='已加入本局资料库';
+                  status.textContent=' 可在「资料库与引用」查看';
+                } catch(error) {
+                  save.disabled=false;
+                  status.textContent=' '+(error?.message || '资料未保存');
+                }
+              };
+            }
+          }
+        }
+        function showAction(id,name,description,action,scraper) {
+          function mount() {
+            const parent=document.getElementById?.('extensions_settings');
+            if(!parent || !document.createElement)throw new Error('Extension tools require the interactive panel');
+            const group=field(parent,'details');
+            group.className='inline-drawer';
+            group.dataset[scraper?'scraperId':'functionId']=id;
+            field(group,'summary',(scraper?'资料采集 · ':'调试 · ')+String(name || id));
+            if(description)field(group,'p',description);
+            const button=field(group,'button',scraper?'采集到本页':'运行');
+            const status=field(group,'span');
+            status.setAttribute('role','status');
+            const output=field(group,'div');
+            button.onclick=async event=>{
+              if(!event.isTrusted || button.disabled)return;
+              button.disabled=true;
+              status.textContent=' 处理中…';
+              const revision=characterRevision;
+              const current=()=>usable() && revision===characterRevision && group.isConnected;
+              try {
+                if(!current())throw new Error('请在本局当前角色的扩展面板运行');
+                if(scraper && !await action.isAvailable())throw new Error('当前页面无法使用此采集器');
+                if(!current())throw new Error('角色已切换');
+                const result=await (scraper?action.scrape():action());
+                if(!current())throw new Error('角色已切换');
+                if(scraper)showFiles(output,result);
+                status.textContent=scraper?' 本次获得 '+result.length+' 个文件':' 已完成';
+              } catch(error) {
+                status.textContent=' '+(error?.message || '操作未完成');
+              } finally {button.disabled=false;}
+            };
+          }
+          if(document.readyState==='loading') {
+            document.addEventListener('DOMContentLoaded',()=>{
+              try {mount();} catch (_) {report('extensionTools','host');}
+            },{once:true});
+          } else mount();
+        }
+        async function registerDataBankScraper(scraper) {
+          const id=scraper?.id;
+          if(typeof id!=='string' || !id || typeof scraper.scrape!=='function' || typeof scraper.isAvailable!=='function')
+            throw new TypeError('Expected a scraper with id, isAvailable and scrape');
+          if(scrapers.has(id))return;
+          scrapers.add(id);
+          try {
+            if(scraper.init!=null)await scraper.init();
+            showAction(id,scraper.name,scraper.description,scraper,true);
+          } catch(error) {scrapers.delete(id);throw error;}
+        }
+        function registerDebugFunction(id,name,description,action) {
+          if(typeof id!=='string' || !id || typeof action!=='function')throw new TypeError('Expected a debug function and id');
+          if(debugActions.has(id))return;
+          showAction(id,name,description,action,false);
+          debugActions.add(id);
+        }
+        Object.assign(contextExtras,{registerDataBankScraper,registerDebugFunction});
+        window.__stPowerUserModule.registerDebugFunction=registerDebugFunction;
+      }
+      window.__stRequestModule={ChatCompletionService,TextCompletionService:contextExtras.TextCompletionService};
+      Object.assign(window.__stScriptModule,scriptAPI,{extractMessageFromData,generateRawData:contextExtras.generateRawData,
+        sendGenerationRequest:contextExtras.sendGenerationRequest,sendStreamingRequest:contextExtras.sendStreamingRequest});
       Object.defineProperties(window.__stScriptModule,{
         this_chid:{enumerable:true,get:()=>selectedID},
         name1:{enumerable:true,get:currentUserName},
@@ -5196,9 +7957,1126 @@ enum StoryTavernBrowserRuntime {
       Object.assign(window.__stPowerUserModule,{persona_description_positions:personaPositions});
       Object.assign(window.__stUtilsModule,{download:safeDownload,findChar,getCharaFilename,saveBase64AsFile,
         getFileText:file=>file.text(),getSortableDelay:()=>window.matchMedia?.('(pointer: coarse)')?.matches?750:50});
+      // Plain localization and helpers used by built extensions. A package
+      // can contribute translations only from its own installed JSON files.
+      const localeStrings=Object.create(null);
+      const getCurrentLocale=()=>String(window.navigator?.language || 'en').toLowerCase();
+      function addLocaleData(language,values) {
+        const locale=getCurrentLocale(), code=String(language || '').toLowerCase();
+        if (code!==locale && code!==locale.split('-')[0]) return;
+        for (const [key,value] of Object.entries(values || {})) {
+          if (typeof value==='string') localeStrings[key]=value;
+        }
+      }
+      const translate=(text,key)=>localeStrings[key ?? text] ?? text;
+      function localize(strings,...args) {
+        if (!Array.isArray(strings)) return translate(String(strings));
+        const key=strings.map((s,i)=>s+(i<args.length?'$'+'{'+i+'}':'')).join('');
+        return translate(key).replace(/\$\{(\d+)\}/g,(match,i)=>i<args.length?String(args[i]):match);
+      }
+      async function loadLocale(item) {
+        const paths=item.manifest?.locales;
+        if (!paths || !item.bundleRoot) return;
+        const language=getCurrentLocale();
+        const path=paths[language] ?? paths[language.split('-')[0]];
+        if (!path || typeof path!=='string') return;
+        const key=filePath(item,path);
+        if (!item.paths?.includes(key)) return;
+        try {
+          const url=item.bundleRoot+key.split('/').map(encodeURIComponent).join('/');
+          const response=await window.__yjAssetResponse(url);
+          if (!response?.ok) throw new Error('Missing local translation');
+          addLocaleData(language,await response.json());
+        } catch (_) { report('asset',item.id); }
+      }
+      function extractReasoningFromData(data, options={}) {
+        const oai=window.__stOpenAIModule?.oai_settings || {};
+        const api=options.mainApi ?? window.__stScriptModule.main_api ?? 'openai';
+        if (api==='textgenerationwebui') return data?.thinking ?? data?.choices?.[0]?.reasoning ?? '';
+        if (api!=='openai' || !(options.ignoreShowThoughts || oai.show_thoughts)) return '';
+        const message=data?.choices?.[0]?.message ?? data?.choices?.[0]?.delta;
+        const plain=message?.reasoning_content ?? message?.reasoning;
+        if(typeof plain==='string') return plain;
+        const parts=data?.responseContent?.parts ?? data?.candidates?.[0]?.content?.parts ?? data?.content;
+        if(Array.isArray(parts)) return parts.flatMap(row=>{
+          if(row?.type==='thinking' && typeof row.thinking==='string')return [row.thinking];
+          if(row?.thought && typeof row.text==='string')return [row.text];
+          return [];
+        }).join('\n\n');
+        const thoughts=message?.content?.[0]?.thinking;
+        return Array.isArray(thoughts)?thoughts.map(x=>x?.text).filter(Boolean).join('\n\n'):'';
+      }
+      // Standard SSE transform. Preserve a split CRLF and partial UTF-8
+      // characters between input chunks. No network or model is started here.
+      class EventSourceStream {
+        constructor() {
+          const decoder=new TextDecoder();
+          let rest='', id='', type='', data=[];
+          function line(text,controller) {
+            if(text==='') {
+              if(data.length) controller.enqueue(new MessageEvent(type || 'message',{data:data.join('\n'),lastEventId:id}));
+              type='';data=[];
+              return;
+            }
+            if(text[0]===':')return;
+            const split=text.indexOf(':');
+            const field=split<0?text:text.slice(0,split);
+            const value=split<0?'':text.slice(split+1).replace(/^ /,'');
+            if(field==='data') data.push(value);
+            else if(field==='event') type=value;
+            else if(field==='id' && !value.includes('\0')) id=value;
+          }
+          function feed(chunk,controller,done=false) {
+            rest+=chunk;
+            let start=0;
+            for(let i=0;i<rest.length;i++){
+              if(rest[i]!=='\r' && rest[i]!=='\n') continue;
+              if(!done && rest[i]==='\r' && i===rest.length-1) break;
+              line(rest.slice(start,i),controller);
+              if(rest[i]==='\r' && rest[i+1]==='\n') i++;
+              start=i+1;
+            }
+            rest=rest.slice(start);
+          }
+          const stream=new TransformStream({
+            transform(chunk,controller) {
+              feed(typeof chunk==='string'?chunk:decoder.decode(chunk,{stream:true}),controller);
+            },
+            flush(controller) {feed(decoder.decode(),controller,true);}
+          });
+          this.readable=stream.readable;
+          this.writable=stream.writable;
+        }
+      }
+      async function renderTemplateAsync(name,data={}) {
+        if (String(name)==='macros') {
+          const rows=MacroRegistry.getAllMacros({excludeAliases:true}).map(row=>
+            '<li><tt>{{'+htmlEscape(row.name)+'}}</tt> <span>'+htmlEscape(String(row.description || ''))+'</span></li>');
+          return '<div>Macros</div><ul>'+rows.join('')+'</ul>';
+        }
+        const route=assetRoute(String(name));
+        if (route) {
+          const [item,path]=route;
+          const relative=item.manifestRoot?path.slice(item.manifestRoot.length+1):path;
+          if(own(item.templates || {},path))return renderExtensionTemplate(item.folder || item.name,relative,data);
+        }
+        throw new Error('Template is not available in this host');
+      }
+      window.__stI18nModule={getCurrentLocale,addLocaleData,t:localize,translate};
+      window.__stTokenizersModule={tokenizers,getTokenizerModel,getTextTokens,decodeTextTokens,
+        getTextTokensAsync:async (...args)=>getTextTokens(...args),
+        decodeTextTokensAsync:async (...args)=>decodeTextTokens(...args),
+        getTokenCount,getTokenCountAsync,
+        getLocalEncoding:(model)=>encodingName(tokenizers.BEST_MATCH,model) ?? null};
+      Object.assign(contextExtras,{tokenizers,getTokenizerModel,getTextTokens,getTokenCount});
+      const defaultReasoningTemplate=Object.freeze({name:'Think XML',prefix:'<think>',suffix:'</think>',separator:'\n',
+        auto_parse:false,auto_expand:false,show_hidden:false,add_to_prompts:false,max_additions:1});
+      function getReasoningTemplateByName(name) {
+        if(name && name===powerUser.reasoning?.name)return copy(powerUser.reasoning);
+        if(name===defaultReasoningTemplate.name)return {...defaultReasoningTemplate};
+        throw new Error('Unknown reasoning template');
+      }
+      function parseReasoningFromString(input,{strict=true}={},template=null) {
+        const {prefix,suffix}=template ?? powerUser.reasoning ?? defaultReasoningTemplate;
+        if(!prefix || !suffix)return null;
+        const original=String(input), start=original.indexOf(prefix);
+        const end=start<0?-1:original.indexOf(suffix,start+prefix.length);
+        const before=original.slice(0,start);
+        if(end<0 || strict && before.trim())return {reasoning:'',content:original};
+        const text=value=>powerUser.trim_spaces?value.trim():value;
+        return {reasoning:text(original.slice(start+prefix.length,end)),
+          content:text((strict?'':before)+original.slice(end+suffix.length))};
+      }
+      // Use the live projected message only. A position from a removed node,
+      // a hidden turn or another speaker's hearing projection grants no text.
+      function updateReasoningUI(message,{reset=false}={}) {
+        const target=typeof message==='number'?null:message?.[0] || message;
+        const raw=target?target.getAttribute?.('mesid'):message;
+        if(raw==null || raw==='')return;
+        const id=Number(raw);
+        if(!Number.isSafeInteger(id) || id<0)return;
+        const row=document.getElementById?.('chat')?.querySelector?.('.mes[mesid="'+id+'"]');
+        if(!row || target && target!==row)return;
+        const block=row.querySelector('.mes_block');
+        if(!block)return;
+        const entry=getContext().chat?.[id];
+        const extra=!reset && entry && !entry.is_hidden && !entry.hidden && !entry.is_hearing_projection && !entry.is_system
+          ?entry.extra || {}:{};
+        const visible=extra.reasoning_display_text ?? extra.reasoning;
+        const content=typeof visible==='string'?(powerUser.trim_spaces?visible.trim():visible):'';
+        const duration=Number(extra.reasoning_duration);
+        const seconds=Number.isFinite(duration) && duration>0?duration/1000:0;
+        const state=extra.reasoning?'done':seconds?'hidden':'none';
+        const hasContent=state==='done' && !!content.trim();
+        row.classList?.toggle('reasoning',state!=='none');
+        if(state==='none')delete row.dataset.reasoningState;
+        else row.dataset.reasoningState=state;
+        let details=block.querySelector('.mes_reasoning_details');
+        if(!details && state==='none')return;
+        function add(parent,tag,css) {
+          const node=document.createElement(tag);
+          node.className=css;
+          parent.appendChild(node);
+          return node;
+        }
+        if(!details) {
+          details=add(block,'details','mes_reasoning_details');
+          const text=block.querySelector('.mes_text');
+          if(text?.parentNode===block)block.insertBefore(details,text);
+        }
+        const header=details.querySelector('.mes_reasoning_header') || add(details,'summary','mes_reasoning_header');
+        const title=header.querySelector('.mes_reasoning_header_title') || add(header,'span','mes_reasoning_header_title');
+        const body=details.querySelector('.mes_reasoning') || add(details,'div','mes_reasoning');
+        details.dataset.state=state;
+        if(extra.reasoning_type)details.dataset.type=extra.reasoning_type;
+        else delete details.dataset.type;
+        if(hasContent)details.dataset.hasContent='true';
+        else delete details.dataset.hasContent;
+        for(const node of [details,title]) {
+          if(state==='none')delete node.dataset.duration;
+          else node.dataset.duration=seconds?String(seconds):'unknown';
+        }
+        title.textContent=seconds?'思考用时 '+seconds+' 秒':'思考';
+        body.textContent=hasContent?content:'';
+        details.hidden=state==='none' || !hasContent && !powerUser.reasoning?.show_hidden;
+        if(!hasContent)details.open=false;
+        else if(powerUser.reasoning?.auto_expand)details.open=true;
+      }
+      const reasoningAPI={getReasoningTemplateByName,parseReasoningFromString,updateReasoningUI};
+      Object.assign(contextExtras,reasoningAPI);
+      window.__stReasoningModule={extractReasoningFromData,...reasoningAPI};
+      window.__stSSEModule={default:EventSourceStream,EventSourceStream,getEventSourceStream:()=>new EventSourceStream()};
+      window.__stTemplatesModule={...templateAPI,renderTemplateAsync};
+      {
+        // Keep the module contract separate from TavernHelper's -1 sentinel.
+        window.__stMacrosModule.getLastMessageId = (options = {}) => {
+          const chat = getContext().chat;
+          const skipPending = options.exclude_swipe_in_propress ?? true;
+          for (let index = chat.length - 1; index >= 0; --index) {
+            const row = chat[index];
+            if (skipPending && row.swipes && row.swipe_id >= row.swipes.length) continue;
+            if (!options.filter || options.filter(row)) return index;
+          }
+          return null;
+        };
+
+        window.__stTimeModule.isMobile = () => {
+          const nav = window.navigator;
+          if (nav?.userAgentData?.mobile || /iPhone|iPad|iPod|Android|Mobile/i.test(nav?.userAgent || '')) return true;
+          if (nav?.platform === 'MacIntel' && nav.maxTouchPoints > 1) return true;
+          return !nav?.userAgent && !!window.matchMedia?.('(pointer: coarse)')?.matches;
+        };
+        // No extension receives server administration privileges.
+        window.__stUserModule.isAdmin = () => false;
+        window.__stGroupModule.getGroupNames = () =>
+          groupId ? roster.map(member => member.name).filter(Boolean) : [];
+        window.__stPersonaModule.getUserAvatar = avatar => {
+          if (!personaGrant?.users.has(avatar)) throw new Error('Share the persona from the current panel first');
+          // Panel grants carry aliases only. Use the same local icon as the player thumbnail.
+          return getThumbnailUrl('persona', avatar);
+        };
+
+        function constants(module, fields) {
+          for (const [key, value] of Object.entries(fields)) {
+            Object.defineProperty(module, key, {
+              value: Object.freeze(value), enumerable: true, configurable: true, writable: false
+            });
+          }
+        }
+        constants(window.__stAuthorsNoteModule, {
+          metadata_keys: {
+            prompt: 'note_prompt', interval: 'note_interval', depth: 'note_depth',
+            position: 'note_position', role: 'note_role'
+          }
+        });
+        const wi = window.__stWorldInfoModule;
+        constants(wi, {
+          DEFAULT_DEPTH: newWorldInfoEntryTemplate.depth,
+          DEFAULT_WEIGHT: newWorldInfoEntryTemplate.groupWeight,
+          ...worldDefaults,
+          world_info_insertion_strategy: {evenly:0,character_first:1,global_first:2},
+          scan_state: {NONE:0,INITIAL:1,RECURSION:2,MIN_ACTIVATIONS:3},
+          SORT_ORDER_KEY:'world_info_sort_order', MAX_SCAN_DEPTH:1000,
+          wi_anchor_position: {before: 0, after: 1},
+          world_info_position: {before: 0, after: 1, ANTop: 2, ANBottom: 3, atDepth: 4, EMTop: 5, EMBottom: 6, outlet: 7},
+          world_info_logic: {AND_ANY: 0, NOT_ALL: 1, NOT_ANY: 2, AND_ALL: 3}
+        });
+        wi.parseRegexFromString = input => {
+          if (typeof input !== 'string' || !input.startsWith('/')) return null;
+          const end = input.lastIndexOf('/');
+          if (end < 2 || /[^gimsuy]/.test(input.slice(end + 1))) return null;
+          for (let i = 1; i < end; i++) {
+            if (input[i] === '\\') i++;
+            else if (input[i] === '/') return null;
+          }
+          try { return compileRule({tavern: true, find_regex: input}); }
+          catch { return null; }
+        };
+
+        class Stopwatch {
+          constructor(interval) {
+            const ms = Number(interval);
+            this.interval = Number.isFinite(ms) && ms > 0 ? ms : 1;
+            this.lastAction = Date.now();
+          }
+          async tick(action) {
+            if (Date.now() < this.lastAction + this.interval) return;
+            await action();
+            this.lastAction = Date.now();
+          }
+        }
+
+        // cyrb53 uses UTF-16 code units, including both halves of surrogate pairs.
+        function getStringHash(text, seed = 0) {
+          if (typeof text !== 'string') return 0;
+          const mix = (a, b) => Math.imul(0x85ebca6b, a ^ (a >>> 16)) ^ Math.imul(0xc2b2ae35, b ^ (b >>> 13));
+          let low = seed ^ 0xdeadbeef;
+          let high = seed ^ 0x41c6ce57;
+          for (let offset = 0; offset < text.length; offset++) {
+            const code = text.charCodeAt(offset);
+            low = Math.imul(0x9e3779b1, code ^ low);
+            high = Math.imul(0x5f356495, code ^ high);
+          }
+          low = mix(low, high);
+          high = mix(high, low);
+          return (low >>> 0) + (high & 0x1fffff) * 2 ** 32;
+        }
+
+        // Mirror the filename endpoint locally. Its byte limit applies to one path component.
+        async function getSanitizedFilename(name) {
+          if (typeof name !== 'string' || !name) throw new TypeError('A filename is required');
+          const clean = name.replace(/[\x00-\x1f\x80-\x9f<>:"/\\|?*]/g, '').replace(/[. ]+$/, '');
+          if (/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(clean)) return '';
+          const bytes = new TextEncoder().encode(clean);
+          if (bytes.length <= 255) return clean;
+          let end = 255;
+          while ((bytes[end] & 0xc0) === 0x80) end--;
+          return new TextDecoder('utf-8', {ignoreBOM: true}).decode(bytes.subarray(0, end));
+        }
+
+        function isDataURL(value) {
+          if (typeof value !== 'string' || !/^data:/i.test(value)) return false;
+          const comma = value.indexOf(',');
+          if (comma < 0 || /[^a-z0-9!$&'()*+,;=._~:@/?#%\-]/i.test(value.slice(comma + 1))) return false;
+          const parts = value.slice(5, comma).split(';');
+          const media = parts.shift();
+          if (media && !/^[a-z]+\/[a-z0-9.+-]+$/i.test(media)) return false;
+          if (parts.length && /^(?:base64)?$/i.test(parts[parts.length - 1])) parts.pop();
+          return parts.every(part => /^[a-z-]+=[a-z0-9-]+$/i.test(part));
+        }
+
+        async function getBase64Async(file) {
+          if (window.FileReader) {
+            return new Promise((resolve, reject) => {
+              const reader = new window.FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(reader.error);
+              reader.onabort = () => reject(abortError());
+              reader.readAsDataURL(file);
+            });
+          }
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          let binary = '';
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          return 'data:' + (file.type || 'application/octet-stream') + ';base64,' + btoa(binary);
+        }
+
+        function localImage(data) {
+          return new Promise((resolve, reject) => {
+            if (!isDataURL(data) || !/^data:image\//i.test(data)) throw new TypeError('Expected a local image data URL');
+            const image = new window.Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => reject(new Error('Could not decode the image'));
+            image.src = data;
+          });
+        }
+        async function getImageSizeFromDataURL(data) {
+          const image = await localImage(data);
+          return {width: image.naturalWidth || image.width, height: image.naturalHeight || image.height};
+        }
+        const imageFormats = new Set(['jpeg', 'png', 'bmp', 'tiff', 'gif', 'apng', 'webp', 'avif']);
+        async function ensureImageFormatSupported(file) {
+          if (!file.type.startsWith('image/') || imageFormats.has(file.type.slice(6))) return file;
+          const image = await localImage(await getBase64Async(file));
+          const canvas = document.createElement('canvas');
+          canvas.width = image.naturalWidth || image.width;
+          canvas.height = image.naturalHeight || image.height;
+          const context = canvas.getContext('2d');
+          if (!context) throw new Error('Image conversion is unavailable');
+          context.fillStyle = 'white';
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+          if (!png) throw new Error('PNG encoding failed');
+          return new window.File([png], file.name, {type: 'image/png'});
+        }
+        Object.assign(window.__stUtilsModule, {
+          Stopwatch, getStringHash, getSanitizedFilename, isDataURL, getBase64Async,
+          getImageSizeFromDataURL, ensureImageFormatSupported
+        });
+      }
+      // Compatibility views over the current page. No server character list,
+      // other chats, private card fields or non-selected presets are requested.
+      {
+        const cardFields=({chid:id=selectedID}={})=>{
+          const index=id ?? selectedID;
+          const member=/^(0|[1-9]\d*)$/.test(String(index))?rosterMember(Number(index)):null;
+          const row=member?.row, active=row && row===cardOwner;
+          const expand=value=>typeof value==='string' ? baseChatReplace(value.trim(),currentUserName(),member?.name):'';
+          const fields={
+            persona:expand(powerUser.persona_description),description:expand(row?.description),
+            personality:expand(row?.personality),scenario:expand((active && metadata.scenario) || row?.scenario),
+            mesExamples:expand((active && metadata.mes_example) || row?.mes_example),
+            firstMessage:expand(row?.first_mes),
+            alternateGreetings:Array.isArray(row?.alternate_greetings)?row.alternate_greetings.map(expand):[],
+            // The native projection omits author notes, private instructions
+            // and extension data. Only a shared chat override can supply system.
+            system:active && powerUser.prefer_character_prompt?expand(metadata.system_prompt):'',
+            jailbreak:'',version:'',charDepthPrompt:'',creatorNotes:''
+          };
+          return fields;
+        };
+        function promptBudget(override) {
+          const settings=chatSettings();
+          const size=Number(settings.openai_max_context ?? getContext().maxContext);
+          const response=Number.isFinite(override) && override>0?override:Number(settings.openai_max_tokens ?? 0);
+          if(!Number.isFinite(size) || size<=0 || !Number.isFinite(response) || response<0)
+            throw new Error('The current model has no usable context budget');
+          return Math.max(0,size-response);
+        }
+        const expandBias=value=>baseChatReplace(String(value || ''),currentUserName(),currentCharacterName());
+        function biases(input,mode) {
+          if(mode==='continue' || mode==='impersonate')return {messageBias:'',promptBias:'',isUserPromptBias:false};
+          // Parse only the literal quoted bias arguments. Do not execute a
+          // template from a chat message or read another member's raw turn.
+          const parts=[];
+          for(const hit of String(input || '').matchAll(/\{\{\s*bias\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\}\}/g))
+            parts.push((hit[1] ?? hit[2]).replace(/\\(["'\\])/g,'$1'));
+          const direct=parts.length?' '+parts.join(' '):'';
+          let previous='';
+          if(!input) {
+            const rows=getContext().chat || [];
+            for(let i=rows.length-(mode==='swipe'?2:1);i>=0;i--) {
+              const row=rows[i];
+              if(!row || row.hidden || row.is_hidden || !(row.is_user || row.is_system || row.extra?.type==='narrator'))continue;
+              if(!row.is_hearing_projection && typeof row.extra?.bias==='string' && row.extra.bias.trim())previous=row.extra.bias;
+              break;
+            }
+          }
+          const chosen=direct || previous || powerUser.user_prompt_bias || '';
+          return {messageBias:expandBias(direct),promptBias:expandBias(chosen),
+            isUserPromptBias:chosen===powerUser.user_prompt_bias};
+        }
+        function cleanReply(input,impersonate,continuation,incomplete,stops,bias=true,trim=true,wrong=true) {
+          const options=dictionary(input)?input:{getMessage:input,isImpersonate:impersonate,isContinue:continuation,
+            displayIncompleteSentences:incomplete,stoppingStrings:stops,includeUserPromptBias:bias,
+            trimNames:trim,trimWrongNames:wrong};
+          let text=String(options.getMessage ?? '');
+          if(!text)return '';
+          const player=currentUserName(), speaker=currentCharacterName(), playing=!!options.isImpersonate;
+          if(options.includeUserPromptBias!==false && !playing && !options.isContinue)
+            text=expandBias(powerUser.user_prompt_bias)+text;
+          const endings=options.stoppingStrings;
+          for(const end of typeof endings==='string'?[endings]:Array.isArray(endings)?endings:[]) {
+            if(typeof end!=='string')continue;
+            for(let n=Math.min(end.length,text.length);n>0;n--) {
+              if(!text.endsWith(end.slice(0,n)))continue;
+              text=text.slice(0,-n);
+              break;
+            }
+          }
+          text=getRegexedString(text,playing?regexPlacement.USER_INPUT:regexPlacement.AI_OUTPUT);
+          if(powerUser.collapse_newlines)text=text.replace(/\n{2,}/g,'\n');
+          text=text.replace(/[^\S\r\n]+$/gm,'').split('<|endoftext|>',1)[0];
+          const userLabel=!powerUser.allow_name1_display && player?player+':':'';
+          const charLabel=!powerUser.allow_name2_display && speaker?speaker+':':'';
+          const other=playing?charLabel:userLabel;
+          if(other && options.trimWrongNames!==false) {
+            if(text.startsWith(other))return '';
+            text=text.split('\n'+other,1)[0];
+          }
+          if(charLabel)text=text.split('\n').map(line=>line.startsWith(charLabel)?
+            line.slice(charLabel.length).trimStart():line).join('\n');
+          if(playing && options.trimNames!==false && userLabel && text.startsWith(userLabel))
+            text=text.slice(userLabel.length).trimStart();
+          if(!options.displayIncompleteSentences && powerUser.trim_sentences) {
+            const complete=text.match(/^.*[.?!。！？…][”’"')\]]*/s);
+            if(complete)text=complete[0];
+          }
+          return playing || powerUser.trim_spaces?text.trim():text;
+        }
+        function markdownProcessor() {
+          const showdown=resolveLibrary('showdown');
+          if(typeof showdown?.Converter!=='function')throw new Error('Showdown is not installed on this page');
+          return new showdown.Converter({simpleLineBreaks:true,tables:true,strikethrough:true,emoji:true,
+            literalMidWordUnderscores:true,parseImgDimensions:true,underline:true});
+        }
+        const formatting_stage=Object.freeze({BEFORE_REGEX:'beforeRegex',AFTER_REGEX:'afterRegex',AFTER_MARKDOWN:'afterMarkdown'});
+        const hook_order=Object.freeze({EARLIEST:0,EARLY:10,NORMAL:50,LATE:90,LATEST:100});
+        const formattingHooks=new Map(Object.values(formatting_stage).map(key=>[key,[]]));
+        const messageFormatter={
+          stage:formatting_stage,order:hook_order,format:formattedMessage,
+          addHook(fn,{stage=formatting_stage.AFTER_MARKDOWN,order=hook_order.NORMAL}={}) {
+            if(typeof fn!=='function' || fn.constructor?.name==='AsyncFunction')
+              throw new TypeError('Formatting requires a synchronous callback');
+            const list=formattingHooks.get(stage);
+            if(!list)throw new RangeError('Unknown formatting stage');
+            list.push({fn,order});
+            list.sort((a,b)=>a.order-b.order);
+          },
+          runStage(stage,value,base) {
+            const list=formattingHooks.get(stage);
+            if(!list?.length)return value;
+            const ctx=Object.freeze({...base,stage});
+            for(const {fn} of list.slice()) {
+              try {
+                const next=fn(value,ctx);
+                if(typeof next==='string')value=next;
+                else if(next?.then)Promise.resolve(next).catch(()=>report('messageFormatting','host'));
+              } catch {report('messageFormatting','host');}
+            }
+            return value;
+          }
+        };
+        window.__stFormatterModule={MessageFormatter:messageFormatter,formatting_stage,hook_order};
+        contextExtras.messageFormatter=messageFormatter;
+        function formattedMessage(input,name,system,user,id,_overrides,reasoning=false) {
+          if(!input)return '';
+          const rows=getContext().chat || [], index=Number(id);
+          const base={ch_name:name,isSystem:system,isUser:user,messageId:id,isReasoning:reasoning};
+          let text=String(input);
+          if(!system) {
+            if(index===0 && !user && !reasoning)text=baseChatReplace(text,currentUserName(),name);
+            if(!user && name && !powerUser.show_user_prompt_bias && powerUser.user_prompt_bias) {
+              const prefix=expandBias(powerUser.user_prompt_bias);
+              if(text.startsWith(prefix))text=text.slice(prefix.length);
+            }
+            const role=reasoning?regexPlacement.REASONING:user?regexPlacement.USER_INPUT:
+              rows[index]?.extra?.type==='narrator'?regexPlacement.SLASH_COMMAND:regexPlacement.AI_OUTPUT;
+            let depth;
+            if(rows[index] && !rows[index].is_system) {
+              depth=0;
+              for(let i=index+1;i<rows.length;i++)if(!rows[i]?.is_system)depth++;
+            }
+            text=messageFormatter.runStage(formatting_stage.BEFORE_REGEX,text,base);
+            text=getRegexedString(text,role,{isMarkdown:true,depth,characterOverride:name});
+            text=messageFormatter.runStage(formatting_stage.AFTER_REGEX,text,base);
+          }
+          // Keep the same HTML policy as the resident card renderer. An
+          // extension cannot override the sanitizer from this compatibility API.
+          const purifier=resolveLibrary('DOMPurify');
+          if(typeof purifier?.sanitize==='function' && typeof resolveLibrary('showdown')?.Converter==='function') {
+            const html=markdownProcessor().makeHtml(text);
+            return String(purifier.sanitize(messageFormatter.runStage(formatting_stage.AFTER_MARKDOWN,html,base)));
+          }
+          const fallback=messageFormatter.runStage(formatting_stage.AFTER_MARKDOWN,text,base);
+          return htmlEscape(fallback).replace(/\r\n?|\n/g,'<br>');
+        }
+        const projectedManager=(api='openai')=>({...getPresetManager(),getPresetList(requested=api) {
+          const name=getLoadedPresetName();
+          if(requested!=='openai' || !name)return {presets:[],preset_names:{},settings:{}};
+          const settings=copy(chatSettings());
+          return {presets:[copy(settings)],preset_names:{[name]:0},settings};
+        }});
+        const systemTypes='help welcome empty generic narrator comment slash_commands formatting hotkeys macros welcome_prompt assistant_note assistant_message'.split(' ');
+        const redraw=rows=>{
+          if(typeof window.__yjSyncChatDOM!=='function' || !document.getElementById?.('chat'))
+            throw new Error('This page has no projected transcript');
+          window.__yjSyncChatDOM(rows);
+        };
+        let pendingScroll=null;
+        const additions={
+          MAX_INJECTION_DEPTH:10000,
+          system_message_types:Object.fromEntries(systemTypes.map(value=>[value.toUpperCase(),value])),
+          system_avatar:avatarBadge('#e1e8f1','#486682'),
+          getPresetManager:projectedManager,
+          getCharacterCardFields:cardFields,
+          async getCharacters() {
+            // Reading the roster does not change the native speaker or grant
+            // permissions for another card. Preserve the page's live bindings.
+            return roster.map((_,i)=>{
+              const current=rosterMember(i);
+              if(!current)throw new Error('The projected character roster changed');
+              const row=current.row;
+              const fields={name:current.name};
+              if(row===cardOwner) {
+                for(const key of ['description','personality','scenario','mes_example','first_mes','alternate_greetings','tags'])
+                  if(own(row,key))fields[key]=copy(row[key]);
+              }
+              const data=copy(fields);
+              if(row===cardOwner && catalog.character[0])data.extensions={world:catalog.character[0]};
+              return {...fields,avatar:current.avatar,chat:config.session,speaker:row===cardOwner,data};
+            });
+          },
+          getExtensionPromptRoleByName(role) {
+            if(Object.values(promptRoles).includes(role))return role;
+            return role==='user'?promptRoles.USER:role==='assistant'?promptRoles.ASSISTANT:promptRoles.SYSTEM;
+          },
+          getMaxContextSize:promptBudget,getMaxPromptTokens:promptBudget,
+          countOccurrences(value,pattern) {
+            const text=String(value), part=String(pattern);
+            if(!part.length)return text.length;
+            let count=0, offset=0;
+            while((offset=text.indexOf(part,offset))!==-1){count++;offset++;}
+            return count;
+          },
+          isOdd:value=>value%2!==0,
+          getBiasStrings:biases,cleanUpMessage:cleanReply,messageFormatting:formattedMessage,
+          reloadMarkdownProcessor:markdownProcessor,
+          async clearChat({clearData=false}={}) {
+            if(clearData)throw new Error('Clearing saved messages requires the native theater');
+            redraw([]);
+          },
+          async printMessages(){redraw(getContext().chat || []);},
+          async redisplayChat({targetChat=getContext().chat,startIndex=0}={}) {
+            if (!Array.isArray(targetChat) || !Number.isSafeInteger(startIndex) || startIndex<0)
+              throw new TypeError('Expected a transcript and a valid starting index');
+            const live=getContext().chat || [];
+            redraw(startIndex && targetChat!==live
+              ?live.slice(0,startIndex).concat(targetChat.slice(startIndex)):targetChat);
+          },
+          scrollChatToBottom({waitForFrame=false}={}) {
+            if(powerUser.auto_scroll_chat_to_bottom===false)return;
+            const chat=document.getElementById?.('chat');
+            if(!chat)throw new Error('This page has no projected transcript');
+            if(pendingScroll!=null)window.cancelAnimationFrame?.(pendingScroll);
+            const scroll=()=>{pendingScroll=null;chat.scrollTop=chat.scrollHeight;};
+            if(waitForFrame && typeof window.requestAnimationFrame==='function')pendingScroll=window.requestAnimationFrame(scroll);
+            else scroll();
+          },
+          setGenerationProgress(progress) {
+            const field=document.getElementById?.('send_textarea');
+            if(!field?.style)throw new Error('No extension composer on this page');
+            const value=Number(progress ?? 0);
+            if(!Number.isFinite(value))throw new TypeError('Invalid generation progress');
+            field.style.background=value?'linear-gradient(90deg,rgba(45,137,93,.75) '+Math.max(0,Math.min(100,value))+'%,transparent 0)':'';
+            field.style.transition=value?'background .25s ease':'';
+          }
+        };
+        Object.assign(scriptAPI,additions);
+        Object.assign(window.__stScriptModule,additions);
+        for(const target of [window.__stPresetModule,sharedAPI,helper,window])target.getPresetManager=projectedManager;
+        promptFacade.renderDebounced=window.__stUtilsModule.debounce((...args)=>{
+          promptFacade.render(...args).catch(()=>report('prompt','host'));
+        },1000);
+      }
+      // Utilities are scoped to this page, just like the live extension registry.
+      {
+        class SimpleMutex {
+          constructor(callback) {this.callback=callback;this.isBusy=false;}
+          async update(...args) {
+            if (this.isBusy) return;
+            this.isBusy=true;
+            try {await this.callback(...args);}
+            finally {this.isBusy=false;}
+          }
+        }
+        function humanizedDateTime(timestamp=Date.now()) {
+          const d=new Date(timestamp), num=(value,width=2)=>String(value).padStart(width,'0');
+          return [d.getFullYear(),num(d.getMonth()+1),num(d.getDate())].join('-')+'@'+
+            num(d.getHours())+'h'+num(d.getMinutes())+'m'+num(d.getSeconds())+'s'+num(d.getMilliseconds(),3)+'ms';
+        }
+        function timestampToMoment(input) {
+          const moment=resolveLibrary('moment');
+          if(typeof moment!=='function')throw new Error('Moment unavailable');
+          let value;
+          if(Object.prototype.toString.call(input)==='[object Date]')value=moment(input);
+          else if(typeof input==='number' || /^\d+$/.test(input))
+            value=Number(input)>=0 ? moment(Number(input)) : moment.invalid();
+          else if(typeof input==='string') {
+            const match=input.match(/(\d{4})-(\d\d?)-(\d\d?)\s*@(\d\d?)h\s*(\d\d?)m\s*(\d\d?)s(?:\s*(\d{1,3})ms)?/);
+            if(match) {
+              const [,year,month,day,hours,minutes,seconds,ms='0']=match;
+              value=moment.utc([+year,month-1,+day,+hours,+minutes,+seconds,+ms]).local();
+            } else {
+              value=moment(input,moment.ISO_8601,true);
+              if(!value.isValid() && /^[a-z]+ \d{1,2}, \d{4} \d{1,2}:\d{1,2}\s*[ap]m$/i.test(input))
+                value=moment(input,['MMMM D, YYYY h:mma','MMM D, YYYY h:mma'],'en');
+            }
+          }
+          return (value || moment.invalid()).locale(getCurrentLocale());
+        }
+        function registerHelper(...args) {
+          const handlebars=resolveLibrary('Handlebars');
+          if(typeof handlebars?.registerHelper!=='function')throw new Error('Handlebars unavailable');
+          return handlebars.registerHelper(...args);
+        }
+        function getExtensionManifest(name) {
+          const normalized=extensionName(name);
+          if(!normalized)return null;
+          const same=alias=>alias.localeCompare(normalized,undefined,{sensitivity:'base'})===0;
+          const row=installed.get(normalized) || items.find(item=>item.manifest && aliases(item).some(same));
+          return row?.manifest ? copy(row.manifest) : null;
+        }
+        let menuPending=false, retired=false;
+        window.addEventListener?.('pagehide',event=>{if(!event?.persisted)retired=true;});
+        async function openThirdPartyExtensionMenu(suggestUrl='') {
+          if(retired || !panelPresented || config.manual || !config.session || readOnlyHistory || menuPending)
+            throw new Error('Open the active story extension panel to install an extension');
+          menuPending=true;
+          try {
+            const result=await call({type:'openThirdPartyExtensionMenu',session:config.session,url:String(suggestUrl ?? '').trim()});
+            if(retired)throw new Error('Extension panel closed');
+            return result;
+          } finally {menuPending=false;}
+        }
+        window.__stMutexModule={SimpleMutex};
+        Object.assign(window.__stExtensionsModule,{ModuleWorkerWrapper:SimpleMutex,getExtensionManifest,openThirdPartyExtensionMenu});
+        Object.assign(window.__stUtilsModule,{timestampToMoment});
+        Object.assign(window.__stTimeModule,{humanizedDateTime});
+        Object.assign(contextExtras,{...window.__stI18nModule,isMobile:window.__stTimeModule.isMobile,
+          ModuleWorkerWrapper:SimpleMutex,humanizedDateTime,timestampToMoment,uuidv4:freshUUID,registerHelper,
+          getExtensionManifest,openThirdPartyExtensionMenu,symbols:{ignore:window.__stConstantsModule.IGNORE_SYMBOL},
+          constants:{unset:UNSET_VALUE}});
+      }
+      // ToolManager only sees handlers registered in this document. Native
+      // tools remain on the approved request path and are never callable here.
+      {
+        const argsOf=value=>typeof value==='string'?JSON.parse(value || '{}'):value ?? {};
+        const serialized=value=>typeof value==='string'?value:JSON.stringify(value);
+        const supported=toolAPI.isToolCallingSupported;
+        const allowed=(type,settings)=>supported(settings) && !['impersonate','quiet','continue'].includes(type);
+        const toFunction=(name,tool)=>({type:'function',function:{name,description:String(tool.description || name),
+          parameters:copy(schema(tool.parameters))}});
+        function callsIn(data) {
+          const message=data?.choices?.find(item=>(item?.index ?? 0)===0)?.message ?? data?.message;
+          let rows=Array.isArray(data)?(Array.isArray(data[0])?data[0]:data):message?.tool_calls ?? data?.tool_calls;
+          if(!rows)rows=data?.responseContent?.parts ?? data?.content;
+          if(!rows)return [];
+          const result=[];
+          for(let row of Array.isArray(rows)?rows:[rows]) {
+            if(!row)continue;
+            if(row.tool_calls) {result.push(...callsIn(row.tool_calls));continue;}
+            const call=row.functionCall ?? row;
+            if(call.name && (call.type==='tool_use' || own(call,'args') || own(call,'input')))
+              row={id:call.id || freshUUID(),function:{name:call.name,arguments:call.input ?? call.args},
+                signature:row.thoughtSignature || row.signature};
+            if(!row.function?.name)continue;
+            const reason=message?.reasoning_details?.find(r=>r.id===row.id && r.type==='reasoning.encrypted');
+            result.push(reason?{...row,signature:reason.data}:row);
+          }
+          return result;
+        }
+        class ToolManager {
+          static get RECURSE_LIMIT(){return 5;}
+          static get tools(){
+            return Array.from(tools,([name,tool])=>({name,displayName:tool.displayName || name,
+              stealth:!!tool.stealth,toFunctionOpenAI:()=>toFunction(name,tool),
+              shouldRegister:async()=>typeof tool.shouldRegister!=='function' || !!await tool.shouldRegister(),
+              invoke:async args=>{if(!supported() || tools.get(name)!==tool)throw new Error('Tool disabled');
+                return tool.action(args);},
+              formatMessage:args=>ToolManager.formatToolCallMessage(name,args)}));
+          }
+          static registerFunctionTool(...args){return registerFunctionTool(...args);}
+          static unregisterFunctionTool(name){return unregisterFunctionTool(name);}
+          static isToolCallingSupported(settings,model){return supported(settings,model);}
+          static canPerformToolCalls(type,settings,model){return allowed(type,settings,model);}
+          static isStealthTool(name){return !!tools.get(name)?.stealth;}
+          static getDisplayName(name){return tools.get(name)?.displayName || name;}
+          static async formatToolCallMessage(name,args) {
+            try {
+              const tool=tools.get(name);
+              if(typeof tool?.formatMessage==='function')return await tool.formatMessage(argsOf(args));
+            } catch {}
+            return ToolManager.getDisplayName(name);
+          }
+          static async registerFunctionToolsOpenAI(data) {
+            if(!supported() || data.tool_choice==='none' || data.function_call==='none')return;
+            const list=[];
+            for(const [name,tool] of tools) {
+              if(typeof tool.shouldRegister==='function' && !await tool.shouldRegister())continue;
+              if(tools.get(name)===tool)list.push(toFunction(name,tool));
+            }
+            if(list.length){data.tools=list;data.tool_choice='auto';}
+          }
+          static async invokeFunctionTool(name,parameters) {
+            try {
+              const tool=tools.get(name);
+              if(!supported() || !tool)throw new Error('Tool unavailable');
+              return serialized(await tool.action(argsOf(parameters)));
+            } catch(error) {
+              return new Error(error?.message || 'Tool failed',{cause:name});
+            }
+          }
+          static hasToolCalls(data){return callsIn(data).length>0;}
+          static async invokeFunctionTools(data,{reasoningText=null}={}) {
+            const invocations=[],stealthCalls=[],errors=[];
+            for(const call of callsIn(data)) {
+              const {name,arguments:args}=call.function;
+              const result=await ToolManager.invokeFunctionTool(name,args);
+              const error=result instanceof Error;
+              if(error)errors.push(result);
+              if(ToolManager.isStealthTool(name)){stealthCalls.push(name);continue;}
+              invocations.push({id:call.id,displayName:ToolManager.getDisplayName(name),name,parameters:serialized(args),
+                result:error?String(result):result,error,signature:call.signature || null,reasoning:reasoningText || null});
+            }
+            return {invocations,stealthCalls,errors};
+          }
+          static async saveFunctionToolInvocations(invocations) {
+            if(!Array.isArray(invocations) || !invocations.length)return;
+            const summary=invocations.map(row=>row.displayName || row.name).join('、');
+            await contextExtras.sendSystemMessage('tool',summary,{isSmallSys:true,tool_invocations:copy(invocations)});
+            for(const type of ['TOOL_CALLS_PERFORMED','TOOL_CALLS_RENDERED'])
+              if(types[type])await events.emit(types[type],invocations);
+          }
+          static showToolCallError(errors) {
+            if(errors?.length)window.toastr?.error?.('工具调用失败',String(errors.length));
+          }
+          static parseToolCalls(target,data,signatures={}) {
+            if(!supported())return;
+            const merge=(choice,index,delta)=>{
+              if(!Number.isSafeInteger(choice) || !Number.isSafeInteger(index) || choice<0 || index<0 || !delta)return;
+              const list=target[choice] ??= [];
+              const row=list[index] ??= {};
+              if(delta.id)row.id=delta.id;
+              if(delta.type)row.type=delta.type;
+              if(delta.function) {
+                const fn=row.function ??= {};
+                for(const field of ['name','arguments']) {
+                  const part=delta.function[field];
+                  if(part!=null)fn[field]=(fn[field] || '')+serialized(part);
+                }
+              }
+              if(row.id && own(signatures,row.id))row.signature=signatures[row.id];
+              if(delta.signature)row.signature=delta.signature;
+            };
+            for(const [ci,choice] of (data?.choices || []).entries())
+              for(const [i,delta] of (choice?.delta?.tool_calls || []).entries())
+                merge(choice.index ?? ci,delta?.index>=0?delta.index:i,delta);
+            const block=data?.content_block, index=data?.index ?? 0;
+            if(block?.type==='tool_use')
+              merge(0,index,{id:block.id,type:'function',function:{name:block.name,
+                arguments:Object.keys(block.input || {}).length?block.input:''}});
+            if(data?.delta?.partial_json!=null)merge(0,index,{function:{arguments:data.delta.partial_json}});
+            if(data?.delta?.message?.tool_calls) {
+              const calls=data.delta.message.tool_calls;
+              for(const [i,entry] of (Array.isArray(calls)?calls:[calls]).entries())merge(0,entry.index ?? index+i,entry);
+            }
+            for(const [i,part] of (data?.responseContent?.parts || []).entries()) {
+              const call=part.functionCall;
+              if(call)merge(0,i,{id:call.id || freshUUID(),type:'function',signature:part.thoughtSignature,
+                function:{name:call.name,arguments:call.args}});
+            }
+          }
+        }
+        Object.assign(contextExtras,{ToolManager,canPerformToolCalls:allowed});
+        Object.assign(window.__stToolsModule,{ToolManager,canPerformToolCalls:allowed});
+      }
+      {
+        const el=(tag,klass='',text)=>{
+          const node=document.createElement(tag);
+          node.className=klass;
+          if(text!=null)node.textContent=String(text);
+          return node;
+        };
+        function fill(target,content) {
+          const node=content?.jquery?content[0]:content;
+          if(node?.nodeType){target.append(node);return;}
+          const purifier=resolveLibrary('DOMPurify');
+          if(purifier?.sanitize)target.innerHTML=String(purifier.sanitize(String(content ?? '')));
+          else target.textContent=String(content ?? '');
+        }
+        function styleDialogs() {
+          if(document.getElementById('yj-extension-dialog-styles'))return;
+          const css=el('style');
+          css.id='yj-extension-dialog-styles';
+          css.textContent=[
+            '.yj-modal{box-sizing:border-box;margin:auto;max-height:84vh;max-height:84dvh;width:min(92vw,34rem);padding:1rem;',
+            'border:none;border-radius:1.125rem;background:Canvas;color:CanvasText;overflow:auto;overscroll-behavior:contain;',
+            'box-shadow:0 1rem 4rem #0003;font:inherit;overflow-wrap:anywhere}',
+            '.yj-modal::backdrop{background:#10152677}.yj-modal .popup-content{overflow:auto;min-width:0}',
+            '.yj-modal textarea,.yj-modal input:not([type=checkbox]){font-size:max(1em,16px);width:100%;box-sizing:border-box}',
+            '.yj-modal label{display:block;padding:.5em 0}.yj-modal button,.yj-loading button{min-height:44px;min-width:44px;',
+            'font:inherit;border:none;border-radius:.75rem;padding:.4em .8em;color:inherit;background:#80809024}',
+            '.yj-modal .popup-button-ok{background:#5853ba;color:white}.yj-modal .popup-controls{display:flex;gap:.5em;',
+            'flex-wrap:wrap;justify-content:flex-end;margin-top:1em}.yj-modal .popup-close{float:right}',
+            '.yj-loading{display:flex;gap:.7em;align-items:center;justify-content:center}',
+            '.yj-toast{position:fixed;bottom:max(1em,env(safe-area-inset-bottom));left:4vw;max-width:92vw;z-index:2147483646;',
+            'border-radius:1em;padding:.55em .85em;background:#282642;color:white;box-sizing:border-box;overflow-wrap:anywhere}',
+            '.yj-loading::before{content:"";flex-shrink:0;width:1em;height:1em;border-radius:50%;border:2px solid #8886;',
+            'border-top-color:currentColor}@keyframes yj-wait{to{transform:rotate(360deg)}}',
+            '@media(prefers-reduced-motion:no-preference){.yj-loading::before{animation:yj-wait .85s linear infinite}}'
+          ].join('');
+          (document.head || document.body).append(css);
+        }
+        const popupKind=type=>popupTypes[String(type).toUpperCase()] ?? Number(type ?? popupTypes.TEXT);
+        const popups=[];
+        const topLayer=()=>popups.at(-1)?.dlg || document.body;
+        class Popup {
+          constructor(content,type=popupTypes.TEXT,inputValue='',options={}) {
+            this.id=freshUUID();
+            this.type=popupKind(type);
+            this.inputValue=inputValue;
+            this.options=options ?? {};
+            this.source=content;
+            this.customButtons=this.options.customButtons;
+            this.customInputs=this.options.customInputs;
+            this.onOpen=this.options.onOpen;
+            this.onClosing=this.options.onClosing;
+            this.onClose=this.options.onClose;
+            this.controls=new Map();
+            this.dismiss=()=>this.finish(null,null,true);
+            if(window.document?.createElement && window.document?.body?.append)this.build();
+          }
+          build() {
+            const opts=this.options;
+            const dlg=this.dlg=el('dialog','popup yj-modal');
+            dlg.dataset.id=this.id;
+            if(opts.wide || opts.large)dlg.style.width='min(94vw,58rem)';
+            if(opts.transparent)dlg.style.background='transparent';
+            this.body=el('div','popup-body');
+            this.content=el('div','popup-content');
+            fill(this.content,this.source);
+            this.mainInput=el('textarea','popup-input');
+            this.mainInput.value=String(this.inputValue ?? '');
+            this.mainInput.rows=Number(opts.rows)>0?Number(opts.rows):3;
+            this.mainInput.hidden=this.type!==popupTypes.INPUT;
+            this.mainInput.setAttribute('aria-label',opts.title || '输入内容');
+            this.inputControls=el('div','popup-inputs');
+            this.buttonControls=el('div','popup-controls');
+            const close=el('button','popup-close','×');
+            close.type='button';
+            close.setAttribute('aria-label','关闭弹窗');
+            close.addEventListener('click',()=>this.completeCancelled());
+            dlg.addEventListener('cancel',event=>{event.preventDefault();this.completeCancelled();});
+            dlg.addEventListener('close',()=>{if(!this.finished)this.dismiss();});
+            this.body.append(close);
+            if(opts.title)this.body.append(el('h3','popup-title',opts.title));
+            dlg.setAttribute('aria-label',opts.title || '扩展交互弹窗');
+            this.body.append(this.content,this.mainInput,this.inputControls,this.buttonControls);
+            dlg.append(this.body);
+            for(const input of this.customInputs || []) {
+              if(!input?.id || this.controls.has(input.id))continue;
+              const label=el('label'),field=el(input.type==='textarea'?'textarea':'input');
+              field.id=String(input.id);label.htmlFor=field.id;
+              if(field.tagName==='INPUT')field.type=['text','number'].includes(input.type)?input.type:'checkbox';
+              field.disabled=!!input.disabled;field.autofocus=!!input.autoFocus;
+              if(field.type==='checkbox')field.checked=!!input.defaultState;
+              else field.value=String(input.defaultValue ?? input.value ?? '');
+              for(const key of ['min','max','step','placeholder','rows'])
+                if(input[key]!=null)field.setAttribute(key,String(input[key]));
+              if(input.tooltip)label.title=String(input.tooltip);
+              label.append(el('span','',input.label),field);
+              this.controls.set(input.id,field);
+              this.inputControls.append(label);
+            }
+            const add=(name,text,result,desc={})=>{
+              const button=el('button','menu_button popup-button-'+name+' result-control',text);
+              button.type='button';
+              button.dataset.result=String(result);
+              if(desc.classes?.length)button.classList.add(...desc.classes);
+              if(desc.tooltip)button.title=String(desc.tooltip);
+              button.addEventListener('click',async event=>{
+                try {
+                  if(typeof desc.action==='function')await desc.action.call(button,event);
+                  if(result!=='staging' && !event.defaultPrevented)await this.complete(result);
+                } catch {report('popup','host');}
+              });
+              this.buttonControls.append(button);
+              return button;
+            };
+            for(const [index,item] of (this.customButtons || []).entries()) {
+              const desc=typeof item==='string'?{text:item,result:index+2}:item;
+              add('custom',desc.text,own(desc,'result')?desc.result:'staging',desc);
+            }
+            if(opts.cancelButton ?? [popupTypes.CONFIRM,popupTypes.INPUT,popupTypes.CROP].includes(this.type))
+              this.cancelButton=add('cancel',typeof opts.cancelButton==='string'?opts.cancelButton:'取消',0);
+            if(opts.okButton ?? this.type!==popupTypes.DISPLAY)
+              this.okButton=add('ok',typeof opts.okButton==='string'?opts.okButton:'确定',1);
+          }
+          setAutoFocus({applyAutoFocus=true}={}) {
+            if(!applyAutoFocus)return;
+            const target=this.dlg?.querySelector('[autofocus]') || (!this.mainInput?.hidden && this.mainInput)
+              || this.okButton || this.cancelButton;
+            target?.focus?.({preventScroll:true});
+          }
+          show() {
+            if(this.pending)return this.pending;
+            this.pending=new Promise((resolve,reject)=>{this.resolve=resolve;this.reject=reject;});
+            onPanelDismiss.add(this.dismiss);
+            this.present().catch(error=>{this.teardown();this.reject(error);});
+            return this.pending;
+          }
+          async present() {
+            if(!panelPresented || !this.dlg?.showModal) {
+              if(typeof helper.callGenericPopup!=='function' || this.type===popupTypes.CROP ||
+                this.customInputs?.length || this.customButtons?.length || this.source?.nodeType || this.source?.jquery)
+                throw new Error('Open the extension panel for an interactive dialog');
+              let result;
+              do {
+                result=await helper.callGenericPopup(this.source,this.type,this.inputValue,this.options);
+                if(this.finished)return;
+                if(this.type===popupTypes.INPUT && typeof result==='string') {
+                  if(this.mainInput)this.mainInput.value=result;
+                  this.inputValue=result;
+                  result=1;
+                }
+                await this.complete(result===true?1:result===false?0:result);
+              } while(!this.finished);
+              return;
+            }
+            styleDialogs();
+            document.body.append(this.dlg);
+            this.dlg.showModal();
+            popups.push(this);
+            if(this.type===popupTypes.CROP) {
+              if(!this.options.cropImage || !window.Cropper)throw new Error('Choose an image to crop');
+              this.cropImage=el('img','popup-crop-image');
+              this.cropImage.style.maxWidth='100%';
+              this.cropImage.src=this.options.cropImage;
+              this.content.append(this.cropImage);
+              this.cropper=new window.Cropper(this.cropImage,{aspectRatio:this.options.cropAspect ?? 2/3,
+                crop:event=>{this.cropData=event.detail;},checkCrossOrigin:false});
+            }
+            this.setAutoFocus({applyAutoFocus:this.options.autoFocus!==false});
+            await this.onOpen?.(this);
+          }
+          async complete(result) {
+            if(this.finished || this.closing || !this.pending)return;
+            this.closing=true;
+            try {
+              this.result=result;
+              this.value=result;
+              if(this.type===popupTypes.INPUT)
+                this.value=result==null?null:result>=1?this.mainInput?.value ?? this.inputValue:false;
+              if(this.type===popupTypes.CROP) {
+                const canvas=result>=1?this.cropper?.getCroppedCanvas():null;
+                if(result>=1 && !canvas)return;
+                this.value=canvas?canvas.toDataURL('image/jpeg'):null;
+              }
+              if(this.controls.size)this.inputResults=new Map(Array.from(this.controls,([id,field])=>
+                [id,field.type==='checkbox'?field.checked:field.value]));
+              if(this.onClosing && !await this.onClosing(this)) {
+                this.result=this.value=this.inputResults=undefined;
+                return;
+              }
+              return await this.finish(this.value,result,false);
+            } catch(error){this.teardown();this.reject(error);}
+            finally {this.closing=false;}
+          }
+          completeAffirmative(){return this.complete(1);}
+          completeNegative(){return this.complete(0);}
+          completeCancelled(){return this.complete(null);}
+          teardown() {
+            this.finished=true;
+            onPanelDismiss.delete(this.dismiss);
+            if(popups.includes(this))popups.splice(popups.indexOf(this),1);
+            this.cropper?.destroy();
+            if(this.dlg?.open)this.dlg.close();
+            this.dlg?.remove?.();
+          }
+          async finish(value,result,retired) {
+            if(this.finished)return;
+            this.teardown();
+            this.value=value;
+            this.result=result;
+            if(!retired) {
+              Popup.util.lastResult={value,result,inputResults:this.inputResults};
+              try {await this.onClose?.(this);} catch {report('popup','host');}
+            }
+            this.resolve(value);
+            return value;
+          }
+        }
+        function callGenericPopup(content,type,inputValue,options) {
+          return new Popup(content,type,inputValue,options).show();
+        }
+        const buildText=(header,text)=>'<h3>'+htmlEscape(header)+'</h3>'+(text ?? '');
+        Popup.util={popups,lastResult:null,isPopupOpen:()=>popups.length>0,getTopmostModalLayer:topLayer};
+        Popup.show={
+          confirm:(header,text,opts)=>callGenericPopup(buildText(header,text),popupTypes.CONFIRM,'',opts),
+          text:(header,text,opts)=>callGenericPopup(buildText(header,text),popupTypes.TEXT,'',opts),
+          async input(header,text,value='',opts) {
+            const answer=await callGenericPopup(buildText(header,text),popupTypes.INPUT,value,opts);
+            return typeof answer==='string'?answer:null;
+          }
+        };
+        Object.assign(window.__stPopupModule,{Popup,callGenericPopup,PopupUtils:{BuildTextWithHeader:buildText},
+          getTopmostModalLayer:topLayer});
+        Object.assign(contextExtras,{Popup,callGenericPopup,POPUP_TYPE:popupTypes,POPUP_RESULT:popupResults});
+        Object.assign(window,{Popup,POPUP_TYPE:popupTypes,POPUP_RESULT:popupResults,callGenericPopup});
+        const handles=new Map();
+        const modes=Object.freeze({NONE:'none',STATIC:'static',STOPPABLE:'stoppable'});
+        function overlay() {
+          const root=el('div','yj-loading');
+          root.setAttribute('role','status');
+          root.setAttribute('aria-live','polite');
+          return root;
+        }
+        class ActionLoaderHandle {
+          constructor({blocking=true,toastMode=modes.STOPPABLE,slug=null,message='正在生成…',title='',
+            stopTooltip='停止',overlayContent=null,onStop=null,onHide=null,predisposed=false}={}) {
+            this.id=freshUUID();this.slug=slug;this.blocking=!!blocking;this.onStop=onStop;this.onHide=onHide;
+            if(predisposed)return;
+            this.dispose=()=>{
+              handles.delete(this.id);
+              onPanelDismiss.delete(this.dispose);
+              if(this.node?.open)this.node.close();
+              this.node?.remove();
+            };
+            if(window.document?.body?.append && (blocking || toastMode!==modes.NONE || overlayContent)) {
+              styleDialogs();
+              const container=this.node=el(blocking?'dialog':'div',blocking?'yj-modal':'yj-toast');
+              const body=overlay();
+              container.append(body);
+              if(overlayContent)fill(body,overlayContent);
+              else body.append(el('span','',[title,message].filter(Boolean).join(' · ')));
+              const stoppable=toastMode===modes.STOPPABLE;
+              if(stoppable) {
+                const stop=el('button','',stopTooltip);
+                stop.type='button';
+                stop.addEventListener('click',()=>this.stop());
+                body.append(stop);
+              }
+              container.addEventListener('cancel',event=>{event.preventDefault();if(stoppable)this.stop();});
+              topLayer().append(container);
+              if(blocking)container.showModal?.();
+            }
+            handles.set(this.id,this);
+            onPanelDismiss.add(this.dispose);
+          }
+          get isActive(){return handles.get(this.id)===this;}
+          get isBlocking(){return this.blocking && this.isActive;}
+          async complete(stop) {
+            if(!this.isActive || this.pending)return this.pending;
+            this.pending=Promise.resolve().then(async()=>{
+              if(!this.isActive)return;
+              try {
+                if(stop)await (this.onStop || stopGeneration)();
+                else await this.onHide?.();
+              } catch {report('loader','host');}
+              finally {this.dispose();}
+            });
+            return this.pending;
+          }
+          stop(){return this.complete(true);}
+          hide(){return this.complete(false);}
+        }
+        const loader={
+          ToastMode:modes,Handle:ActionLoaderHandle,createOverlay:overlay,
+          show:options=>new ActionLoaderHandle(options),get:id=>handles.get(id),active:()=>[...handles.values()],
+          isBlocking:()=>[...handles.values()].some(item=>item.isBlocking),
+          async hide(handle=null) {
+            const selected=handle==null?loader.active():handle instanceof ActionLoaderHandle && handle.isActive?[handle]:[];
+            await Promise.all(selected.map(item=>item.hide()));
+            return selected.length>0;
+          }
+        };
+        let legacy;
+        function showLoader() {
+          if(!legacy?.isActive)legacy=loader.show({message:'加载中…',toastMode:modes.NONE});
+        }
+        async function hideLoader(){const last=legacy;legacy=null;if(last)await last.hide();}
+        Object.assign(contextExtras,{loader,showLoader,hideLoader});
+        window.__stLoaderModule={showLoader,hideLoader};
+        window.__stActionLoaderModule={loader,ActionLoaderHandle,ActionLoaderToastMode:modes,showActionLoader:loader.show,
+          hideActionLoader:loader.hide,getActiveLoaderHandles:loader.active,getLoaderHandleById:loader.get,
+          createDefaultLoaderOverlay:loader.createOverlay};
+      }
       const hosts={
         'script.js':window.__stScriptModule,
         'lib.js':window.__stLibModule,
+        'lib/eventemitter.js':{EventEmitter},
         'scripts/extensions.js':window.__stExtensionsModule,
         'scripts/st-context.js':window.__stContextModule,
         'scripts/events.js':window.__stScriptModule,
@@ -5219,8 +9097,17 @@ enum StoryTavernBrowserRuntime {
         'scripts/tool-calling.js':window.__stToolsModule,
         'scripts/tools.js':window.__stToolsModule,
         'scripts/popup.js':window.__stPopupModule,
+        'scripts/message-formatter.js':window.__stFormatterModule,
+        'scripts/loader.js':window.__stLoaderModule,
+        'scripts/action-loader.js':window.__stActionLoaderModule,
+        'scripts/util/SimpleMutex.js':window.__stMutexModule,
         'scripts/power-user.js':window.__stPowerUserModule,
         'scripts/utils.js':window.__stUtilsModule,
+        'scripts/i18n.js':window.__stI18nModule,
+        'scripts/tokenizers.js':window.__stTokenizersModule,
+        'scripts/reasoning.js':window.__stReasoningModule,
+        'scripts/sse-stream.js':window.__stSSEModule,
+        'scripts/templates.js':window.__stTemplatesModule,
         'scripts/extensions/regex/engine.js':window.__stRegexModule,
         'scripts/slash-commands.js':window.__stSlashModule,
         'scripts/macros.js':window.__stMacrosModule,
@@ -5567,6 +9454,7 @@ enum StoryTavernBrowserRuntime {
           }
           if (item.missingAssets) report('asset',item.id);
           if (item.workerPaths?.length) workerPackages.add(item);
+          if (item.manifest?.locales) await loadLocale(item);
           const exports=item.moduleURL ? await import(item.moduleURL) : await execute(item,item.source);
           if (!item.helper && item.scope!=='card') {
             if (item.lifecycleID && !config.rewinding) {
@@ -5579,7 +9467,21 @@ enum StoryTavernBrowserRuntime {
           const name=item.manifest?.interceptor;
           if (name) interceptors.set(item.id,{name,exports,missing:false});
           completed=true;
-        } catch (_) {report(item.library?'library':'load',item.id);}
+        } catch (error) {
+          // Don't expose third-party exception text or stack traces to the host.
+          const kind=item.library?'library':'load';
+          let reason;
+          try {
+            if (!item.library && error?.name==='ReferenceError' && typeof error.message==='string') {
+              const missing=/^(?:Can't find variable: (_|Popper|hljs)|(_|Popper|hljs) is not defined)$/.exec(error.message);
+              const symbol=missing && (missing[1] || missing[2]);
+              if (symbol && window[symbol]===undefined)
+                reason=({_: 'missingLodash', Popper:'missingPopper', hljs:'missingHighlight'})[symbol];
+            }
+          } catch (_) {}
+          if (reason) post({type:'runtimeIssue',kind,reason,pluginID:item.id});
+          else report(kind,item.id);
+        }
         finally {
           registrationBatch=null;
           if (!completed) discardWorkerURLs(item);
@@ -5649,16 +9551,16 @@ enum StoryTavernBrowserRuntime {
         }
       }
       if (config.manual || !items.length) installPanelAPI();
-      const runtime={boot,runTask,runDue,execute,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
+      const runtime={boot,runTask,runDue,execute,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
         drainWrites,stagePending,lockPending,resumeSetup,announceExtras,refreshHostBindings,
-        beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,
+        beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,receiveCharacterEpoch,
         beginHostTransfer,endHostTransfer,recordHostStatus,
         selectedItem:id=>items.find(item=>item.id===id) || find(id)?.task || {id,scope:'preset'},
         toolNames:()=>config.toolMode===false?[]:Array.from(tools.keys()),
         refresh:(catalogSnapshot,snapshot,persona)=>{
           refreshVariables('chat');
           refreshVariables('global');
-          refreshHostBindings('online_status');
+          refreshHostBindings('online_status','shouldWIAddPrompt');
           window.__yjReceiveMetadata(snapshot);
           powerUser.persona_description=persona ?? catalogSnapshot?.personaDescription ?? powerUser.persona_description;
           if (!catalogSnapshot || !Array.isArray(catalogSnapshot.names)) return;

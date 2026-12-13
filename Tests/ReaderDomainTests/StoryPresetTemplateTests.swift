@@ -62,6 +62,162 @@ struct StoryPresetTemplateTests {
         #expect(history.last?.narration == "SECOND")
     }
 
+    @Test func sendIfEmptyUsesOnlyChatHistoryAndNeverCommitsAPlayerAction() throws {
+        let text = "  Next {{user}}  "
+        let json = template.replacingOccurrences(of: #""continue_prefill":true"#,
+                                                with: #""continue_prefill":true,"send_if_empty":"  Next {{user}}  ""#)
+        let parsed = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Prompt replacement")
+        var preset = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(parsed))
+        #expect(preset.chatFormat?.sendIfEmpty == text)
+        #expect(!preset.effectiveIgnoredFields.contains("send_if_empty"))
+        let room = session(group: true)
+        let turn = StoryTurn(id: UUID(), sequence: 1, action: "ASK", narration: "ANSWER")
+        let hidden = StoryTurn(id: UUID(), sequence: 2, action: "HIDDEN", narration: "",
+                               envelope: .init(kind: .user, hidden: true))
+        func draft(_ branch: StorySession, _ turns: [StoryTurn], action: String = "",
+                   kind: StoryModelProtocol = .chat) throws -> StoryGenerationDraft {
+            var options = StoryTavernConfiguration()
+            options.requestSpeakerOnly = action.isEmpty
+            options.illustrationMode = .off
+            let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+                model: "fixture", runtime: .init(protocolSettings: .init(kind: kind)))
+            return try StoryGenerationBuilder.prepare(session: branch, turns: turns, preset: preset, action: action,
+                                                        configuration: config, tavern: options)
+        }
+        let proposed = try draft(room, [turn, hidden])
+        let index = try #require(proposed.messages.firstIndex { $0.content == text })
+        let replacement = proposed.messages[index]
+        #expect(replacement.role == "user")
+        #expect(replacement.sources == [.preset("send_if_empty", "空输入替代")])
+        #expect(proposed.messages.filter { $0.content == text }.count == 1)
+        #expect(proposed.messages.prefix(index).last?.turnSequence == turn.sequence)
+        #expect(proposed.messages.dropFirst(index + 1).first?.content == "SPEAK Kai")
+        #expect(proposed.messages.last?.content == "ASSISTANT")
+        #expect(proposed.action.isEmpty && proposed.expectedCount == 2)
+        #expect(!proposed.sceneBrief.entries.contains { $0.layer == .playerAction || $0.text == text })
+        #expect(!proposed.sceneBrief.history.contains { $0.content == text || $0.content.contains("HIDDEN") })
+        struct Request: Decodable { let messages: [StoryModelMessage] }
+        let wire = try JSONDecoder().decode(Request.self, from: proposed.body)
+        #expect(wire.messages == proposed.messages)
+        #expect(!String(decoding: proposed.body, as: UTF8.self).contains("send_if_empty"))
+
+        let typed = try draft(room, [turn], action: "I  wait")
+        #expect(typed.action == "I  wait")
+        #expect(!typed.messages.contains { $0.content == text })
+        let other = session()
+        let player = StoryTurn(id: UUID(), sequence: 1, action: "ASK", narration: "", envelope: .init(kind: .user))
+        for history in [[StoryTurn](), [player]] {
+            let fresh = try draft(other, history)
+            #expect(fresh.messages.last?.content == "ASSISTANT")
+            #expect(!fresh.messages.contains { $0.content == text || $0.content.contains("ANSWER") })
+        }
+        let plain = try draft(other, [turn], kind: .text)
+        #expect(!plain.messages.contains { $0.content == text })
+        preset.chatFormat?.sendIfEmpty = ""
+        let empty = try draft(other, [turn])
+        #expect(!empty.messages.contains { $0.sources.contains(.preset("send_if_empty", "空输入替代")) })
+        preset.chatFormat?.sendIfEmpty = nil
+        #expect(preset.effectiveIgnoredFields.contains("send_if_empty"))
+        let legacy = try draft(other, [turn])
+        #expect(legacy.body == empty.body)
+    }
+
+    @Test func sendIfEmptyRespectsReservedBudgetAndContinuation() throws {
+        var preset = try StoryPresetParser.parse(Data(template.utf8), fallbackName: "Prompt budget")
+        let text = "A short prompt-only line"
+        preset.chatFormat?.sendIfEmpty = text
+        let room = session()
+        let pair = StoryTurn(id: UUID(), sequence: 1, action: "ASK", narration: "FIRST")
+        let answer = StoryTurn(id: UUID(), sequence: 2, action: "", narration: "SECOND",
+                               envelope: .init(kind: .assistant))
+        for prefill in [false, true] {
+            preset.chatFormat?.continuePrefill = prefill
+            let one = try prepare(preset, type: .continue, session: room, turns: [pair])
+            #expect(!one.contains { $0.content == text })
+            let two = try prepare(preset, type: .continue, session: room, turns: [pair, answer])
+            let sequence = two.map(\.content).filter { ["FIRST", text, "SECOND"].contains($0) }
+            #expect(sequence == ["FIRST", text, "SECOND"])
+        }
+
+        let reserve = 17
+        func draft(window: Int?) throws -> StoryGenerationDraft {
+            var options = StoryTavernConfiguration()
+            options.requestSpeakerOnly = true
+            options.illustrationMode = .off
+            let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+                model: "fixture", runtime: .init(contextWindow: window, defaultMaxTokens: reserve))
+            return try StoryGenerationBuilder.prepare(session: room, turns: [pair], preset: preset, action: "",
+                                                        configuration: config, tavern: options)
+        }
+        let unbounded = try draft(window: nil)
+        let exactWindow = unbounded.contextReport.estimatedInput + reserve
+        let exact = try draft(window: exactWindow)
+        #expect(exact.contextReport.responseReserved == reserve && !exact.contextReport.exceedsEstimate)
+        #expect(exact.messages.contains { $0.content == text && $0.role == "user" })
+        let tight = try draft(window: exactWindow - 1)
+        #expect(!tight.messages.contains { $0.content == text })
+        #expect(!tight.contextReport.exceedsEstimate && tight.contextReport.trimmedToFit.isEmpty)
+        #expect(tight.action.isEmpty && tight.messages.contains { $0.content == "FIRST" })
+        let cost = StoryContextBudget.cost(StoryModelMessage(role: "user", content: text))
+        #expect(exact.contextReport.estimatedInput - tight.contextReport.estimatedInput == cost)
+        preset.chatFormat?.sendIfEmpty = nil
+        let original = try draft(window: exactWindow - 1)
+        #expect(original.body == tight.body)
+        #expect(original.contextReport == tight.contextReport)
+    }
+
+    @Test func sendIfEmptyPrecedesCardPostHistoryInstructions() throws {
+        var preset = try StoryPresetParser.parse(Data(template.utf8), fallbackName: "Post-history")
+        let replacement = "EMPTY {{user}}"
+        preset.chatFormat?.sendIfEmpty = replacement
+        var card = StoryCardFields(name: "Kai", description: "", personality: "", scenario: "",
+            firstMessage: "", mesExample: "", systemPrompt: "", postHistoryInstructions: "POST {{char}}",
+            alternateGreetings: [], regexRules: [])
+        let pair = StoryTurn(id: UUID(), sequence: 1, action: "ASK", narration: "FIRST")
+        let answer = StoryTurn(id: UUID(), sequence: 2, action: "", narration: "SECOND",
+                               envelope: .init(kind: .assistant))
+        func emptyDraft() throws -> StoryGenerationDraft {
+            var options = StoryTavernConfiguration()
+            options.requestSpeakerOnly = true
+            options.illustrationMode = .off
+            let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+                                                 model: "fixture")
+            return try StoryGenerationBuilder.prepare(session: session(card: card), turns: [pair], preset: preset,
+                                                       action: "", configuration: config, tavern: options)
+        }
+        let draft = try emptyDraft()
+        #expect(draft.messages.suffix(5).map(\.content) == ["FIRST", replacement, "POST Kai", "AFTER bell", "ASSISTANT"])
+        #expect(draft.action.isEmpty && draft.sceneBrief.history.last?.content == "POST Kai")
+        #expect(!draft.sceneBrief.history.contains { $0.content == replacement })
+        let room = session(card: card)
+        let typed = try prepare(preset, type: .normal, session: room, turns: [pair])
+        #expect(!typed.contains { $0.content == replacement })
+        for prefill in [true, false] {
+            preset.chatFormat?.continuePrefill = prefill
+            let single = try prepare(preset, type: .continue, session: room, turns: [pair])
+            #expect(!single.contains { $0.content == replacement })
+            let continued = try prepare(preset, type: .continue, session: room, turns: [pair, answer])
+            let lines = continued.map(\.content).filter { ["FIRST", "SECOND", replacement, "POST Kai"].contains($0) }
+            let expected = prefill ? ["FIRST", replacement, "POST Kai", "SECOND"] : ["FIRST", replacement, "SECOND", "POST Kai"]
+            #expect(lines == expected)
+        }
+
+        // Keep the original depth coordinates. A real in-chat injection
+        // can still be the latest message before or after the directive.
+        card.depthPrompt = .init(prompt: "IN CHAT", depth: 1, role: "assistant")
+        let before = try emptyDraft()
+        #expect(before.messages.suffix(5).map(\.content) == ["IN CHAT", replacement, "POST Kai", "AFTER bell", "ASSISTANT"])
+        card.depthPrompt = .init(prompt: "LAST", depth: 0, role: "system")
+        let after = try emptyDraft()
+        #expect(!after.messages.contains { $0.content == replacement })
+        #expect(after.messages.suffix(4).map(\.content) == ["POST Kai", "LAST", "AFTER bell", "ASSISTANT"])
+        card.depthPrompt = nil
+        preset.entries.append(.init(identifier: "inject", role: "assistant", enabled: true, content: "INJECTED",
+                                    isHistory: false, injectionPosition: 1, injectionDepth: 0))
+        let injected = try emptyDraft()
+        #expect(injected.messages.suffix(5).map(\.content) == ["POST Kai", "INJECTED", replacement, "AFTER bell", "ASSISTANT"])
+    }
+
     @Test func groupOpeningAndNudgeRespectSpeakerAndImpersonation() throws {
         let preset = try StoryPresetParser.parse(Data(template.utf8), fallbackName: "History")
         let history = [StoryTurn(id: UUID(), sequence: 1, action: "OPEN", narration: "CLOSE")]

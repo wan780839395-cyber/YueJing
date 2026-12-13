@@ -246,7 +246,7 @@ private struct StoryWorldBookReviewSheet: View {
                     ForEach(preview.rows) { row in
                         let name = row.triggers?.label ?? ""
                         DisclosureGroup(name.isEmpty ? row.groupName ?? "世界书条目" : name) {
-                            Text(row.content).frame(maxWidth: .infinity, alignment: .leading)
+                            StorySelectablePassage(title: "世界书条目", text: row.content).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }

@@ -187,7 +187,7 @@ struct StoryHearingEditor: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("第 \(index + 1) 条 · 第 \(line.turn.sequence) 幕 · \(line.isUser ? "玩家" : "回复") · \(line.author)")
                 .font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: line.text).textSelection(.enabled)
+            StorySelectablePassage(title: "第 \(line.turn.sequence) 幕 · \(line.author)", text: line.text)
             Picker("知情方式", selection: Binding(
                 get: { Choice(draft?.hearing(for: member, at: line) ?? hearing) },
                 set: { draft?.setHearing($0.value(keeping: hearing), for: member, at: line) }

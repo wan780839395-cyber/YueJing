@@ -11,6 +11,10 @@ struct StorySTscriptBridgeRequest: Equatable, Sendable {
     let command: StorySTscriptCommand
     let rawCommand: String
     let userTriggered: Bool
+    var inlineChoice: StoryInlineDraftChoice? = nil
+    // A successful empty assignment or deletion also needs a nonempty
+    // acknowledgement. Plain slash pipelines still receive their values.
+    var acknowledgesVariableWrite = false
 }
 
 // MARK: - Branch Variable Dot-Path & Template Pattern Helpers
@@ -41,33 +45,52 @@ enum StoryBranchVariableAccessor {
         return stringifyJSONValue(node)
     }
 
-    static func write(_ value: String, at path: String, in variables: inout [String: String]) {
+    enum WriteError: Error { case invalidPath, invalidContainer, invalidIndex }
+
+    static func write(_ value: String?, at path: String, in variables: inout [String: String]) throws {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { throw WriteError.invalidPath }
         let keys = trimmed.components(separatedBy: ".")
-        guard keys.count > 1,
-              let rootKey = keys.first,
-              !keys.contains(where: { $0.isEmpty }) else {
+        // The read path prefers an existing literal name, even if it contains dots.
+        guard variables[trimmed] == nil, keys.count > 1,
+              let rootKey = keys.first, !keys.contains(where: { $0.isEmpty }) else {
             variables[trimmed] = value
             return
         }
 
         let rootExisting = variables[rootKey].flatMap(parseJSONFragment)
+        if variables[rootKey] != nil && rootExisting == nil {
+            if value == nil { return }
+            throw WriteError.invalidContainer
+        }
         var trail: [(Any?, String)] = []
         var cursor: Any? = rootExisting
         for key in keys.dropFirst() {
             trail.append((cursor, key))
-            if let array = cursor as? [Any], let index = Int(key), array.indices.contains(index) {
-                cursor = array[index]
+            if let array = cursor as? [Any] {
+                guard let index = Int(key), index >= 0, index <= array.count else {
+                    if value == nil { return }
+                    throw WriteError.invalidIndex
+                }
+                cursor = index == array.count ? nil : array[index]
+            } else if let dict = cursor as? [String: Any] {
+                cursor = dict[key]
+            } else if cursor == nil || cursor is NSNull {
+                cursor = nil
             } else {
-                cursor = (cursor as? [String: Any])?[key]
+                if value == nil { return }
+                throw WriteError.invalidContainer
             }
         }
 
-        var updated: Any = parseJSONFragment(value) ?? value
+        // Deleting an absent path never creates a parent. Array deletion
+        // preserves sibling indices. Only a contiguous append can grow a list.
+        guard value != nil || cursor != nil else { return }
+        var updated: Any? = value.map { parseJSONFragment($0) ?? $0 }
         for (parent, key) in trail.reversed() {
-            if var array = parent as? [Any], let index = Int(key), array.indices.contains(index) {
-                array[index] = updated
+            if var array = parent as? [Any], let index = Int(key) {
+                if index == array.count { array.append(updated ?? NSNull()) }
+                else { array[index] = updated ?? NSNull() }
                 updated = array
             } else {
                 var object = parent as? [String: Any] ?? [:]
@@ -75,12 +98,8 @@ enum StoryBranchVariableAccessor {
                 updated = object
             }
         }
-
-        if let encoded = stringifyJSONValue(updated) {
-            variables[rootKey] = encoded
-        } else {
-            variables[trimmed] = value
-        }
+        guard let updated, let encoded = stringifyJSONValue(updated) else { throw WriteError.invalidContainer }
+        variables[rootKey] = encoded
     }
 
     static func parseTemplatePatterns(_ raw: String) -> [String: String] {
@@ -123,7 +142,7 @@ enum StoryBranchVariableAccessor {
 
 // MARK: - CSS Theme Tokens & Sandboxed Document Builder
 
-struct StoryHTMLStyleTokens: Equatable {
+struct StoryHTMLStyleTokens: Hashable, Sendable {
     let isDark: Bool
     let pageHex: String
     let surfaceHex: String
@@ -505,19 +524,12 @@ enum StoryHTMLDocumentBuilder {
       var scheduled = false;
       var debounceTimer = null;
       var lastSent = -1;
+      var requestedHeight = null;
+      var needsEnvelope = false;
       var ignoredTags = {
         SCRIPT: true, STYLE: true, LINK: true, META: true,
         NOSCRIPT: true, TEMPLATE: true, TITLE: true, BASE: true
       };
-      function isVisibleElement(el) {
-        if (!el || el.nodeType !== 1) return false;
-        if (ignoredTags[el.tagName]) return false;
-        try {
-          var cs = window.getComputedStyle(el);
-          if (!cs || cs.display === 'none') return false;
-        } catch (_) {}
-        return true;
-      }
       function measureEnvelope(container) {
         if (!container) return 0;
         var cs = null;
@@ -533,11 +545,12 @@ enum StoryHTMLDocumentBuilder {
         for (var i = 0; i < nodes.length; i++) {
           var node = nodes[i];
           if (node.nodeType === 1) {
-            if (!isVisibleElement(node)) continue;
-            var rect = node.getBoundingClientRect();
-            if (rect.width === 0 && rect.height === 0 && node.children.length === 0) continue;
+            if (ignoredTags[node.tagName]) continue;
             var ncs = null;
             try { ncs = window.getComputedStyle(node); } catch (_) {}
+            if (ncs && ncs.display === 'none') continue;
+            var rect = node.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0 && node.children.length === 0) continue;
             var mt = ncs ? Math.max(0, parseFloat(ncs.marginTop) || 0) : 0;
             var mb = ncs ? Math.max(0, parseFloat(ncs.marginBottom) || 0) : 0;
             var elHeight = rect.height || 0;
@@ -566,8 +579,21 @@ enum StoryHTMLDocumentBuilder {
         var fallbackRect = container.getBoundingClientRect();
         return Math.ceil(fallbackRect.height || 0);
       }
+      function sendHeight(rounded, threshold) {
+        if (lastSent < 0 || Math.abs(rounded - lastSent) >= threshold) {
+          lastSent = rounded;
+          try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
+        }
+      }
       function measure() {
         scheduled = false;
+        if (requestedHeight !== null) {
+          sendHeight(requestedHeight, 1);
+          requestedHeight = null;
+          if (needsEnvelope) schedule();
+          return;
+        }
+        needsEnvelope = false;
         var root = document.getElementById('__yj_root');
         var h = 0;
         if (root) {
@@ -577,13 +603,7 @@ enum StoryHTMLDocumentBuilder {
         } else if (document.body) {
           h = measureEnvelope(document.body);
         }
-        if (isFinite(h) && h > 0) {
-          var rounded = Math.ceil(h);
-          if (lastSent < 0 || Math.abs(rounded - lastSent) >= 2) {
-            lastSent = rounded;
-            try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
-          }
-        }
+        if (isFinite(h) && h > 0) sendHeight(Math.ceil(h), 2);
       }
       function scheduleImmediate() {
         if (!scheduled) {
@@ -592,6 +612,8 @@ enum StoryHTMLDocumentBuilder {
         }
       }
       function schedule() {
+        needsEnvelope = true;
+        if (scheduled) return;
         if (lastSent < 0) {
           scheduleImmediate();
           return;
@@ -602,7 +624,15 @@ enum StoryHTMLDocumentBuilder {
           scheduleImmediate();
         }, 48);
       }
-      window.__yjMeasureHeight = schedule;
+      window.__yjMeasureHeight = function(force) {
+        if (force === true) {
+          // The native handler can miss posts while this DOM is in the LRU.
+          lastSent = -1;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = null;
+        }
+        schedule();
+      };
       var ro = null;
       var observedSet = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
       function attachResizeObservers() {
@@ -620,7 +650,7 @@ enum StoryHTMLDocumentBuilder {
             var children = document.body.children;
             for (var i = 0; i < children.length; i++) {
               var child = children[i];
-              if (!isVisibleElement(child)) continue;
+              if (ignoredTags[child.tagName]) continue;
               if (!observedSet || !observedSet.has(child)) {
                 if (observedSet) observedSet.add(child);
                 ro.observe(child);
@@ -639,7 +669,7 @@ enum StoryHTMLDocumentBuilder {
         try {
           var mo = new MutationObserver(function(mutations) {
             for (var i = 0; i < mutations.length; i++) {
-              if (mutations[i].type === 'childList') {
+              if (mutations[i].type === 'childList' && mutations[i].target === document.body) {
                 attachResizeObservers();
                 break;
               }
@@ -656,11 +686,8 @@ enum StoryHTMLDocumentBuilder {
           if (data.type === 'resizeIframe' || data.type === 'resize' || data.type === 'yjResize') {
             var requested = Number(data.height);
             if (isFinite(requested) && requested > 0 && requested <= 20000) {
-              var rounded = Math.ceil(requested);
-              if (Math.abs(rounded - lastSent) >= 1) {
-                lastSent = rounded;
-                try { window.webkit.messageHandlers.yjHeight.postMessage(rounded); } catch (_) {}
-              }
+              requestedHeight = Math.ceil(requested);
+              scheduleImmediate();
             } else {
               schedule();
             }
@@ -725,7 +752,7 @@ enum StoryHTMLDocumentBuilder {
                   entry.resolve(value == null ? '' : String(value));
                 }
               };
-              function invokeSTscript(command) {
+              function invokeSTscript(command, input) {
                 var text = (command == null) ? '' : String(command).trim();
                 if (!text) return Promise.resolve('');
                 var id = nextId++;
@@ -744,7 +771,8 @@ enum StoryHTMLDocumentBuilder {
                     window.webkit.messageHandlers.yjSTscript.postMessage({
                       id: id,
                       command: text,
-                      userTriggered: activated
+                      userTriggered: activated,
+                      form: input || null
                     });
                   } catch (_) {
                     delete pending[id];
@@ -805,55 +833,96 @@ enum StoryHTMLDocumentBuilder {
             return JSON.stringify(clean);
           }
           function quoteValue(value) { return JSON.stringify(stringifyValue(value)); }
+          var startupArgs = new Map();
+          var startupNames = new Set(['app_initialized', 'app_ready']);
+          function eventKey(name) {
+            if (name === 'chat_id_changed') return 'chat_changed';
+            if (name === 'GENERATION_AFTER_COMMANDS') return 'generation_after_commands';
+            return name == null ? '' : String(name);
+          }
+          function dispatchNow(fn,args) {
+            try { Promise.resolve(fn.apply(eventSource,args)).catch(function() {}); }
+            catch (_) {}
+          }
           async function deliverEvent(name, args) {
-            var handlers = (eventListeners[name] || []).slice();
+            var handlers = (eventListeners[eventKey(name)] || []).slice();
             for (var i = 0; i < handlers.length; i++) {
-              try { await handlers[i].apply(null, args); } catch (_) {}
+              try { await handlers[i].apply(eventSource, args); } catch (_) {}
             }
           }
           window.__yjReceiveHostEvent = function(name, args) {
-            if (bridgeEnabled) return deliverEvent(name, Array.isArray(args) ? args : []);
+            if (bridgeEnabled && !startupNames.has(name)) return deliverEvent(name, Array.isArray(args) ? args : []);
           };
-          async function emitEvent(eventName) {
-            var args = Array.prototype.slice.call(arguments, 1);
-            await deliverEvent(eventName, args);
-            if (bridgeEnabled && eventName && eventName !== 'variables_updated') {
-              try {
-                window.webkit.messageHandlers.\(StorySandboxedWKWebView.stscriptMessageName).postMessage({
-                  id: 0, relayEvent: String(eventName), args: args
-                });
-              } catch (_) {}
-            }
+          function relayCardEvent(eventName,args) {
+            if (!bridgeEnabled || !eventName || eventName === 'variables_updated' || startupNames.has(eventName)) return;
+            try {
+              window.webkit.messageHandlers.\(StorySandboxedWKWebView.stscriptMessageName).postMessage({
+                id: 0, relayEvent: eventKey(eventName), args: args
+              });
+            } catch (_) {}
           }
-          function onEvent(eventName, fn, first) {
-            if (typeof fn !== 'function') return function() {};
-            var list = eventListeners[eventName] || (eventListeners[eventName] = []);
-            if (first) list.unshift(fn); else list.push(fn);
-            function stop() { offEvent(eventName, fn); }
-            stop.stop = stop;
+          async function emitEvent(eventName,...args) {
+            await deliverEvent(eventName, args);
+            relayCardEvent(eventName,args);
+          }
+          function emitNow(eventName,...args) {
+            var list=(eventListeners[eventKey(eventName)] || []).slice();
+            list.forEach(function(fn) { dispatchNow(fn,args); });
+            relayCardEvent(eventName,args);
+          }
+          function register(name,fn,mode) {
+            var key=eventKey(name);
+            function noop() {}
+            noop.stop=noop.unsubscribe=noop;
+            if (!key || typeof fn !== 'function') return noop;
+            var list=eventListeners[key] || (eventListeners[key]=[]);
+            var moving=mode==='first' || mode==='last';
+            var existing=list.find(function(item) {
+              return item.listener===fn && (moving || item.once===(mode==='once'));
+            });
+            if(existing) {
+              if(moving) {
+                list.splice(list.indexOf(existing),1);
+                if(mode==='first')list.unshift(existing);else list.push(existing);
+              }
+              return existing.stop;
+            }
+            var called=false;
+            function invoke(...args) {
+              if(mode==='once') {
+                if(called)return;
+                called=true;
+                stop();
+              }
+              return fn.apply(eventSource,args);
+            }
+            function stop() {
+              var index=list.indexOf(invoke);
+              if(index>=0)list.splice(index,1);
+            }
+            invoke.listener=fn;
+            invoke.once=mode==='once';
+            invoke.stop=stop.stop=stop.unsubscribe=stop;
+            if(mode==='first')list.unshift(invoke);else list.push(invoke);
+            if(startupNames.has(key) && startupArgs.has(key))dispatchNow(invoke,startupArgs.get(key));
             return stop;
           }
-          function onceEvent(eventName, fn) {
-            function invokeOnce() {
-              offEvent(eventName, invokeOnce);
-              return fn.apply(null, arguments);
-            }
-            invokeOnce.listener = fn;
-            return onEvent(eventName, invokeOnce);
-          }
-          function firstEvent(name, fn) { offEvent(name, fn); return onEvent(name, fn, true); }
-          function lastEvent(name, fn) { offEvent(name, fn); return onEvent(name, fn); }
-          function offEvent(eventName, fn) {
-            var list = eventListeners[eventName];
-            if (!list || !list.length) return;
-            if (typeof fn !== 'function') {
-              delete eventListeners[eventName];
+          function onEvent(name,fn) { return register(name,fn,'on'); }
+          function onceEvent(name,fn) { return register(name,fn,'once'); }
+          function firstEvent(name,fn) { return register(name,fn,'first'); }
+          function lastEvent(name,fn) { return register(name,fn,'last'); }
+          function offEvent(name,fn) {
+            var key=eventKey(name), list=eventListeners[key];
+            if (!list) return;
+            if (fn==null) {
+              delete eventListeners[key];
               return;
             }
-            eventListeners[eventName] = list.filter(function(item) { return item !== fn && item.listener !== fn; });
+            list.slice().forEach(function(item) { if(item===fn || item.listener===fn)item.stop(); });
           }
           var eventSource = {events:eventListeners, on:onEvent, once:onceEvent, off:offEvent,
-            makeFirst:firstEvent, makeLast:lastEvent, removeListener:offEvent, emit:emitEvent};
+            autoFireLastArgs:startupArgs,autoFireAfterEmit:startupNames,
+            makeFirst:firstEvent,makeLast:lastEvent,removeListener:offEvent,emit:emitEvent,emitAndWait:emitNow};
           function executeSlashCommandsWithOptions(command) {
             return invokeSTscript(command).then(function(pipe) {
               return {pipe:pipe, isError:false, isAborted:false};
@@ -862,12 +931,169 @@ enum StoryHTMLDocumentBuilder {
             });
           }
           function copyMap(map) {
-            var out = {};
-            var keys = Object.keys(map || {});
-            for (var i = 0; i < keys.length; i++) {
-              out[keys[i]] = hydrateValue(map[keys[i]]);
+            return Object.fromEntries(Object.keys(map || {}).map(function(key) { return [key, hydrateValue(map[key])]; }));
+          }
+          function hasItem(object,key) {
+            return object != null && Object.prototype.hasOwnProperty.call(object,key);
+          }
+          // Follow the same literal-first paths as StoryBranchVariableAccessor.
+          // A global name is always literal. Nested edits use a detached root.
+          function variableSlot(global, key, writing) {
+            var map = global ? globalVars : localVars;
+            var parts = key.split('.');
+            if (global || hasItem(map,key) || parts.length === 1 || parts.includes('')) {
+              return {map:map, root:key, value:map[key]};
             }
-            return out;
+            var root = parts.shift();
+            var parent = hasItem(map,root) ? parseJSONSafe(map[root], undefined) : null;
+            if (parent === undefined && hasItem(map,root)) {
+              if (writing) throw new Error('Invalid parent variable');
+              return {};
+            }
+            var tree = parent ?? Object.create(null);
+            parent = tree;
+            for (var i=0; i<parts.length; i++) {
+              var name = parts[i];
+              if (typeof parent !== 'object' || parent == null) {
+                if (writing) throw new Error('Invalid parent variable');
+                return {};
+              }
+              if (Array.isArray(parent)) {
+                var index = Number(name);
+                if (!/^[+]?[0-9]+$/.test(name) || !Number.isInteger(index) || index > parent.length) {
+                  if (writing) throw new Error('Invalid array index');
+                  return {};
+                }
+                name = String(index);
+              }
+              var item = hasItem(parent,name) ? parent[name] : undefined;
+              if (i === parts.length-1) return {
+                map:map, root:root, tree:tree, parent:parent, field:name,
+                value:item === undefined ? undefined : item === null ? 'null' : stringifyValue(item)
+              };
+              if (item == null) {
+                if (!writing) return {};
+                item = Object.create(null);
+                Object.defineProperty(parent,name,{value:item,enumerable:true,configurable:true,writable:true});
+              }
+              parent = item;
+            }
+          }
+          var variableWrites = new WeakMap();
+          function commitVariable(global, key, next) {
+            var slot = variableSlot(global,key,true);
+            var map = slot.map, root = slot.root, remove = next === undefined, updated = next;
+            if (slot.parent) {
+              if (remove) delete slot.parent[slot.field];
+              else Object.defineProperty(slot.parent,slot.field,{
+                value:parseJSONSafe(next,next), enumerable:true, writable:true, configurable:true
+              });
+              updated = JSON.stringify(slot.tree);
+            }
+            // An empty assignment and a deletion both have an empty slash
+            // result. Request a separate receipt so either can be rolled back.
+            var entries = variableWrites.get(map);
+            if (!entries) { entries = new Map(); variableWrites.set(map,entries); }
+            var entry = entries.get(root);
+            if (!entry) { entry = {saved:map[root], pending:[]}; entries.set(root,entry); }
+            var change = {value:updated, accepted:null};
+            entry.pending.push(change);
+            if (updated === undefined) delete map[root]; else map[root] = updated;
+            function finish(accepted) {
+              change.accepted = accepted;
+              while (entry.pending.length && entry.pending[0].accepted !== null) {
+                var first = entry.pending.shift();
+                if (first.accepted) entry.saved = first.value;
+              }
+              if (!entry.pending.length) entries.delete(root);
+              // A native sync replaces the maps, so a late receipt never
+              // changes the new branch snapshot.
+              if (map === (global ? globalVars : localVars)) {
+                var newest = entry.pending.findLast(function(c) { return c.accepted !== false; });
+                var visible = newest ? newest.value : entry.saved;
+                if (visible === undefined) delete map[root]; else map[root] = visible;
+              }
+              return accepted && !remove ? next : '';
+            }
+            var verb = remove ? (global ? '/flushglobalvar ' : '/flushvar ') : (global ? '/setglobalvar ' : '/setvar ');
+            var command = verb + quoteKey(key) + (remove ? '' : ' ' + quoteValue(next));
+            return invokeSTscript(command,{variableReceipt:true,mount:window.__yjInlineMount})
+              .then(function(result) { return finish(result === 'ok'); },function() { return finish(false); });
+          }
+          // Legacy key snapshots stay enumerable. ST functions are live across
+          // resyncs, and chatMetadata always contains just the variable data.
+          function inlineVariableScope(global) {
+            function source() { return global ? globalVars : localVars; }
+            function has(key) {
+              return bridgeEnabled && variableSlot(global,String(key).trim(),false).value !== undefined;
+            }
+            function get(key, args) {
+              key = String(args?.key ?? key ?? '').trim();
+              if (!bridgeEnabled) return '';
+              var value = variableSlot(global,key,false).value;
+              if (value === undefined) return '';
+              if (args?.index !== undefined) {
+                var container = hydrateValue(value), index = String(args.index);
+                if (!container || typeof container !== 'object' || !Object.prototype.hasOwnProperty.call(container, index)) return '';
+                value = container[index];
+                if (typeof value === 'object') return JSON.stringify(value);
+              }
+              return value != null && String(value).trim() && Number.isFinite(Number(value)) ? Number(value) : value ?? '';
+            }
+            function set(key, value, args) {
+              if (!bridgeEnabled) return '';
+              key = String(key ?? '').trim();
+              if (!key) throw new Error('Variable name required');
+              var next = stringifyValue(value);
+              if (args?.index !== undefined) {
+                var index = String(args.index), numeric = /^(?:0|[1-9][0-9]*)$/.test(index);
+                var owner = hydrateValue(variableSlot(global,key,false).value);
+                if (owner == null || owner === '' || owner === 'null') owner = numeric ? [] : Object.create(null);
+                if (typeof owner !== 'object' || (Array.isArray(owner) && (!numeric || Number(index) > owner.length))) {
+                  throw new Error('Invalid collection or index');
+                }
+                var item = value;
+                switch (args.as) {
+                case 'number': case 'float': case 'int':
+                  item = args.as === 'int' ? parseInt(value,10) : args.as === 'float' ? parseFloat(value) : Number(value);
+                  if (!Number.isFinite(item)) throw new Error('Invalid number');
+                  break;
+                case 'bool': case 'boolean': item = /^(?:true|yes|on|1)$/i.test(value); break;
+                case 'string': case 'str': item = String(value); break;
+                case 'null': item = null; break;
+                case 'list': case 'array': case 'object': case 'dict': case 'dictionary':
+                  item = typeof value === 'string' ? JSON.parse(value) : value;
+                  if (!item || typeof item !== 'object' || ((args.as === 'list' || args.as === 'array') && !Array.isArray(item))) {
+                    throw new Error('Invalid collection');
+                  }
+                  break;
+                }
+                Object.defineProperty(owner, index, { configurable:true, enumerable:true, writable:true, value:item });
+                next = JSON.stringify(owner);
+              }
+              commitVariable(global, key, next);
+              return value;
+            }
+            function del(key) {
+              key = String(key ?? '').trim();
+              if (!key || !has(key)) return false;
+              commitVariable(global, key, undefined);
+              return true;
+            }
+            function add(key, value) {
+              if (!bridgeEnabled) return '';
+              var before = get(key), list = hydrateValue(before);
+              if (Array.isArray(list)) { list.push(value); set(key, list); return list; }
+              return set(key, Number.isFinite(Number(before)) && Number.isFinite(Number(value))
+                ? Number(before) + Number(value) : String(before || '') + value);
+            }
+            var fields = bridgeEnabled ? copyMap(source()) : {};
+            var methods = { get:get, set:set, del:del, has:has, add:add,
+              inc:function(key) { return add(key,1); }, dec:function(key) { return add(key,-1); } };
+            Object.keys(methods).forEach(function(key) {
+              Object.defineProperty(fields, key, { configurable:true, enumerable:false, value:methods[key] });
+            });
+            return fields;
           }
           function isGlobalOpts(opts) {
             return String(typeof opts === 'string' ? opts : (opts && opts.type || '')).toLowerCase() === 'global';
@@ -887,13 +1113,19 @@ enum StoryHTMLDocumentBuilder {
               if (lower === 'getglobalvar') {
                 return Object.prototype.hasOwnProperty.call(globalVars, key) ? String(globalVars[key]) : '';
               }
-              return Object.prototype.hasOwnProperty.call(localVars, key) ? String(localVars[key]) : '';
+              return variableSlot(false,key,false).value ?? '';
             });
           }
 
           window.__yjSyncVariables = function(nextChat, nextGlobal, nextFloor, nextContext) {
             if (!bridgeEnabled) return;
             try {
+              // The first document already received its maps at document start.
+              // Notify listeners installed by the page without copying chat again.
+              if (!arguments.length) {
+                emitEvent('variables_updated', { chat: copyMap(localVars), global: copyMap(globalVars) });
+                return;
+              }
               var c = Object.create(null);
               if (nextChat && typeof nextChat === 'object') {
                 Object.keys(nextChat).forEach(function(k) { c[k] = stringifyValue(nextChat[k]); });
@@ -919,37 +1151,27 @@ enum StoryHTMLDocumentBuilder {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
-              return invokeSTscript('/getvar ' + k).then(function(val) {
-                localVars[String(key)] = val;
-                return val;
-              });
+              return invokeSTscript('/getvar ' + k);
             },
             getVariable: function(key) { return tavernHelper.getVar(key); },
             setVar: function(key, value) {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
-              var s = stringifyValue(value);
-              localVars[String(key)] = s;
-              return invokeSTscript('/setvar ' + k + ' ' + quoteValue(s));
+              return commitVariable(false,String(key).trim(),stringifyValue(value));
             },
             setVariable: function(key, value) { return tavernHelper.setVar(key, value); },
             getGlobalVar: function(key) {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
-              return invokeSTscript('/getglobalvar ' + k).then(function(val) {
-                globalVars[String(key)] = val;
-                return val;
-              });
+              return invokeSTscript('/getglobalvar ' + k);
             },
             setGlobalVar: function(key, value) {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
-              var s = stringifyValue(value);
-              globalVars[String(key)] = s;
-              return invokeSTscript('/setglobalvar ' + k + ' ' + quoteValue(s));
+              return commitVariable(true,String(key).trim(),stringifyValue(value));
             },
             getVariables: function(opts) {
               if (!bridgeEnabled) return {};
@@ -1041,8 +1263,13 @@ enum StoryHTMLDocumentBuilder {
             eventMakeFirst: firstEvent,
             eventMakeLast: lastEvent,
             eventClearEvent: function(name) { offEvent(name); },
+            eventClearListener: function(fn) {
+              if(typeof fn==='function')Object.keys(eventListeners).forEach(function(name){offEvent(name,fn);});
+            },
+            eventClearAll: function() { Object.keys(eventListeners).forEach(function(name){offEvent(name);}); },
             eventOff: offEvent,
             eventRemoveListener: offEvent,
+            eventEmitAndWait: emitNow,
             eventEmit: emitEvent
           };
           window.TavernHelper = Object.assign(window.TavernHelper || {}, tavernHelper);
@@ -1054,11 +1281,12 @@ enum StoryHTMLDocumentBuilder {
           window.executeSlashCommandsWithOptions = executeSlashCommandsWithOptions;
           var stEventTypes = {
             MESSAGE_RECEIVED: 'message_received', MESSAGE_SENT: 'message_sent',
-            CHAT_CHANGED: 'chat_changed', VARIABLES_UPDATED: 'variables_updated',
+            CHAT_CHANGED: 'chat_id_changed', VARIABLES_UPDATED: 'variables_updated',
+            GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
             GENERATION_STARTED: 'generation_started', GENERATION_ENDED: 'generation_ended',
             CHARACTER_MESSAGE_RENDERED: 'character_message_rendered', MESSAGE_SWIPED: 'message_swiped',
             MESSAGE_UPDATED: 'message_updated', MESSAGE_EDITED: 'message_edited', MESSAGE_DELETED: 'message_deleted',
-            APP_READY: 'app_ready'
+            APP_INITIALIZED:'app_initialized', APP_READY: 'app_ready'
           };
           window.eventSource = eventSource;
           window.tavern_events = window.event_types = stEventTypes;
@@ -1066,6 +1294,28 @@ enum StoryHTMLDocumentBuilder {
           var virtualTextarea = null;
           var virtualSendButton = null;
           var lastSyncedInput = '';
+          var inputWrite = null;
+          function syncInput(nextVal) {
+            var text = nextVal == null ? '' : String(nextVal);
+            if (inputWrite && inputWrite.text === text) return inputWrite.result;
+            var previous = lastSyncedInput;
+            lastSyncedInput = text;
+            // The setter, input, change and generate() can all describe the
+            // same click. Share its one write, including its eventual reply.
+            // A card may clear its own textarea first. That must not consume
+            // the tap or clear a player's draft.
+            var write = { text: text, result: text.trim()
+              ? invokeSTscript('/setinput', { value: text, previous: previous, mount: window.__yjInlineMount }) : Promise.resolve('') };
+            inputWrite = write;
+            setTimeout(function() { if (inputWrite === write) inputWrite = null; }, 0);
+            return write.result;
+          }
+          function submitVirtualInput() {
+            var raw = virtualTextarea ? String(virtualTextarea.value) : lastSyncedInput;
+            if (inputWrite && inputWrite.text === raw) return inputWrite.result;
+            var val = raw.trim();
+            return val ? invokeSTscript('/send ' + quoteValue(val)) : invokeSTscript('/trigger');
+          }
           function ensureVirtualTavernDOM() {
             if (virtualTextarea && virtualSendButton) return;
             try {
@@ -1074,20 +1324,13 @@ enum StoryHTMLDocumentBuilder {
               ta.id = 'send_textarea';
               ta.style.display = 'none';
               ta.setAttribute('aria-hidden', 'true');
-              var syncInput = function(nextVal) {
-                var text = nextVal == null ? '' : String(nextVal);
-                if (text !== lastSyncedInput) {
-                  lastSyncedInput = text;
-                  invokeSTscript('/setinput ' + quoteValue(text));
-                }
-              };
               if (protoDesc && protoDesc.get && protoDesc.set) {
                 Object.defineProperty(ta, 'value', {
                   configurable: true,
                   get: function() { return protoDesc.get.call(this); },
                   set: function(v) {
                     protoDesc.set.call(this, v == null ? '' : String(v));
-                    syncInput(v);
+                    syncInput(protoDesc.get.call(this));
                   }
                 });
               }
@@ -1100,14 +1343,7 @@ enum StoryHTMLDocumentBuilder {
               btn.type = 'button';
               btn.style.display = 'none';
               btn.setAttribute('aria-hidden', 'true');
-              btn.addEventListener('click', function() {
-                var val = (virtualTextarea && virtualTextarea.value ? String(virtualTextarea.value) : lastSyncedInput).trim();
-                if (val) {
-                  invokeSTscript('/send ' + quoteValue(val));
-                } else {
-                  invokeSTscript('/trigger');
-                }
-              });
+              btn.addEventListener('click', submitVirtualInput);
               virtualSendButton = btn;
             } catch (_) {}
           }
@@ -1132,29 +1368,34 @@ enum StoryHTMLDocumentBuilder {
             saveSettingsDebounced: saveSettingsNoop,
             getContext: function() {
               var chatSnap = bridgeEnabled ? copyMap(localVars) : {};
-              var globalSnap = bridgeEnabled ? copyMap(globalVars) : {};
               return {
                 extensionSettings: stExtensionSettings,
                 saveSettingsDebounced: saveSettingsNoop,
                 chat: context.chat || [], name1:context.name1, name2:context.name2,
                 chatMetadata: { variables: chatSnap },
-                variables: { local: chatSnap, global: globalSnap },
+                variables: { local: inlineVariableScope(false), global: inlineVariableScope(true) },
                 lastMessageId: bridgeEnabled ? currentLatestFloor : 0,
                 eventSource: eventSource, eventTypes: stEventTypes,
                 event_types: stEventTypes,
                 substituteParams: substituteLocalMacros,
                 executeSlashCommandsWithOptions: executeSlashCommandsWithOptions,
                 executeSlashCommands: invokeSTscript,
-                generate: function() {
-                  var val = (virtualTextarea && virtualTextarea.value ? String(virtualTextarea.value) : lastSyncedInput).trim();
-                  return val ? invokeSTscript('/send ' + quoteValue(val)) : invokeSTscript('/trigger');
-                }
+                generate: submitVirtualInput
               };
             }
           };
 
+          if (window.__yjTavernLibraries) {
+            window.SillyTavern.libs = window.__yjTavernLibraries.namespace();
+          }
           window.getContext = window.SillyTavern.getContext;
-          function appReady() { deliverEvent(stEventTypes.APP_READY, []); }
+          async function appReady() {
+            for(const key of [stEventTypes.APP_INITIALIZED,stEventTypes.APP_READY]) {
+              if(startupArgs.has(key))continue;
+              startupArgs.set(key,[]);
+              await deliverEvent(key,[]);
+            }
+          }
           if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', appReady, {once:true});
           else Promise.resolve().then(appReady);
 
@@ -1219,7 +1460,7 @@ final class StoryWKHostContainerView: UIView {
             }
             return
         }
-        attachedWebView?.removeFromSuperview()
+        detachCurrentWebView()
         webView.removeFromSuperview()
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1229,13 +1470,13 @@ final class StoryWKHostContainerView: UIView {
     }
 
     func detachCurrentWebView() {
-        attachedWebView?.removeFromSuperview()
+        if attachedWebView?.superview === self { attachedWebView?.removeFromSuperview() }
         attachedWebView = nil
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if let webView = attachedWebView, webView.frame != bounds {
+        if let webView = attachedWebView, webView.superview === self, webView.frame != bounds {
             webView.frame = bounds
         }
     }
@@ -1246,33 +1487,32 @@ final class StoryLiveWKWebViewPool: ObservableObject {
     static let shared = StoryLiveWKWebViewPool()
     @Published private(set) var chatRevision = UUID()
 
-    struct Key: Hashable {
+    struct Key: Equatable, Sendable {
         let sessionID: UUID?
         let blockID: String
         let html: String
-        let isDark: Bool
+        let tokens: StoryHTMLStyleTokens
         let interactiveBridgeEnabled: Bool
         let hearingScope: String?
+        let accessID: UUID?
     }
 
     final class Entry {
-        let id = UUID()
-        var key: Key
-        let webView: WKWebView
+        let key: Key
+        let draftSourceID = UUID()
+        var webView: WKWebView?
         let proxy: StoryWeakScriptMessageProxy
-        var loadedTokens: StoryHTMLStyleTokens?
+        var navigation: WKNavigation?
         var hasLoadedContent: Bool = false
-        var hasInstalledScripts: Bool = false
-        var installedBridgeEnabled: Bool?
-        var installedIsDark: Bool?
+        var builtinsInstalled = false
         var latestMeasuredHeight: CGFloat = 0
-        var lastSyncedVarPayload: String = ""
+        var revision: StoryInlineChatSnapshot.Revision?
+        var nativeChatID = UUID()
         var lastUsedSeq: UInt64 = 0
         var isMounted: Bool = false
 
-        init(key: Key, webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+        init(key: Key, proxy: StoryWeakScriptMessageProxy) {
             self.key = key
-            self.webView = webView
             self.proxy = proxy
         }
     }
@@ -1285,45 +1525,29 @@ final class StoryLiveWKWebViewPool: ObservableObject {
 
     private init() {}
 
-    func checkout(
-        sessionID: UUID?,
-        blockID: String,
-        html: String,
-        tokens: StoryHTMLStyleTokens,
-        interactiveBridgeEnabled: Bool,
-        hearingScope: String?
-    ) -> Entry {
+    func checkout(_ key: Key) -> Entry {
         // Do not bring back an old member's document (including closures
         // and JS globals) after switching away and back to the same member.
-        if interactiveBridgeEnabled, let sessionID {
+        if let sessionID = key.sessionID {
             entries.removeAll { entry in
-                guard !entry.isMounted, entry.key.interactiveBridgeEnabled, entry.key.sessionID == sessionID,
-                      entry.key.hearingScope != hearingScope else { return false }
+                guard !entry.isMounted, entry.key.sessionID == sessionID,
+                      entry.key.accessID != key.accessID else { return false }
                 teardownRaw(webView: entry.webView, proxy: entry.proxy)
                 return true
             }
         }
-        let key = Key(
-            sessionID: sessionID,
-            blockID: blockID,
-            html: html,
-            isDark: tokens.isDark,
-            interactiveBridgeEnabled: interactiveBridgeEnabled,
-            hearingScope: hearingScope
-        )
         accessCounter &+= 1
 
-        // 1. Reuse an unmounted live entry with exact same content/theme/bridge key (O(1) DOM hit)
+        // Reuse only a committed page with the same content, theme and access.
         if let existing = entries.first(where: { !$0.isMounted && $0.key == key }) {
             existing.isMounted = true
             existing.lastUsedSeq = accessCounter
             return existing
         }
 
-        // Plain-text sessions should not start a WebKit process. Only the
-        // first block needing a browser pays for it. Plugin hosts are separate.
-        let pair = makeRawWebView()
-        let entry = Entry(key: key, webView: pair.webView, proxy: pair.proxy)
+        // Reserve the exact owner before async work. A fast scroll past a
+        // cold block can release this reservation without starting WebKit.
+        let entry = Entry(key: key, proxy: StoryWeakScriptMessageProxy(coordinator: nil))
         entry.isMounted = true
         entry.lastUsedSeq = accessCounter
         entries.append(entry)
@@ -1346,14 +1570,16 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         let js = "window.__yjReplaceChat && window.__yjReplaceChat(\(chat));"
         for entry in entries where entry.isMounted && entry.key.sessionID == sessionID
             && entry.key.hearingScope == hearingScope && entry.key.interactiveBridgeEnabled {
-            entry.webView.evaluateJavaScript(js, completionHandler: nil)
+            guard entry.proxy.coordinator?.permitsChatDelivery == true else { continue }
+            entry.nativeChatID = UUID()
+            entry.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
     func remeasure(sessionID: UUID) {
         for entry in entries where entry.isMounted && entry.key.sessionID == sessionID
             && entry.key.interactiveBridgeEnabled && entry.proxy.coordinator != nil {
-            entry.webView.evaluateJavaScript("window.__yjMeasureHeight?.(); void 0;", completionHandler: nil)
+            entry.webView?.evaluateJavaScript("window.__yjMeasureHeight?.(); void 0;", completionHandler: nil)
         }
     }
 
@@ -1365,16 +1591,23 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         for entry in entries where entry.isMounted && entry.key.sessionID == sessionID
             && entry.key.hearingScope == hearingScope && entry.key.interactiveBridgeEnabled
             && entry.webView !== sender && entry.proxy.coordinator != nil {
-            entry.webView.evaluateJavaScript(js, completionHandler: nil)
+            guard entry.proxy.coordinator?.permitsChatDelivery == true else { continue }
+            entry.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
     func release(_ entry: Entry) {
         entry.isMounted = false
         entry.proxy.coordinator = nil
-        entry.webView.navigationDelegate = nil
-        entry.webView.uiDelegate = nil
-        entry.webView.removeFromSuperview()
+        // Let a degraded document finish this visit, but retry on remount.
+        guard entry.hasLoadedContent, entry.builtinsInstalled, let webView = entry.webView else {
+            entries.removeAll { $0 === entry }
+            teardownRaw(webView: entry.webView, proxy: entry.proxy)
+            return
+        }
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.removeFromSuperview()
         accessCounter &+= 1
         entry.lastUsedSeq = accessCounter
         evictIfNeeded()
@@ -1382,6 +1615,7 @@ final class StoryLiveWKWebViewPool: ObservableObject {
 
     func clear() {
         for entry in entries {
+            entry.proxy.coordinator?.retireChatPage(entry)
             teardownRaw(webView: entry.webView, proxy: entry.proxy)
         }
         entries.removeAll(keepingCapacity: false)
@@ -1399,7 +1633,8 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         }
     }
 
-    private func makeRawWebView() -> (webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+    func materialize(_ entry: Entry) -> WKWebView {
+        if let webView = entry.webView { return webView }
         let config = WKWebViewConfiguration()
         config.processPool = Self.sharedProcessPool
         config.websiteDataStore = .nonPersistent()
@@ -1407,9 +1642,12 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         config.allowsInlineMediaPlayback = false
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
-        let proxy = StoryWeakScriptMessageProxy(coordinator: nil)
+        let proxy = entry.proxy
         config.userContentController.add(proxy, name: StorySandboxedWKWebView.heightMessageName)
         config.userContentController.add(proxy, name: StorySandboxedWKWebView.stscriptMessageName)
+        if entry.key.interactiveBridgeEnabled {
+            config.userContentController.add(proxy, contentWorld: .defaultClient, name: StorySandboxedWKWebView.clickMessageName)
+        }
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -1420,14 +1658,17 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         webView.scrollView.panGestureRecognizer.isEnabled = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.showsHorizontalScrollIndicator = false
-        return (webView, proxy)
+        entry.webView = webView
+        return webView
     }
 
-    private func teardownRaw(webView: WKWebView, proxy: StoryWeakScriptMessageProxy) {
+    private func teardownRaw(webView: WKWebView?, proxy: StoryWeakScriptMessageProxy) {
         proxy.coordinator = nil
+        guard let webView else { return }
         let controller = webView.configuration.userContentController
         controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.heightMessageName)
         controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.stscriptMessageName)
+        controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.clickMessageName, contentWorld: .defaultClient)
         controller.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -1451,12 +1692,115 @@ final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Owned by one theater. Raw turns never enter the environment or the pool.
+@MainActor
+final class StoryInlineChatCache {
+    private var cached: (session: StorySession, turns: [StoryTurn], snapshot: StoryInlineChatSnapshot)?
+
+    func snapshot(session: StorySession, turns: [StoryTurn], allowsSharing: Bool) -> StoryInlineChatSnapshot {
+        if let cached, cached.snapshot.projection.allowsSharing == allowsSharing,
+           cached.session == session, cached.turns == turns {
+            return cached.snapshot
+        }
+        let projection = StoryTavernChatProjection(
+            turns: allowsSharing ? StoryTavernChatProjection.heardIncludingOpening(turns, session: session) : [],
+            name1: session.playerName, name2: session.characterName,
+            hearingScopeKey: StoryTavernChatProjection.scopeKey(session: session, turns: turns),
+            allowsSharing: allowsSharing
+        )
+        let previous = cached?.snapshot
+        let snapshot: StoryInlineChatSnapshot
+        if let previous, previous.sessionID == session.id, previous.projection == projection {
+            snapshot = previous
+        } else {
+            // Changing members or revoking and re-granting permission must
+            // never revive a pooled page with the previous JS globals.
+            let sameAccess = previous?.sessionID == session.id
+                && previous?.projection.allowsSharing == allowsSharing
+                && previous?.projection.hearingScopeKey == projection.hearingScopeKey
+            let access = sameAccess ? previous?.access : nil
+            previous?.invalidate()
+            snapshot = StoryInlineChatSnapshot(sessionID: session.id, projection: projection, access: access ?? .init())
+        }
+        cached = (session, turns, snapshot)
+        return snapshot
+    }
+
+    func clear() {
+        cached?.snapshot.invalidate()
+        cached = nil
+    }
+}
+
+@MainActor
+final class StoryInlineChatSnapshot {
+    struct Revision: Equatable, Sendable {
+        let chat: UUID
+        let variables: UUID
+        let floor: Int
+    }
+
+    @MainActor
+    fileprivate final class Access {
+        let id = UUID()
+        let heights = StoryHTMLHeightCache()
+    }
+
+    let sessionID: UUID
+    fileprivate let projection: StoryTavernChatProjection
+    fileprivate let access: Access
+    private let id = UUID()
+    private var variables = (branch: [String: String](), global: [String: String](), id: UUID())
+    private var pending: Task<StoryTavernChatProjection.PreparedContext, Never>?
+    private(set) var isCurrent = true
+
+    fileprivate init(sessionID: UUID, projection: StoryTavernChatProjection, access: Access) {
+        self.sessionID = sessionID
+        self.projection = projection
+        self.access = access
+    }
+
+    func allowsCardBridge(sessionID: UUID?, sequence: Int) -> Bool {
+        isCurrent && self.sessionID == sessionID && projection.allowsCardBridge(sequence: sequence)
+    }
+
+    fileprivate func revision(branch: [String: String], global: [String: String], floor: Int) -> Revision {
+        if variables.branch != branch || variables.global != global {
+            variables = (branch, global, UUID())
+        }
+        return Revision(chat: id, variables: variables.id, floor: floor)
+    }
+
+    /// Lazy even when a theater contains hundreds of text-only turns.
+    fileprivate func prepare() -> Task<StoryTavernChatProjection.PreparedContext, Never> {
+        if let pending { return pending }
+        let task = Task.detached(priority: .userInitiated) { [projection] in projection.preparedContext() }
+        pending = task
+        return task
+    }
+
+    fileprivate func invalidate() {
+        isCurrent = false
+        pending?.cancel()
+        pending = nil
+    }
+}
+
 private enum StoryWebChatKey: EnvironmentKey {
-    static let defaultValue: StoryTavernChatProjection? = nil
+    static let defaultValue: StoryInlineChatSnapshot? = nil
+}
+
+private enum StoryInlineGlobalsKey: EnvironmentKey {
+    static let defaultValue: [String: String] = [:]
 }
 
 extension EnvironmentValues {
-    var storyWebChat: StoryTavernChatProjection? {
+    var storyInlineGlobals: [String: String] {
+        get { self[StoryInlineGlobalsKey.self] }
+        set { self[StoryInlineGlobalsKey.self] = newValue }
+    }
+
+    var storyWebChat: StoryInlineChatSnapshot? {
         get { self[StoryWebChatKey.self] }
         set { self[StoryWebChatKey.self] = newValue }
     }
@@ -1481,8 +1825,25 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
 
     nonisolated static let heightMessageName = "yjHeight"
     nonisolated static let stscriptMessageName = "yjSTscript"
+    nonisolated static let clickMessageName = "yjCardClick"
+
+    // This observer runs in WebKit's isolated client world. Page messages may
+    // request a review, but a self-reported userTriggered flag never grants a tap.
+    nonisolated static let clickObserver = """
+    (() => {
+      const handler = window.webkit.messageHandlers.yjCardClick;
+      let latest = 0;
+      window.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        const current = ++latest, mount = window.__yjInlineMount;
+        if (!mount) return;
+        handler.postMessage({mount, active:true});
+        setTimeout(() => { if (current === latest) handler.postMessage({mount, active:false}); }, 0);
+      }, true);
+    })();
+    """
     private var permitsBridge: Bool {
-        interactiveBridgeEnabled && webChat?.allowsCardBridge(sequence: latestFloor) != false
+        interactiveBridgeEnabled && webChat?.allowsCardBridge(sessionID: sessionID, sequence: latestFloor) == true
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1507,7 +1868,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: branchVariables,
             globalVariables: globalVariables,
             latestFloor: latestFloor,
-            projection: permitsBridge ? webChat : nil
+            projection: webChat
         )
         return host
     }
@@ -1532,7 +1893,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: branchVariables,
             globalVariables: globalVariables,
             latestFloor: latestFloor,
-            projection: permitsBridge ? webChat : nil
+            projection: webChat
         )
     }
 
@@ -1552,11 +1913,22 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
 
         private var activeTasks: [UUID: Task<Void, Never>] = [:]
         private var isDetached = false
-        private var latestChatVariables: [String: String] = [:]
-        private var latestGlobalVariables: [String: String] = [:]
-        private var latestFloorCount: Int = 0
-        private var projection: StoryTavernChatProjection?
-        private var chatContext = "{}"
+        private weak var host: StoryWKHostContainerView?
+        private var preparation: Task<Void, Never>?
+        private var revision: StoryInlineChatSnapshot.Revision?
+        private var projection: StoryInlineChatSnapshot?
+        private var branchVariables: [String: String] = [:]
+        private var globalVariables: [String: String] = [:]
+        private var needsHeightDelivery = true
+        private var acceptsCardChoice = false
+        // A pooled WKWebView retains its DOM, not permission to replay a tap
+        // queued while the previous owner still had it on screen.
+        private var mountID = UUID().uuidString
+        private var mountScript: String { "window.__yjInlineMount = '\(mountID)'; void 0;\n" }
+
+        fileprivate var permitsChatDelivery: Bool {
+            !isDetached && interactiveBridgeEnabled && projection?.isCurrent == true
+        }
 
         init(
             interactiveBridgeEnabled: Bool,
@@ -1582,115 +1954,142 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: [String: String],
             globalVariables: [String: String],
             latestFloor: Int,
-            projection: StoryTavernChatProjection?
+            projection candidate: StoryInlineChatSnapshot?
         ) {
-            isDetached = false
-            if projection != self.projection || latestFloor != latestFloorCount {
-                self.projection = projection
-                chatContext = projection?.contextJSON(sequence: latestFloor) ?? "{}"
-            }
-            latestChatVariables = interactiveBridgeEnabled ? branchVariables : [:]
-            latestGlobalVariables = interactiveBridgeEnabled ? globalVariables : [:]
-            latestFloorCount = interactiveBridgeEnabled ? max(0, latestFloor) : 0
-
+            let enabled = interactiveBridgeEnabled
+                && candidate?.allowsCardBridge(sessionID: sessionID, sequence: latestFloor) == true
+            let projection = enabled ? candidate : nil
             let desiredKey = StoryLiveWKWebViewPool.Key(
-                sessionID: sessionID,
-                blockID: blockID,
-                html: html,
-                isDark: tokens.isDark,
-                interactiveBridgeEnabled: interactiveBridgeEnabled,
-                hearingScope: projection?.hearingScopeKey
+                sessionID: sessionID, blockID: blockID, html: html, tokens: tokens,
+                interactiveBridgeEnabled: enabled, hearingScope: projection?.projection.hearingScopeKey,
+                accessID: candidate?.access.id
             )
-
-            let entry: StoryLiveWKWebViewPool.Entry
-            if let existing = currentEntry, existing.key == desiredKey {
-                entry = existing
-            } else {
-                if let previous = currentEntry {
-                    cancelPendingCommands()
-                    StoryLiveWKWebViewPool.shared.release(previous)
-                    currentEntry = nil
-                }
-                entry = StoryLiveWKWebViewPool.shared.checkout(
-                    sessionID: sessionID,
-                    blockID: blockID,
-                    html: html,
-                    tokens: tokens,
-                    interactiveBridgeEnabled: interactiveBridgeEnabled,
-                    hearingScope: projection?.hearingScopeKey
-                )
-                currentEntry = entry
-            }
-
-            let targetWebView = entry.webView
-            self.webView = targetWebView
-            entry.proxy.coordinator = self
-            targetWebView.navigationDelegate = self
-            targetWebView.uiDelegate = self
-            host.attach(targetWebView)
-
-            if entry.hasLoadedContent && entry.loadedTokens == tokens {
-                syncScrollCapability(in: targetWebView, measuredHeight: entry.latestMeasuredHeight)
-                if interactiveBridgeEnabled {
-                    syncVariablesIfNeeded(in: targetWebView, entry: entry)
-                }
-                if entry.latestMeasuredHeight > 0 {
-                    onHeightChange(entry.latestMeasuredHeight)
+            let revision = projection?.revision(branch: branchVariables, global: globalVariables, floor: latestFloor)
+            let sameMount = self.host === host && currentEntry?.key == desiredKey
+            self.interactiveBridgeEnabled = enabled
+            isDetached = false
+            if sameMount, self.revision == revision {
+                if let webView, let entry = currentEntry {
+                    syncScrollCapability(in: webView, measuredHeight: entry.latestMeasuredHeight)
                 }
                 return
             }
 
-            let needsScriptReload = !entry.hasInstalledScripts
-                || entry.installedBridgeEnabled != interactiveBridgeEnabled
-                || entry.installedIsDark != tokens.isDark
-            entry.loadedTokens = tokens
-            entry.hasLoadedContent = true
-            entry.latestMeasuredHeight = 0
-            entry.lastSyncedVarPayload = ""
-
-            if needsScriptReload {
-                let controller = targetWebView.configuration.userContentController
-                controller.removeAllUserScripts()
-                controller.addUserScript(
-                    WKUserScript(
-                        source: StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
-                            enabled: interactiveBridgeEnabled,
-                            isDark: tokens.isDark,
-                            initialChatVars: latestChatVariables,
-                            initialGlobalVars: latestGlobalVariables,
-                            latestFloor: latestFloorCount,
-                            chatContext: chatContext
-                        ),
-                        injectionTime: .atDocumentStart,
-                        forMainFrameOnly: true
-                    )
-                )
-                controller.addUserScript(
-                    WKUserScript(
-                        source: StoryHTMLDocumentBuilder.heightObserverUserScript,
-                        injectionTime: .atDocumentEnd,
-                        forMainFrameOnly: true
-                    )
-                )
-                entry.hasInstalledScripts = true
-                entry.installedBridgeEnabled = interactiveBridgeEnabled
-                entry.installedIsDark = tokens.isDark
+            if !sameMount {
+                cancelPendingCommands()
+                self.host?.detachCurrentWebView()
+                if let previous = currentEntry { StoryLiveWKWebViewPool.shared.release(previous) }
+                webView = nil
+                self.host = host
+                needsHeightDelivery = true
+                let entry = StoryLiveWKWebViewPool.shared.checkout(desiredKey)
+                entry.proxy.coordinator = self
+                currentEntry = entry
+                if let loaded = entry.webView, entry.hasLoadedContent {
+                    bind(loaded, to: host, measuredHeight: entry.latestMeasuredHeight)
+                    if enabled {
+                        loaded.evaluateJavaScript(mountScript, in: nil, in: .defaultClient, completionHandler: nil)
+                    }
+                    // A page can resize while its handler is disconnected.
+                    let reattach = (enabled ? mountScript : "") + "window.__yjMeasureHeight?.(true); void 0;"
+                    loaded.evaluateJavaScript(reattach, completionHandler: nil)
+                }
             }
-
-            let wrapped = StoryHTMLDocumentBuilder.wrap(html: html, tokens: tokens)
-            targetWebView.loadHTMLString(wrapped, baseURL: nil)
-            syncScrollCapability(in: targetWebView, measuredHeight: 0)
+            self.revision = revision
+            self.projection = projection
+            self.branchVariables = enabled ? branchVariables : [:]
+            self.globalVariables = enabled ? globalVariables : [:]
+            prepareIfNeeded()
         }
 
-        private func syncVariablesIfNeeded(in webView: WKWebView, entry: StoryLiveWKWebViewPool.Entry) {
-            guard interactiveBridgeEnabled, !isDetached else { return }
-            let chatJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(latestChatVariables)
-            let globalJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(latestGlobalVariables)
-            let payload = "\(chatJSON)|\(globalJSON)|\(latestFloorCount)|\(chatContext)"
-            guard entry.lastSyncedVarPayload != payload else { return }
-            entry.lastSyncedVarPayload = payload
-            let script = "window.__yjSyncVariables && window.__yjSyncVariables(\(chatJSON), \(globalJSON), \(latestFloorCount), \(chatContext));"
-            webView.evaluateJavaScript(script, completionHandler: nil)
+        private func bind(_ view: WKWebView, to host: StoryWKHostContainerView, measuredHeight: CGFloat) {
+            webView = view
+            view.navigationDelegate = self
+            view.uiDelegate = self
+            host.attach(view)
+            syncScrollCapability(in: view, measuredHeight: measuredHeight)
+        }
+
+        private func prepareIfNeeded() {
+            preparation?.cancel()
+            preparation = nil
+            guard let entry = currentEntry, let host, entry.navigation == nil else { return }
+            let loading = !entry.hasLoadedContent
+            guard loading || entry.revision != revision else { return }
+            let includeChat = loading || entry.revision?.chat != revision?.chat || entry.revision?.floor != revision?.floor
+            let transcript = includeChat ? projection?.prepare() : nil
+            let key = entry.key
+            let nativeChatID = entry.nativeChatID
+            let floor = revision?.floor ?? 0
+            preparation = Task { @MainActor [weak self, weak host, weak entry, branchVariables, globalVariables] in
+                if loading { await StoryTavernBuiltins.prepare(inline: true) }
+                guard let source = await Self.prepareSource(
+                    key: key, loading: loading, transcript: transcript,
+                    branch: branchVariables, global: globalVariables, floor: floor
+                ), !Task.isCancelled, let self, let entry, let host, !self.isDetached,
+                    self.currentEntry === entry, self.host === host, entry.proxy.coordinator === self,
+                    !key.interactiveBridgeEnabled || self.permitsChatDelivery else { return }
+
+                self.preparation = nil
+                if let document = source.document {
+                    let view = StoryLiveWKWebViewPool.shared.materialize(entry)
+                    self.bind(view, to: host, measuredHeight: 0)
+                    let controller = view.configuration.userContentController
+                    controller.removeAllUserScripts()
+                    entry.builtinsInstalled = StoryTavernBuiltins.install(into: controller, inline: true)
+                    if key.interactiveBridgeEnabled {
+                        controller.addUserScript(WKUserScript(source: self.mountScript + StorySandboxedWKWebView.clickObserver,
+                            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+                    }
+                    let bootstrap = (key.interactiveBridgeEnabled ? self.mountScript : "") + source.script
+                    controller.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart,
+                                                          forMainFrameOnly: true))
+                    controller.addUserScript(WKUserScript(source: StoryHTMLDocumentBuilder.heightObserverUserScript,
+                                                          injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+                    entry.navigation = view.loadHTMLString(document, baseURL: nil)
+                } else if let view = entry.webView {
+                    // A synchronous native host event may already have supplied
+                    // newer messages while this update was being encoded.
+                    let script = entry.nativeChatID == nativeChatID ? source.script : source.variablesOnly
+                    view.evaluateJavaScript(script, completionHandler: nil)
+                }
+                entry.revision = self.revision
+            }
+        }
+
+        private struct Source: Sendable {
+            let document: String?
+            let script: String
+            let variablesOnly: String
+        }
+
+        /// Only value data crosses off the main actor. Build the HTML, JSON
+        /// and script before creating a cold WKWebView or touching its DOM.
+        nonisolated private static func prepareSource(
+            key: StoryLiveWKWebViewPool.Key, loading: Bool,
+            transcript: Task<StoryTavernChatProjection.PreparedContext, Never>?,
+            branch: [String: String], global: [String: String], floor: Int
+        ) async -> Source? {
+            guard !Task.isCancelled else { return nil }
+            let prepared = await transcript?.value
+            guard !Task.isCancelled else { return nil }
+            let context = prepared?.contextJSON(sequence: floor)
+            if loading {
+                let document = StoryHTMLDocumentBuilder.wrap(html: key.html, tokens: key.tokens)
+                guard !Task.isCancelled else { return nil }
+                let script = StoryHTMLDocumentBuilder.stscriptBridgeUserScript(
+                    enabled: key.interactiveBridgeEnabled, isDark: key.tokens.isDark,
+                    initialChatVars: branch, initialGlobalVars: global, latestFloor: max(0, floor),
+                    chatContext: context ?? "{}"
+                )
+                return Source(document: document, script: script, variablesOnly: "")
+            }
+            let chatJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(branch)
+            let globalJSON = StoryHTMLDocumentBuilder.safeJSONObjectLiteral(global)
+            let prefix = "window.__yjSyncVariables && window.__yjSyncVariables(\(chatJSON), \(globalJSON), \(max(0, floor))"
+            let variables = prefix + ");"
+            return Source(document: nil, script: context.map { "\(prefix), \($0));" } ?? variables,
+                          variablesOnly: variables)
         }
 
         func syncScrollCapability(in webView: WKWebView, measuredHeight: CGFloat) {
@@ -1707,6 +2106,14 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         }
 
         private func cancelPendingCommands() {
+            mountID = UUID().uuidString
+            acceptsCardChoice = false
+            preparation?.cancel()
+            preparation = nil
+            revision = nil
+            projection = nil
+            branchVariables = [:]
+            globalVariables = [:]
             for task in activeTasks.values {
                 task.cancel()
             }
@@ -1719,14 +2126,16 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             cancelPendingCommands()
             currentEntry = nil
             webView = nil
-            projection = nil
-            chatContext = "{}"
+            host?.detachCurrentWebView()
+            host = nil
         }
 
         func detachToPool(from host: StoryWKHostContainerView) {
+            guard self.host === host else { return }
             isDetached = true
             cancelPendingCommands()
             host.detachCurrentWebView()
+            self.host = nil
             if let entry = currentEntry {
                 StoryLiveWKWebViewPool.shared.release(entry)
                 currentEntry = nil
@@ -1736,6 +2145,12 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
 
         func handleScriptMessage(_ message: WKScriptMessage) {
             guard !isDetached, message.frameInfo.isMainFrame, let active = webView, message.webView === active else { return }
+
+            if message.name == StorySandboxedWKWebView.clickMessageName {
+                guard let click = message.body as? [String: Any], click["mount"] as? String == mountID else { return }
+                acceptsCardChoice = permitsChatDelivery && (click["active"] as? Bool) == true
+                return
+            }
 
             if message.name == StorySandboxedWKWebView.heightMessageName {
                 let measured: CGFloat?
@@ -1749,7 +2164,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                 guard let height = measured, height.isFinite, height > 0 else { return }
                 let clamped = max(minHeight, height)
                 let previousHeight = currentEntry?.latestMeasuredHeight ?? 0
-                guard abs(clamped - previousHeight) >= 1.0 else { return }
+                guard needsHeightDelivery || abs(clamped - previousHeight) >= 1.0 else { return }
+                needsHeightDelivery = false
                 currentEntry?.latestMeasuredHeight = clamped
                 if let webView {
                     syncScrollCapability(in: webView, measuredHeight: clamped)
@@ -1759,7 +2175,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             }
 
             if message.name == StorySandboxedWKWebView.stscriptMessageName {
-                guard interactiveBridgeEnabled, let dict = message.body as? [String: Any] else { return }
+                guard permitsChatDelivery, let dict = message.body as? [String: Any] else { return }
                 if let relayEvent = dict["relayEvent"] as? String, !relayEvent.isEmpty,
                    let sessionID = currentEntry?.key.sessionID {
                     let args = dict["args"] as? [Any] ?? []
@@ -1777,7 +2193,40 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                 let reqID = reqIDNumber.intValue
                 let userTriggered = (dict["userTriggered"] as? Bool) ?? false
 
+                // A form value is data, even if it contains a slash command, quotes or pipes.
+                if rawCommand == "/setinput", let form = dict["form"] as? [String: Any],
+                   let text = form["value"] as? String, let entry = currentEntry,
+                   let sessionID = entry.key.sessionID {
+                    guard form["mount"] as? String == mountID,
+                          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        resolveSTscript(id: reqID, value: "")
+                        return
+                    }
+                    let choice = acceptsCardChoice ? StoryInlineDraftChoice(sessionID: sessionID,
+                        sourceID: entry.draftSourceID, previousInput: form["previous"] as? String ?? "") : nil
+                    acceptsCardChoice = false
+                    let taskID = UUID()
+                    let handler = onBridgeCommand
+                    activeTasks[taskID] = Task { @MainActor [weak self, weak active] in
+                        defer { self?.activeTasks.removeValue(forKey: taskID) }
+                        guard let self, let active, self.webView === active, self.currentEntry === entry,
+                              self.permitsChatDelivery, !Task.isCancelled else { return }
+                        let result = await handler(StorySTscriptBridgeRequest(command: .setInput(text),
+                            rawCommand: rawCommand, userTriggered: choice != nil, inlineChoice: choice))
+                        guard self.webView === active, self.currentEntry === entry,
+                              self.permitsChatDelivery, !Task.isCancelled else { return }
+                        self.resolveSTscript(id: reqID, value: result)
+                    }
+                    return
+                }
+
                 let segments = StorySTscriptCommandParser.segments(rawCommand)
+                let form = dict["form"] as? [String: Any]
+                let acknowledgesWrite = form?["variableReceipt"] as? Bool == true && segments.count == 1
+                if acknowledgesWrite && form?["mount"] as? String != mountID {
+                    resolveSTscript(id: reqID, value: "")
+                    return
+                }
                 guard !segments.isEmpty else {
                     resolveSTscript(id: reqID, value: "")
                     return
@@ -1789,17 +2238,18 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                     defer { self?.activeTasks.removeValue(forKey: taskID) }
                     var pipe: String?
                     for segment in segments {
-                        guard let self, !self.isDetached, self.interactiveBridgeEnabled,
+                        guard let self, self.permitsChatDelivery,
                               let active, self.webView === active, !Task.isCancelled else { return }
                         guard let parsed = StorySTscriptCommandParser.parseSegment(segment, pipe: pipe) else {
                             self.resolveSTscript(id: reqID, value: "", error: "快捷命令或参数不可用，已停止管道")
                             return
                         }
                         pipe = await handler(StorySTscriptBridgeRequest(
-                            command: parsed, rawCommand: segment, userTriggered: userTriggered
+                            command: parsed, rawCommand: segment, userTriggered: userTriggered,
+                            acknowledgesVariableWrite: acknowledgesWrite
                         ))
                     }
-                    guard let self, !self.isDetached, self.interactiveBridgeEnabled,
+                    guard let self, self.permitsChatDelivery,
                           let active, self.webView === active, !Task.isCancelled else { return }
                     self.resolveSTscript(id: reqID, value: pipe ?? "")
                 }
@@ -1844,16 +2294,20 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !isDetached else { return }
-            let theme = (currentEntry?.loadedTokens?.isDark == true) ? "dark" : "light"
+            guard !isDetached, let entry = currentEntry, entry.webView === webView,
+                  let navigation, entry.navigation === navigation else { return }
+            entry.navigation = nil
+            entry.hasLoadedContent = true
+            let theme = entry.key.tokens.isDark ? "dark" : "light"
+            let announce = permitsChatDelivery && entry.revision == revision
+                ? "window.__yjSyncVariables?.();" : ""
             webView.evaluateJavaScript(
-                "window.__yjApplyTheme && window.__yjApplyTheme('\(theme)'); window.__yjMeasureHeight && window.__yjMeasureHeight();",
+                "window.__yjApplyTheme?.('\(theme)'); window.__yjMeasureHeight?.(); \(announce) void 0;",
                 completionHandler: nil
             )
-            if interactiveBridgeEnabled, let entry = currentEntry {
-                entry.lastSyncedVarPayload = ""
-                syncVariablesIfNeeded(in: webView, entry: entry)
-            }
+            // Changes received while WebKit was navigating must reach the
+            // committed document, not its previous about:blank page.
+            prepareIfNeeded()
         }
 
         // MARK: - WKUIDelegate (Block Popups & Hanging Dialogs)
@@ -1890,28 +2344,43 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
 
 // MARK: - Public Inline Frontend Block Card
 
-/// Sandboxed inline HTML renderer card for XiaoBaiX frontend blocks & immersive templates.
+/// Keep estimates within the current theater and permission scope. Hash
+/// short block identifiers, then compare the exact HTML and style on a hit.
 @MainActor
-private enum StoryHTMLHeightCache {
+fileprivate final class StoryHTMLHeightCache {
     private struct Key: Hashable {
-        let html: String
+        let blockID: String
         let widthBucket: Int
     }
 
-    private static let maxEntries = 256
-    private static var heights: [Key: CGFloat] = [:]
-    private static var order: [Key] = []
-
-    static var currentWidthBucket: Int {
-        Int((UIScreen.main.bounds.width / 16).rounded())
+    struct Layout: Equatable {
+        let blockID: String
+        let accessID: UUID?
+        let interactive: Bool
+        let tokens: StoryHTMLStyleTokens
+        let html: String
     }
 
-    static func height(for html: String, widthBucket: Int = currentWidthBucket) -> CGFloat? {
-        heights[Key(html: html, widthBucket: widthBucket)]
+    struct Measurement {
+        let layout: Layout
+        let height: CGFloat
     }
 
-    static func store(_ height: CGFloat, for html: String, widthBucket: Int = currentWidthBucket) {
-        let key = Key(html: html, widthBucket: widthBucket)
+    private let maxEntries = 256
+    private var heights: [Key: Measurement] = [:]
+    private var order: [Key] = []
+
+    private func key(for layout: Layout) -> Key {
+        Key(blockID: layout.blockID, widthBucket: Int((UIScreen.main.bounds.width / 16).rounded()))
+    }
+
+    func height(for layout: Layout) -> CGFloat? {
+        guard let found = heights[key(for: layout)], found.layout == layout else { return nil }
+        return found.height
+    }
+
+    func store(_ measurement: Measurement) {
+        let key = self.key(for: measurement.layout)
         if heights[key] == nil {
             if order.count >= maxEntries, let oldest = order.first {
                 order.removeFirst()
@@ -1919,7 +2388,7 @@ private enum StoryHTMLHeightCache {
             }
             order.append(key)
         }
-        heights[key] = height
+        heights[key] = measurement
     }
 }
 
@@ -1940,8 +2409,7 @@ struct StoryHTMLBlockWebView: View {
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     @State private var showSource = false
-    @State private var measuredHeight: CGFloat
-    @State private var hasMeasured: Bool
+    @State private var measurement: StoryHTMLHeightCache.Measurement?
     @State private var didCopySource = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1974,20 +2442,9 @@ struct StoryHTMLBlockWebView: View {
         self.maxHeight = maxHeight
         self.accessibilityID = accessibilityID
         self.onBridgeCommand = onBridgeCommand
-        let cached = StoryHTMLHeightCache.height(for: html)
-        _measuredHeight = State(initialValue: cached ?? 112)
-        _hasMeasured = State(initialValue: cached != nil)
     }
 
     private var cardCornerRadius: CGFloat { 16 }
-
-    private var effectiveWebHeight: CGFloat {
-        max(minHeight, min(measuredHeight, maxHeight))
-    }
-
-    private var requiresInternalScroll: Bool {
-        measuredHeight > maxHeight + 1
-    }
 
     var body: some View {
         let tokens = StoryHTMLStyleTokens.cached(for: style)
@@ -2008,15 +2465,6 @@ struct StoryHTMLBlockWebView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(style.surface, in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-        .onChange(of: html) { newHTML in
-            if let cached = StoryHTMLHeightCache.height(for: newHTML) {
-                measuredHeight = cached
-                hasMeasured = true
-            } else {
-                measuredHeight = 112
-                hasMeasured = false
-            }
-        }
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
@@ -2036,7 +2484,7 @@ struct StoryHTMLBlockWebView: View {
                             .fill(style.accent.opacity(0.75))
                             .frame(width: 4, height: 4)
                             .accessibilityHidden(true)
-                        Text(webChat?.allowsCardBridge(sequence: latestFloor) == false ? "当前成员仅可查看" : "可交互")
+                        Text(webChat?.allowsCardBridge(sessionID: storySessionID, sequence: latestFloor) == true ? "可交互" : "当前成员仅可查看")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(style.secondary.opacity(0.84))
                     }
@@ -2108,11 +2556,18 @@ struct StoryHTMLBlockWebView: View {
     }
 
     private func renderedWebSection(tokens: StoryHTMLStyleTokens) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let layout = StoryHTMLHeightCache.Layout(
+            blockID: accessibilityID ?? "story.htmlBlock.card", accessID: webChat?.access.id,
+            interactive: interactiveBridgeEnabled && webChat?.allowsCardBridge(sessionID: storySessionID, sequence: latestFloor) == true,
+            tokens: tokens, html: html
+        )
+        let estimate = measurement?.layout == layout ? measurement?.height : webChat?.access.heights.height(for: layout)
+        let measuredHeight = estimate ?? 112
+        return VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
                 StorySandboxedWKWebView(
                     sessionID: storySessionID,
-                    blockID: accessibilityID ?? "story.htmlBlock.card",
+                    blockID: layout.blockID,
                     html: html,
                     tokens: tokens,
                     interactiveBridgeEnabled: interactiveBridgeEnabled,
@@ -2122,19 +2577,17 @@ struct StoryHTMLBlockWebView: View {
                     minHeight: minHeight,
                     maxHeight: maxHeight,
                     onHeightChange: { newHeight in
-                        if hasMeasured && abs(measuredHeight - newHeight) < 2 {
-                            return
-                        }
-                        measuredHeight = newHeight
-                        hasMeasured = true
-                        StoryHTMLHeightCache.store(newHeight, for: html)
+                        if let measurement, measurement.layout == layout, abs(measurement.height - newHeight) < 2 { return }
+                        let updated = StoryHTMLHeightCache.Measurement(layout: layout, height: newHeight)
+                        measurement = updated
+                        webChat?.access.heights.store(updated)
                     },
                     onBridgeCommand: onBridgeCommand
                 )
                 .frame(maxWidth: .infinity)
-                .frame(height: effectiveWebHeight)
+                .frame(height: max(minHeight, min(measuredHeight, maxHeight)))
 
-                if !hasMeasured {
+                if estimate == nil {
                     HStack(spacing: 6) {
                         ProgressView()
                             .tint(style.accent)
@@ -2149,7 +2602,7 @@ struct StoryHTMLBlockWebView: View {
                 }
             }
 
-            if requiresInternalScroll {
+            if measuredHeight > maxHeight + 1 {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.up.and.down")
                         .font(.system(size: 9.5, weight: .semibold))
@@ -2213,6 +2666,31 @@ struct StoryHTMLBlockWebView: View {
 
 // MARK: - Turn Narration Subview (Keeps Type Checking Fast)
 
+/// Image markup and the visibility check are part of parsing a reply. Reuse
+/// the result on scrolling, changes to the keyboard and a card remount.
+struct StoryInlinePanelContent: Sendable {
+    let cleanedHTML: String
+    let prompts: [String]
+    let isVisible: Bool
+
+    init(_ html: String) {
+        var textChunks: [String] = []
+        var images: [String] = []
+        for part in StoryImageTagParser.split(html) {
+            switch part {
+            case .text(let chunk): textChunks.append(chunk)
+            case .imagePrompt(let prompt):
+                let value = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { images.append(value) }
+            }
+        }
+        let cleaned = images.isEmpty ? html : textChunks.joined()
+        self.cleanedHTML = cleaned
+        self.prompts = images
+        self.isVisible = !StoryTurnNarrationContentView.isBlankHTMLFragment(cleaned)
+    }
+}
+
 @MainActor
 struct StoryTurnNarrationContentView: View {
     let renderedNarration: String
@@ -2227,7 +2705,8 @@ struct StoryTurnNarrationContentView: View {
     let immersiveTemplatePattern: String
     let branchVariables: [String: String]
     var precomputedSegments: [StoryProseSegment]? = nil
-    var precomputedHasStructuredSegment: Bool? = nil
+    var preparedPanels: [Int: StoryInlinePanelContent] = [:]
+    @Environment(\.storyInlineGlobals) private var inlineGlobals
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     var body: some View {
@@ -2256,7 +2735,7 @@ struct StoryTurnNarrationContentView: View {
             style: style,
             interactiveBridgeEnabled: interactiveBridgeEnabled,
             branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
-            globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+            globalVariables: interactiveBridgeEnabled ? inlineGlobals : [:],
             latestFloor: interactiveBridgeEnabled ? turnSequence : 0,
             badgeTitle: "沉浸模板",
             badgeIcon: StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "sparkles"),
@@ -2265,16 +2744,16 @@ struct StoryTurnNarrationContentView: View {
         )
     }
 
-    private static let blankStripRegexes: [NSRegularExpression] = [
+    nonisolated private static let blankStripRegexes: [NSRegularExpression] = [
         #"<!--.*?-->"#,
         #"<script\b[^>]*>.*?</script>"#,
         #"<style\b[^>]*>.*?</style>"#,
         #"<template\b[^>]*>.*?</template>"#
     ].compactMap { try? NSRegularExpression(pattern: "(?is)\($0)") }
 
-    private static let blankTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#)
+    nonisolated private static let blankTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#)
 
-    static func isBlankHTMLFragment(_ html: String) -> Bool {
+    nonisolated static func isBlankHTMLFragment(_ html: String) -> Bool {
         var stripped = html
         for regex in blankStripRegexes {
             let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
@@ -2320,42 +2799,20 @@ struct StoryTurnNarrationContentView: View {
             StoryFormattedProseView(text: text, style: style)
         } else {
             VStack(alignment: .leading, spacing: 14) {
+                let images = StoryFormattedProseView.illustrationLayout(segments, preparedPanels)
                 ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
                     segmentView(segment, index: idx, renderHTMLPanels: renderHTMLPanels)
+                        .environment(\.storyIllustrationOrdinal, images.offsets[idx])
                 }
+                .environment(\.storyIllustrationCounts, images.counts)
             }
         }
-    }
-
-    private static func extractInlineImagePrompts(fromHTML html: String) -> (cleanedHTML: String, prompts: [String]) {
-        let lower = html.lowercased()
-        guard lower.contains("[img:") || lower.contains("【img:") || lower.contains("[img：") || lower.contains("【img：") else {
-            return (html, [])
-        }
-        let parts = StoryImageTagParser.split(html)
-        var textChunks: [String] = []
-        var prompts: [String] = []
-        for part in parts {
-            switch part {
-            case .text(let chunk):
-                textChunks.append(chunk)
-            case .imagePrompt(let prompt):
-                let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    prompts.append(trimmed)
-                }
-            }
-        }
-        guard !prompts.isEmpty else {
-            return (html, [])
-        }
-        return (textChunks.joined(), prompts)
     }
 
     private func htmlPanel(_ html: String, index: Int) -> some View {
         StoryHTMLBlockWebView(html: html, style: style, interactiveBridgeEnabled: interactiveBridgeEnabled,
                               branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
-                              globalVariables: interactiveBridgeEnabled ? StoryGlobalVariablesStore.load() : [:],
+                              globalVariables: interactiveBridgeEnabled ? inlineGlobals : [:],
                               latestFloor: interactiveBridgeEnabled ? turnSequence : 0, badgeTitle: "前端视图",
                               badgeIcon: "rectangle.3.group", accessibilityID: "story.turn.html.\(turnSequence).\(index)",
                               onBridgeCommand: onBridgeCommand)
@@ -2371,8 +2828,8 @@ struct StoryTurnNarrationContentView: View {
                     .environment(\.storyIllustrationSegment, index)
             }
         case .html(let htmlFragment):
-            let extracted = Self.extractInlineImagePrompts(fromHTML: htmlFragment)
-            if !Self.isBlankHTMLFragment(extracted.cleanedHTML) {
+            let extracted = preparedPanels[index] ?? StoryInlinePanelContent(htmlFragment)
+            if extracted.isVisible {
                 if renderHTMLPanels {
                     htmlPanel(extracted.cleanedHTML, index: index)
                 } else {
@@ -2384,7 +2841,7 @@ struct StoryTurnNarrationContentView: View {
                 }
             }
             ForEach(Array(extracted.prompts.enumerated()), id: \.offset) { offset, prompt in
-                StoryInlineImageCard(prompt: prompt, style: style, slot: "html-\(index)-\(offset)")
+                StoryInlineImageCard(prompt: prompt, style: style, slot: "html-\(index)-\(offset)", ordinal: offset)
             }
         case .details(let summary, let body):
             StoryDetailsDisclosureCard(
@@ -2736,61 +3193,76 @@ enum StoryProseRichText {
         return hasThought
     }
 
+    enum InlineRole: Equatable {
+        case plain, narration, dialogue, innerThought, italic, bold, boldItalic, cursor
+    }
+
+    /// SwiftUI traverses nested Text concatenations when measuring and selecting.
+    /// Merge adjacent runs of equal size as they arrive. Level n holds 2^n runs,
+    /// keeping the depth logarithmic without splitting a selectable paragraph.
+    static func joined<Piece>(
+        from spans: [StoryProseInlineSpan], trailingCursor: Bool, layerDialogue: Bool,
+        run: (String, InlineRole) -> Piece, join: (Piece, Piece) -> Piece
+    ) -> Piece? {
+        var levels: [Piece?] = []
+        func append(_ text: String, _ role: InlineRole) {
+            var block = run(text, role)
+            var level = 0
+            while level < levels.count {
+                guard let older = levels[level] else {
+                    levels[level] = block
+                    return
+                }
+                levels[level] = nil
+                block = join(older, block)
+                level += 1
+            }
+            levels.append(block)
+        }
+        for span in spans {
+            switch span {
+            case .plain(let value):
+                guard layerDialogue else { append(value, .plain); continue }
+                for segment in StoryProseLayers.dialogueRuns(value) {
+                    append(segment.text, segment.isDialogue ? .dialogue : .narration)
+                }
+            case .innerThought(let value): append(value, .innerThought)
+            case .italic(let value): append(value, .italic)
+            case .bold(let value): append(value, .bold)
+            case .boldItalic(let value): append(value, .boldItalic)
+            }
+        }
+        if trailingCursor { append(" •", .cursor) }
+        // Lower levels hold the newest text. Prepend each remaining older block.
+        var result: Piece?
+        for case let block? in levels {
+            if let tail = result { result = join(block, tail) }
+            else { result = block }
+        }
+        return result
+    }
+
     static func inlineText(
         from spans: [StoryProseInlineSpan],
         style: StoryResolvedStyle,
         trailingCursor: Bool = false,
         applyDialogueLayering: Bool = true
     ) -> Text {
-        let shouldLayer = applyDialogueLayering && style.dialogueLayeringEnabled
-        var combined = Text("")
-        for span in spans {
-            switch span {
-            case .plain(let value):
-                if shouldLayer {
-                    let runs = StoryProseLayers.dialogueRuns(value)
-                    let hasDialogue = runs.contains(where: \.isDialogue)
-                    if hasDialogue {
-                        for run in runs {
-                            if run.isDialogue {
-                                combined = combined + Text(run.text)
-                                    .fontWeight(.medium)
-                                    .foregroundColor(style.dialogueHighlightColor)
-                            } else {
-                                combined = combined + Text(run.text)
-                                    .foregroundColor(style.narrationSoftColor)
-                            }
-                        }
-                    } else {
-                        combined = combined + Text(value).foregroundColor(style.narrationSoftColor)
-                    }
-                } else {
-                    combined = combined + Text(value).foregroundColor(style.foreground)
-                }
-            case .innerThought(let value):
-                combined = combined + Text(value)
-                    .font(style.innerThoughtFont)
-                    .italic()
-                    .foregroundColor(style.innerThoughtColor)
-            case .italic(let value):
-                combined = combined + Text(value)
-                    .italic()
-                    .foregroundColor(style.foreground.opacity(0.92))
-            case .bold(let value):
-                combined = combined + Text(value)
-                    .bold()
-                    .foregroundColor(style.foreground)
-            case .boldItalic(let value):
-                combined = combined + Text(value)
-                    .bold()
-                    .italic()
-                    .foregroundColor(style.foreground)
+        joined(from: spans, trailingCursor: trailingCursor,
+               layerDialogue: applyDialogueLayering && style.dialogueLayeringEnabled,
+               run: { value, role -> Text in
+            let text = Text(verbatim: value)
+            switch role {
+            case .plain: return text.foregroundColor(style.foreground)
+            case .narration: return text.foregroundColor(style.narrationSoftColor)
+            case .dialogue: return text.fontWeight(.medium).foregroundColor(style.dialogueHighlightColor)
+            case .innerThought: return text.font(style.innerThoughtFont).italic().foregroundColor(style.innerThoughtColor)
+            case .italic: return text.italic().foregroundColor(style.foreground.opacity(0.92))
+            case .bold: return text.bold().foregroundColor(style.foreground)
+            case .boldItalic: return text.bold().italic().foregroundColor(style.foreground)
+            case .cursor: return text.foregroundColor(style.accent)
             }
-        }
-        if trailingCursor {
-            combined = combined + Text(" •").foregroundColor(style.accent)
-        }
-        return combined
+        }, join: { $0 + $1 }) ?? Text("")
     }
 
     static func listItemBodyText(
@@ -3058,17 +3530,52 @@ private struct StoryInkTailText: View {
 struct StoryFormattedProseView: View {
     let text: String
     let style: StoryResolvedStyle
+    @Environment(\.storyIllustrationCounts) private var turnCounts
 
-    private struct FormattedBlock {
-        let chapterHeading: String?
-        let paragraphs: [String]
-    }
+    private typealias FormattedBlock = StorySessionTheaterView.FormattedProse
 
     private static let maxCacheEntries = 120
     private static var parseCache: [String: FormattedBlock] = [:]
     private static var parseCacheOrder: [String] = []
     private static var imageSplitCache: [String: [StoryImageSegment]] = [:]
     private static var imageSplitCacheOrder: [String] = []
+
+    /// Count only rendered image tags, never intervening prose chunks or disclosure headers.
+    /// Reuse HTML and prose parsing instead of rescanning the entire turn for every card.
+    fileprivate static func illustrationLayout(_ segments: [StoryProseSegment], _ panels: [Int: StoryInlinePanelContent])
+        -> (offsets: [Int], counts: [String: Int]) {
+        var next = 0
+        var counts: [String: Int] = [:]
+        func count(_ prompt: String) {
+            counts[prompt, default: 0] += 1
+            next += 1
+        }
+        let offsets = segments.enumerated().map { index, segment in
+            let start = next
+            let text: String
+            switch segment {
+            case .prose(let value), .comment(let value), .details(_, let value): text = value
+            case .html(let value):
+                if let panel = panels[index] {
+                    for prompt in panel.prompts { count(prompt) }
+                    return start
+                }
+                text = value
+            }
+            if text.range(of: "[img:", options: .caseInsensitive) != nil {
+                for case .imagePrompt(let prompt) in cachedImageSplit(text.trimmingCharacters(in: .whitespacesAndNewlines)) { count(prompt) }
+            }
+            return start
+        }
+        return (offsets, counts)
+    }
+
+    private func imageCounts(_ segments: [StoryImageSegment]) -> [String: Int] {
+        if !turnCounts.isEmpty { return turnCounts }
+        var counts: [String: Int] = [:]
+        for case .imagePrompt(let prompt) in segments { counts[prompt, default: 0] += 1 }
+        return counts
+    }
 
     private static func cachedImageSplit(_ raw: String) -> [StoryImageSegment] {
         if let cached = imageSplitCache[raw] {
@@ -3092,6 +3599,8 @@ struct StoryFormattedProseView: View {
         }
         if hasImagePrompt {
             let chapterTitles = StoryIllustrationSource.chapterTitles(for: imageSegments)
+            let ordinals = StoryIllustrationScene.ordinals(for: imageSegments)
+            let counts = imageCounts(imageSegments)
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(imageSegments.enumerated()), id: \.offset) { imageIndex, segment in
                     switch segment {
@@ -3102,10 +3611,11 @@ struct StoryFormattedProseView: View {
                         }
                     case .imagePrompt(let prompt):
                         StoryInlineImageCard(prompt: prompt, style: style, slot: "text-\(imageIndex)",
-                                             chapterTitle: chapterTitles[imageIndex])
+                                             chapterTitle: chapterTitles[imageIndex], ordinal: ordinals[imageIndex] ?? 0)
                     }
                 }
             }
+            .environment(\.storyIllustrationCounts, counts)
         } else {
             proseBlock(text)
         }
@@ -3130,27 +3640,7 @@ struct StoryFormattedProseView: View {
         if let cached = parseCache[raw] {
             return cached
         }
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-
-        let lines = normalized
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        let result: FormattedBlock
-        if lines.isEmpty {
-            result = FormattedBlock(chapterHeading: nil, paragraphs: [raw])
-        } else if lines.count >= 2, looksLikeChapterHeading(lines[0]) {
-            result = FormattedBlock(
-                chapterHeading: lines[0],
-                paragraphs: Array(lines.dropFirst())
-            )
-        } else {
-            result = FormattedBlock(chapterHeading: nil, paragraphs: lines)
-        }
-
+        let result = StorySessionTheaterView.formatProse(StoryProseControls.cleaned(raw))
         if parseCache.count >= maxCacheEntries, let oldest = parseCacheOrder.first {
             parseCacheOrder.removeFirst()
             parseCache.removeValue(forKey: oldest)
@@ -3160,32 +3650,6 @@ struct StoryFormattedProseView: View {
         return result
     }
 
-    private static func looksLikeChapterHeading(_ line: String) -> Bool {
-        guard !StoryProseInlineParser.isSceneBreak(line) else { return false }
-        if line.hasPrefix("`") || line.hasPrefix("*") {
-            return false
-        }
-        let lower = line.lowercased()
-        if lower.hasPrefix("<thought>") || lower.hasPrefix("<inner>") {
-            return false
-        }
-        let count = line.count
-        guard count >= 2, count <= 36 else { return false }
-        if line.hasSuffix("。") || line.hasSuffix("！") || line.hasSuffix("？")
-            || line.hasSuffix("”") || line.hasSuffix("」") || line.hasSuffix("\"") {
-            return false
-        }
-        if line.hasPrefix("第") && (line.contains("章") || line.contains("回") || line.contains("节") || line.contains("卷")) {
-            return true
-        }
-        if line.hasPrefix("序章") || line.hasPrefix("楔子") || line.hasPrefix("尾声") || line.hasPrefix("引子") {
-            return true
-        }
-        if lower.hasPrefix("chapter ") || lower.hasPrefix("prologue") {
-            return true
-        }
-        return count <= 18 && !line.contains("，") && !line.contains("。")
-    }
 }
 
 // MARK: - Inline Image Generation Card ([img: ...])
@@ -3216,7 +3680,10 @@ struct StoryInlineImageCard: View {
     let style: StoryResolvedStyle
     let slot: String
     var chapterTitle: String? = nil
+    var ordinal: Int = 0
 
+    @Environment(\.storyIllustrationOrdinal) private var priorImages
+    @Environment(\.storyIllustrationCounts) private var promptCounts
     @Environment(\.storyIllustrationSource) private var source
     @Environment(\.storyIllustrationSegment) private var segmentIndex
 
@@ -3231,8 +3698,9 @@ struct StoryInlineImageCard: View {
     @State private var isStyleStripExpanded = false
     @State private var isPresentingStyleManager = false
     @State private var isPresentingVisualManager = false
-    @State private var visualSheets: [StoryCharacterVisualSheet] = []
-    @State private var worldVisualProfile = StoryWorldVisualProfile()
+    @State private var preview: StoryCinemaPreview?
+    @State private var retakeTarget: StoryCinemaAction?
+    @State private var lastTake: StoryCinemaTake?
     @State private var generatedImage: UIImage?
     @State private var galleryItemID: UUID?
     @State private var lastGeneratedComposedPrompt: String?
@@ -3243,9 +3711,11 @@ struct StoryInlineImageCard: View {
     @State private var hasAutoTriggered = false
     @State private var cardVisible = false
     @State private var requestedAspect: CGFloat?
+    @State private var savedAspect: CGFloat?
 
     private var scene: StoryIllustrationScene {
-        StoryIllustrationScene(source: source?.atChapter(chapterTitle), slot: "\(segmentIndex)-\(slot)", originalPrompt: prompt)
+        StoryIllustrationScene(source: source?.atChapter(chapterTitle), slot: "\(segmentIndex)-\(slot)",
+                               originalPrompt: prompt, imageIndex: priorImages + ordinal, promptCount: promptCounts[prompt])
     }
 
     private var cardKey: StoryGeneratedImageGalleryStore.GenerationKey {
@@ -3255,40 +3725,40 @@ struct StoryInlineImageCard: View {
     private func imageAspect(_ size: String) -> CGFloat {
         let parts = size.lowercased().replacingOccurrences(of: "×", with: "x").split(separator: "x")
         guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 else { return 1 }
-        return min(3, max(CGFloat(1) / 3, CGFloat(w) / CGFloat(h)))
+        return CGFloat(w) / CGFloat(h)
     }
 
     private var illustrationFrame: some View {
-        let previousAspect = generatedImage.map { $0.size.width / max(1, $0.size.height) }
-        return RoundedRectangle(cornerRadius: 12).fill(style.subtleSurface)
-            .aspectRatio(requestedAspect ?? previousAspect ?? 1, contentMode: .fit)
-            .overlay {
-                if let generatedImage {
-                    StoryViewableIllustration(image: generatedImage, cornerRadius: 12)
-                        .id(ObjectIdentifier(generatedImage))
-                        .transition(.opacity)
-                        .opacity(isGenerating ? 0.66 : 1)
-                } else {
-                    Image(systemName: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed")).font(.title).foregroundStyle(style.accent.opacity(0.4))
+        let current = generatedImage.map { $0.size.width / max(1, $0.size.height) }
+        return StoryIllustrationWidthLayout(aspect: current ?? savedAspect ?? requestedAspect ?? 1) {
+            RoundedRectangle(cornerRadius: 12).fill(style.subtleSurface)
+                .overlay {
+                    if let generatedImage {
+                        StoryViewableIllustration(image: generatedImage, cornerRadius: 12)
+                            .contextMenu {
+                                if !isGenerating {
+                                    StoryCinemaRetakeMenu { retakeTarget = $0 }
+                                }
+                            }
+                            .id(ObjectIdentifier(generatedImage))
+                            .transition(.opacity)
+                            .opacity(isGenerating ? 0.66 : 1)
+                    } else {
+                        Image(systemName: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed"))
+                            .font(.title).foregroundStyle(style.accent.opacity(0.4))
+                    }
                 }
+        }
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .topTrailing) {
+            if errorMessage != nil && !isGenerating {
+                Button("重试") { triggerGenerate(forceRestart: true) }
+                    .font(.caption.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(style.surface, in: Capsule()).padding(8)
             }
-            .overlay(alignment: .topTrailing) {
-                if errorMessage != nil && !isGenerating {
-                    Button("重试") { triggerGenerate(forceRestart: true) }
-                        .font(.caption.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 44)
-                        .background(style.surface, in: Capsule()).padding(8)
-                }
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: generatedImage.map { ObjectIdentifier($0) })
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: generatedImage.map { ObjectIdentifier($0) })
     }
-    @State private var momentVariantIndex = 0
-
-    private static let momentFramingVariants: [String] = [
-        "cinematic close-up focusing on character expression and subtle emotion, shallow depth of field",
-        "dramatic wide establishing shot highlighting environment and atmospheric lighting",
-        "dynamic over-the-shoulder perspective capturing tension and movement",
-        "poetic backlit silhouette with rich rim lighting and painterly detail"
-    ]
     private var effectivePrompt: String {
         let candidate = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return candidate.isEmpty ? prompt : candidate
@@ -3298,29 +3768,27 @@ struct StoryInlineImageCard: View {
         styleStore.preset(for: overrideStyleID)
     }
 
-    private var sceneVisualContext: (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
-        StoryCharacterVisualStore.resolveSceneVisualContext(for: effectivePrompt, sheets: visualSheets)
+    private var previewKey: StoryCinemaPreview.Key {
+        .init(sessionID: sessionID, scene: scene, prompt: effectivePrompt, offset: lastTake?.offset ?? 0,
+              editing: isPresentingVisualManager, genre: sessionWorldGenre)
     }
 
     private var consistencyResult: StoryVisualConsistencyResult {
-        sceneVisualContext.consistency
+        preview?.consistency ?? .init(prompt: effectivePrompt, appliedNames: [], sceneAdaptedNames: [])
     }
 
     private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
-        StoryWorldVisualStore.applyWorldAnchor(
-            to: consistencyResult.prompt,
-            genre: sessionWorldGenre,
-            profile: worldVisualProfile
-        )
+        (preview?.prompt ?? effectivePrompt, preview?.label)
     }
 
     private var composedPrompt: String {
-        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: activeStyle)
+        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: preview?.artEnabled == false ? nil : activeStyle)
     }
+
     private var hasPendingStyleChange: Bool {
-        generatedImage != nil
-            && lastGeneratedComposedPrompt != nil
-            && lastGeneratedComposedPrompt != composedPrompt
+        guard generatedImage != nil, let previous = lastGeneratedComposedPrompt, preview?.key == previewKey else { return false }
+        let current = composedPrompt
+        return previous != current && !previous.hasPrefix(current + "\n")
     }
 
     private var modalAppearance: LibraryAppearance {
@@ -3430,8 +3898,13 @@ struct StoryInlineImageCard: View {
                 .transition(.opacity)
             }
 
-            if generatedImage != nil || isGenerating || requestedAspect != nil {
+            if generatedImage != nil || isGenerating || requestedAspect != nil || savedAspect != nil {
                 illustrationFrame
+            } else if imageLoadTask != nil {
+                ProgressView("正在读取已保存的画面…").font(.caption)
+            }
+            if let lastTake {
+                StoryCinemaReceiptLine(take: lastTake, accent: style.secondary)
             }
             StoryImageBatchProgressLine(sessionID: sessionID, scene: scene, appearance: modalAppearance)
             StoryImageVariantStrip(sessionID: sessionID, scene: scene, appearance: modalAppearance,
@@ -3488,6 +3961,7 @@ struct StoryInlineImageCard: View {
             }
 
             actionBarSection
+                .disabled(imageLoadTask != nil && generatedImage == nil)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3516,23 +3990,33 @@ struct StoryInlineImageCard: View {
                 )
             }
         }
-        .onChange(of: isPresentingVisualManager) { presented in
-            if !presented, let sid = sessionID {
-                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
-                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+        .sheet(item: $retakeTarget) { action in
+            StoryCinemaRetakeSheet(sessionID: sessionID, scene: scene, prompt: effectivePrompt, style: activeStyle,
+                                    action: action, offset: lastTake?.offset ?? 0, hasImage: galleryItemID != nil) { request in
+                triggerGenerate(forceRestart: true, request: request)
             }
+        }
+        .task(id: previewKey) {
+            let key = previewKey
+            guard !key.editing else { return }
+            let result = await StoryCinemaPreview.resolve(key)
+            guard !Task.isCancelled, key == previewKey else { return }
+            preview = result
+            syncFromGalleryStore(for: composedPrompt)
+            attemptAutoGenerateIfReady()
         }
         .onAppear {
             cardVisible = true
-            if let sid = sessionID {
-                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
-                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
-                StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: sid)
-            }
+            if let sid = sessionID { StoryGeneratedImageGalleryStore.shared.ensureLoaded(for: sid) }
             syncFromGalleryStore(for: composedPrompt)
             attemptAutoGenerateIfReady()
         }
         .onChange(of: cardKey) { _ in
+            if let galleryItemID,
+               StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, scene: scene, prompt: composedPrompt)?.id == galleryItemID {
+                syncFromGalleryStore(for: composedPrompt)
+                return
+            }
             imageLoadTask?.cancel()
             imageLoadTask = nil
             galleryItemID = nil
@@ -3540,25 +4024,36 @@ struct StoryInlineImageCard: View {
             overrideStyleID = nil
             generatedImage = nil
             requestedAspect = nil
+            savedAspect = nil
             lastGeneratedComposedPrompt = nil
+            lastTake = nil
+            retakeTarget = nil
+            preview = nil
             hasAutoTriggered = false
             isEditingPrompt = false
             draftPrompt = ""
             errorMessage = nil
-            visualSheets = sessionID.map { StoryCharacterVisualStore.load(sessionID: $0) } ?? []
-            worldVisualProfile = sessionID.map { StoryWorldVisualStore.load(sessionID: $0) } ?? StoryWorldVisualProfile()
             syncFromGalleryStore(for: composedPrompt)
             attemptAutoGenerateIfReady()
         }
         .onReceive(StoryGeneratedImageGalleryStore.shared.$errors.dropFirst()) { errors in
             if let sid = sessionID, let reason = errors[sid] { errorMessage = reason }
         }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.automaticChanges) { id in
+            guard id == sessionID, cardVisible else { return }
+            syncFromGalleryStore(for: composedPrompt)
+            attemptAutoGenerateIfReady()
+        }
         // @Published emits in willSet. Read a coherent snapshot only after the store mutation.
         .onReceive(StoryGeneratedImageGalleryStore.shared.$items.dropFirst()) { _ in
             Task { @MainActor in syncFromGalleryStore(for: composedPrompt) }
         }
-        .onReceive(StoryGeneratedImageGalleryStore.shared.$generationStatuses.dropFirst()) { _ in
-            Task { @MainActor in syncFromGalleryStore(for: composedPrompt) }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$generationStatuses
+            .map { [key = cardKey] in $0[key] }.removeDuplicates().dropFirst()) { status in
+            // The emitted status already belongs to this frame. No gallery scan or new task
+            // is needed when a different image is merely entering or leaving a queue.
+            guard cardVisible else { return }
+            syncGenerationStatus(status, from: .shared)
         }
         .onReceive(StoryGeneratedImageGalleryStore.shared.$loadedSessionIDs.dropFirst()) { loaded in
             guard let sid = sessionID, loaded.contains(sid) else { return }
@@ -3669,12 +4164,21 @@ struct StoryInlineImageCard: View {
                 .accessibilityIdentifier("story.inlineImage.generate")
 
                 if !isEditingPrompt && !isGenerating {
+                    Button {
+                        StoryHaptics.selection()
+                        retakeTarget = .redraw
+                    } label: {
+                        Label("再拍一条", systemImage: "film")
+                            .font(.caption.weight(.medium)).foregroundStyle(style.accent)
+                            .padding(.horizontal, 10).frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("story.inlineImage.director")
                     StoryImageBatchButton(appearance: modalAppearance) { count in
                         triggerGenerate(forceRestart: true, count: count)
                     }
                     Button {
                         StoryHaptics.selection()
-                        triggerNextMomentVariant()
+                        retakeTarget = .moment
                     } label: {
                         Label("换个瞬间", systemImage: StorySafeSymbol.resolved("camera.viewfinder", fallback: "camera"))
                             .font(.caption.weight(.medium))
@@ -3758,15 +4262,6 @@ struct StoryInlineImageCard: View {
         }
     }
 
-    private func triggerNextMomentVariant() {
-        let base = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return }
-        let variant = Self.momentFramingVariants[momentVariantIndex % Self.momentFramingVariants.count]
-        momentVariantIndex += 1
-        customPrompt = "\(base), \(variant)"
-        triggerGenerate(forceRestart: true)
-    }
-
     private func triggerCycleStyleAndRegenerate() {
         let presets = styleStore.presets
         guard presets.count > 1 else {
@@ -3795,11 +4290,13 @@ struct StoryInlineImageCard: View {
             if changed || (generatedImage == nil && imageLoadTask == nil) {
                 galleryItemID = cached.id
                 lastGeneratedComposedPrompt = cached.prompt
+                lastTake = cached.record.take
                 if changed {
-                    if cached.sceneKey == scene.key {
+                    if cached.scene?.source != nil {
                         customPrompt = cached.record.basePrompt
                         overrideStyleID = cached.record.styleID
                     }
+                    if savedAspect == nil, let size = cached.record.take?.size { savedAspect = imageAspect(size) }
                     errorMessage = nil
                 }
                 imageLoadTask?.cancel()
@@ -3807,25 +4304,38 @@ struct StoryInlineImageCard: View {
                     let image = await cached.image()
                     guard !Task.isCancelled, galleryItemID == cached.id else { return }
                     generatedImage = image
+                    if let image { savedAspect = image.size.width / max(1, image.size.height) }
                     imageLoadTask = nil
                     if image == nil { errorMessage = "图片文件无法读取，可换一张或重新绘制。" }
                 }
             }
             hasAutoTriggered = true
+        } else if store.needsImageChoice(sessionID: sessionID, scene: scene, prompt: targetPrompt) {
+            hasAutoTriggered = true
+            errorMessage = "画廊有相似的旧图，无法确定是哪一张。已暂停此处自动绘制。"
         }
+        syncGenerationStatus(status, from: store)
+    }
+
+    private func syncGenerationStatus(_ status: StoryGeneratedImageGalleryStore.GenerationStatus?,
+                                      from store: StoryGeneratedImageGalleryStore) {
         switch status {
         case .queued, .generating:
-            if requestedAspect == nil, let config = try? StoryImageModelVault.load() {
-                requestedAspect = imageAspect(config.size)
-            }
+            if let size = store.requestedSizes[cardKey] { requestedAspect = imageAspect(size) }
             isGenerating = true
             isQueued = status == .queued
             errorMessage = nil
+            hasAutoTriggered = true
+        case .cancelled:
+            isGenerating = false
+            isQueued = false
+            requestedAspect = nil
             hasAutoTriggered = true
         case .failed(let message):
             isGenerating = false
             isQueued = false
             errorMessage = message
+            hasAutoTriggered = true
         case nil:
             isGenerating = false
             isQueued = false
@@ -3835,18 +4345,15 @@ struct StoryInlineImageCard: View {
     }
 
     private func attemptAutoGenerateIfReady() {
-        if let sid = sessionID, !StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid) {
-            return
-        }
-        guard StoryImageRuntimeSettings.autoGenerateEnabled(),
-              generatedImage == nil,
+        guard cardVisible, let sid = sessionID, source != nil,
+              StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid),
+              StoryImageRuntimeSettings.autoGenerateEnabled(),
+              generatedImage == nil, galleryItemID == nil, imageLoadTask == nil,
               !isGenerating,
               !hasAutoTriggered,
-              errorMessage == nil,
-              (try? StoryImageModelVault.load()) != nil else {
+              errorMessage == nil, preview?.key == previewKey else {
             return
         }
-        hasAutoTriggered = true
         triggerGenerate(forceRestart: false)
     }
 
@@ -3856,7 +4363,7 @@ struct StoryInlineImageCard: View {
         isQueued = false
     }
 
-    private func triggerGenerate(forceRestart: Bool = false, count: Int = 1) {
+    private func triggerGenerate(forceRestart: Bool = false, count: Int = 1, request: StoryCinemaRetakeRequest? = nil) {
         if !forceRestart, isGenerating { return }
         if let sid = sessionID, !StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid) {
             if let issue = StoryGeneratedImageGalleryStore.shared.errors[sid] {
@@ -3867,29 +4374,19 @@ struct StoryInlineImageCard: View {
             return
         }
         errorMessage = nil
-        guard let config = try? StoryImageModelVault.load() else {
-            errorMessage = "尚未配置生图模型，请先在右上角「设置 → 模型配置」中填写生图模型。"
-            return
-        }
-        let promptToUse = composedPrompt
-        if requestedAspect == nil { requestedAspect = imageAspect(config.size) }
-        isGenerating = true
-        isQueued = false
-        StoryGeneratedImageGalleryStore.shared.enqueueManagedGeneration(
-            sessionID: sessionID,
-            scene: scene,
-            styleID: activeStyle.id,
-            promptToUse: promptToUse,
-            effectivePrompt: effectivePrompt,
-            visualSheets: visualSheets,
-            existingGalleryItemID: galleryItemID,
-            configuration: config,
-            forceRestart: forceRestart,
-            count: count
+        let chosenStyle = request?.style ?? activeStyle
+        let base = request?.prompt ?? effectivePrompt
+        let retake = request?.retake ?? .init(offset: lastTake?.offset ?? 0)
+        let store = StoryGeneratedImageGalleryStore.shared
+        let started = store.enqueueManagedGeneration(
+            sessionID: sessionID, scene: scene, style: chosenStyle, genre: sessionWorldGenre,
+            promptToUse: composedPrompt, effectivePrompt: base, existingGalleryItemID: galleryItemID,
+            retake: retake, automatic: !forceRestart, forceRestart: forceRestart, count: count
         )
+        if started { hasAutoTriggered = true }
+        syncGenerationStatus(store.generationStatus(for: sessionID, scene: scene), from: store)
     }
 }
-
 
 @MainActor
 struct StoryImageGallerySheet: View {
@@ -3922,7 +4419,7 @@ struct StoryImageGallerySheet: View {
                 if let issue = gallery.errors[sessionID] {
                     VStack(spacing: 12) {
                         Text(issue)
-                        Button("重新读取") { gallery.ensureLoaded(for: sessionID) }
+                        Button("重新读取") { Task { await gallery.prepareGallery(sessionID: sessionID) } }
                     }
                     .padding()
                 } else if sessionItems.isEmpty && !gallery.loadedSessionIDs.contains(sessionID) {
@@ -3999,8 +4496,8 @@ struct StoryImageGallerySheet: View {
                                     appearance: appearance, defaultWorldGenre: defaultWorldGenre)
         }
         .accessibilityIdentifier("story.imageGallery.sheet")
-        .onAppear {
-            gallery.ensureLoaded(for: sessionID)
+        .task(id: sessionID) {
+            await gallery.prepareGallery(sessionID: sessionID)
         }
     }
 }
@@ -4081,11 +4578,9 @@ private struct StoryGalleryDetailSheet: View {
     @State private var draftPrompt: String
     @State private var isPresentingStyleManager = false
     @State private var isPresentingVisualManager = false
-    @State private var visualSheets: [StoryCharacterVisualSheet] = []
-    @State private var worldVisualProfile = StoryWorldVisualProfile()
-    @State private var isRegenerating = false
-    @State private var errorMessage: String?
-    @State private var generateTask: Task<Void, Never>?
+    @State private var preview: StoryCinemaPreview?
+    @State private var retakeTarget: StoryCinemaAction?
+    @State private var detailVisible = false
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -4106,10 +4601,23 @@ private struct StoryGalleryDetailSheet: View {
         _draftPrompt = State(initialValue: item.record.basePrompt ?? parsed.basePrompt)
     }
 
-    private var inlineGenerating: Bool {
-        guard let scene = item.scene else { return false }
+    private var scene: StoryIllustrationScene {
+        item.scene ?? .init(source: nil, slot: "legacy-\(item.id.uuidString)", originalPrompt: item.prompt)
+    }
+
+    private var isRegenerating: Bool {
         let phase = gallery.generationStatus(for: item.sessionID, scene: scene)
         return phase == .queued || phase == .generating
+    }
+
+    private var errorMessage: String? {
+        if case .failed(let message)? = gallery.generationStatus(for: item.sessionID, scene: scene) { return message }
+        return nil
+    }
+
+    private var previewKey: StoryCinemaPreview.Key {
+        .init(sessionID: item.sessionID, scene: scene, prompt: draftPrompt, offset: item.record.take?.offset ?? 0,
+              editing: isPresentingVisualManager, genre: defaultWorldGenre)
     }
 
     private var activeStyle: StoryImageStylePreset {
@@ -4117,32 +4625,36 @@ private struct StoryGalleryDetailSheet: View {
     }
 
     private var consistencyResult: StoryVisualConsistencyResult {
-        guard !visualSheets.isEmpty else {
-            return StoryVisualConsistencyResult(prompt: draftPrompt, appliedNames: [], sceneAdaptedNames: [])
-        }
-        return StoryCharacterVisualStore.applyConsistencyDetailed(to: draftPrompt, sheets: visualSheets)
+        preview?.consistency ?? .init(prompt: draftPrompt, appliedNames: [], sceneAdaptedNames: [])
     }
 
     private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
-        StoryWorldVisualStore.applyWorldAnchor(
-            to: consistencyResult.prompt,
-            genre: defaultWorldGenre,
-            profile: worldVisualProfile
-        )
+        (preview?.prompt ?? draftPrompt, preview?.label)
     }
 
     private var composedPromptPreview: String {
-        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: activeStyle)
+        StoryImageStylePreset.composePrompt(base: worldAnchoredResult.prompt, style: preview?.artEnabled == false ? nil : activeStyle)
     }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    StoryGalleryVersionImage(item: item, appearance: appearance, disabled: isRegenerating || inlineGenerating,
-                                             onBrowse: onBrowse)
-                    if inlineGenerating {
-                        Text("正文正在绘制这一幕，完成后可切换版本或继续重绘。")
-                            .font(.caption).foregroundStyle(appearance.secondary)
+                    StoryGalleryVersionImage(item: item, appearance: appearance, disabled: isRegenerating,
+                                             onBrowse: onBrowse, onRetake: { retakeTarget = $0 })
+                    if isRegenerating {
+                        Button("取消本次重绘", role: .cancel) {
+                            gallery.cancelManagedGeneration(sessionID: item.sessionID, scene: scene)
+                        }
+                        .buttonStyle(.bordered)
+                    } else if !item.record.isPluginImageCopy {
+                        Button {
+                            retakeTarget = .redraw
+                        } label: {
+                            Label("导演，请再拍一条", systemImage: "film")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("story.imageGallery.retake")
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -4232,7 +4744,7 @@ private struct StoryGalleryDetailSheet: View {
                             || !consistencyResult.appliedNames.isEmpty
                             || worldAnchoredResult.appliedLabel != nil {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("最终发送提示词（含世界观、角色形象与画风）")
+                                Text("重绘预览 · 发送时再核对本镜头场记和导演设置")
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(appearance.secondary)
                                 Text(composedPromptPreview)
@@ -4271,7 +4783,7 @@ private struct StoryGalleryDetailSheet: View {
                             .background(appearance.accentSoft, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(isRegenerating || inlineGenerating || draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(isRegenerating || draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("story.imageGallery.detail.regenerate")
                     }
                 }
@@ -4309,73 +4821,39 @@ private struct StoryGalleryDetailSheet: View {
                 )
             }
         }
-        .onAppear {
-            if let sid = item.sessionID {
-                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
-                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+        .sheet(item: $retakeTarget) { action in
+            StoryCinemaRetakeSheet(sessionID: item.sessionID, scene: scene, prompt: draftPrompt, style: activeStyle,
+                                    action: action, offset: item.record.take?.offset ?? 0, hasImage: item.url != nil) { request in
+                regenerate(request)
             }
         }
-        .onChange(of: isPresentingVisualManager) { presented in
-            if !presented, let sid = item.sessionID {
-                visualSheets = StoryCharacterVisualStore.load(sessionID: sid)
-                worldVisualProfile = StoryWorldVisualStore.load(sessionID: sid)
+        .task(id: previewKey) {
+            let key = previewKey
+            guard !key.editing else { return }
+            // Keep the text field responsive while a player edits a long prompt.
+            if preview != nil {
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             }
+            let result = await StoryCinemaPreview.resolve(key)
+            guard !Task.isCancelled, key == previewKey else { return }
+            preview = result
         }
-        .onDisappear {
-            generateTask?.cancel()
-            generateTask = nil
-        }
+        .onAppear { detailVisible = true }
+        .onDisappear { detailVisible = false }
     }
 
-    private func regenerate() {
-        let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isRegenerating, !inlineGenerating else { return }
-        let sceneContext = StoryCharacterVisualStore.resolveSceneVisualContext(for: trimmed, sheets: visualSheets)
-        let consistency = sceneContext.consistency
-        let worldAnchored = StoryWorldVisualStore.applyWorldAnchor(
-            to: consistency.prompt,
-            genre: defaultWorldGenre,
-            profile: worldVisualProfile
-        )
-        let chosenStyle = activeStyle
-        let finalPrompt = StoryImageStylePreset.composePrompt(base: worldAnchored.prompt, style: chosenStyle)
-        errorMessage = nil
-        guard let config = try? StoryImageModelVault.load() else {
-            errorMessage = "尚未配置生图模型，请先在「模型配置」中填写生图模型。"
-            return
-        }
-        isRegenerating = true
-        generateTask?.cancel()
-        generateTask = Task { @MainActor in
-            defer {
-                isRegenerating = false
-                generateTask = nil
-            }
-            do {
-                let data = try await StoryImageGenerator.generate(
-                    prompt: finalPrompt,
-                    referenceImagePaths: StoryIllustrationDirector.referencePaths(forPrompt: trimmed, sheets: visualSheets),
-                    referenceImageData: [],
-                    configuration: config
-                )
-                guard !Task.isCancelled else { return }
-                let scene = item.scene ?? StoryIllustrationScene(source: nil, slot: "legacy-\(item.id.uuidString)",
-                                                                   originalPrompt: item.prompt)
-                let newID = try await StoryGeneratedImageGalleryStore.shared.append(
-                    data, sessionID: item.sessionID, scene: scene, prompt: finalPrompt,
-                    basePrompt: trimmed, styleID: chosenStyle.id, previousID: item.id
-                )
-                if !Task.isCancelled { onBrowse(newID) }
-            } catch is CancellationError {
-                return
-            } catch {
-                errorMessage = "重绘或保存失败，\(StoryAuxiliaryModelFailure.safeMessage(for: error))"
-            }
+    private func regenerate(_ request: StoryCinemaRetakeRequest? = nil) {
+        let trimmed = (request?.prompt ?? draftPrompt).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isRegenerating else { return }
+        gallery.enqueueManagedGeneration(
+            sessionID: item.sessionID, scene: scene, style: request?.style ?? activeStyle, genre: defaultWorldGenre,
+            promptToUse: trimmed, effectivePrompt: trimmed, existingGalleryItemID: item.id,
+            retake: request?.retake ?? .init(offset: item.record.take?.offset ?? 0), forceRestart: true
+        ) { newID in
+            if detailVisible { onBrowse(newID) }
         }
     }
 }
-
-// MARK: - Inline Image Guidance & Illustration Director Settings Card
 
 @MainActor
 struct StoryInlineImageGuidanceSettingsCard: View {
@@ -4397,14 +4875,15 @@ struct StoryInlineImageGuidanceSettingsCard: View {
     @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var directorFollowChat = false
 
     private var modeChoices: [(mode: StoryInlineImageGuidance.Mode, label: String)] {
-        [(.off, "关闭"), (.inline, "主模型"), (.directorAPI, "独立提炼")]
+        [(.off, "关闭"), (.inline, "主模型配图"), (.directImage, "直接智能生图"), (.directorAPI, "独立专业导演")]
     }
 
     private var modeExplanation: String {
         switch selectedMode {
         case .off: return "关闭自动插图引导，不改变预设自带的生图规则。"
-        case .inline: return "推荐：由主对话模型随正文直接输出画面提示。"
-        case .directorAPI: return "通过独立 API 提炼镜头，可单独配置导演模型。"
+        case .inline: return "正文模型同步写入镜头描述，每幕无需额外文字请求。"
+        case .directImage: return "先保存正文，再在本地选段。生图模型直接读选中段落、当时的形象与场记，不另请文字模型。"
+        case .directorAPI: return "先保存正文，另请文字模型选择镜头。受辅助请求开关和预算约束，可单独配置导演模型。"
         }
     }
 
@@ -4441,6 +4920,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
             Text(modeExplanation)
                 .font(.caption).foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            StoryCinemaSettingsButton(appearance: appearance)
 
             if selectedMode != .off {
                 VStack(alignment: .leading, spacing: 8) {
@@ -4491,8 +4971,8 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                     if selectedBatchMode == .sequential {
                         Toggle(isOn: $reuseSceneReference) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("无角色参考时沿用上一场景构图")
-                                Text("开启后会把本局上一张场景图发送给绘图服务。")
+                                Text("无其他参考时沿用前一镜场景")
+                                Text("仅发送本分支更早的画面，用于场景布局。关闭参考图也会暂停此项。")
                                     .foregroundStyle(appearance.secondary)
                             }
                             .font(.caption)
@@ -4500,7 +4980,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                         .tint(appearance.accent)
                         .accessibilityIdentifier("\(accessibilityPrefix).reuseSceneReference")
                     }
-                    if showsDirectorToggle {
+                    if showsDirectorToggle && selectedMode.usesPostProcessing {
                         Toggle(isOn: $autoIllustrate) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("回合后自动正文配图").font(.caption.weight(.medium))
@@ -4515,10 +4995,10 @@ struct StoryInlineImageGuidanceSettingsCard: View {
 
                     Toggle(isOn: $sendReferenceImages) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("发送角色定妆照参考图")
+                            Text("允许发送插图参考图")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(appearance.foreground)
-                            Text("生图时自动附带画面中出现角色的定妆照，保持人物长相一致")
+                            Text("按本镜头的身份附上定妆照。发型、服装等变化以这一刻的文字为准。关闭后同时停用场景和手动附图。")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
                         }
@@ -4534,7 +5014,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                             Text("附带最近剧情画面事实")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(appearance.foreground)
-                            Text("提炼锚点提示词时结合当前场景与状态，画面更贴合剧情")
+                            Text("绘图时附上当时的场记。使用专业导演时，还会参考前两幕可见的收尾段落。")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
                         }
@@ -4551,7 +5031,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                                 Text("无摘要模型时允许跟随主对话模型")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(appearance.foreground)
-                                Text("默认仅使用「摘要 / 任务模型」；开启后未配摘要模型时将复用主对话模型提炼插图。")
+                                Text("优先用导演专用档，其次用「摘要/任务」。仅在没有上述配置时跟随主模型。")
                                     .font(.caption2)
                                     .foregroundStyle(appearance.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -4559,6 +5039,10 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                         }
                         .tint(appearance.accent)
                         .accessibilityIdentifier("\(accessibilityPrefix).directorFollowChat")
+                        Text("自动导演需要对应模型的直发授权。专用档开启「允许作为后台任务/分流直发档」，摘要模型在「摘要/任务」点「立即开启」，主模型开启「续写时直接发送」。也可保留现有权限，按幕手动配图。")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Button {
@@ -4587,7 +5071,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                 }
             }
 
-            if selectedMode != .off {
+            if selectedMode == .inline || (selectedMode == .directorAPI && isUsingCustomPrompt) {
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
                         StoryHaptics.selection()
