@@ -329,15 +329,22 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertFalse(scroll.buttons["story.turn.regenerate.8"].exists)
 
             let previous = scroll.buttons["story.turn.previousCandidate"]
-            self.revealForTap(previous, in: scroll)
-            previous.tap()
-            XCTAssertTrue(old.waitForExistence(timeout: 10))
-            self.requireGone(final)
             let next = scroll.buttons["story.turn.nextCandidate"]
-            self.revealForTap(next, in: scroll)
-            next.tap()
-            XCTAssertTrue(final.waitForExistence(timeout: 10))
-            self.requireGone(old)
+            // A shorter answer followed by a longer one used to leave the whole
+            // viewport empty at 100%. Neither a swipe nor a jump can repair it here.
+            for _ in 0..<2 {
+                self.waitHittable(previous)
+                previous.tap()
+                self.waitHittable(old)
+                self.requireGone(final)
+                self.waitHittable(end)
+                self.waitHittable(next)
+                next.tap()
+                self.waitHittable(final)
+                self.requireGone(old)
+                self.waitHittable(end)
+            }
+            self.storyTailRemainsVisible(in: scroll, app: app)
         }
     }
 

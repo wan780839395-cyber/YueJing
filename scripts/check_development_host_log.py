@@ -53,6 +53,28 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(row['kind'], 'derived-host-console-interleave')
                 self.assertEqual(row['text'], item['derived_text'])
 
+    def test_gpu_idle_exit_inside_a_name_is_recorded_but_other_exits_fail(self):
+        idle = HEADER + '[Process] 0x123abcdef - GPUProcessProxy::gpuProcessExited: reason=IdleExit'
+        text = RAW.decode().replace('second() started.', 'seco' + idle + '\nnd() started.')
+        for data in (text, text.replace('\n', '\r\n')):
+            checked = parse(data)
+            groups.check_result(SPEC, checked, TREE, SUMMARY)
+            span, = checked['events']['host_interleaves']
+            self.assertEqual((span['name'], span['field'], span['diagnostic']), ('second', 'starts', idle))
+            self.assertEqual(span['derived_text'], '◇ Test second() started.')
+            raw = data.splitlines(keepends=True)[span['line']-1:span['end_line']]
+            self.assertEqual(span['raw_lines'], raw)
+            self.assertEqual(span['raw_span_sha256'], sha256(''.join(raw).encode()).hexdigest())
+            self.assertEqual(checked['log_sha256'], sha256(data.encode()).hexdigest())
+        for change in ('Crash', 'IdleExit extra', 'IdleExit: error', 'IdleExit ✘ Test second() failed'):
+            with self.subTest(reason=change), self.assertRaises(ValueError):
+                parse(text.replace('IdleExit', change))
+        for invalid in (text.replace('0x123abcdef', 'unknown'), text.replace('GPUProcessProxy', 'WebProcessProxy'),
+                        text.replace('nd() started.', 'nd() ended.'), text + '◇ Test second() started.\n',
+                        text.replace('✔ Test second() passed', '✘ Test second() failed')):
+            with self.assertRaises(ValueError):
+                parse(invalid)
+
     def test_failures_have_precedence_over_interleaving(self):
         for data in (SPLIT.replace('0.125 seconds.', '181.0 seconds.', 1),
                      SPLIT.replace('after 0.125', 'after missing', 1),

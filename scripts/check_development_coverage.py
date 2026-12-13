@@ -48,6 +48,22 @@ class AppVersionTests(unittest.TestCase):
         with patch.object(proof, 'source_at', side_effect=inputs), patch.object(proof, 'git', side_effect=git):
             return proof.source_proof('a', 'b', target, [], [])['reviewed_changes']
 
+    def test_only_reviewed_idle_exit_change_preserves_replay_eligibility(self):
+        path = proof._HOST_PARSER
+        new = (dev.ROOT / path).read_bytes().replace(b'\r\n', b'\n')
+        added, = [line for line in new.splitlines(keepends=True) if b'GPUProcessProxy::gpuProcessExited' in line]
+        old = new.replace(added, b'')
+        self.assertEqual(proof.sha(old), proof._HOST_PARSER_HASH)
+        self.assertEqual(proof.sha(new), proof._IDLE_EXIT_PARSER_HASH)
+        for target in ('ReaderDomain', 'YueJingUI'):
+            self.assertEqual(self.prove({path:old}, {path:new}, target), [path])
+            for left, right in ((old, new.replace(b'IdleExit', b'.*')), (old + b'\n', new),
+                                (new, old), (old, new + b'\n')):
+                with self.assertRaises(ValueError):
+                    self.prove({path:left}, {path:right}, target)
+            with self.assertRaises(ValueError):
+                self.prove({path:old}, {path:new, 'Sources/ReaderDomain/Shared.swift':b'changed'}, target)
+
     def test_app_only_bump_can_follow_the_reviewed_plist_move(self):
         original = {**self.base, 'project.yml':self.base['project.yml'].replace(
             b'Config/AppInfo.plist', b'Config/ReaderAudioInfo.plist')}

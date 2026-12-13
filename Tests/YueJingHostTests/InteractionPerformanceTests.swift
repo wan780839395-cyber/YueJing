@@ -112,6 +112,11 @@ struct InteractionPerformanceTests {
         let trimmed = StoryIndexedTurns(turns: [turns[0], turns[2]])
         #expect(trimmed[1].offset == 1)
         #expect(trimmed[1].element.id == rows[2].element.id)
+        let alternative = StoryTurn(id: UUID(), sequence: 8, action: "go", narration: "another answer")
+        #expect(alternative.id != turns[2].id)
+        #expect(alternative.theaterRowID == rows[2].element.theaterRowID)
+        #expect(alternative.theaterRowID == trimmed[1].element.theaterRowID)
+        #expect(alternative.theaterRowID != turns[1].theaterRowID)
         #expect(StoryIndexedTurns(turns: []).isEmpty)
     }
 

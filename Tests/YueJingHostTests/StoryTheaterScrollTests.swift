@@ -78,7 +78,9 @@ struct StoryTheaterScrollTests {
         _ = tail.jumpToEnd()
         await afterLayout()
         #expect(view.contentOffset.y == 2400)
+        #expect(tail.canAlignCommittedReply)
         view.pressed = true
+        #expect(!tail.canAlignCommittedReply)
         view.contentSize.height += 32
         await afterLayout()
         #expect(view.contentOffset.y == 2400)
@@ -94,6 +96,10 @@ struct StoryTheaterScrollTests {
         view.pressed = false
         await afterLayout()
         #expect(view.contentOffset.y == 2432 && !tail.follow.pinned)
+        #expect(!tail.canAlignCommittedReply)
+        tail.jumpToEnd()
+        tail.setActive(false)
+        #expect(!tail.canAlignCommittedReply)
         tail.uninstall(marker: marker)
     }
 

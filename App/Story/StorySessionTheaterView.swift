@@ -271,7 +271,6 @@ struct StorySessionTheaterView: View {
     @State private var swipeCandidates: [StoryReplyCandidate] = []
     @State private var swipeTurnSequence: Int?
     @State private var swipeActiveIndex: Int = 0
-    @State private var isRegeneratingTurn = false
     @State private var isOnboardingDismissed = false
     @State private var stateAnchor = StoryStateAnchor()
     @State private var favorabilityShifts: [StoryFavorabilityShiftSignal] = []
@@ -310,7 +309,7 @@ struct StorySessionTheaterView: View {
 
     private var isBusyWithTurn: Bool {
         isPreparingDraft || isGeneratingRemote || isDeletingSession || isMemoryWorkBusy
-            || isRegeneratingTurn || localTurnTask != nil || quickActionVarTask != nil
+            || localTurnTask != nil || quickActionVarTask != nil
     }
 
     private var canForkStory: Bool {
@@ -577,7 +576,7 @@ struct StorySessionTheaterView: View {
         DragGesture(minimumDistance: 20, coordinateSpace: .local)
             .onEnded { value in
                 let submitting = isPreparingDraft || isGeneratingRemote || isCheckingCommit
-                    || isRegeneratingTurn || localTurnTask != nil
+                    || localTurnTask != nil
                 guard isViewActive, isRouteActive, !isPresentingCharacterDeck, !shouldShowOnboardingOverlay,
                       !isDeletingSession,
                       Self.acceptsTranscriptBackSwipe(startX: value.startLocation.x, translation: value.translation,
@@ -855,6 +854,14 @@ struct StorySessionTheaterView: View {
                 recapJump = nil
                 jumpToRecap(target, proxy: proxy)
             }
+            .onChange(of: turns.last?.id) { replyID in
+                // One semantic alignment after replacing a reply. A lazy stack's
+                // estimated contentSize can report 100% with the footer unmounted.
+                // Never reclaim the end from a reader who has already scrolled up.
+                guard replyID != nil, hasRestoredInitialAnchor, locatedTurnID == nil,
+                      scrollAnchorHolder.tail.canAlignCommittedReply else { return }
+                locateTimelineEnd(proxy: proxy)
+            }
             .onChange(of: turns.count) { _ in
                 // A restoration, edit or completed turn can already be loading the very
                 // same session configuration. Its result does not depend on turn count.
@@ -879,10 +886,10 @@ struct StorySessionTheaterView: View {
                 anchorSettleTask = Task { @MainActor in
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    if let target {
+                    if let target, let turn = turns.first(where: { $0.id == target }) {
                         scrollAnchorHolder.tail.readEarlier()
                         scrollAnchorHolder.store.setWithoutPersisting(target.uuidString)
-                        proxy.scrollTo(target, anchor: .top)
+                        proxy.scrollTo(turn.theaterRowID, anchor: .top)
                     } else {
                         scrollAnchorHolder.store.setWithoutPersisting("bottom")
                         locateTimelineEnd(proxy: proxy)
@@ -2820,7 +2827,7 @@ struct StorySessionTheaterView: View {
                     .background(style.accentSoft.opacity(0.75), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession || illustratingTurnID != nil)
+                .disabled(isBusyWithTurn || illustratingTurnID != nil)
                 .accessibilityIdentifier("story.turn.illustrate.\(turn.sequence)")
 
                 if isLatest {
@@ -2831,7 +2838,7 @@ struct StorySessionTheaterView: View {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 10, weight: .semibold))
                                 .accessibilityHidden(true)
-                            Text(isRegeneratingTurn ? "重摇中…" : "重新生成")
+                            Text("重新生成")
                                 .font(.caption2.weight(.medium))
                         }
                         .foregroundStyle(style.secondary)
@@ -2841,7 +2848,7 @@ struct StorySessionTheaterView: View {
                         .background(style.subtleSurface.opacity(0.65), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession)
+                    .disabled(isBusyWithTurn)
                     .accessibilityIdentifier("story.turn.regenerate.\(turn.sequence)")
                 }
             }
@@ -2863,7 +2870,7 @@ struct StorySessionTheaterView: View {
                 .background(style.subtleSurface.opacity(0.65), in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(isBusyWithTurn || isRegeneratingTurn || isDeletingSession)
+            .disabled(isBusyWithTurn)
             .accessibilityIdentifier("story.turn.edit.\(turn.sequence)")
         }
 
@@ -2878,7 +2885,7 @@ struct StorySessionTheaterView: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
-                    .disabled(swipeActiveIndex <= 0 || isBusyWithTurn || isRegeneratingTurn)
+                    .disabled(swipeActiveIndex <= 0 || isBusyWithTurn)
                     .accessibilityLabel("上一候选版本")
                     .accessibilityIdentifier("story.turn.previousCandidate")
 
@@ -2898,7 +2905,7 @@ struct StorySessionTheaterView: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
-                    .disabled(swipeActiveIndex >= swipeCandidates.count - 1 || isBusyWithTurn || isRegeneratingTurn)
+                    .disabled(swipeActiveIndex >= swipeCandidates.count - 1 || isBusyWithTurn)
                     .accessibilityLabel("下一候选版本")
                     .accessibilityIdentifier("story.turn.nextCandidate")
                 }
@@ -2929,7 +2936,7 @@ struct StorySessionTheaterView: View {
     }
 
     private func triggerManualIllustrate(_ turn: StoryTurn) {
-        guard !isBusyWithTurn, !isRegeneratingTurn else { return }
+        guard !isBusyWithTurn else { return }
         enqueueDirector(turn: turn, draft: nil, hook: nil)
     }
 
@@ -3151,11 +3158,11 @@ struct StorySessionTheaterView: View {
         }
     }
 
-    private func refreshAfterHistoryChange() {
+    private func refreshAfterHistoryChange(selectedChoices: [StoryReplyCandidate]? = nil) {
         postReplyHookID = UUID()
         postReplyHookTask?.cancel()
         postReplyHookTask = nil
-        refreshSwipeCandidates()
+        refreshSwipeCandidates(selectedChoices: selectedChoices)
         refreshStateAnchorAndShifts()
         triggerLoadTavernState()
         refreshActionSuggestions()
@@ -3163,26 +3170,32 @@ struct StorySessionTheaterView: View {
         refreshSettingsBadgeSnapshot(debounced: true)
     }
 
-    private func refreshSwipeCandidates() {
+    private func applySwipeCandidates(_ choices: [StoryReplyCandidate]?, for tip: StoryTurn?) {
+        if let tip, tip.canContinueReply, let choices, let index = choices.firstIndex(where: \.selected) {
+            swipeCandidates = choices
+            swipeTurnSequence = tip.sequence
+            swipeActiveIndex = index
+        } else {
+            swipeCandidates = []
+            swipeTurnSequence = nil
+            swipeActiveIndex = 0
+            if choices != nil, tip?.canContinueReply == true {
+                submitBannerMessage = "暂时无法读取候选版本，当前正文仍可阅读。"
+            }
+        }
+    }
+
+    private func refreshSwipeCandidates(selectedChoices: [StoryReplyCandidate]? = nil) {
         candidateLoadTask?.cancel()
-        swipeCandidates = []
-        swipeTurnSequence = nil
-        swipeActiveIndex = 0
-        guard let service = model.service, let tip = turns.last, tip.canContinueReply else { return }
+        candidateLoadTask = nil
+        applySwipeCandidates(selectedChoices, for: turns.last)
+        guard selectedChoices == nil, let service = model.service, let tip = turns.last, tip.canContinueReply else { return }
         let target = session.id
         candidateLoadTask = Task { @MainActor in
             defer { if !Task.isCancelled, session.id == target { candidateLoadTask = nil } }
-            do {
-                let choices = try await service.store.storyReplyCandidates(sessionID: target, expected: tip)
-                guard !Task.isCancelled, isViewActive, isRouteActive, session.id == target,
-                      turns.last == tip, let index = choices.firstIndex(where: \.selected) else { return }
-                swipeCandidates = choices
-                swipeTurnSequence = tip.sequence
-                swipeActiveIndex = index
-            } catch {
-                guard !Task.isCancelled, session.id == target, turns.last == tip else { return }
-                submitBannerMessage = "暂时无法读取候选版本，当前正文仍可阅读。"
-            }
+            let choices = (try? await service.store.storyReplyCandidates(sessionID: target, expected: tip)) ?? []
+            guard !Task.isCancelled, isViewActive, isRouteActive, session.id == target, turns.last == tip else { return }
+            applySwipeCandidates(choices, for: tip)
         }
     }
 
@@ -3202,23 +3215,21 @@ struct StorySessionTheaterView: View {
               swipeTurnSequence == tip.sequence,
               swipeCandidates.contains(where: { $0.id == ordinal && !$0.selected }) else { return }
         let target = session.id
-        isRegeneratingTurn = true
         localTurnTask = Task { @MainActor in
-            defer {
-                if !Task.isCancelled, session.id == target {
-                    localTurnTask = nil
-                    isRegeneratingTurn = false
-                }
-            }
+            defer { if !Task.isCancelled, session.id == target { localTurnTask = nil } }
             do {
                 let result = try await service.selectStoryReply(ordinal, sessionID: target, expected: tip)
+                guard !Task.isCancelled, isViewActive, isRouteActive, session.id == target else { return }
+                // Publish the stored text and its controls together. Removing and
+                // reinserting the chooser would change the last row's height twice.
+                let choices = (try? await service.store.storyReplyCandidates(sessionID: target, expected: result)) ?? []
                 guard !Task.isCancelled, isViewActive, isRouteActive, session.id == target else { return }
                 guard turns.last == tip else { triggerLoadTurns(); return }
                 let scopeChanged = effectiveSession.hearingScopeKey(in: [tip]) != effectiveSession.hearingScopeKey(in: [result])
                 if scopeChanged { StoryPersistentWebHostPool.shared.hearingDidChange(sessionID: target) }
                 turns[turns.count - 1] = result
                 fateDiceBadgesByTurnID[tip.id] = nil
-                refreshAfterHistoryChange()
+                refreshAfterHistoryChange(selectedChoices: choices)
                 StoryHaptics.selection()
                 if scopeChanged { triggerChatChangedHooksIfNeeded() }
                 if let index = StoryTavernChatProjection.messageID(for: result.id, in: projectedChatTurns, isUser: false) {
@@ -4153,12 +4164,16 @@ struct StorySessionTheaterView: View {
             // align with its final position unless the reader starts dragging.
             await Task.yield()
             guard !Task.isCancelled, isRouteActive, target.isPresent(in: session.id, turns: turns) else { return }
-            proxy.scrollTo(target.turnID, anchor: .top)
+            if let turn = turns.first(where: { $0.id == target.turnID }) {
+                proxy.scrollTo(turn.theaterRowID, anchor: .top)
+            }
             persistLastAnchor(target.turnID.uuidString)
             try? await Task.sleep(nanoseconds: 210_000_000)
             guard !Task.isCancelled, isRouteActive, locatedTurnID == target.turnID,
                   target.isPresent(in: session.id, turns: turns) else { return }
-            proxy.scrollTo(target.turnID, anchor: .top)
+            if let turn = turns.first(where: { $0.id == target.turnID }) {
+                proxy.scrollTo(turn.theaterRowID, anchor: .top)
+            }
         }
     }
 
@@ -4293,10 +4308,7 @@ struct StorySessionTheaterView: View {
         hostPrewarmTask = nil
         localTurnTask?.cancel()
         localTurnTask = nil
-        isRegeneratingTurn = false
-        swipeCandidates = []
-        swipeTurnSequence = nil
-        swipeActiveIndex = 0
+        applySwipeCandidates(nil, for: nil)
         creativeSheet = nil
         groupRound = nil
         stagedGroup = nil
@@ -8865,6 +8877,13 @@ private struct StoryTurnRenderPreferences {
     }
 }
 
+extension StoryTurn {
+    // (session, sequence) is unique. The session scopes the stack. Swiping
+    // replaces the reply UUID for stale-write protection, not the act's slot.
+    struct TheaterRowID: Hashable { let sequence: Int }
+    var theaterRowID: TheaterRowID { TheaterRowID(sequence: sequence) }
+}
+
 /// Array.enumerated() lacks random access in this toolchain. Preserve the
 /// actual index and stable ID without copying every message on each update.
 struct StoryIndexedTurns: RandomAccessCollection {
@@ -8947,16 +8966,19 @@ struct StoryIndexedTurns: RandomAccessCollection {
                     }.buttonStyle(.bordered)
                 }.font(.footnote).foregroundStyle(appearance.secondary)
             }
-            ForEach(StoryIndexedTurns(turns: turns), id: \.element.id) { index, turn in
-                // A stable layout child per ID, including fold and regeneration changes.
+            ForEach(StoryIndexedTurns(turns: turns), id: \.element.theaterRowID) { index, turn in
+                // Retain the measured row but give each answer its own content,
+                // web views and tasks, even when deleting acts renumbers the rest.
                 VStack(alignment: .leading, spacing: 0) {
                     if StoryTurnFoldPolicy.shouldFold(turnPosition: index, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)) {
-                        foldedRow(turn)
-                    } else { row(turn) }
+                        foldedRow(turn).id(turn.id)
+                    } else {
+                        row(turn).id(turn.id)
+                    }
                 }
                 // Keep the act heading below the floating controls when jumping.
                 .padding(.top, topInset)
-                .id(turn.id)
+                .id(turn.theaterRowID)
                 .padding(.top, -topInset)
                 .onAppear { onRowAppear(turn) }
             }

@@ -278,6 +278,7 @@ _NEW_HASH = 'f9cf14cc5a9d638459c14f1e25c20e749377623eb0674ed916ed9b191b02acf0'
 _PLIST = b'        INFOPLIST_FILE: Config/ReaderAudioInfo.plist\n'
 _HOST_PARSER = 'scripts/development_host_log.py'
 _HOST_PARSER_HASH = '0c12dd569ec20355a2110ec0d41d6f00e59ab4d75bab4454ad7839d1eb8cc889'
+_IDLE_EXIT_PARSER_HASH = '04a5fd5ede3f5830929ce85a3deb29a52162ec4dd3c4eea2434262e49b6df2f2'
 
 # Reviewed Git blobs at 625a4cd. Only targets.YueJing.settings.base contains this
 # version pair. ReaderDomainTests has no app host. Pin everything outside the pair
@@ -386,7 +387,11 @@ def source_proof(old, new, target, specs, fresh):
     before, after = ({k: v for k, v in table.items() if relevant(k, target)} for table in inputs)
     changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
     exceptions = set()
-    if _HOST_PARSER not in before and after.get(_HOST_PARSER) == _HOST_PARSER_HASH:
+    # Only the exact reviewed transitions are compatible. The latter adds
+    # one literal WebKit idle-exit diagnostic to the host decoder. Every old
+    # passing receipt must still replay identically from the raw archive.
+    if (before.get(_HOST_PARSER), after.get(_HOST_PARSER)) in {
+            (None, _HOST_PARSER_HASH), (_HOST_PARSER_HASH, _IDLE_EXIT_PARSER_HASH)}:
         exceptions.add(_HOST_PARSER)
     if target == 'ReaderDomain':
         if 'project.yml' in changed:

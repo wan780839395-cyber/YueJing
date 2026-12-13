@@ -14,6 +14,7 @@ _DIAGNOSTIC = re.compile(
     r'20\d\d-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}\+\d{4} YueJing\[\d+:\d+\] (?:'
     r'Unbalanced calls to begin/end appearance transitions for '
     r'<YueJing\.ReaderViewController: 0x[0-9a-fA-F]+>\.'
+    r'|\[Process\] 0x[0-9a-fA-F]+ - GPUProcessProxy::gpuProcessExited: reason=IdleExit'
     r'|\[general\] Failed to terminate process: Error Domain=com\.apple\.extensionKit\.errorDomain '
     r'Code=18 "\(null\)" UserInfo=\{NSUnderlyingError=0x[0-9a-fA-F]+ \{Error '
     r'Domain=RBSServiceErrorDomain Code=1 "Client not entitled" '

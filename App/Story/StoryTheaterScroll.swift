@@ -214,6 +214,11 @@ final class StoryTheaterScroll: NSObject, ObservableObject {
         return ReplyAnchor(revision: layoutRevision)
     }
 
+    var canAlignCommittedReply: Bool {
+        guard active, follow.pinned, !follow.dragging, let scroll else { return false }
+        return !scroll.isTracking && !scroll.isDragging && !scroll.isDecelerating
+    }
+
     func startReply(_ anchor: ReplyAnchor?) {
         guard let anchor, anchor.revision == layoutRevision, active, !follow.dragging,
               let scroll, !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
