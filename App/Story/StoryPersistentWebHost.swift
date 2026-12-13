@@ -3866,68 +3866,45 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         nil
     }
 
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptAlertPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @Sendable () -> Void
-    ) {
-        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(); return }
-        StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
-            sessionID: sessionID,
-            presentWhenInteractive: isInteractivePresented,
-            title: "插件提示",
-            message: message,
-            kind: .text,
-            defaultInput: "",
-            okTitle: "好",
-            cancelTitle: "取消"
-        ) { _, _ in
-            completionHandler()
-        })
+    // Use the async WKUIDelegate witnesses so the imported completion block's
+    // actor annotation cannot change whether WebKit sees an optional method.
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async {
+        _ = await dialog(webView, frame, .text, title: "插件提示", message: message)
     }
 
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptConfirmPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
-    ) {
-        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(false); return }
-        StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
-            sessionID: sessionID,
-            presentWhenInteractive: isInteractivePresented,
-            title: "请确认",
-            message: message,
-            kind: .confirm,
-            defaultInput: "",
-            okTitle: "确定",
-            cancelTitle: "取消"
-        ) { accepted, _ in
-            completionHandler(accepted)
-        })
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        let result = await dialog(webView, frame, .confirm, title: "请确认", message: message)
+        return result.accepted
     }
 
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptTextInputPanelWithPrompt prompt: String,
-        defaultText: String?,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
-    ) {
-        guard frame.isMainFrame, webView === self.webView, !tornDown else { completionHandler(nil); return }
-        StoryHostPopupCenter.shared.enqueue(StoryHostPopupRequest(
-            sessionID: sessionID,
-            presentWhenInteractive: isInteractivePresented,
-            title: "请输入",
-            message: prompt,
-            kind: .input,
-            defaultInput: defaultText ?? "",
-            okTitle: "确定",
-            cancelTitle: "取消"
-        ) { accepted, input in
-            completionHandler(accepted ? input : nil)
-        })
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
+        let result = await dialog(webView, frame, .input, title: "请输入", message: prompt,
+                                  defaultInput: defaultText ?? "")
+        return result.accepted ? result.input : nil
+    }
+
+    private func dialog(_ view: WKWebView, _ frame: WKFrameInfo, _ kind: StoryHostPopupRequest.Kind,
+                        title: String, message: String, defaultInput: String = "") async
+        -> (accepted: Bool, input: String?) {
+        guard frame.isMainFrame, view === webView, !tornDown else { return (false, nil) }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: (false, nil)); return }
+                StoryHostPopupCenter.shared.enqueue(.init(
+                    id: id, sessionID: sessionID, presentWhenInteractive: isInteractivePresented,
+                    title: title, message: message, kind: kind, defaultInput: defaultInput,
+                    okTitle: kind == .text ? "好" : "确定", cancelTitle: "取消"
+                ) { accepted, input in
+                    continuation.resume(returning: (accepted, input))
+                })
+            }
+        } onCancel: {
+            Task { @MainActor in StoryHostPopupCenter.shared.cancelRequest(id) }
+        }
     }
 
     // MARK: - State Sync Helpers

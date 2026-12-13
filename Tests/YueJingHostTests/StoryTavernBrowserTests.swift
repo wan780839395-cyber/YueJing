@@ -184,13 +184,16 @@ struct StoryTavernBrowserTests {
         host.isInteractivePresented = true
         host.attach(to: controller.view, interactive: true)
         let web = host.webView
+        let ready = Probe()
         let probe = Probe()
         let center = StoryHostPopupCenter.shared
         // Supply only this inline document, without a story boot or server.
         // Retain the actual UI delegate connected by the production host.
         web.navigationDelegate = nil
+        web.configuration.userContentController.add(ready, name: "dialogReady")
         web.configuration.userContentController.add(probe, name: "testReceipt")
         defer {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "dialogReady")
             web.configuration.userContentController.removeScriptMessageHandler(forName: "testReceipt")
             host.teardown()
             window.isHidden = true
@@ -198,21 +201,29 @@ struct StoryTavernBrowserTests {
         }
         let connected = (web.uiDelegate as? StoryPersistentWebHost) === host
         try #require(connected)
+        // Cold WebContent/GPU process startup and the three dialog round trips
+        // are separate operations. Only start the dialog clock on a live page.
         web.loadHTMLString("""
         <!doctype html><meta charset="utf-8"><script>
+        window.webkit.messageHandlers.dialogReady.postMessage("ready");
+        </script>
+        """, baseURL: nil)
+        let boot = await XCTWaiter.fulfillment(of: [ready.finished], timeout: 60)
+        try #require(boot == .completed)
+        try #require(ready.status == "ready")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        web.evaluateJavaScript("""
         alert("notice");
         const chosen = confirm("continue");
         const response = prompt("name", "initial");
         window.webkit.messageHandlers.testReceipt.postMessage(
           chosen === true && response === "edited" ? "ok" : "wrong response");
-        </script>
-        """, baseURL: nil)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        """, completionHandler: nil)
         for message in ["notice", "continue", "name"] {
             while center.activePopup == nil && probe.status == nil && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            let request = try #require(center.activePopup)
+            let request = try #require(center.activePopup, "WebKit did not present the expected \(message) dialog")
             try #require(request.sessionID == sessionID)
             #expect(request.presentWhenInteractive)
             #expect(request.message == message)

@@ -1888,30 +1888,21 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         func webView(
             _ webView: WKWebView,
             runJavaScriptAlertPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping @Sendable () -> Void
-        ) {
-            completionHandler()
-        }
+            initiatedByFrame frame: WKFrameInfo
+        ) async {}
 
         func webView(
             _ webView: WKWebView,
             runJavaScriptConfirmPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
-        ) {
-            completionHandler(false)
-        }
+            initiatedByFrame frame: WKFrameInfo
+        ) async -> Bool { false }
 
         func webView(
             _ webView: WKWebView,
             runJavaScriptTextInputPanelWithPrompt prompt: String,
             defaultText: String?,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping @MainActor @Sendable (String?) -> Void
-        ) {
-            completionHandler(nil)
-        }
+            initiatedByFrame frame: WKFrameInfo
+        ) async -> String? { nil }
     }
 }
 
