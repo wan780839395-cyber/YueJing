@@ -482,7 +482,7 @@ final class ReadingFlowUITests: XCTestCase {
 
     @MainActor func testStoryWorldLocalPlanBecomesNewsWithoutInventingAScene() {
         withFixture(v1Fixture: "seedStoryPair") { app in
-            let panel = app.descendants(matching: .any)["story.world.panel"].firstMatch
+            let panel = app.descendants(matching: .any)["story.world.panel"]
             let add = app.buttons["story.world.schedule"]
             let recorded = app.descendants(matching: .any)["story.world.recorded"]
             let event = "731908"
@@ -500,14 +500,16 @@ final class ReadingFlowUITests: XCTestCase {
                 let world = app.buttons["story.settings.world"]
                 revealForTap(world, in: app.scrollViews["story.settings.scroll"]); world.tap()
                 XCTAssertTrue(panel.waitForExistence(timeout: 10))
-                let snapshot = app.descendants(matching: .any)["story.world.time"].firstMatch
+                let snapshot = app.staticTexts["story.world.time"]
                 XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
                 XCTAssertFalse(recorded.exists)
             }
-            let confirm = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.world.confirm.")).firstMatch
+            let confirm = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.world.confirm.")).element
             XCTContext.runActivity(named: "本地登记约定，等玩家确认发生") { _ in
                 revealForTap(add, in: panel); add.tap()
-                let field = app.descendants(matching: .any)["story.world.plan.title"].firstMatch
+                // A firstMatch walk queried individual attributes across every
+                // sheet behind the editor. Resolve the unique field in a snapshot.
+                let field = app.textFields["story.world.plan.title"]
                 waitHittable(field); field.tap(); field.typeText(event)
                 let save = app.buttons["story.world.plan.save"]
                 waitHittable(save)
@@ -528,8 +530,8 @@ final class ReadingFlowUITests: XCTestCase {
                 revealForTap(news, in: panel)
                 XCTAssertFalse(recorded.exists)
                 news.tap()
-                let report = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
-                    "story.world.event.", event)).firstMatch
+                let report = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
+                    "story.world.event.", event)).element
                 XCTAssertTrue(report.waitForExistence(timeout: 10))
             }
         }

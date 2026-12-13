@@ -27,7 +27,7 @@ final class EPUBFlowUITests: XCTestCase {
     @MainActor func testEPUBFirstContentVisibleSmoke() {
         withEPUBFixture { app in
             openEPUB("EPUBTest-Illustrated-A", expectedMarker: "EPUB_CH1_START", stage: "open-smoke", app)
-            XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "epub.opening.feedback").firstMatch.exists)
+            XCTAssertFalse(identified("epub.opening.feedback", in: app.descendants(matching: .any)).exists)
             XCTAssertEqual(Self.parseCanvasValue(readerCanvas(app).value as? String ?? "")["path"], "OEBPS/text/ch1.xhtml")
             openSettings(app)
             let scroll = app.scrollViews["reader.settings.scroll"]
@@ -56,7 +56,7 @@ final class EPUBFlowUITests: XCTestCase {
             // One stationary tap in the old excluded bottom band must reveal tools.
             // First explicitly hide the initial tools; never retry center taps to mask failure.
             let bottom = viewport(app).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.94))
-            let exit = app.buttons["reader.exit"]
+            let exit = identified("reader.exit", in: app.buttons)
             let hideDeadline = Date().addingTimeInterval(5)
             waitHittable(exit, expectedID: "reader.exit", timeout: 5, stage: "before-hide")
             viewport(app).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -73,16 +73,16 @@ final class EPUBFlowUITests: XCTestCase {
             XCTAssertEqual(app.buttons["reader.chapter.0"].value as? String, "当前章节")
             // Full filter/clear/locate coverage belongs to the independent directory recovery test.
 
-            let midAnchorChapter = app.buttons["reader.chapter.2"]
+            let midAnchorChapter = identified("reader.chapter.2", in: app.buttons)
             waitHittable(midAnchorChapter, expectedID: "reader.chapter.2")
             midAnchorChapter.tap()
 
             let canvas = readerCanvas(app)
             let movedToChapter2Mid = XCTNSPredicateExpectation(
                 predicate: NSPredicate { _, _ in
-                    guard canvas.exists else { return false }
-                    let value = canvas.value as? String ?? ""
-                    return canvas.label.contains("EPUB_CH2_MID_ANCHOR") &&
+                    guard let state = try? canvas.snapshot() else { return false }
+                    let value = state.value as? String ?? ""
+                    return state.label.contains("EPUB_CH2_MID_ANCHOR") &&
                         value.contains("path=OEBPS/text/ch2.xhtml")
                 },
                 object: nil
@@ -90,7 +90,7 @@ final class EPUBFlowUITests: XCTestCase {
             XCTAssertEqual(waitForPredicates([movedToChapter2Mid], timeout: 15), .completed)
             // Tools must remain hidden after chapter selection, not be revived by loading.
             XCTAssertFalse(app.buttons["reader.exit"].isHittable)
-            XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "epub.opening.feedback").firstMatch.exists)
+            XCTAssertFalse(identified("epub.opening.feedback", in: app.descendants(matching: .any)).exists)
             Self.captureEvidence(app, testName: name, stage: "after-chapter-jump", expectedBook: "EPUBTest-Illustrated-A")
 
             revealToolsIfHidden(for: "reader.tools.directory", app)
@@ -117,7 +117,7 @@ final class EPUBFlowUITests: XCTestCase {
     @MainActor func testEPUBProgressSurvivesExitAndProcessRelaunch() {
         withEPUBFixture { app in
             openEPUB("EPUBTest-Illustrated-A", expectedMarker: "EPUB_CH1_START", stage: "open", app)
-            XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "epub.opening.feedback").firstMatch.exists)
+            XCTAssertFalse(identified("epub.opening.feedback", in: app.descendants(matching: .any)).exists)
             XCTAssertEqual(Self.parseCanvasValue(readerCanvas(app).value as? String ?? "")["layout"], "original")
             selectLayoutMode("阅读器排版", rawValue: "reader", app)
             selectReadingMode("上下滚动", rawValue: "scroll", app)
@@ -129,9 +129,9 @@ final class EPUBFlowUITests: XCTestCase {
             let canvas = readerCanvas(app)
             let ch2Loaded = XCTNSPredicateExpectation(
                 predicate: NSPredicate { _, _ in
-                    guard canvas.exists else { return false }
-                    let value = canvas.value as? String ?? ""
-                    return canvas.label.contains("EPUB_CH2_START") &&
+                    guard let state = try? canvas.snapshot() else { return false }
+                    let value = state.value as? String ?? ""
+                    return state.label.contains("EPUB_CH2_START") &&
                         value.contains("path=OEBPS/text/ch2.xhtml")
                 },
                 object: nil
@@ -171,7 +171,7 @@ final class EPUBFlowUITests: XCTestCase {
             app.launch()
 
             openEPUB("EPUBTest-Illustrated-A", expectedMarker: "EPUB_A_C2_P", stage: "after-relaunch", app)
-            XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "epub.opening.feedback").firstMatch.exists)
+            XCTAssertFalse(identified("epub.opening.feedback", in: app.descendants(matching: .any)).exists)
             let restored = Self.parseCanvasValue(canvas.value as? String ?? "")
             XCTAssertEqual(restored["layout"], "reader", "Layout preference must survive process relaunch")
             XCTAssertEqual(restored["path"], "OEBPS/text/ch2.xhtml")
@@ -269,7 +269,7 @@ final class EPUBFlowUITests: XCTestCase {
                                       scrollView: app.scrollViews.containing(.staticText, identifier: "epub.settings.scopeNote").firstMatch)
             XCTAssertTrue(scope.label.contains("可重排"))
             done.tap()
-            waitHittable(app.buttons["reader.panel.close"], expectedID: "reader.panel.close")
+            waitHittable(identified("reader.panel.close", in: app.buttons), expectedID: "reader.panel.close")
             XCTAssertEqual(app.buttons["epub.settings.group.more"].value as? String, "已选择")
             XCTAssertFalse(scope.exists)
 
@@ -554,12 +554,19 @@ final class EPUBFlowUITests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
     }
 
+    // Stable identifiers can be matched from one hierarchy snapshot. A broad
+    // firstMatch search also requests labels, values and placeholders for WebKit
+    // descendants, even when none of those attributes can identify the control.
+    @MainActor private func identified(_ id: String, in query: XCUIElementQuery) -> XCUIElement {
+        query.matching(NSPredicate(format: "identifier == %@", id)).element
+    }
+
     @MainActor private func viewport(_ app: XCUIApplication) -> XCUIElement {
-        app.descendants(matching: .any).matching(identifier: "reader.viewport").firstMatch
+        identified("reader.viewport", in: app.descendants(matching: .any))
     }
 
     @MainActor private func readerCanvas(_ app: XCUIApplication) -> XCUIElement {
-        app.staticTexts["reader.text.canvas"].firstMatch
+        identified("reader.text.canvas", in: app.staticTexts)
     }
 
     @MainActor private func openEPUB(
@@ -604,15 +611,16 @@ final class EPUBFlowUITests: XCTestCase {
 
     @MainActor private func revealDockControl(_ id: String, _ app: XCUIApplication, deadline: Date,
                                               stage: String = #function, file: StaticString = #filePath, line: UInt = #line) {
-        let button = app.buttons[id]
+        let button = identified(id, in: app.buttons)
         let scroll = app.scrollViews.containing(.button, identifier: id).firstMatch
         var readyInBounds = false
         for _ in 0..<3 {
             guard deadline.timeIntervalSinceNow > 0 else { break }
             let screen = app.windows.firstMatch.frame
             let bounds = scroll.exists ? scroll.frame.intersection(screen) : screen
-            let targetFrame = button.exists ? button.frame : .null
-            if !targetFrame.isNull && button.isHittable && button.isEnabled && bounds.contains(CGPoint(x: targetFrame.midX, y: targetFrame.midY)) {
+            let target = try? button.snapshot()
+            let targetFrame = target?.frame ?? .null
+            if !targetFrame.isNull && target?.isEnabled == true && button.isHittable && bounds.contains(CGPoint(x: targetFrame.midX, y: targetFrame.midY)) {
                 readyInBounds = true
                 break
             }
@@ -629,18 +637,19 @@ final class EPUBFlowUITests: XCTestCase {
     }
 
     @MainActor private func selectSettingsGroup(_ group: String, _ app: XCUIApplication) {
-        let button = app.buttons["epub.settings.group.\(group)"]
+        let button = identified("epub.settings.group.\(group)", in: app.buttons)
         waitHittable(button, expectedID: "epub.settings.group.\(group)")
         button.tap()
-        XCTAssertEqual(button.value as? String, "已选择")
-        XCTAssertTrue(button.isSelected)
+        guard let selected = try? button.snapshot() else { return XCTFail("切换后未找到设置组") }
+        XCTAssertEqual(selected.value as? String, "已选择")
+        XCTAssertTrue(selected.isSelected)
     }
 
     @MainActor private func openSettings(_ app: XCUIApplication, deadline: Date = Date().addingTimeInterval(10)) {
         let id = "reader.tools.settings"
         revealDockControl(id, app, deadline: deadline)
-        app.buttons[id].tap()
-        waitHittable(app.buttons["reader.panel.close"], expectedID: "reader.panel.close")
+        identified(id, in: app.buttons).tap()
+        waitHittable(identified("reader.panel.close", in: app.buttons), expectedID: "reader.panel.close")
     }
 
     @MainActor private func waitDirectoryActive(_ app: XCUIApplication) {
@@ -693,16 +702,16 @@ final class EPUBFlowUITests: XCTestCase {
     @MainActor private func tapDirectory(_ app: XCUIApplication, deadline: Date) {
         let id = "reader.tools.directory"
         revealDockControl(id, app, deadline: deadline)
-        app.buttons[id].tap()
+        identified(id, in: app.buttons).tap()
     }
 
     @MainActor private func openDirectory(_ app: XCUIApplication, deadline: Date = Date().addingTimeInterval(10)) {
         tapDirectory(app, deadline: deadline)
-        waitHittable(app.buttons["reader.panel.close"], expectedID: "reader.panel.close")
+        waitHittable(identified("reader.panel.close", in: app.buttons), expectedID: "reader.panel.close")
     }
 
     @MainActor private func closePanel(_ app: XCUIApplication) {
-        app.buttons["reader.panel.close"].tap()
+        identified("reader.panel.close", in: app.buttons).tap()
         revealDockControl("reader.tools.settings", app, deadline: Date().addingTimeInterval(10))
     }
 
@@ -721,10 +730,11 @@ final class EPUBFlowUITests: XCTestCase {
     // doesn't mean hidden: a title bar, panel or tray in AX means wait, don't toggle.
     @MainActor private func revealToolsIfHidden(for id: String, _ app: XCUIApplication) {
         let view = viewport(app)
-        guard view.exists, !app.buttons[id].exists, !app.buttons["reader.exit"].exists,
-              !app.buttons["reader.panel.close"].exists,
-              !app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "reader.tools.")).firstMatch.exists
-        else { return }
+        let chrome = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ OR identifier == %@ OR identifier == %@ OR identifier BEGINSWITH %@",
+            id, "reader.exit", "reader.panel.close", "reader.tools."
+        ))
+        guard view.exists, chrome.count == 0 else { return }
         view.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
@@ -737,7 +747,7 @@ final class EPUBFlowUITests: XCTestCase {
 
     @MainActor private func exitReader(_ app: XCUIApplication, shelfBook title: String) {
         let deadline = Date().addingTimeInterval(10)
-        let exit = app.buttons["reader.exit"]
+        let exit = identified("reader.exit", in: app.buttons)
         waitHittable(exit, expectedID: "reader.exit", timeout: max(0, deadline.timeIntervalSinceNow))
         exit.tap()
         waitHittable(shelfRow(titled: title, app), expectedID: "shelf row: \(title)", timeout: max(0, deadline.timeIntervalSinceNow))
@@ -747,12 +757,16 @@ final class EPUBFlowUITests: XCTestCase {
     @MainActor private func revealSetting(_ id: String, in query: XCUIElementQuery, _ app: XCUIApplication,
                                           scrollView: XCUIElement? = nil,
                                           stage: String = #function, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
-        let element = query[id]
-        let scroll = scrollView ?? app.scrollViews["reader.settings.scroll"]
+        let element = identified(id, in: query)
+        let scroll = scrollView ?? identified("reader.settings.scroll", in: app.scrollViews)
         for _ in 0..<10 {
-            if element.exists && element.isHittable { break }
+            let visible = element.exists
+            if visible && element.isHittable {
+                if element.isEnabled { return element }
+                break
+            }
             let bounds = scroll.frame
-            let offset = element.exists ? element.frame.midY - bounds.midY : CGFloat.infinity
+            let offset = visible ? element.frame.midY - bounds.midY : CGFloat.infinity
             if abs(offset) <= bounds.height {
                 // A full swipe can fling a nearby row past the opposite edge on SE.
                 // Drag the scroll view's inset, not a setting, and release at rest.
@@ -908,8 +922,9 @@ final class EPUBFlowUITests: XCTestCase {
         selectReadingMode("左右分页", rawValue: "paged", app)
         let initialFrame = view.frame
         view.pinch(withScale: 1.5, velocity: 1.0)
-        XCTAssertEqual(view.frame.size.width, initialFrame.size.width, accuracy: 1.0)
-        XCTAssertEqual(view.frame.size.height, initialFrame.size.height, accuracy: 1.0)
+        let pinchedFrame = view.frame
+        XCTAssertEqual(pinchedFrame.size.width, initialFrame.size.width, accuracy: 1.0)
+        XCTAssertEqual(pinchedFrame.size.height, initialFrame.size.height, accuracy: 1.0)
 
         func coordinate(_ key: String) -> Int {
             Int(Self.parseCanvasValue(canvas.value as? String ?? "")[key] ?? "-1") ?? -1
@@ -939,7 +954,7 @@ final class EPUBFlowUITests: XCTestCase {
 
         revealToolsIfHidden(for: "reader.tools.directory", app)
         openDirectory(app)
-        let chapter3 = app.buttons["reader.chapter.3"]
+        let chapter3 = identified("reader.chapter.3", in: app.buttons)
         waitHittable(chapter3, expectedID: "reader.chapter.3")
         chapter3.tap()
         waitFor {
@@ -970,9 +985,10 @@ final class EPUBFlowUITests: XCTestCase {
         // Cross once with a measured drag, holding at the end to remove inertial overshoot.
         let heading = view.staticTexts.matching(NSPredicate(format: "label == %@", "第三章 EPUB_CH3_START")).firstMatch
         XCTAssertTrue(heading.exists)
-        let distance = heading.frame.minY - view.frame.minY + 8
+        let scrollingFrame = view.frame
+        let distance = heading.frame.minY - scrollingFrame.minY + 8
         XCTAssertGreaterThan(distance, 0)
-        XCTAssertLessThan(distance, view.frame.height - 40)
+        XCTAssertLessThan(distance, scrollingFrame.height - 40)
         let start = view.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.95))
         start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)),
                     withVelocity: .slow, thenHoldForDuration: 0.3)

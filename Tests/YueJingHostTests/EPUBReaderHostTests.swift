@@ -1034,78 +1034,86 @@ struct EPUBReaderHostTests {
 
     @Test func epubRecentBooksReusePagesAcrossSwitchesAndEvictOnlyIdleLRU() async throws {
         try await withHostFixture { fixture in
-            let cache = EPUBWarmRendererCache()
-            defer { cache.discard() }
-            var ids: [String] = []
-            for title in ["Recent A", "Recent B", "Recent C", "Recent D"] {
-                let archive = fixture.root.appendingPathComponent(title + ".epub")
-                try EPUBUITestFixture.writeIllustratedEPUB(to: archive, title: title)
-                ids.append(try await fixture.install(archive).book.id)
-            }
-            @MainActor
-            func openAndClose(_ id: String, expected: EPUBWebViewController? = nil,
-                              root: URL? = nil, changedLayout: Bool = false) async throws -> (EPUBWebViewController, URL) {
-                let model = EPUBReaderViewModel(bookID: id, service: fixture.service,
-                    readingMode: changedLayout ? .paged : .scroll, rendererCache: cache)
-                let controller = model.webView.makeController()
-                if let expected { #expect(controller === expected) }
-                let loads = controller.documentLoadCount
-                controller.onLocatorEvent = { model.handleLocatorEvent($0) }
-                controller.onLoadFailure = { model.handleLoadFailure($0, token: $1) }
-                var actualRoot: URL?
-                try await fixture.withHostedController(controller, preservingParked: true) {
-                    await model.load()
-                    let token = try #require(model.currentToken)
-                    try await waitUntilReady(model: model, expectedToken: token)
-                    #expect(model.openingPerformanceSummary?.contains("reopen-reasons-v1") == true)
-                    if expected != nil {
-                        #expect(model.reader?.openingTimings.metadataReuseReason == .reused)
-                        #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .takeHit)
-                    }
-                    try await waitForChapterWindow(controller, count: 3)
-                    actualRoot = model.reader?.publication.resourceRoot
-                    if let root { #expect(actualRoot == root) }
-                    #expect(controller.documentLoadCount == loads + (expected == nil ? 1 : 0))
-                    #expect(await model.close())
-                    #expect(controller.hasParkedDocument)
-                    #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .retained)
-                }
-                #expect(cache.idleCount <= 3)
-                return (controller, try #require(actualRoot))
-            }
-            let a = try await openAndClose(ids[0])
-            let b = try await openAndClose(ids[1])
-            _ = try await openAndClose(ids[2])
-            #expect(cache.idleCount == 3)
-            NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-            #expect(cache.idleCount == 3) // Background alone does not invalidate content or pages.
-            _ = try await openAndClose(ids[0], expected: a.0, root: a.1, changedLayout: true)
-            #expect(a.0.closedDocumentReuseCount == 1)
-            _ = try await openAndClose(ids[3])
-            #expect(!b.0.hasParkedDocument && cache.evictions >= 1)
-            #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.contains { $0.reason == .evictedCount })
-            let bAgain = try await openAndClose(ids[1], root: b.1)
-            #expect(bAgain.0 !== b.0) // Warm disk recovery after renderer eviction, same resource root.
-            let opening = EPUBReaderViewModel(bookID: ids[1], service: fixture.service,
-                                             readingMode: .scroll, rendererCache: cache)
-            let duringOpen = opening.webView.makeController()
-            #expect(duringOpen === bAgain.0)
-            duringOpen.onLocatorEvent = { opening.handleLocatorEvent($0) }
-            duringOpen.onLoadFailure = { opening.handleLoadFailure($0, token: $1) }
-            cache.discard() // Between take/mount and apply: keep the new route's business callbacks.
-            #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.last?.reason == .explicitDiscard)
-            #expect(duringOpen.onLocatorEvent != nil && duringOpen.onLoadFailure != nil)
-            try await fixture.withHostedController(duringOpen) {
-                await opening.load()
-                let token = try #require(opening.currentToken)
-                try await waitUntilReady(model: opening, expectedToken: token)
-                #expect(duringOpen.documentLoadCount == 2)
-                #expect(await opening.close())
-            }
-            #expect(cache.idleCount == 0)
-            #expect(FileManager.default.fileExists(atPath: b.1.path))
-            try await verifyReopenDiagnostics(fixture: fixture, bookID: ids[0])
+            let firstBook = try await verifyRecentBookSwitches(fixture: fixture)
+            try await verifyReopenDiagnostics(fixture: fixture, bookID: firstBook)
         }
+    }
+
+    // Release the cache, mounted pages and identity witnesses from the LRU
+    // exercise before starting the three independent close-failure scenarios.
+    // The same library, prepared resources and saved positions stay in use.
+    private func verifyRecentBookSwitches(fixture: HostFixture) async throws -> String {
+        let cache = EPUBWarmRendererCache()
+        defer { cache.discard() }
+        var ids: [String] = []
+        for title in ["Recent A", "Recent B", "Recent C", "Recent D"] {
+            let archive = fixture.root.appendingPathComponent(title + ".epub")
+            try EPUBUITestFixture.writeIllustratedEPUB(to: archive, title: title)
+            ids.append(try await fixture.install(archive).book.id)
+        }
+        @MainActor
+        func openAndClose(_ id: String, expected: EPUBWebViewController? = nil,
+                          root: URL? = nil, changedLayout: Bool = false) async throws -> (EPUBWebViewController, URL) {
+            let model = EPUBReaderViewModel(bookID: id, service: fixture.service,
+                readingMode: changedLayout ? .paged : .scroll, rendererCache: cache)
+            let controller = model.webView.makeController()
+            if let expected { #expect(controller === expected) }
+            let loads = controller.documentLoadCount
+            controller.onLocatorEvent = { model.handleLocatorEvent($0) }
+            controller.onLoadFailure = { model.handleLoadFailure($0, token: $1) }
+            var actualRoot: URL?
+            try await fixture.withHostedController(controller, preservingParked: true) {
+                await model.load()
+                let token = try #require(model.currentToken)
+                try await waitUntilReady(model: model, expectedToken: token)
+                #expect(model.openingPerformanceSummary?.contains("reopen-reasons-v1") == true)
+                if expected != nil {
+                    #expect(model.reader?.openingTimings.metadataReuseReason == .reused)
+                    #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .takeHit)
+                }
+                try await waitForChapterWindow(controller, count: 3)
+                actualRoot = model.reader?.publication.resourceRoot
+                if let root { #expect(actualRoot == root) }
+                #expect(controller.documentLoadCount == loads + (expected == nil ? 1 : 0))
+                #expect(await model.close())
+                #expect(controller.hasParkedDocument)
+                #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .retained)
+            }
+            #expect(cache.idleCount <= 3)
+            return (controller, try #require(actualRoot))
+        }
+        let a = try await openAndClose(ids[0])
+        let b = try await openAndClose(ids[1])
+        _ = try await openAndClose(ids[2])
+        #expect(cache.idleCount == 3)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        #expect(cache.idleCount == 3) // Background alone does not invalidate content or pages.
+        _ = try await openAndClose(ids[0], expected: a.0, root: a.1, changedLayout: true)
+        #expect(a.0.closedDocumentReuseCount == 1)
+        _ = try await openAndClose(ids[3])
+        #expect(!b.0.hasParkedDocument && cache.evictions >= 1)
+        #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.contains { $0.reason == .evictedCount })
+        let bAgain = try await openAndClose(ids[1], root: b.1)
+        #expect(bAgain.0 !== b.0) // Warm disk recovery after renderer eviction, same resource root.
+        let opening = EPUBReaderViewModel(bookID: ids[1], service: fixture.service,
+                                         readingMode: .scroll, rendererCache: cache)
+        let duringOpen = opening.webView.makeController()
+        #expect(duringOpen === bAgain.0)
+        duringOpen.onLocatorEvent = { opening.handleLocatorEvent($0) }
+        duringOpen.onLoadFailure = { opening.handleLoadFailure($0, token: $1) }
+        cache.discard() // Between take/mount and apply: keep the new route's business callbacks.
+        #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.last?.reason == .explicitDiscard)
+        #expect(duringOpen.onLocatorEvent != nil && duringOpen.onLoadFailure != nil)
+        try await fixture.withHostedController(duringOpen) {
+            await opening.load()
+            let token = try #require(opening.currentToken)
+            try await waitUntilReady(model: opening, expectedToken: token)
+            #expect(duringOpen.documentLoadCount == 2)
+            #expect(await opening.close())
+        }
+        #expect(cache.idleCount == 0)
+        #expect(FileManager.default.fileExists(atPath: b.1.path))
+        return ids[0]
     }
 
     // MARK: - Helpers
@@ -1153,7 +1161,9 @@ struct EPUBReaderHostTests {
         #expect(timeoutCount == 1)
 
         // Exercise real park/admission and next-open reason propagation, without a private book.
-        for scenario in ["budget", "invalid-state", "process-terminated"] {
+        @MainActor
+        func verifyCloseScenario(_ scenario: String) async throws {
+            print("EPUB_SYNTHETIC_CLOSE scenario=\(scenario)")
             var limits = EPUBWarmRendererCache.Limits()
             if scenario == "budget" { limits.idleEstimatedBytes = 1 }
             let cache = EPUBWarmRendererCache(limits: limits)
@@ -1206,6 +1216,10 @@ struct EPUBReaderHostTests {
             if scenario == "process-terminated" { #expect(next.samples.contains { $0.reason == .processTerminated }) }
             cache.finish(again.generation)
             cache.discard()
+        }
+
+        for scenario in ["budget", "invalid-state", "process-terminated"] {
+            try await verifyCloseScenario(scenario)
         }
     }
 
@@ -1351,6 +1365,13 @@ struct EPUBReaderHostTests {
         }
         if !(model.ready && !model.loading && model.currentToken == expectedToken && positionReady()) {
             print("EPUB_SYNTHETIC_READY_FAILURE expected=\(expectedToken) current=\(String(describing: model.currentToken)) position=\(String(describing: model.currentPosition)) minimumNode=\(String(describing: minimumNode))")
+            #if DEBUG
+            if let page = model.webView.controller {
+                print("EPUB_SYNTHETIC_PHASE phase=\(page.debugReadinessPhase) nav=\(page.debugNavigationOutcome) " +
+                      "configure=\(page.debugConfigureOutcome) locator=\(page.debugLastLocatorKind) " +
+                      "apply=\(page.debugApplyPath) deadline=\(page.lastReadinessFailure != nil) mounted=\(page.viewIfLoaded?.window != nil)")
+            }
+            #endif
         }
         try #require(model.ready && !model.loading && model.currentToken == expectedToken)
         try #require(positionReady())

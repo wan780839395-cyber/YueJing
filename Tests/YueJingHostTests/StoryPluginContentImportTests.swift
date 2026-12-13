@@ -20,9 +20,20 @@ struct StoryPluginContentImportTests {
         #expect(!unrelated && !healthy)
 
         let controller = WKUserContentController()
-        let count = StoryTavernBuiltins.resources.count
+        let common = StoryTavernBuiltins.resources
+        let panel = common + [StoryTavernBuiltins.tokenizerResource, StoryTavernBuiltins.classicResource]
+        @MainActor
+        func requireScripts(_ names: [String], afterForeign: Bool = false) throws {
+            let scripts = controller.userScripts
+            let expected = (afterForeign ? ["/* unrelated */"] : []) + names.map { "// YueJing built-in " + $0 }
+            let headers = scripts.map { String($0.source.prefix(while: { $0 != "\n" })) }
+            try #require(headers == expected)
+            let atStart = scripts.allSatisfy { $0.isForMainFrameOnly && $0.injectionTime == .atDocumentStart }
+            #expect(atStart)
+        }
         let inline = StoryTavernBuiltins.install(into: controller, inline: true)
-        try #require(inline && controller.userScripts.count == count)
+        try #require(inline)
+        try requireScripts(common)
         let original = try #require(controller.userScripts.first)
         // Simulate WebKit returning copies, even on a runtime that normally
         // preserves the original Objective-C wrapper.
@@ -31,14 +42,17 @@ struct StoryPluginContentImportTests {
         controller.removeAllUserScripts()
         controller.addUserScript(copy)
         let upgraded = StoryTavernBuiltins.install(into: controller)
-        try #require(upgraded && controller.userScripts.count == count + 1)
-        StoryTavernBuiltins.install(into: controller)
-        #expect(controller.userScripts.count == count + 1)
+        try #require(upgraded)
+        try requireScripts(panel)
+        let repeated = StoryTavernBuiltins.install(into: controller)
+        try #require(repeated)
+        try requireScripts(panel)
         controller.removeAllUserScripts()
         let foreign = WKUserScript(source: "/* unrelated */", injectionTime: .atDocumentStart, forMainFrameOnly: true)
         controller.addUserScript(foreign)
         let reinstalled = StoryTavernBuiltins.install(into: controller, inline: true)
-        #expect(reinstalled && controller.userScripts.count == count + 1)
+        try #require(reinstalled)
+        try requireScripts(common, afterForeign: true)
         #expect(controller.userScripts.first?.source == foreign.source)
     }
 
