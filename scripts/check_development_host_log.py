@@ -139,5 +139,68 @@ class ConsoleTests(unittest.TestCase):
             attempt()
 
 
+class FailedHostSuiteTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = dict(udid='ID', runtime_version='18.5', architecture='arm64', device_name='phone', physical_device=False)
+        device = dict(deviceId='ID', osVersion='18.5', architecture='arm64', modelName='phone',
+                      platform='iOS Simulator', osBuildNumber='1')
+        config = dict(device=device, passedTests=1, failedTests=1, skippedTests=0, expectedFailures=0)
+        failure = dict(testName='second()', targetName=SPEC['target'], testIdentifierString='FixtureTests/second()',
+                       failureText='Expectation failed: value')
+        self.summary = dict(SUMMARY, result='Failed', passedTests=1, failedTests=1, devicesAndConfigurations=[config],
+                            testFailures=[failure])
+        self.tree = dict(deepcopy(TREE), devices=[device])
+        case = self.tree['testNodes'][0]
+        for _ in range(3):
+            case['result'] = 'Failed'
+            case = case['children'][-1]
+        case.update(result='Failed', children=[dict(name='FixtureTests.swift:42: Expectation failed: value',
+                                                   nodeType='Failure Message', result='Failed')])
+        issue = '✘ Test second() recorded an issue at FixtureTests.swift:42:2: Expectation failed: value'
+        self.log = ('\n'.join(RAW.decode().splitlines()[:3] + [
+            issue, '✘ Test second() failed after 0.1 seconds with 1 issue.',
+            '✘ Suite FixtureTests failed after 1.2 seconds with 1 issue.',
+            '✘ Test run with 2 tests failed after 1.3 seconds with 1 issue.', '** TEST EXECUTE FAILED **'])+'\n').encode()
+        self.cases = [dict(target=SPEC['target'], file=file, name=name, status='unverified',
+                           invocation_status='failed') for file, name in SPEC['pairs']]
+        self.invocation = dict(target=SPEC['target'], status='failed', invocation_started=True,
+                               exit_code=65, timed_out=False, case_timed_out=False,
+                               layers=dict(native_status='failed',
+                                           business=dict(outcome='assertion_failed', first_assertion=dict(line=4, message=issue)),
+                                           export=dict(error=None, sections=dict(summary='readable', tests='readable'))))
+
+    def exclude(self, **edits):
+        args = dict(spec=SPEC, invocation=self.invocation, log=self.log, tree=self.tree,
+                    summary=self.summary, simulator=self.sim, cases=self.cases)
+        return audit.exclude_host_assertion(**{**args, **edits})[1]
+
+    def test_every_case_including_the_passing_sibling_must_run_again(self):
+        blocked = self.exclude()
+        self.assertEqual(blocked['failed_identifier'], 'FixtureTests/second()')
+        self.assertEqual(blocked['log_sha256'], sha256(self.log).hexdigest())
+        self.assertNotIn('executions', blocked)
+        record = {'excluded': {'3': blocked}}
+        audit.require_fresh_exclusions(record, {}, [SPEC])
+        for selected, live in (({'3': blocked['group']}, [SPEC]), ({}, []),
+                               ({}, [groups._spec(SPEC['pairs'][1:])]), ({}, [groups._spec(SPEC['pairs'][:1])])):
+            with self.assertRaises(ValueError):
+                audit.require_fresh_exclusions(record, selected, live)
+
+    def test_exclusion_cannot_cover_an_unexplained_outcome(self):
+        for changes in (dict(exit_code=0), dict(invocation_started=False), dict(case_timed_out=True),
+                        dict(timed_out=True), dict(status='passed'), dict(error='missing'), dict(executions=1)):
+            with self.assertRaises(ValueError):
+                self.exclude(invocation={**self.invocation, **changes})
+        for mutations in (dict(log=RAW), dict(log=self.log + self.log), dict(log=self.log.replace(b'42:2:', b'43:2:')),
+                          dict(log=self.log.replace(b'first() started', b'first() skipped')),
+                          dict(log=self.log.replace(b'first() passed', b'first() failed')),
+                          dict(tree=TREE | {'devices': self.tree['devices']}), dict(simulator={**self.sim, 'udid':'other'}),
+                          dict(summary=dict(self.summary, skippedTests=1)), dict(summary=dict(self.summary, failedTests=2)),
+                          dict(cases=[dict(self.cases[0], status='passed'), self.cases[1]]),
+                          dict(spec=dict(SPEC, kind='ui')), dict(cases=self.cases[:1])):
+            with self.assertRaises(ValueError):
+                self.exclude(**mutations)
+
+
 if __name__ == '__main__':
     unittest.main()

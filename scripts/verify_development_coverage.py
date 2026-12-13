@@ -102,14 +102,18 @@ def archive_receipt(folder, revision, run, partition, branch):
 def checked_runtime(spec, counts, tree, summary, simulator):
     dev.groups.check_result(spec, counts, tree, summary)
     config, = summary['devicesAndConfigurations']
-    device = config['device']
+    require(config['passedTests'] == counts['executions'] and
+            config['expectedFailures'] == config['failedTests'] == config['skippedTests'] == 0,
+            'Wrong result totals')
+    return runtime_identity(config['device'], simulator)
+
+
+def runtime_identity(device, simulator):
     require(device['platform'] == 'iOS Simulator' and device['deviceId'] == simulator['udid']
             and device['osVersion'] == simulator['runtime_version'] and device['osBuildNumber']
             and device['architecture'] == simulator['architecture'] == 'arm64'
-            and device['modelName'] == simulator['device_name'] and simulator['physical_device'] is False
-            and config['passedTests'] == counts['executions'] and
-            config['expectedFailures'] == config['failedTests'] == config['skippedTests'] == 0,
-            'Wrong simulator or result totals')
+            and device['modelName'] == simulator['device_name'] and simulator['physical_device'] is False,
+            'Wrong simulator')
     return {k: device[k] for k in ('platform', 'architecture', 'modelName', 'osVersion', 'osBuildNumber')}
 
 
@@ -151,6 +155,79 @@ def isolate_console_error(spec, invocation, log, tree, summary, simulator, cases
                                 for s in spans])
 
 
+def exclude_host_assertion(spec, invocation, log, tree, summary, simulator, cases):
+    """Account for one completed, failed host suite. No case in this invocation gets credit."""
+    layers = invocation.get('layers', {})
+    business = layers.get('business', {})
+    require(spec['kind'] == 'host' and invocation['target'] == spec['target'] == 'YueJingHostTests'
+            and invocation['status'] == layers.get('native_status') == 'failed'
+            and business.get('outcome') == 'assertion_failed' and invocation['invocation_started'] is True
+            and invocation['exit_code'] == 65 and not invocation['timed_out'] and not invocation['case_timed_out']
+            and not invocation.get('error') and not invocation.get('export_error') and 'executions' not in invocation
+            and layers.get('export') == {'error': None, 'sections': {'summary': 'readable', 'tests': 'readable'}},
+            'Expected a completed host assertion with readable results')
+    for (file, name), row in zip(spec['pairs'], cases, strict=True):
+        require(row['target'] == spec['target'] and row['file'] == file and row['name'] == name
+                and row['invocation_status'] == 'failed' and row['status'] == 'unverified'
+                and name not in dev.inventory.PARAMETERIZED and 'executions' not in row,
+                'Ambiguous or credited case in failed suite')
+    suite, = {Path(file).stem for file, _ in spec['pairs']}
+    expected = {suite+'/'+name+'()' for name in spec['cases']}
+    n = len(expected)
+    config, = summary['devicesAndConfigurations']
+    failure, = summary['testFailures']
+    failed = failure['testIdentifierString']
+    require(n == len(cases) and summary['result'] == 'Failed' and summary['totalTestCount'] == n
+            and all(r['expectedFailures'] == r['skippedTests'] == 0 and r['failedTests'] == 1
+                    and r['passedTests'] == n-1 for r in (summary, config))
+            and tree['devices'] == [config['device']] and failed in expected
+            and failure['targetName'] == spec['target'] and failure['testName'] == failed.split('/')[1]
+            and failure['failureText'].startswith('Expectation failed: '), 'Mismatched assertion summary')
+    node, = tree['testNodes']
+    for kind, owner in [('Test Plan', spec['scheme']), ('Unit test bundle', spec['target']), ('Test Suite', suite)]:
+        require(node['nodeType'] == kind and node['name'] == owner and node['result'] == 'Failed',
+                'Wrong result path for failed suite')
+        if kind != 'Test Suite':
+            node, = node['children']
+    require(Counter(c['nodeIdentifier'] for c in node['children']) == Counter(expected),
+            'Missing, duplicate or unrelated cases in failed suite')
+    for case in node['children']:
+        key = case['nodeIdentifier']
+        require(case['nodeType'] == 'Test Case' and key == suite + '/' + case['name'],
+                'Wrong case identity in failed suite')
+        if key == failed:
+            issue, = case['children']
+            require(case['result'] == issue['result'] == 'Failed' and issue['nodeType'] == 'Failure Message'
+                    and issue['name'].endswith(': ' + failure['failureText']), 'Wrong failure leaf')
+        else:
+            require(case['result'] == 'Passed' and not case.get('children'), 'Additional failure or skip')
+
+    lines = log.decode('utf8').splitlines()
+    first = business['first_assertion']
+    ident = re.escape(failure['testName'])
+    problem = re.fullmatch(r'✘ Test ' + ident + r' recorded an issue at ' + re.escape(suite)
+                           + r'\.swift:(\d+):\d+: (Expectation failed: .+)', first['message'])
+    require(problem and 0 < first['line'] <= len(lines) and lines[first['line']-1] == first['message']
+            and failure['failureText'].split(' - ', 1)[0] == problem[2]
+            and issue['name'] == f"{suite}.swift:{problem[1]}: {failure['failureText']}",
+            'Raw assertion differs from Xcode')
+    failures = [line for line in lines if line.startswith('✘')]
+    require(len(failures) == 4 and failures[0] == first['message']
+            and all(re.fullmatch(r'✘ ' + label + r' failed after [\d.]+ seconds with 1 issue\.', line)
+                    for label, line in zip(('Test '+ident, 'Suite '+re.escape(suite), f'Test run with {n} tests'),
+                                           failures[1:], strict=True))
+            and lines.count('** TEST EXECUTE FAILED **') == 1 and '** TEST EXECUTE SUCCEEDED **' not in lines,
+            'Incomplete native failure events')
+    starts = Counter(x for x in lines if x.startswith('◇ Test ') and x != '◇ Test run started.')
+    passed = Counter(x.partition(' passed after ')[0] for x in lines if x.startswith('✔ Test '))
+    require(starts == Counter('◇ Test ' + k.split('/')[1] + ' started.' for k in expected)
+            and passed == Counter('✔ Test ' + k.split('/')[1] for k in expected-{failed}),
+            'Unexpected host test events in excluded suite')
+    return runtime_identity(config['device'], simulator), dict(
+        group=group_id(spec), log_sha256=sha(log), reason='assertion_failed',
+        failed_identifier=failed, line=first['line'], result_sha256=digest(tree))
+
+
 def audited_partition(base, revision, run, partition, *, history=False):
     """Replay every invocation from the verified archive, never a summary copied from a different run."""
     require(re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('[1-9][0-9]*', run),
@@ -174,7 +251,7 @@ def audited_partition(base, revision, run, partition, *, history=False):
 
         summary = doc('development-summary.json')
         # A failed *current* job can never pass. In an old host job only independent,
-        # intact groups can be candidates after accounting for every collector error.
+        # intact invocations can be considered after accounting for every excluded group.
         review = history and target == 'YueJingUI' and summary['status'] == 'failed'
         excluded = {}
         require(summary['provenance'] == dict(run_attempt='1', source_commit=revision, run_id=run)
@@ -240,8 +317,8 @@ def audited_partition(base, revision, run, partition, *, history=False):
             log = raw(label+'/native.log')
             tree, totals = doc(label+'/xcresult-tests.json'), doc(label+'/xcresult-summary.json')
             if isolate:
-                result, excluded[str(i+1)] = isolate_console_error(
-                    spec, invocation, log, tree, totals, simulator, segment)
+                exclude = exclude_host_assertion if invocation['exit_code'] == 65 else isolate_console_error
+                result, excluded[str(i+1)] = exclude(spec, invocation, log, tree, totals, simulator, segment)
             else:
                 result = check_group(spec, invocation, log, doc(label+'/counts.json'), tree,
                                      totals, simulator, segment)
@@ -452,7 +529,7 @@ def require_fresh_exclusions(record, selected, fresh):
     require(not (set(selected) & set(excluded)), 'Cannot reuse an excluded group')
     live = {group_id(spec) for spec in fresh}
     require(all(row['group'] in live for row in excluded.values()),
-            'A console error requires its entire original group to run again')
+            'Every excluded group requires a complete live rerun')
 
 
 def verify(base, revision, run=None):
