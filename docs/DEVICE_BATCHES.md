@@ -6,6 +6,8 @@
 
 2026-12-14　本地候选为 [story-device-094](BUILD66_DEVICE_PENDING.json)，版本 0.5.4，Build 66。预登记绑定工程版本与[开发计划](../scripts/development_scope.json)的原始字节。离线复核命令为 `python -B scripts/check_device_registry.py --pending docs/BUILD66_DEVICE_PENDING.json`。该文件只给预检使用，没有产品 SHA，不能派发。修改选测清单后重新计算摘要。完整清单含 52 组、1,289 次。首轮编译修复后，预登记对应 41 组、211 次实跑计划及 11 组、1,078 次待核实的历史结果。画布仅纳入组合编译，未计入本次执行。摘要和候选清单见[本地记录](BUILD66_LOCAL.md)。
 
+七条定位用例只用于检查上轮失败，未计入设备计划。已恢复原 52 组，按第三轮应用执行时间分为三个应用分区，业务保留一组实跑。预登记 SHA-256 为 `1f1fd5512a7de67352ccf5ace0180664ebf998bf8815711a8e603f50cd1db0a3`。
+
 最近冻结的是 Build 65 的 `story-device-093`。保留旧批次原文。得到本批真实产品提交后，先按 Git 对象复核计划与预登记，再单独追加新批次。开发验证、冻结和设备构建分别确认。
 
 ## 冻结步骤
