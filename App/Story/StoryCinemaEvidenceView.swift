@@ -132,9 +132,9 @@ struct StoryCinemaEvidenceView: View {
                 Text(summary).font(.caption).foregroundStyle(appearance.secondary)
             }
             .frame(minHeight: 44, alignment: .leading)
+            .accessibilityIdentifier("story.cinema.evidence")
         }
         .tint(appearance.accent)
-        .accessibilityIdentifier("story.cinema.evidence")
     }
 
     private var summary: String {

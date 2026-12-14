@@ -1014,6 +1014,9 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         host.interactiveNoticeHandler = onStatus
         host.interactiveDocumentHandler = nil
         host.attach(to: container, interactive: true)
+        // WebKit exports its own accessibility subtree even under a SwiftUI
+        // overlay. Expose only the form that is currently on screen.
+        container.accessibilityElementsHidden = native
         host.webView.isHidden = native
         coordinator.loading = Task { @MainActor [weak container, weak coordinator] in
             guard let container, !Task.isCancelled, host.interactiveFiles === files,
@@ -1048,6 +1051,7 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         let coordinator = context.coordinator
         let switched = coordinator.native != native
         coordinator.native = native
+        uiView.accessibilityElementsHidden = native
         host.webView.isHidden = native
         if switched, coordinator.ready {
             host.updateOriginalPanelVisibility()

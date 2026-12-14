@@ -4272,9 +4272,12 @@ struct StorySessionTheaterView: View {
         let tail = scrollAnchorHolder.tail
         guard isRouteActive, !tail.follow.dragging else { return }
         tail.jumpToEnd()
-        // Resolve the actual lazy child once, before tracking changes to its
-        // measured height. Subsequent updates never repeat the ID jump.
-        if tail.follow.pinned {
+        // Align the item that measures the last reply and footer together.
+        // A separate lazy footer can retain the height of the previous answer.
+        guard tail.follow.pinned else { return }
+        if let latest = turns.last {
+            proxy.scrollTo(latest.theaterRowID, anchor: .bottom)
+        } else {
             proxy.scrollTo("story.theater.bottom", anchor: .bottom)
         }
     }
@@ -9122,14 +9125,17 @@ struct StoryIndexedTurns: RandomAccessCollection {
                 }.font(.footnote).foregroundStyle(appearance.secondary)
             }
             ForEach(StoryIndexedTurns(turns: turns), id: \.element.theaterRowID) { index, turn in
-                // Retain the measured row but give each answer its own content,
-                // web views and tasks, even when deleting acts renumbers the rest.
-                VStack(alignment: .leading, spacing: 0) {
+                // Keep the last answer and its footer in one measured item. When a
+                // long answer shrinks, the lazy stack cannot recycle the answer
+                // while leaving an independently positioned footer at the old end.
+                // The inner identity still resets per-answer web views and tasks.
+                VStack(alignment: .leading, spacing: 20) {
                     if StoryTurnFoldPolicy.shouldFold(turnPosition: index, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)) {
                         foldedRow(turn).id(turn.id)
                     } else {
                         row(turn).id(turn.id)
                     }
+                    if index == turns.count - 1 { footer() }
                 }
                 // Keep the act heading below the floating controls when jumping.
                 .padding(.top, topInset)
@@ -9137,7 +9143,7 @@ struct StoryIndexedTurns: RandomAccessCollection {
                 .padding(.top, -topInset)
                 .onAppear { onRowAppear(turn) }
             }
-            footer().id("story.theater.bottom")
+            if turns.isEmpty { footer().id("story.theater.bottom") }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: manuallyExpandedTurnIDs)
         .onChange(of: foldRecentLimit) { _ in manuallyExpandedTurnIDs.removeAll() }

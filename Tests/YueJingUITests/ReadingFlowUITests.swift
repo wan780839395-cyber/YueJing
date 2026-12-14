@@ -338,11 +338,13 @@ final class ReadingFlowUITests: XCTestCase {
                 self.waitHittable(old)
                 self.requireGone(final)
                 self.waitHittable(end)
+                XCTAssertLessThanOrEqual(old.frame.maxY, end.frame.minY)
                 self.waitHittable(next)
                 next.tap()
                 self.waitHittable(final)
                 self.requireGone(old)
                 self.waitHittable(end)
+                XCTAssertLessThanOrEqual(final.frame.maxY, end.frame.minY)
             }
             self.storyTailRemainsVisible(in: scroll, app: app)
         }
@@ -499,7 +501,7 @@ final class ReadingFlowUITests: XCTestCase {
             let theater = app.descendants(matching: .any)["story.screen"]
             XCTAssertTrue(theater.waitForExistence(timeout: 10))
             let scroll = theater.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
-            let evidence = scroll.descendants(matching: .any).matching(identifier: "story.cinema.evidence").firstMatch
+            let evidence = scroll.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "本镜依据")).firstMatch
             revealForTap(evidence, in: scroll); evidence.tap()
             let quote = scroll.staticTexts["story.cinema.sourceExcerpt"]
             XCTAssertTrue(quote.waitForExistence(timeout: 10))
@@ -679,13 +681,18 @@ final class ReadingFlowUITests: XCTestCase {
 
     @MainActor func testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch() {
         withFixture(v1Fixture: "pluginSettings") { app in
+            let form = app.scrollViews["story.plugin.options.form"]
             @MainActor func expectSwitch(_ name: String, _ value: String) -> XCUIElement {
-                let control = app.switches.matching(NSPredicate(format: "label == %@", name)).firstMatch
+                // The original document also has a switch with the same label.
+                // Inspect the native row and operate its actual switch, not the label.
+                let control = form.switches.matching(NSPredicate(format: "label == %@", name)).firstMatch
+                let toggle = control.switches.firstMatch
                 let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                     control.exists && control.isHittable && control.isEnabled && control.value as? String == value
+                        && toggle.exists && toggle.isHittable && toggle.isEnabled
                 }, object: nil)
                 XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed, name)
-                return control
+                return toggle
             }
             openPluginSettingsFixture(app)
             expectSwitch("本页波纹", "0").tap()
@@ -789,9 +796,14 @@ final class ReadingFlowUITests: XCTestCase {
             let launch = app.buttons["story.action.tavern"]
             revealSetting(launch, app, in: app.scrollViews.firstMatch); launch.tap()
             let form = app.collectionViews.firstMatch
-            let pure = app.switches["story.cast.pure"].firstMatch
+            let pure = form.switches["story.cast.pure"].firstMatch
             revealForTap(pure, in: form)
-            if (pure.value as? String) == "1" { pure.tap() }
+            if (pure.value as? String) == "1" {
+                let toggle = pure.switches.firstMatch
+                waitHittable(toggle)
+                XCTAssertTrue(toggle.isEnabled)
+                toggle.tap()
+            }
             let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '0'"), object: pure)
             XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
             let picker = app.descendants(matching: .any)["story.config.card.greetingPicker"].firstMatch
@@ -858,7 +870,10 @@ final class ReadingFlowUITests: XCTestCase {
             waitHittable(exit); exit.tap()
             let done = app.buttons["story.cinema.done"]
             waitHittable(done); done.tap()
-            waitHittable(app.buttons["story.session.settings"])
+            // Cinema is nested inside story settings. Leave both sheets in order.
+            let closeSettings = app.navigationBars["故事设置"].buttons["story.settings.done"]
+            waitHittable(closeSettings); closeSettings.tap()
+            waitHittable(settings)
         }
     }
 

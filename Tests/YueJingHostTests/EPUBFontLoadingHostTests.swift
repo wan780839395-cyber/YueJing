@@ -91,6 +91,16 @@ struct EPUBFontLoadingHostTests {
             let token1 = try await reader1.beginNavigation(path: chapterPath)
             let controller1 = EPUBWebViewController()
             try await fixture.withHostedController(controller1) {
+                // Measure the simulator's first WebContent launch separately from
+                // serving the book, decoding the font and waiting for the locator.
+                let start = ContinuousClock.now
+                let mounted = try #require(controller1.webView)
+                try #require(mounted.window != nil)
+                let responsive = try await scriptBool(mounted, "typeof document === 'object' && document.nodeType === 9")
+                try #require(responsive && controller1.documentLoadCount == 0)
+                try #require(controller1.renderedChapterPaths.isEmpty)
+                let opening = ContinuousClock.now
+                print("EPUB_FONT stage=open webContent=\(start.duration(to: opening))")
                 let result1 = try await loadAndAwaitOutcome(
                     controller: controller1,
                     request: EPUBNavigationRequest(
@@ -118,6 +128,7 @@ struct EPUBFontLoadingHostTests {
                 #expect(servedAtReady1.contains(fontPath))
                 #expect(rejectedAtReady1.isEmpty)
 
+                print("EPUB_FONT stage=ready open=\(opening.duration(to: ContinuousClock.now))")
                 let snapshot1 = try await inspectLoadedFontsAndMetrics(in: controller1)
                 try verifyLoadedFontAndMetrics(
                     snapshot: snapshot1,
