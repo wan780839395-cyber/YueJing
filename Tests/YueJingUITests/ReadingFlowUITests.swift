@@ -777,6 +777,9 @@ final class ReadingFlowUITests: XCTestCase {
         openHandFixtureStory(app)
         let settings = app.buttons["story.session.settings"]
         waitHittable(settings)
+        // This fixture opens plain prose. Its offscreen extension runtime
+        // should never come before the settings button in the reading order.
+        XCTAssertFalse(app.webViews.firstMatch.exists, "后台网页不应出现在纯文字剧场的读屏树中")
         settings.tap()
         let workshop = app.buttons["story.settings.extensionsWorkshop"]
         revealForTap(workshop, in: app.scrollViews["story.settings.scroll"])

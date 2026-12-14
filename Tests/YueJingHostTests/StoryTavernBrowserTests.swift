@@ -820,6 +820,16 @@ struct StoryTavernBrowserTests {
         #expect(shared.webView.superview === otherSheet)
         let relinquished = shared.reclaimToBackgroundIfNeeded(temporary: true)
         #expect(relinquished == nil && pool.existingHost(for: id) === shared && shared.webView.superview === theater)
+        // A parked page must not appear in the theater's reading order.
+        // Presenting the original panel must retain that page and expose its controls.
+        let page = shared.webView
+        #expect(theater.accessibilityElementsHidden && !page.isUserInteractionEnabled)
+        shared.isInteractivePresented = true
+        shared.attach(to: otherSheet, interactive: true)
+        #expect(shared.webView === page && page.superview === otherSheet)
+        #expect(!otherSheet.accessibilityElementsHidden && !page.accessibilityElementsHidden && page.isUserInteractionEnabled)
+        _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
+        #expect(page.superview === theater && theater.accessibilityElementsHidden)
     }
 
     @Test func webKitMountsPanelToolsOnProjectedMessagesOnly() async throws {

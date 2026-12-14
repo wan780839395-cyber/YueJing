@@ -11,6 +11,10 @@ extension StoryAutomaticEnvironment {
             settings.enabled = false
             return settings
         }, resolve: { kind, _, fallback in
+            let started = ProcessInfo.processInfo.systemUptime
+            defer {
+                print("STAGE_RESOLVE start=\(started) duration=\(ProcessInfo.processInfo.systemUptime - started) qos=\(Task.currentPriority.rawValue)")
+            }
             guard kind == .memory, let fallback, fallback.endpoint.host == "fixture.invalid",
                   fallback.directStorySend else { throw StoryModelVaultError.directSendNotApproved }
             let defaults = try #require(UserDefaults(suiteName: "StageFixture." + UUID().uuidString))
@@ -32,6 +36,7 @@ func awaitPausedStoryJob(_ service: LibraryService, scheduler: StoryTaskSchedule
     // preparation are different failures. Preserve the original time limits.
     enum Observation: Sendable { case inspect, workerEnded, deadline }
     let began = ContinuousClock.now
+    print("QUEUE_WATCH start=\(ProcessInfo.processInfo.systemUptime) qos=\(Task.currentPriority.rawValue)")
     let (changes, signal) = AsyncStream<Observation>.makeStream()
     let center = NotificationCenter.default
     let token = center.addObserver(forName: StoryTaskScheduler.didChange, object: nil, queue: nil) { note in
@@ -157,6 +162,54 @@ struct StoryAutomaticPublicationTests {
         #expect(joined.last?.turnID == latest.id)
         let fresh = try await prepare(2)
         #expect(fresh.messages.contains { $0.content.contains("SAVED_STAGE") })
+    }
+
+    // Diagnostic run only. The two paths stop before scheduler admission.
+    // Alternate the order on one committed input, both with and without an
+    // immediate reader. Waiting on task.value can promote its effective priority.
+    @Test func phaseProbeComparesPreparationOfOneUnsentStageAtTwoPriorities() async throws {
+        let fixture = try EPUBLibraryFixture()
+        defer { fixture.remove() }
+        let room = try await makeRoom(fixture)
+        let id = room.id
+        defer {
+            StoryWorldJournal.clear(id)
+            StoryCharacterVisualStore.clear(sessionID: id)
+            StoryContinuityLedgerStore.clear(sessionID: id)
+        }
+        let store = fixture.store
+        let (configuration, environment) = try makeEnvironment()
+        let turn = try await fixture.service.writeStoryMessage("船未靠岸。", kind: .assistant, session: room, after: nil)
+        let registered = try await store.registerAutomaticWork(owner: room, turn: turn, rules: [.init(interval: 1)], settings: nil)
+        let batch = try #require(registered)
+        let planner = StoryAutomaticPlanner(batch: batch, store: store, environment: environment, fallback: configuration)
+        let order: [TaskPriority] = [.background, .utility, .utility, .background]
+        for join in [false, true] {
+            for requested in order {
+                let (finished, signal) = AsyncStream<Void>.makeStream()
+                let start = ContinuousClock.now
+                let operation = Task.detached(priority: requested) { () throws -> StoryAutomaticRequest in
+                    defer { signal.finish() }
+                    let began = ContinuousClock.now
+                    let initial = Task.currentPriority.rawValue
+                    let origin = ProcessInfo.processInfo.systemUptime
+                    let open = try await store.currentAutomaticWork(batch)
+                    let read = ContinuousClock.now
+                    guard let first = batch.lead(in: open) else { throw StoryTaskProblem.changed }
+                    let packet = try await planner.next(first, open: open)
+                    let end = ContinuousClock.now
+                    print("STAGE_PROBE origin=\(origin) join=\(join) requested=\(requested.rawValue) actual=\(initial)/\(Task.currentPriority.rawValue) start=\(start.duration(to: began)) read=\(began.duration(to: read)) prepare=\(read.duration(to: end))")
+                    return packet
+                }
+                if !join { for await _ in finished {} }
+                let packet = try await operation.value
+                #expect(packet.purposes == [.memory] && !packet.body.isEmpty)
+                #expect(packet.slots == Set(batch.tickets.map(\.slot)))
+            }
+        }
+        let snapshot = await environment.scheduler.snapshot(sessionID: id, turn: 1)
+        #expect(snapshot.entries.isEmpty && snapshot.textAttempts == 0)
+        #expect(try await fixture.service.pendingStoryAssistance(sessionID: id).map(\.kind) == [.memory])
     }
 
     @Test func automaticReceiptsCannotRestoreInvalidatedSummaries() async throws {
