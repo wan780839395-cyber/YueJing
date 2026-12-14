@@ -268,7 +268,9 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         // A saved auxiliary result can arrive while the player is already
         // back at the menu. Follow that event, not a scan on the next open.
         personChanges = NotificationCenter.default.publisher(for: StoryCharacterVisualStore.peopleDidChange)
-            .compactMap { note -> (UUID, Set<UUID>)? in
+            // Combine runs this transform synchronously on the posting worker.
+            // Only the extracted IDs cross to the main queue for scheduling.
+            .compactMap { @Sendable note -> (UUID, Set<UUID>)? in
                 guard let id = note.object as? UUID, let ids = note.userInfo?["portraitIDs"] as? Set<UUID>,
                       !ids.isEmpty else { return nil }
                 return (id, ids)

@@ -703,10 +703,36 @@ final class ReadingFlowUITests: XCTestCase {
                 inspect.tap()
                 let scroll = app.scrollViews["story.preset.detail"].firstMatch
                 let target = app.switches["story.preset.entry.toggle.14"].firstMatch
-                self.revealForTap(target, in: scroll, timeout: 30)
                 let edit = app.buttons["story.preset.entry.edit.14"]
-                self.revealForTap(edit, in: scroll)
-                self.waitHittable(target)
+                // Travel at normal speed until the lazy row mounts. Stop with both
+                // controls in reach before measuring. Never scroll after the edit.
+                let deadline = Date().addingTimeInterval(30)
+                XCTAssertTrue(scroll.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)))
+                let viewport = scroll.frame
+                while true {
+                    if target.exists {
+                        let y = target.frame.midY
+                        let delta = y - (viewport.minY + viewport.height * 0.4)
+                        if abs(delta) < viewport.height * 0.2 {
+                            XCTAssertTrue(target.isHittable, "预设条目开关未就绪")
+                            XCTAssertTrue(edit.isHittable, "同一条目的编辑入口未就绪")
+                            break
+                        }
+                        guard Date() < deadline else {
+                            XCTFail("预设条目已加载，仍无法同时操作开关与编辑按钮")
+                            break
+                        }
+                        let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: delta > 0 ? 0.85 : 0.25))
+                        let travel = min(abs(delta), viewport.height * 0.6)
+                        let end = start.withOffset(CGVector(dx: 0, dy: delta > 0 ? -travel : travel))
+                        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.15)
+                    } else if Date() < deadline {
+                        scroll.swipeUp()
+                    } else {
+                        XCTFail("未滚动到预设中段")
+                        break
+                    }
+                }
                 return target
             }
             let toggle = openMiddle()
@@ -958,6 +984,7 @@ final class ReadingFlowUITests: XCTestCase {
                 pin.exists && pin.label.contains("取消置顶")
             }, object: nil)
             XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 10), .completed)
+            XCTAssertEqual(app.state, .runningForeground, "置顶的后台保存不应使剧场退出")
             let back = app.navigationBars["桥边旧识"].buttons.matching(
                 NSPredicate(format: "identifier != %@ AND identifier != %@", "story.people.edit", "story.people.done")
             ).element

@@ -28,14 +28,18 @@ extension StoryAutomaticEnvironment {
 /// The next prompt remains free to run before this reader returns.
 func awaitPausedStoryJob(_ service: LibraryService, scheduler: StoryTaskScheduler,
                          sessionID id: UUID, timeout: Duration) async throws -> UUID {
-    let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    // A worker returning before scheduling and a watchdog firing during
+    // preparation are different failures. Preserve the original time limits.
+    enum Observation: Sendable { case inspect, workerEnded, deadline }
+    let began = ContinuousClock.now
+    let (changes, signal) = AsyncStream<Observation>.makeStream()
     let center = NotificationCenter.default
     let token = center.addObserver(forName: StoryTaskScheduler.didChange, object: nil, queue: nil) { note in
-        if note.object as? UUID == id { signal.yield(()) }
+        if note.object as? UUID == id { signal.yield(.inspect) }
     }
     let timer = Task {
         try await Task.sleep(for: timeout)
-        signal.finish()
+        _ = signal.yield(.deadline)
     }
     defer {
         timer.cancel()
@@ -44,20 +48,25 @@ func awaitPausedStoryJob(_ service: LibraryService, scheduler: StoryTaskSchedule
     }
     let reader = Task {
         _ = await service.storySummaryDrafts(sessionID: id)
-        signal.finish()
+        _ = signal.yield(.workerEnded)
     }
     // Subscribe before inspecting the snapshot, including already queued work.
-    signal.yield(())
-    for await _ in changes {
+    signal.yield(.inspect)
+    var reason = "cancelled"
+    for await event in changes {
+        guard case .inspect = event else { reason = String(describing: event); break }
         let snapshot = await scheduler.snapshot(sessionID: id, turn: 1)
         if let job = snapshot.entries.first(where: { $0.phase == .waiting }) {
             #expect(snapshot.paused && snapshot.waiting == 1 && snapshot.textAttempts == 0)
             #expect(job.automatic && job.turn == 1 && job.attempts == 0)
+            print("Paused queue observed in \(began.duration(to: ContinuousClock.now)), purposes: \(job.purposes.map(\.rawValue))")
             return job.id
         }
     }
     let state = await scheduler.snapshot(sessionID: id, turn: 1)
-    Issue.record("No paused job. Scheduler phases: \(state.entries.map(\.phase)), attempts: \(state.textAttempts)")
+    let elapsed = began.duration(to: ContinuousClock.now)
+    let pending = try? await service.pendingStoryAssistance(sessionID: id)
+    Issue.record("No paused job (\(reason), \(elapsed)). Registered: \(pending?.map(\.kind) ?? []), phases: \(state.entries.map(\.phase)), attempts: \(state.textAttempts)")
     await service.cancelStoryAnalyses(sessionID: id)
     await scheduler.pause(false, sessionID: id)
     await reader.value

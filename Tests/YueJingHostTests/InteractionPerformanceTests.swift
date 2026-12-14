@@ -109,6 +109,11 @@ struct InteractionPerformanceTests {
             value.dossier.firstSeenTurn = first
             return value
         }
+        // Install the app's actual subscriber before saving on a worker. Only
+        // the standard store publishes, so isolate this session by UUID.
+        let coordinator = StoryCharacterAutoPortraitCoordinator.shared
+        let id = UUID()
+        defer { StoryCharacterVisualStore.clear(sessionID: id) }
         let queue = StoryFirstPortraitQueue()
         let early = person("摆渡人", 1)
         var next = person("商人", 3), companion = person("船工", 3)
@@ -124,9 +129,15 @@ struct InteractionPerformanceTests {
             sequence.append(sheet.name)
             if sheet.id == early.id {
                 #expect(queue.contains(next.id))
-                var edited = next
-                edited.name = "行商"
-                queue.enqueue([early, edited, companion]) { _ in Issue.record("Second worker started") }
+                do {
+                    let edited = try await Task.detached { [original = next] in
+                        try await Self.pinAndEditAppearance(original, sessionID: id)
+                    }.value
+                    #expect(edited.dossier.isPinned)
+                    queue.enqueue([early, edited, companion]) { _ in Issue.record("Second worker started") }
+                } catch {
+                    Issue.record("Background person save failed: \(error)")
+                }
                 await Task.yield()
                 return // first job ended without a saved portrait
             }
@@ -135,10 +146,36 @@ struct InteractionPerformanceTests {
         await task.value
         #expect(sequence == ["摆渡人", "行商", "船工", "画师"])
         #expect(!queue.contains(next.id))
+        let saved = try #require(StoryCharacterVisualStore.load(sessionID: id).first)
+        #expect(saved.id == next.id && saved.dossier.isPinned && saved.appearanceTokens == "青衣")
+        #expect(coordinator.progress(sessionID: id, id: saved.id) == nil)
         let stopped = queue.enqueue([early, later]) { _ in Issue.record("Cancelled session resumed") }
         queue.cancel()
         await stopped.value
         #expect(!queue.contains(later.id))
+    }
+
+    private nonisolated static func pinAndEditAppearance(_ original: StoryCharacterVisualSheet,
+                                                         sessionID: UUID) async throws -> StoryCharacterVisualSheet {
+        StoryCharacterVisualStore.save([original], sessionID: sessionID)
+        return try await confirmation("Pin and appearance each publish from the storage worker", expectedCount: 2) { didSave in
+            let center = NotificationCenter.default
+            let observer = center.addObserver(forName: StoryCharacterVisualStore.peopleDidChange,
+                                              object: nil, queue: nil) { @Sendable note in
+                guard note.object as? UUID == sessionID else { return }
+                didSave()
+            }
+            defer { center.removeObserver(observer) }
+            var pinned = original
+            pinned.dossier.isPinned = true
+            let first = try StoryCharacterVisualStore.editPerson(sessionID: sessionID, expected: original,
+                                                                   replacement: pinned, turn: 4)
+            var updated = first
+            updated.name = "行商"
+            updated.appearanceTokens = "青衣"
+            return try StoryCharacterVisualStore.editPerson(sessionID: sessionID, expected: first,
+                                                             replacement: updated, turn: 4)
+        }
     }
 
     @Test func handFanFollowsActualTravelAndReversalWithoutProjectingAnotherCard() {
