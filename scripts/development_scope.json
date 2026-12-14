@@ -376,6 +376,29 @@
           "12": "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515",
           "13": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab"
         }
+      },
+      {
+        "source": "fecfa715b6e29626e04b2dc36d601f0b02b2684c",
+        "run_id": "49301528677",
+        "partition": "YueJingUI",
+        "artifact_sha256": "6b44ea60fc7463cd05f042d84157e0285e920f1a72b4cd2a2c6605c9cec0c078",
+        "evidence_sha256": "40319b34fb518e78a8bd2dc1c7013943d34f24d2799b7495cf9697c78f40f672",
+        "groups": {
+          "1": "db872a739ae71f45284b1283879b26a3eceb58beb247addabb920c53557ac2d2",
+          "2": "c885cbbb575e6cb48635aaca5d98384578ba1f81fda94df434e45e4c98bcfcc0",
+          "3": "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de",
+          "4": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "5": "4d27c039dc2de998479b2e0b7605501ab21cd9b223b7661a63e95ed9d7eec9ad",
+          "6": "dc47d6d413cbf13522bec86052f8b2208f4907b5e166aa53c44a35fc73b258aa",
+          "7": "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1",
+          "8": "50c6b9a9bda4057e9da38012f004e0808d54a86f7a5846878c5517d2b1f09a71",
+          "9": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
+          "10": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
+          "11": "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f",
+          "12": "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c",
+          "13": "33c867ecadbb559fe634b0fa42ee6d5261960d5be37daa7d662a376e834d9544",
+          "14": "e91217dd1476e153ff03f36c853f3c2fb57baa42071d94feb02160a402f3a5ee"
+        }
       }
     ],
     "jobs": {
@@ -383,33 +406,19 @@
         17
       ],
       "YueJingUI": [
-        49,
-        13,
-        21,
-        22,
-        28,
-        29,
-        31,
-        33,
-        36,
-        39,
-        41,
-        42,
-        47,
-        51
-      ],
-      "YueJingUI-2": [
-        9,
-        10,
-        18,
         23,
-        24,
-        25,
+        9,
         30,
-        37,
         40,
         45,
-        48,
+        48
+      ],
+      "YueJingUI-2": [
+        18,
+        10,
+        24,
+        25,
+        37,
         50,
         52
       ]
