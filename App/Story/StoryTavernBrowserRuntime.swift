@@ -9602,10 +9602,15 @@ enum StoryTavernBrowserRuntime {
       // Swift receives only presentation data, indices and a revocable per-control ticket.
       function extensionForms(items, aliases, post) {
         const loaded=new Set(), owners=new WeakMap(), declarations=new Map(), tickets=new WeakMap();
-        const choiceIDs=new WeakMap();
+        const choiceIDs=new WeakMap(), tabIDs=new WeakMap();
         const containers='#extensions_settings,#extensions_settings2';
         const selector='input,select,textarea,[role="switch"][aria-checked],[role="checkbox"][aria-checked]';
-        const sensitive='[hidden],[inert],[aria-hidden="true"],[data-private],[data-sensitive],[data-native-settings="off"],[contenteditable="true"],.monaco-editor,.CodeMirror';
+        const protectedNodes='[inert],[data-private],[data-sensitive],[data-native-settings="off"],[contenteditable="true"],.monaco-editor,.CodeMirror';
+        const sensitive='[hidden],[aria-hidden="true"],'+protectedNodes;
+        const blocked=(node,pane)=>{
+          const target=node.closest(sensitive);
+          return !!target && (target!==pane || pane.matches(protectedNodes) || !!pane.parentElement?.closest(sensitive));
+        };
         const scope=value=>['global','preset','card','character','session','chat'].includes(value)?value:null;
         const booleanControl=node=>!node.matches('input,select,textarea') && node.matches('[role="switch"],[role="checkbox"]') &&
           ['true','false'].includes(node.getAttribute('aria-checked')) && !node.querySelector('input,select,textarea') &&
@@ -9618,9 +9623,8 @@ enum StoryTavernBrowserRuntime {
         const names=item=>[...new Set(aliases(item).map(canonical).filter(Boolean))];
         // An alias shared by distinct packages never identifies either of them.
         const possible=name=>items.filter(item=>!item.disabled && !item.library && names(item).includes(canonical(name)));
-        const text=node=>{
-          if(!node)return '';
-          if(node.closest(sensitive))return '';
+        const text=(node,pane)=>{
+          if(!node || blocked(node,pane))return '';
           if(!node.childElementCount)return clean(node.textContent);
           const copy=node.cloneNode(true);
           for(const part of copy.querySelectorAll('script,style,template,input,textarea,select,button,'+sensitive))part.remove();
@@ -9680,7 +9684,7 @@ enum StoryTavernBrowserRuntime {
               childList:true,subtree:true,characterData:true,attributes:true,
               attributeFilter:['style','class','hidden','disabled','readonly','required','checked','selected',
               'value','min','max','step','title','aria-label','aria-hidden','aria-disabled','aria-readonly','aria-checked',
-              'id','name','data-setting','data-extension','data-plugin-id','data-extension-id']
+              'role','aria-selected','aria-controls','aria-labelledby','id','name','data-setting','data-extension','data-plugin-id','data-extension-id']
             });
           }
           document.addEventListener('input',inputChanged,true);
@@ -9695,42 +9699,85 @@ enum StoryTavernBrowserRuntime {
           changed();
           return {refresh:changed,remove:()=>{if(declarations.get(key)===declaration){declarations.delete(key);changed();}}};
         }
-        function visible(node,root) {
-          if(!node.isConnected || node.closest(sensitive))return false;
+        function visible(node,root,pane) {
+          if(!node.isConnected || blocked(node,pane))return false;
           for(let cur=node;cur;cur=cur.parentElement) {
             const style=getComputedStyle(cur);
             if(style.visibility==='hidden' || style.visibility==='collapse' ||
-               (style.display==='none' && !cur.matches('.inline-drawer-content')))return false;
+               (style.display==='none' && cur!==pane && !cur.matches('.inline-drawer-content')))return false;
             if(cur===root)break;
           }
           return true;
         }
         const disabled=node=>node.matches(':disabled') || !!node.closest('[aria-disabled="true"]');
-        function description(node,root,field) {
+        // Use explicit tab relationships or a matching Vue v-show strip.
+        // Never activate a plugin, inspect component data or probe it with clicks.
+        function discoverTabs(root,tabs,panels) {
+          const register=(button,pane,selected)=>{
+            if(!visible(button,root) || (pane && panels.has(pane)))return;
+            const title=clean(button.getAttribute('aria-label') || text(button) || button.title);
+            if(!title || secret.test(title) || privateText.test(title))return;
+            if(!tabIDs.has(button))tabIDs.set(button,'tab-'+(++serial));
+            const tab={id:tabIDs.get(button),title,selected,disabled:disabled(button)};
+            tabs.push(tab);
+            if(pane)panels.set(pane,tab);
+          };
+          for(const strip of root.querySelectorAll('[role="tablist"]')) {
+            const buttons=Array.from(strip.querySelectorAll('[role="tab"]')).filter(n=>n.closest('[role="tablist"]')===strip);
+            const panes=Array.from(root.querySelectorAll('[role="tabpanel"]'));
+            for(const button of buttons) {
+              const id=button.getAttribute('aria-controls');
+              const targets=panes.filter(p=>id?p.id===id:button.id && p.getAttribute('aria-labelledby')===button.id);
+              if(targets.length>1 || (!id && !targets.length))continue;
+              const pane=targets[0];
+              const selected=button.hasAttribute('aria-selected') ? button.getAttribute('aria-selected')==='true':
+                !!pane && visible(pane,root);
+              register(button,pane,selected);
+            }
+          }
+          const strips=new Set(Array.from(root.querySelectorAll('div.cursor-pointer'),n=>n.parentElement));
+          for(const strip of strips) {
+            const buttons=Array.from(strip.children);
+            if(strip===root || buttons.length<2 || !buttons.every(b=>b.matches('div.cursor-pointer') &&
+              !b.matches('[role],[data-command]') && !b.querySelector(selector+',a,button,[data-command]')))continue;
+            let match=null;
+            for(let box=strip.nextElementSibling;box;box=box.nextElementSibling) {
+              if(box.childElementCount!==buttons.length)continue;
+              const panes=Array.from(box.children);
+              const flag=Object.getOwnPropertySymbols(panes[0]).find(k=>k.description==='_vsh');
+              if(!flag || !panes.every(p=>Object.getOwnPropertyDescriptor(p,flag)?.value===(p.style.display==='none')) ||
+                panes.filter(p=>p.style.display!=='none').length!==1)continue;
+              if(match){match=null;break;}
+              match=panes;
+            }
+            if(match)buttons.forEach((button,i)=>register(button,match[i],match[i].style.display!=='none'));
+          }
+        }
+        function description(node,root,field,pane) {
           const aria=key=>(node.getAttribute(key) || '').split(/\s+/).map(id=>{
             const ref=document.getElementById(id);
-            return ref && root.contains(ref) && !ref.closest('[data-private],[data-sensitive]') ? text(ref) : '';
+            return ref && root.contains(ref) && !ref.closest('[data-private],[data-sensitive]') ? text(ref,pane) : '';
           }).filter(Boolean).join(' ');
           let title=clean(field?.label || node.dataset.settingLabel || node.getAttribute('aria-label') ||
-            aria('aria-labelledby') || Array.from(node.labels || [],text).find(Boolean));
+            aria('aria-labelledby') || Array.from(node.labels || [],label=>text(label,pane)).find(Boolean));
           let note=clean(field?.description || node.dataset.description || aria('aria-describedby'));
           // A custom switch commonly uses an empty <label> to paint its track.
           // Use its neighbouring title only when it describes exactly one input.
           for(let box=node.parentElement;box && root.contains(box) && !title;box=box.parentElement) {
             if(box.querySelectorAll(selector).length!==1)break;
             const part=box.querySelector('[class$="--title"],[class*="--title "],.setting-title,.setting-label,[data-setting-title],.label');
-            if(part && !part.closest('[hidden],[data-private],[data-sensitive]')) {
-              title=text(part);
-              if(!note)note=text(box.querySelector('small,.description,.setting-description,[data-description]') || part.nextElementSibling);
+            if(part && !blocked(part,pane)) {
+              title=text(part,pane);
+              if(!note)note=text(box.querySelector('small,.description,.setting-description,[data-description]') || part.nextElementSibling,pane);
             }
             if(box===root)break;
           }
-          if(!title && booleanControl(node))title=text(node);
+          if(!title && booleanControl(node))title=text(node,pane);
           if(!title)title=clean(node.title);
           if(!note && node.title && node.title!==title)note=clean(node.title);
           const parent=node.closest('fieldset,[role="group"],[role="radiogroup"],[data-setting-group]');
           const group=clean(field?.group || parent?.dataset.settingGroup || parent?.getAttribute('aria-label') ||
-            text(parent?.querySelector(':scope > legend')));
+            text(parent?.querySelector(':scope > legend'),pane));
           return {title,note,group};
         }
         function numeric(value) {
@@ -9741,7 +9788,7 @@ enum StoryTavernBrowserRuntime {
         function scan(id) {
           const matches=[...loaded].filter(item=>item.id===id);
           const rows=[], records=new Map();
-          const reply={rows,state:'unavailable'};
+          const panels=new Map(), reply={rows,tabs:[],state:'unavailable'};
           if(matches.length!==1)return {reply,records};
           const item=matches[0];
           const schemas=schemasFor(item);
@@ -9756,10 +9803,14 @@ enum StoryTavernBrowserRuntime {
             const metadata=live.concat(hints.filter(identifies));
             const field=metadata.find(f=>f.element===node || f.id===node.id || f.id===node.dataset.setting) || metadata[0];
             const key=[node.id,node.name,node.dataset.setting,node.getAttribute('autocomplete'),node.placeholder,field?.id].join(' ');
-            if(!visible(node,root) || metadata.some(f=>f.hidden || f.private || f.sensitive) || secret.test(key) ||
+            let pane=node.parentElement;
+            while(pane && pane!==root && !panels.has(pane))pane=pane.parentElement;
+            const tab=panels.get(pane);
+            if(!tab || tab.selected)pane=null;
+            if(!visible(node,root,pane) || metadata.some(f=>f.hidden || f.private || f.sensitive) || secret.test(key) ||
                node.matches('[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete="one-time-code"]'))return null;
-            return {field,key,group:metadata.find(f=>f.id===node.name),
-              disabled:disabled(node) || metadata.some(f=>f.disabled),
+            return {field,key,pane,tab:tab?.id,group:metadata.find(f=>f.id===node.name),
+              disabled:disabled(node) || !!tab?.disabled || metadata.some(f=>f.disabled),
               readOnly:!!node.readOnly || !!node.closest('[aria-readonly="true"]') || metadata.some(f=>f.readOnly),
               reload:node.dataset.requiresReload==='true' || metadata.some(f=>f.requiresReload)};
           }
@@ -9783,6 +9834,7 @@ enum StoryTavernBrowserRuntime {
           if(watch===id)watchedRoots=formRoots;
           const radioSeen=new Set();
           for(const root of formRoots) {
+            discoverTabs(root,reply.tabs,panels);
             const inputs=Array.from(root.querySelectorAll(selector));
             if(root.matches(selector))inputs.unshift(root);
             for(const node of inputs) {
@@ -9794,8 +9846,8 @@ enum StoryTavernBrowserRuntime {
               const kind=ariaSwitch?'toggle':({checkbox:'toggle',radio:'radio','select-one':'select','select-multiple':'multi',
                 number:'number',range:'range',text:'text',textarea:'textarea'})[node.type];
               if(!kind || node.indeterminate)continue;
-              const desc=description(node,root,field);
-              const row={...desc,kind,key,values:[],disabled:info.disabled,
+              const desc=description(node,root,field,info.pane);
+              const row={...desc,kind,key,tab:info.tab,values:[],disabled:info.disabled,
                 scope:scope(field?.scope || node.dataset.settingScope || node.closest('[data-setting-scope]')?.dataset.settingScope),
                 readOnly:info.readOnly,reload:info.reload};
               let choices=[],options=[];
@@ -9806,10 +9858,10 @@ enum StoryTavernBrowserRuntime {
                 if(Array.from(document.getElementsByName(node.name)).some(n=>n.type==='radio' && n.form===node.form && !members.includes(n)))continue;
                 const visibleMembers=members.map(n=>({n,meta:n===node?info:control(n,root)})).filter(m=>m.meta);
                 // A hidden selection cannot safely be cleared by choosing another option.
-                if(members.some(n=>n.checked && !visibleMembers.some(m=>m.n===n)))continue;
+                if(visibleMembers.some(m=>m.meta.tab!==info.tab) || members.some(n=>n.checked && !visibleMembers.some(m=>m.n===n)))continue;
                 choices=visibleMembers.map(m=>m.n);
                 options=visibleMembers.map(({n,meta})=>({
-                  title:description(n,root,meta.field===meta.group?null:meta.field).title,
+                  title:description(n,root,meta.field===meta.group?null:meta.field,meta.pane).title,
                   disabled:meta.disabled || meta.readOnly
                 }));
                 row.title=clean(info.group?.label || node.dataset.groupLabel || desc.group);

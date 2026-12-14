@@ -765,6 +765,20 @@ struct StoryTavernBrowserTests {
         #expect(paths.isEmpty)
     }
 
+    // Reading mounted tabs must not run a tab action. A lazy page appears
+    // only after the user opens it in the original panel.
+    @Test func webKitPluginFormsKeepMountedTabsAndRespectLazyContentAndDependencies() async throws {
+        let paths = try await exercise(Self.tabbedForms, includeDOM: true) { web in
+            let form = try await self.readPluginForm(web, edit: nil)
+            let pages = try #require(form.tabs)
+            #expect(pages.map(\.title) == ["书页", "书签", "手札", "朝", "夕", "霜"])
+            let notes = try #require(pages.first { $0.title == "手札" })
+            #expect(form.rows.first { $0.title == "抄录" }?.tab == notes.id)
+            #expect(form.rows.first { $0.title == "标记" }?.value == "1")
+        }
+        #expect(paths.isEmpty)
+    }
+
     @Test func webKitPluginSettingsRespectLateMountsDeclarationsAndRefusedEdits() async throws {
         let paths = try await exercise(Self.declaredForms, includeDOM: true)
         #expect(paths.isEmpty)
@@ -1729,6 +1743,59 @@ struct StoryTavernBrowserTests {
     root.appendChild(document.createElement('section'));
     await new Promise(resolve=>setTimeout(resolve,100));
     check(count===receipts.length && calls===0,'no idle observation after leaving');
+    """#
+
+    private static let tabbedForms = #"""
+    step='read mounted, inactive and lazy pages';
+    await window.__yjHostDOMReady;
+    let switches=0, edits=0;
+    const root=document.createElement('section');
+    window.mountTabs=()=>{
+      root.id='orchard-47';
+      root.innerHTML=[
+        '<div><div class="cursor-pointer">书页</div><div class="cursor-pointer">书签</div><div class="cursor-pointer">手札</div></div>',
+        '<div>有更新</div><div id="panes">',
+        '<div><label>折角<input type=checkbox></label></div>',
+        '<div><label>标记<input id="mark" type=checkbox></label><label hidden>不要读取<input></label>',
+        '<label style="display:none">作者折叠<input></label><label>颜色<input disabled></label></div>',
+        '<div><label>抄录<input></label><label data-private>内部<input></label></div></div>',
+        '<div role="tablist"><button role="tab" aria-selected="true" aria-controls="morning">朝</button>',
+        '<button role="tab" aria-selected="false" aria-controls="dusk">夕</button>',
+        '<button role="tab" aria-controls="frost">霜</button></div>',
+        '<div id="morning" role="tabpanel"><label>晨曦<input></label></div>',
+        '<div id="dusk" role="tabpanel" hidden aria-hidden="true"><label>夕照<input></label>',
+        '<div aria-hidden="true"><label>不可见<input></label></div><label>密钥<input></label></div>',
+        '<div hidden role="tabpanel"><label>无关<input></label></div>',
+        '<label>通用<input></label>'].join('');
+      const marker=Symbol('_vsh'), panes=Array.from(root.querySelector('#panes').children);
+      const choose=index=>panes.forEach((node,i)=>{node[marker]=i!==index;node.style.display=i===index?'':'none';});
+      choose(0);
+      root.querySelectorAll('.cursor-pointer').forEach((t,i)=>t.onclick=()=>{switches++;choose(i);});
+      root.querySelector('#mark').onchange=()=>{edits++;panes[1].querySelector('[disabled]')?.removeAttribute('disabled');};
+      root.querySelector('[aria-controls="frost"]').onclick=()=>{
+        switches++;
+        root.insertAdjacentHTML('beforeend','<div id="frost" role="tabpanel"><label>晨霜<input></label></div>');
+      };
+      document.getElementById('extensions_settings2').appendChild(root);
+    };
+    const runtime=install({automatic:false,flushSettingsStorage:()=>{}},[],[{id:'orchard-47',name:'枫叶',source:'window.mountTabs()'}]);
+    await runtime.boot();await window.__yjFlushDocumentReady();
+    const query=async edit=>JSON.parse(await window.__yjPluginForm(JSON.stringify({plugin:'orchard-47',edit})));
+    let snap=await query();
+    const row=title=>snap.rows.find(r=>r.title===title);
+    const page=title=>snap.tabs.find(t=>t.title===title);
+    check(snap.tabs?.length===6 && snap.rows.map(r=>r.title).join()==='折角,标记,颜色,抄录,晨曦,夕照,通用','all and only mounted settings');
+    check(!row('通用').tab && row('夕照').tab===page('夕').id && page('书页').selected && !page('书签').selected &&
+      row('颜色').disabled && !row('晨霜') && switches===0 && edits===0,'no implicit actions, privacy and dependencies');
+    const mark=row('标记'), edit={id:mark.id,revision:mark.revision,values:['1']};
+    snap=await query(edit);
+    check(snap.result==='applied' && !row('颜色').disabled && switches===0 && edits===1,'one explicit edit on a mounted inactive page');
+    root.querySelectorAll('.cursor-pointer')[1].click();
+    snap=await query(edit);
+    check(snap.result==='stale' && page('书签').selected && row('标记').values[0]==='1' && edits===1,'original tab sees the edit, stale retry refused');
+    root.querySelector('[aria-controls="frost"]').click();
+    snap=await query();
+    check(row('晨霜').tab===page('霜').id && switches===2,'lazy mounting only on explicit original action');
     """#
 
     private static let interleavedForms = #"""

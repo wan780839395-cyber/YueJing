@@ -29,7 +29,7 @@ def settings_fixture():
     await window.__yjHostDOMReady;
     context.extensionSettings=window.__testPreferences || {};
     const saves=[], flushes=[];
-    context.saveSettingsDebounced=()=>saves.push({wrenLamp:context.extensionSettings.wrenLamp,shoreNote:context.extensionSettings.shoreNote});
+    context.saveSettingsDebounced=()=>saves.push({wrenLamp:context.extensionSettings.wrenLamp,wrenSail:context.extensionSettings.wrenSail,shoreNote:context.extensionSettings.shoreNote});
     const plugin='yj-settings-wren';
     const runtime=install({automatic:false,flushSettingsStorage:()=>flushes.push(localStorage.getItem('panelVisits'))},
                           [],[{id:plugin,name:'苇岸',source:%s}]);
@@ -40,11 +40,12 @@ def settings_fixture():
     let form=await query();
     const field=title=>form.rows.find(row=>row.title===title);
     const lamp='显示岸灯', wave='本页波纹', note='沿岸留言';
-    check(form.state==='ready' && form.rows.length===3 && field(note)?.kind==='text' &&
+    check(form.state==='ready' && form.rows.length===4 && field(note)?.kind==='text' && form.tabs.length===2 &&
+          form.tabs[0].selected && form.tabs[1].title==='小岛' && field('显示远帆').tab===form.tabs[1].id &&
           [lamp,wave].every(title=>field(title)?.kind==='toggle'),'both real form labels');
     check(field(wave).values[0]==='0' && saves.length===0 && flushes.length===0,'passive read did not save');
     if(window.__testPreferences) {
-      check(field(lamp).values[0]==='1' && field(note).values[0]==='ferry','only saved preferences restored');
+      check(field(lamp).values[0]==='1' && field(note).values[0]==='ferry' && field('显示远帆').values[0]==='1','only saved preferences restored');
     } else {
       check(field(lamp).values[0]==='0','new lamp starts off');
       for(const title of [wave,lamp]) {
@@ -68,6 +69,10 @@ def settings_fixture():
       check(form.result==='applied' && field(note).values[0]==='ferry' && saves.length===2,'explicit retry saved');
       form=await query({id:original.id,revision:original.revision,values:['late']});
       check(form.result==='stale' && saves.length===2 && field(wave).note==='留言提交 3 次','old edit cannot overwrite success');
+      const sail=field('显示远帆');
+      form=await query({id:sail.id,revision:sail.revision,values:['1']});
+      check(form.result==='applied' && saves.length===3 && saves[2].wrenSail && form.tabs[0].selected,
+            'inactive page edit persisted without clicking its tab');
     }
     check(calls===0,'form never asked for a model');
     window.__fixtureReceipt=JSON.stringify(saves.at(-1) || {});
@@ -186,13 +191,13 @@ def main():
     if preferences != {"sparrow": {"enabled": False, "mode": "loud"}}:
         raise SystemExit("The original panel did not save its last selection.")
     print("pluginForms · ok")
-    for scenario in ("restoredForms", "declaredForms", "interleavedForms"):
+    for scenario in ("restoredForms", "declaredForms", "interleavedForms", "tabbedForms"):
         receipt = run(executable, page(scenario, preferences if scenario == "restoredForms" else None))
         print(f"{scenario} · {receipt}")
         if receipt != "ok":
             raise SystemExit("Synthetic plugin settings failed")
     saved = run(executable, page("settingsFixture"))
-    if not saved.startswith("{") or json.loads(saved) != {"wrenLamp": True, "shoreNote": "ferry"}:
+    if not saved.startswith("{") or json.loads(saved) != {"wrenLamp": True, "shoreNote": "ferry", "wrenSail": True}:
         raise SystemExit("Simulator fixture form failed: " + saved)
     print("settingsFixture · ok")
     receipt = run(executable, page("settingsFixture", json.loads(saved)))
@@ -201,7 +206,7 @@ def main():
     print("settingsFixture reopened · ok")
     if args.helper_root:
         measure_panel(executable, args.helper_root)
-    print("OFFLINE_PLUGIN_SETTINGS scenarios=6 synthetic=1 native=0 network=0")
+    print("OFFLINE_PLUGIN_SETTINGS scenarios=7 synthetic=1 native=0 network=0")
 
 
 if __name__ == "__main__":

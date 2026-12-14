@@ -1244,12 +1244,12 @@ struct StoryPresetDetailView: View {
 
                 if isEditableEntry {
                     HStack(spacing: 6) {
-                        if isRowSaving {
-                            ProgressView()
-                                .tint(appearance.accent)
-                                .scaleEffect(0.75)
-                                .frame(width: 16, height: 16)
-                        }
+                        Color.clear.frame(width: 16, height: 16)
+                            .overlay {
+                                if isRowSaving {
+                                    ProgressView().tint(appearance.accent).scaleEffect(0.75)
+                                }
+                            }
                         Toggle(
                             "",
                             isOn: Binding(
@@ -2060,15 +2060,18 @@ private struct StoryPresetDiagnosticsCard: View {
         let input = Input(entries: version.entries, rules: version.regexRules,
                           render: blockRenderEnabled, interactive: interactiveBridgeEnabled)
         Group {
-            if let analyzed, analyzed.input == input {
+            // Keep the measured header in the scroll view while rechecking.
+            // Collapsing an expanded sample to a spinner moves the lazy list
+            // under the reader twice for each saved switch or edit.
+            if let analyzed {
+                let updating = analyzed.input != input
                 diagnostics(analyzed.report)
+                    .opacity(updating ? 0 : 1)
+                    .allowsHitTesting(!updating)
+                    .accessibilityHidden(updating)
+                    .overlay(alignment: .topLeading) { if updating { progress } }
             } else {
-                ProgressView("正在检查提示词与正则…")
-                    .font(.subheadline)
-                    .tint(appearance.accent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .yuePaper(appearance)
+                progress
             }
         }
         .task(id: input) {
@@ -2077,6 +2080,15 @@ private struct StoryPresetDiagnosticsCard: View {
             guard !Task.isCancelled else { return }
             analyzed = (input, report)
         }
+    }
+
+    private var progress: some View {
+        ProgressView("正在检查提示词与正则…")
+            .font(.subheadline)
+            .tint(appearance.accent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .yuePaper(appearance)
     }
 
     private nonisolated static func analyze(_ version: StoryPresetVersion, input: Input) async -> StoryPresetCompatibilityReport {

@@ -87,6 +87,21 @@ enum ReadingUITestFixture {
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
         #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "presetTimeline",
+           ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
+            let ids = (0..<32).map { "beacon-\($0)" }
+            var prompts: [[String: Any]] = ids.enumerated().map { index, id in
+                ["identifier": id, "name": "灯塔规则\(index)", "role": "system",
+                 "content": "第\(index)处航标\n" + String(repeating: "沿岸的船只按航标行进。", count: index % 4 + 1)]
+            }
+            prompts.append(["identifier": "chatHistory", "marker": true])
+            let order = (ids + ["chatHistory"]).map { ["identifier": $0, "enabled": true] as [String: Any] }
+            let group: [String: Any] = ["character_id": 100001, "order": order]
+            let document: [String: Any] = ["name": "沿岸合成预设", "prompts": prompts, "prompt_order": [group]]
+            let source = inputs.appendingPathComponent("beacons.json")
+            try JSONSerialization.data(withJSONObject: document).write(to: source)
+            _ = try await service.importStoryPreset(from: source)
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "pluginSettings" {
             try seedSettingsPlugin(session)
             if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
@@ -245,9 +260,18 @@ enum ReadingUITestFixture {
             tools: [], rules: [], scriptSource: #"""
             const root=document.createElement('section');
             root.dataset.pluginId='yj-settings-wren';
-            root.innerHTML='<label>显示岸灯<input type="checkbox"></label><label>本页波纹<input type="checkbox"></label>';
-            const [lamp,wave]=root.querySelectorAll('input');
+            root.innerHTML='<div role="tablist"><button role="tab" aria-selected="true" aria-controls="shore">近岸</button>'+
+              '<button role="tab" aria-selected="false" aria-controls="isle">小岛</button></div>'+
+              '<div id="shore" role="tabpanel"><label>显示岸灯<input type="checkbox"></label><label>本页波纹<input type="checkbox"></label></div>'+
+              '<div id="isle" role="tabpanel" hidden><label>显示远帆<input type="checkbox"></label></div>';
+            const [lamp,wave,sail]=root.querySelectorAll('input');
+            for(const tab of root.querySelectorAll('[role=tab]'))tab.onclick=()=>{
+              for(const other of root.querySelectorAll('[role=tab]'))other.setAttribute('aria-selected',String(tab===other));
+              for(const pane of root.querySelectorAll('[role=tabpanel]'))pane.hidden=pane.id!==tab.getAttribute('aria-controls');
+            };
             const ctx=window.SillyTavern.getContext();
+            sail.checked=ctx.extensionSettings.wrenSail===true;
+            sail.onchange=()=>{ctx.extensionSettings.wrenSail=sail.checked;ctx.saveSettingsDebounced();};
             lamp.checked=ctx.extensionSettings.wrenLamp===true;
             lamp.onchange=()=>{ctx.extensionSettings.wrenLamp=lamp.checked;ctx.saveSettingsDebounced();};
             wave.onchange=()=>window.localStorage.setItem('panelVisits','1');

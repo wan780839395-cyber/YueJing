@@ -32,6 +32,7 @@ struct StoryPluginControl: Decodable, Identifiable, Equatable, Sendable {
     let id: String
     let revision: String
     let kind: Kind
+    let tab: String?
     let title: String
     let note: String
     let group: String
@@ -65,6 +66,14 @@ struct StoryPluginControl: Decodable, Identifiable, Equatable, Sendable {
 }
 
 struct StoryPluginForm: Decodable, Sendable, Equatable {
+    struct Tab: Decodable, Identifiable, Sendable, Equatable {
+        let id: String
+        let title: String
+        let selected: Bool
+        let disabled: Bool
+    }
+
+    let tabs: [Tab]?
     let rows: [StoryPluginControl]
     let state: String
     let result: String?
@@ -407,6 +416,31 @@ struct StoryNativePluginForm: View {
     let appearance: LibraryAppearance
     @ObservedObject var model: StoryPluginFormModel
     let openOriginal: () -> Void
+    @State private var selectedTab: String?
+
+    // Native navigation changes only the rows in this view. The document
+    // keeps its actual active tab, listeners, bindings and unsaved state.
+    private func tabStrip(_ tabs: [StoryPluginForm.Tab], current: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(tabs) { tab in
+                    let active = tab.id == current
+                    Button { selectedTab = tab.id } label: {
+                        Text(tab.title)
+                            .font(.subheadline.weight(active ? .semibold : .regular))
+                            .foregroundStyle(active ? appearance.accent : appearance.foreground)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(appearance.accent.opacity(active ? 0.12 : 0), in: Capsule())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .disabled(tab.disabled)
+                }
+            }
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -431,15 +465,24 @@ struct StoryNativePluginForm: View {
                     }))
                 }
                 if let form = model.form {
-                    if form.rows.isEmpty {
+                    let tabs = form.tabs ?? []
+                    let current = tabs.first { $0.id == selectedTab } ?? tabs.first { $0.selected } ?? tabs.first
+                    let rows = form.rows.filter { $0.tab == nil || $0.tab == current?.id }
+                    if let current {
+                        tabStrip(tabs, current: current.id)
+                    }
+                    if let current, !rows.contains(where: { $0.tab == current.id }) {
+                        Text("「\(current.title)」还没有可直接调整的表单。可在原版面板打开该页，再回来读取。")
+                            .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                    } else if rows.isEmpty {
                         Text(form.emptyMessage)
                             .font(.subheadline)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(16)
                             .yuePaper(appearance)
                     }
-                    ForEach(Array(form.rows.enumerated()), id: \.element.id) { index, row in
-                        if !row.group.isEmpty && (index == 0 || row.group != form.rows[index - 1].group) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if !row.group.isEmpty && (index == 0 || row.group != rows[index - 1].group) {
                             Text(row.group)
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(appearance.accent)
                                 .padding(.top, 6)
@@ -451,14 +494,14 @@ struct StoryNativePluginForm: View {
                         .disabled(model.saving || row.locked)
                     }
                 } else if model.feedback == nil {
-                    ProgressView("正在读取当前标签页…")
+                    ProgressView("正在读取插件设置…")
                 }
                 Button(action: openOriginal) {
                     Label("在原版面板查看所有选项", systemImage: "rectangle.on.rectangle")
                         .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .disabled(model.saving)
-                Text("这里只列出当前标签页能识别的设置。需要切换标签、授权、编辑复杂内容或单独保存时，请使用原版面板。")
+                Text("这里只列出插件已加载且能识别的设置。其他页面、自定义控件、授权和单独保存请使用原版面板。")
                     .font(.footnote).foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

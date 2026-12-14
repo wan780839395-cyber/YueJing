@@ -48,10 +48,17 @@ struct StoryPresetDependencyPanel: View {
         DisclosureGroup(isExpanded: $open) {
             if open {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let report, inspected == input {
-                        details(report)
-                    } else if failed {
+                    if failed {
                         Text("未能完成检查。收起后重新打开可重试。")
+                    } else if let report {
+                        let updating = inspected != input
+                        details(report)
+                            .opacity(updating ? 0 : 1)
+                            .allowsHitTesting(!updating)
+                            .accessibilityHidden(updating)
+                            .overlay(alignment: .topLeading) {
+                                if updating { ProgressView("正在检查声明与本机开关…") }
+                            }
                     } else {
                         ProgressView("正在检查声明与本机开关…")
                     }
@@ -59,8 +66,7 @@ struct StoryPresetDependencyPanel: View {
                 .padding(.top, 8)
                 .yueRevealTransition()
                 .task(id: input) {
-                    guard inspected != input || report == nil else { return }
-                    report = nil
+                    guard failed || inspected != input || report == nil else { return }
                     failed = false
                     do {
                         let value = try await Report.analyze(version, settings: settings)

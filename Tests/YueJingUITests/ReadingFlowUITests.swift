@@ -681,6 +681,72 @@ final class ReadingFlowUITests: XCTestCase {
         revealSetting(story, app, in: app.scrollViews.firstMatch); story.tap()
     }
 
+    // A switch and then a sheet edit must leave this same middle row in
+    // reach without any corrective scroll. Check the saved results on reopen.
+    @MainActor func testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges() {
+        withFixture(v1Fixture: "presetTimeline") { app in
+            @MainActor func openMiddle() -> XCUIElement {
+                let explore = app.buttons["library.tab.explore"]
+                self.waitHittable(explore)
+                explore.tap()
+                let hub = app.buttons["library.planned.entry.aiStory"]
+                self.revealSetting(hub, app, in: app.scrollViews.firstMatch)
+                hub.tap()
+                let config = app.buttons["story.config.open"]
+                self.waitHittable(config)
+                config.tap()
+                let presets = app.buttons["story.config.presets"]
+                self.revealForTap(presets, in: app.scrollViews.firstMatch)
+                presets.tap()
+                let inspect = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.preset.inspect.")).firstMatch
+                self.revealForTap(inspect, in: app.scrollViews.firstMatch)
+                inspect.tap()
+                let scroll = app.scrollViews["story.preset.detail"].firstMatch
+                let target = app.switches["story.preset.entry.toggle.14"].firstMatch
+                self.revealForTap(target, in: scroll, timeout: 30)
+                let edit = app.buttons["story.preset.entry.edit.14"]
+                self.revealForTap(edit, in: scroll)
+                self.waitHittable(target)
+                return target
+            }
+            let toggle = openMiddle()
+            let start = toggle.frame.midY
+            XCTAssertEqual(toggle.value as? String, "1")
+            toggle.tap()
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '0' AND enabled == 1"), object: toggle)
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
+            self.waitHittable(toggle)
+            XCTAssertEqual(toggle.frame.midY, start, accuracy: 2)
+            let edit = app.buttons["story.preset.entry.edit.14"]
+            self.waitHittable(edit)
+            edit.tap()
+            let name = app.textFields["story.preset.entryEditor.name"]
+            self.waitHittable(name)
+            name.tap()
+            name.typeText("R")
+            let savedName = name.value as? String
+            XCTAssertTrue(savedName?.contains("R") == true)
+            let save = app.buttons["story.preset.entryEditor.save"]
+            self.waitHittable(save)
+            save.tap()
+            self.requireGone(name)
+            self.waitHittable(toggle)
+            XCTAssertEqual(toggle.frame.midY, start, accuracy: 2)
+            XCTAssertTrue(toggle.label.contains("R"))
+            XCTAssertEqual(toggle.value as? String, "0")
+            app.terminate()
+            app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+            app.launch()
+            let restored = openMiddle()
+            XCTAssertEqual(restored.value as? String, "0")
+            XCTAssertTrue(restored.label.contains("R"))
+            restored.tap()
+            let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1' AND enabled == 1"), object: restored)
+            XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
+            self.waitHittable(restored)
+        }
+    }
+
     @MainActor private func openPluginSettingsFixture(_ app: XCUIApplication) {
         openHandFixtureStory(app)
         let settings = app.buttons["story.session.settings"]
@@ -764,6 +830,55 @@ final class ReadingFlowUITests: XCTestCase {
             waitHittable(done)
             done.tap()
             waitHittable(app.buttons["story.plugin.options.yj-settings-wren"])
+        }
+    }
+
+    // A player can configure an inactive page, return to the first one and
+    // relaunch. The original page stays untouched throughout native navigation.
+    @MainActor func testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch() {
+        withFixture(v1Fixture: "pluginSettings") { app in
+            let form = app.scrollViews["story.plugin.options.form"]
+            let near = form.buttons["近岸"]
+            let far = form.buttons["小岛"]
+            let sail = form.switches.matching(NSPredicate(format: "label == %@", "显示远帆")).firstMatch
+            let lamp = form.switches.matching(NSPredicate(format: "label == %@", "显示岸灯")).firstMatch
+            let done = app.buttons["story.plugin.panel.done"]
+            @MainActor func expectSail(_ value: String) {
+                let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@ AND enabled == 1", value), object: sail)
+                XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 15), .completed)
+                XCTAssertFalse(lamp.exists)
+            }
+            for pass in 0...1 {
+                openPluginSettingsFixture(app)
+                waitHittable(near)
+                XCTAssertTrue(near.isSelected)
+                XCTAssertEqual(lamp.value as? String, "0")
+                XCTAssertFalse(sail.exists)
+                waitHittable(far)
+                far.tap()
+                expectSail(pass == 0 ? "0" : "1")
+                if pass == 0 {
+                    let toggle = sail.switches.firstMatch
+                    waitHittable(toggle)
+                    toggle.tap()
+                    expectSail("1")
+                    near.tap()
+                    waitHittable(lamp)
+                    XCTAssertEqual(lamp.value as? String, "0")
+                    XCTAssertFalse(sail.exists)
+                    far.tap()
+                    expectSail("1")
+                }
+                waitHittable(done)
+                done.tap()
+                waitHittable(app.buttons["story.plugin.options.yj-settings-wren"])
+                if pass == 0 {
+                    app.terminate()
+                    XCTAssertEqual(app.state, .notRunning)
+                    app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+                    app.launch()
+                }
+            }
         }
     }
 

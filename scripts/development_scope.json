@@ -70,6 +70,34 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst"
+    },
+    {
+      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
+      "name": "webKitPluginFormsKeepMountedTabsAndRespectLazyContentAndDependencies"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch"
+    },
+    {
+      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
+      "name": "webKitPluginControlsShareRealFormEventsWithTheOriginalPanel"
+    },
+    {
+      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
+      "name": "webKitSettingDraftsOnlyClearForTheirConfirmedEdit"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry"
     }
   ],
   "build_timeout_seconds": 900,
