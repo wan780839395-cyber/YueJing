@@ -1364,11 +1364,7 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
         canvasAccessibilityView.accessibilityLabel = text
         // Locator diagnostics are an explicit UI-test protocol, not spoken content.
         #if DEBUG
-        let diagnosticsRequested = EPUBUITestFixture.isRequested
-        #else
-        let diagnosticsRequested = false
-        #endif
-        guard diagnosticsRequested else {
+        guard EPUBUITestFixture.isRequested else {
             canvasAccessibilityView.accessibilityValue = nil
             return
         }
@@ -1382,6 +1378,9 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
             "mode=\(activeRequest?.readingMode.rawValue ?? "scroll")|zoom=\(webView.scrollView.zoomScale)|" +
             "layout=\(activeRequest?.layoutMode.rawValue ?? "original")|" +
             "window=\(renderedChapterPaths.count)|loads=\(documentLoadCount)"
+        #else
+        canvasAccessibilityView.accessibilityValue = nil
+        #endif
     }
 
     private func clearAccessibilityCanvas() {

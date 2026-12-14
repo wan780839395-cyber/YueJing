@@ -233,8 +233,26 @@ public struct StoryCast: Codable, Equatable, Sendable {
         return Self.renderIdentities(text, player: player, name: name)
     }
 
+    private static let greetingTokens = try? NSRegularExpression(
+        pattern: #"\{\{\s*(user|char)\s*\}\}|<(user|char|bot)>"#, options: .caseInsensitive)
+
+    /// Map an insertion point back to the user's greeting template, never into
+    /// a variable name. The caller verifies the fully rendered result as well.
+    func greetingOffset(_ displayed: Int, in raw: String) -> Int? {
+        let input = raw as NSString
+        var offset = displayed
+        for match in Self.greetingTokens?.matches(in: raw, range: NSRange(location: 0, length: input.length)) ?? [] {
+            if offset <= match.range.location { break }
+            let replacement = renderGreeting(input.substring(with: match.range), originalIdentities: true)
+            let length = replacement.utf16.count
+            if offset < match.range.location + length { return nil }
+            offset += match.range.length - length
+        }
+        return (0...input.length).contains(offset) ? offset : nil
+    }
+
     static func renderIdentities(_ text: String, player: String, name: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\{\{\s*(user|char)\s*\}\}|<(user|char|bot)>"#, options: .caseInsensitive) else { return text }
+        guard let regex = greetingTokens else { return text }
         let input = text as NSString
         let result = NSMutableString(string: text)
         for match in regex.matches(in: text, range: NSRange(location: 0, length: input.length)).reversed() {

@@ -116,6 +116,56 @@ struct StoryPeopleTests {
         }
     }
 
+    @Test func unclassifiedLegacyCardsOpenWithoutChangingThePartyOrUncoveringSecrets() throws {
+        let sessionID = UUID()
+        let story = session(.init(), id: sessionID)
+        let old = try JSONDecoder().decode(Sheet.self, from: Data(#"{"name":"桥边旧识","aliases":["折柳"]}"#.utf8))
+        let namesake = Sheet(name: old.name)
+        var hidden = Sheet(name: "未登场")
+        hidden.dossier.isKnown = false
+        var duplicate = hidden
+        duplicate.dossier.isKnown = true
+        duplicate.dossier.isPinned = true
+        var archived = Sheet(name: "收纳")
+        archived.dossier.isArchived = true
+        var deceased = Sheet(name: "故人")
+        deceased.dossier.life = .deceased
+        deceased.dossier.isPinned = true
+        let raw = [old, namesake, old, hidden, duplicate, archived, deceased]
+        let sheets = StoryPeople.project(session: story, sheets: raw)
+        let deck = StoryPeople.handSelection(sheets)
+        #expect(deck.scope(preference: nil) == .collection)
+        #expect(deck.scope(preference: "common") == .common)
+        #expect(deck.cardCount(preference: nil) == 3)
+        #expect(deck.cardCount(preference: "common") == 1)
+        #expect(StoryPeople.handSelection([archived, deceased, hidden]).cardCount(preference: nil) == 1)
+        #expect(deck.common.map(\.id) == [sessionID])
+        #expect(deck.others.map(\.id) == [old.id, namesake.id])
+        #expect(deck.others.first == old)
+        #expect(deck.others.allSatisfy { $0.dossier.presence == .unknown && $0.dossier.companionship == .none })
+        #expect(StoryPeople.handSelection([hidden, duplicate, archived, deceased]).others.isEmpty)
+        #expect(StoryPeople.handSelection([archived, deceased]).scope(preference: nil) == .common)
+        #expect(StoryPeople.HandScope.preferenceKey(sessionID: sessionID) != StoryPeople.HandScope.preferenceKey(sessionID: UUID()))
+        var changed = old
+        changed.dossier.isPinned = true
+        let pinned = StoryPeople.handSelection([changed, namesake])
+        #expect(pinned.scope(preference: nil) == .common)
+        #expect(pinned.scope(preference: "collection") == .collection)
+        #expect(pinned.common.map(\.id) == [old.id])
+        #expect(pinned.others.map(\.id) == [namesake.id])
+        var query = StoryPersonQuery()
+        query.shelf = .hand
+        let directory = StoryPersonDirectory(sheets: [changed, namesake, hidden, duplicate, archived, deceased])
+        #expect(directory.results(query).map(\.id) == [old.id])
+        changed.dossier.life = .missing
+        changed.dossier.isPinned = false
+        changed.dossier.presence = .present
+        #expect(StoryPeople.handScope(for: changed) == .collection)
+        changed.dossier.life = .deceased
+        #expect(StoryPeople.handScope(for: changed) == nil)
+        #expect(StoryPeople.handScope(for: hidden) == nil)
+    }
+
     @Test func commonHandDeduplicatesCardsAndDistinguishesRumorDeathAndReturn() throws {
         let hero = Sheet(name: "行舟", isProtagonist: true)
         var companion = Sheet(name: "云客", referenceImagePath: "fixture-portrait")
@@ -365,6 +415,12 @@ struct StoryPeopleTests {
         let directory = StoryPersonDirectory(sheets: people)
         #expect(directory.count == 3_000 && directory.groups.count == 30)
         #expect(StoryPeople.hand(people).map(\.id) == [people[2048].id])
+        let hand = StoryPeople.handSelection(people)
+        #expect(hand.others.count == 2_999)
+        #expect(hand.cardCount(preference: nil) == 2)
+        #expect(hand.cardCount(preference: "collection") == 3_001)
+        #expect(hand.others.first?.id == people.first?.id)
+        #expect(hand.others.last?.id == people.last?.id)
         var query = StoryPersonQuery()
         #expect(directory.results(query).first?.name == "旅人0")
         query.sort = .firstSeen

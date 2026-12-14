@@ -112,6 +112,8 @@ struct StoryPeopleSheet: View {
         NavigationStack(path: $path) {
             StoryPeopleList(model: model)
                 .navigationTitle("人物册")
+                .toolbarBackground(model.appearance.page, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -149,8 +151,8 @@ private struct StoryPeopleList: View {
     var body: some View {
         let search = Search(source: model.snapshot?.id, query: query)
         VStack(spacing: 0) {
-            controls
-            if let current = model.snapshot, displayed?.source == current.id {
+            controls(for: search)
+            if let current = model.snapshot, displayed == search {
                 results(current)
             } else {
                 ProgressView("整理人物册").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -172,7 +174,7 @@ private struct StoryPeopleList: View {
         }
     }
 
-    private var controls: some View {
+    private func controls(for search: Search) -> some View {
         VStack(spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -213,8 +215,8 @@ private struct StoryPeopleList: View {
                 .padding(.horizontal, 16)
             }
             .accessibilityIdentifier("story.people.shelves")
-            HStack {
-                Text(displayed?.source == model.snapshot?.id ? "\(entries.count) 人" : "整理中")
+            StoryFittingRow {
+                Text(displayed == search ? "\(entries.count) 人" : "整理中")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .accessibilityIdentifier("story.people.count")
                 Spacer(minLength: 4)

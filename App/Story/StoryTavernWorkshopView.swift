@@ -204,7 +204,7 @@ enum StoryDeclarativePluginSettings {
     }
 
     static func enabledPlugins(defaults: UserDefaults = .standard) -> [StoryDeclarativePluginSpec] {
-        loadAll(defaults: defaults).filter(\.enabled)
+        StoryDeclarativePluginStorage.loadEnabled(defaults: defaults)
     }
 
     @MainActor static func change(_ plugin: StoryDeclarativePluginSpec, enabled: Bool?,
@@ -226,7 +226,14 @@ enum StoryDeclarativePluginSettings {
 
     static func mayOpen(_ plugin: StoryDeclarativePluginSpec) -> Bool {
         guard plugin.enabled, let source = plugin.scriptSource, !source.isEmpty else { return false }
-        return enabledPlugins().contains { $0.id == plugin.id && $0.scriptSource == source }
+        return StoryDeclarativePluginStorage.loadEnabled(matching: plugin.id).contains {
+            $0.scriptSource?.utf8.elementsEqual(source.utf8) == true
+        }
+    }
+
+    // Called from SwiftUI actions. Hydrating a script can involve file IO.
+    nonisolated static func canOpenInstalledScript(_ plugin: StoryDeclarativePluginSpec) async -> Bool {
+        !Task.isCancelled && mayOpen(plugin)
     }
 
     static func loadSuiteMap(defaults: UserDefaults = .standard) -> [String: String] {
@@ -1959,7 +1966,8 @@ struct StoryPluginListView: View {
         .sheet(item: $activeScriptWebViewPlugin) { plugin in
             StoryInstalledPluginPanel(
                 sessionID: sessionID, plugin: plugin, service: service, appearance: appearance,
-                buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? []
+                buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? [],
+                reviewed: reviewedInstallations[plugin.id]
             )
         }
         .sheet(item: $rollbackPlugin) { current in
@@ -2177,6 +2185,7 @@ struct StoryPluginListView: View {
                 .buttonStyle(YuePressStyle())
 
                 HStack(spacing: 16) {
+                    Text("启用").font(.footnote).foregroundStyle(appearance.secondary)
                     Toggle(
                         "",
                         isOn: Binding(
@@ -2326,6 +2335,10 @@ struct StoryPluginListView: View {
                     Text("自选库启用后可读写常驻网页，并优先于同名内置库。手动的独立脚本面板只加载内置库。")
                         .font(.caption2).foregroundStyle(appearance.secondary)
                 } else if hasScriptSource {
+                    if workshopOffer == nil {
+                        StoryPluginSettingsLink(plugin: plugin, reviewed: reviewedInstallations[plugin.id],
+                                                sessionID: sessionID, service: service, appearance: appearance)
+                    }
                     Text(StoryDeclarativePluginSettings.scriptNotice)
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
@@ -2351,10 +2364,10 @@ struct StoryPluginListView: View {
                                 .accessibilityIdentifier("story.tavern.plugins.imported.button.\(plugin.id).\(btnName)")
                             }
                             Button {
-                                guard StoryDeclarativePluginSettings.mayOpen(plugin) else { return }
+                                guard workshopOffer == nil else { return }
                                 activeScriptWebViewPlugin = plugin
                             } label: {
-                                Label("打开脚本面板", systemImage: StorySafeSymbol.resolved("terminal.fill", fallback: "curlybraces"))
+                                Label("原版面板", systemImage: StorySafeSymbol.resolved("terminal.fill", fallback: "curlybraces"))
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(appearance.accent)
                                     .padding(.horizontal, 8)
@@ -2364,6 +2377,7 @@ struct StoryPluginListView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(YuePressStyle())
+                            .disabled(workshopOffer != nil)
                             .accessibilityIdentifier("story.tavern.plugins.imported.panel.\(plugin.id)")
                         }
                     }
@@ -2390,7 +2404,9 @@ struct StoryPluginListView: View {
 
     @MainActor
     private func runPluginScriptButton(_ buttonName: String, plugin: StoryDeclarativePluginSpec) async {
-        guard StoryDeclarativePluginSettings.mayOpen(plugin) else { return }
+        let reviewed = reviewedInstallations[plugin.id]
+        guard await StoryDeclarativePluginSettings.canOpenInstalledScript(plugin), !Task.isCancelled,
+              reviewed == StoryDeclarativePluginSettings.installationIDs[plugin.id] else { return }
         if let sessionID {
             guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
                   host.triggerScriptButton(name: buttonName) else {
@@ -3073,6 +3089,7 @@ struct StoryXiaoBaiXSettingsView: View {
     @State private var importedPlugins: [StoryDeclarativePluginSpec] = []
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
     @State private var activeScriptPlugin: StoryDeclarativePluginSpec?
+    @State private var reviewedInstallations: [String: UUID] = [:]
     @State private var regexRules: [StoryRegexRecord] = []
     @State private var sessionTitle: String?
 
@@ -3170,10 +3187,12 @@ struct StoryXiaoBaiXSettingsView: View {
         .sheet(item: $activeScriptPlugin) { plugin in
             StoryInstalledPluginPanel(
                 sessionID: sessionID, plugin: plugin, service: service, appearance: appearance,
-                buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? []
+                buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? [],
+                reviewed: reviewedInstallations[plugin.id]
             )
         }
         .task {
+            let revisions = StoryDeclarativePluginSettings.installationIDs
             let localSnapshot = await Task.detached(priority: .userInitiated) {
                 let plugins = StoryDeclarativePluginSettings.loadAll()
                 let metadata = StoryDeclarativePluginSettings.loadMetadataMap()
@@ -3184,6 +3203,8 @@ struct StoryXiaoBaiXSettingsView: View {
                 return (plugins, metadata, summaryModel, textProfiles)
             }.value
             guard !Task.isCancelled else { return }
+            guard revisions == StoryDeclarativePluginSettings.installationIDs else { return }
+            reviewedInstallations = revisions
             importedPlugins = localSnapshot.0
             pluginMetadataMap = localSnapshot.1
             activeSummaryModelName = localSnapshot.2
@@ -3225,6 +3246,10 @@ struct StoryXiaoBaiXSettingsView: View {
                     .foregroundStyle(appearance.secondary)
             } else {
                 ForEach(scriptPlugins) { plugin in
+                    if !StoryTavernLibrary.isLibrary(plugin.id) {
+                        StoryPluginSettingsLink(plugin: plugin, reviewed: reviewedInstallations[plugin.id],
+                                                sessionID: sessionID, service: service, appearance: appearance)
+                    }
                     StoryFittingRow(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(plugin.name)
@@ -3238,7 +3263,8 @@ struct StoryXiaoBaiXSettingsView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Button {
-                            guard StoryDeclarativePluginSettings.mayOpen(plugin) else { return }
+                            guard reviewedInstallations[plugin.id] == StoryDeclarativePluginSettings.installationIDs[plugin.id],
+                                  StoryDeclarativePluginSettings.mayOpen(plugin) else { return }
                             activeScriptPlugin = plugin
                         } label: {
                             Text("打开脚本面板")

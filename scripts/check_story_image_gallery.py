@@ -22,6 +22,8 @@ SHOT = (DOMAIN / "StoryCinemaShot.swift").read_text(encoding="utf8")
 DIRECTOR = (DOMAIN / "StoryIllustrationDirector.swift").read_text(encoding="utf8")
 GUIDANCE = (DOMAIN / "StorySceneBrief.swift").read_text(encoding="utf8")
 RETAKES = (APP / "StoryCinemaRetakeSheet.swift").read_text(encoding="utf8")
+EVIDENCE = (APP / "StoryCinemaEvidenceView.swift").read_text(encoding="utf8")
+DIRECT = (DOMAIN / "StoryDirectCinema.swift").read_text(encoding="utf8")
 
 
 class ImageGalleryOffline(unittest.TestCase):
@@ -133,7 +135,17 @@ class ImageGalleryOffline(unittest.TestCase):
         self.assertIn("StoryImageGalleryArchive.styleReferencePath", SHOT)
         self.assertIn("take: row.take", ARCHIVE)
         self.assertIn("imageIndex: scene.imageIndex", ARCHIVE)
-        self.assertIn("StoryCinemaReceiptLine(", VARIANTS)
+        # Both entry points must expose the saved take, including the actual
+        # receipt. Layout and nesting within the shared component can change.
+        for view, prompt in [(VARIANTS, "submitted: item.prompt"), (CARDS, "submitted: submitted")]:
+            self.assertIn("StoryCinemaEvidenceView(", view)
+            self.assertIn(prompt, view)
+        self.assertIn("StoryCinemaReceiptLine(take: take", EVIDENCE)
+        self.assertIn("take.receipt.summary", RETAKES)
+        self.assertIn("take.receipt.sent", RETAKES)
+        self.assertIn("take.labels.enumerated()", RETAKES)
+        self.assertIn("evidence.excerpt(in: submitted)", EVIDENCE)
+        self.assertIn("story.cinema.correctShot", EVIDENCE)
         self.assertIn("StoryCinemaRetakeMenu(", VARIANTS)
         self.assertIn("StoryCinemaReferencePurpose.allCases", RETAKES)
         self.assertIn("StoryPortraitFiles.renderPhoto(", RETAKES)
@@ -143,6 +155,23 @@ class ImageGalleryOffline(unittest.TestCase):
         self.assertIn("!assigned.contains(person.id)", SHOT)
         self.assertIn("generationStatuses[key] = .cancelled", GALLERY)
         self.assertIn("sequentialTail[sessionID]", GALLERY)
+
+    def test_direct_prose_is_composed_once_below_both_callers(self):
+        self.assertIn("StoryDirectCinema.resolve(", SHOT)
+        self.assertIn("store.directCinemaPage(", SHOT)
+        self.assertIn("display: display", GALLERY)
+        self.assertIn("display: cinemaDisplay", CARDS)
+        self.assertIn("source.identifies(current)", DIRECT)
+        self.assertIn("source.contentDigest == current.contentDigest", DIRECT)
+        self.assertIn("StoryInlineImageGuidance.directTag(", DIRECT)
+        self.assertIn("StoryShotOrder(", DIRECT)
+        self.assertNotIn("StoryModelTransport", DIRECT + SHOT)
+        self.assertNotIn("StoryImageGenerator.generate", DIRECT + EVIDENCE)
+        self.assertEqual(SHOT.count("StoryImageGenerator.generateDetailed("), 1)
+        self.assertNotIn("StoryCinemaScope", GUIDANCE)
+        self.assertIn("submitted: delivery.submittedPrompt", SHOT)
+        self.assertIn("StoryCinemaEvidence?", SHOT)
+        self.assertIn("StoryCinemaScope.load() != direct.scope", SHOT)
 
     def test_direct_selection_precedes_any_model_lookup(self):
         region = DIRECTOR.split("private static func direct(", 1)[1].split("public static func skipReason", 1)[0]

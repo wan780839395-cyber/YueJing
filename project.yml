@@ -47,13 +47,17 @@ targets:
         product: ZIPFoundation
     settings:
       base:
+        # These three Swift targets provide no App Intents or shortcut metadata.
+        LM_SKIP_METADATA_EXTRACTION: YES
+        # ReaderDomain imports the C module internally. Consumers resolve the map, only ReaderDomain links it.
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/CWOFF2"'
         # The isolated-world calls use WebKit's public ObjC refined entry points.
         # Remove unused autolinked overlays; binary validation still rejects imports.
         OTHER_LDFLAGS: '$(inherited) -Wl,-dead_strip_dylibs'
         PRODUCT_NAME: YueJing
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.app
-        MARKETING_VERSION: "0.5.3"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "0.5.4"
+        CURRENT_PROJECT_VERSION: "66"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
@@ -74,6 +78,7 @@ targets:
       - path: Sources/TXTCore
     settings:
       base:
+        LM_SKIP_METADATA_EXTRACTION: YES
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.txtcore
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
@@ -116,6 +121,7 @@ targets:
         product: ZIPFoundation
     settings:
       base:
+        LM_SKIP_METADATA_EXTRACTION: YES
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.reader-domain
         SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/CWOFF2"'
         OTHER_LDFLAGS: "$(inherited) -lCWOFF2 -lc++"
@@ -138,6 +144,7 @@ targets:
         product: ZIPFoundation
     settings:
       base:
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/CWOFF2"'
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.reader-domain.tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: ""
@@ -171,6 +178,7 @@ targets:
         product: ZIPFoundation
     settings:
       base:
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/CWOFF2"'
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.host-tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/YueJing.app/YueJing"
@@ -216,6 +224,7 @@ targets:
       - target: TXTCore
     settings:
       base:
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/CWOFF2"'
         PRODUCT_BUNDLE_IDENTIFIER: dev.yuejing.canvas-tests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/YueJing.app/YueJing"
@@ -274,6 +283,7 @@ schemes:
         YueJingHostTests: [test]
         YueJingUITests: [test]
         YueJingEPUBUITests: [test]
+        YueJingCanvasTests: [test]
     test:
       config: Debug
       environmentVariables:

@@ -10,10 +10,12 @@ const browser=read('App/Story/StoryTavernBrowserRuntime.swift');
 const host=read('App/Story/StoryPersistentWebHost.swift');
 const rewrite=read('Sources/ReaderDomain/StoryTavernLiveImport.swift');
 const runtimeJS=new vm.Script(browser.split('static let javascript = #"""')[1].split('"""#')[0]);
+const receipt=host.indexOf('const phaseResult=');
+const boot=host.indexOf('let bootPromise;',receipt);
 const start=host.indexOf('window.__stDispatchHostPhase = async function');
 const end=host.indexOf('let outputTurn=null;',start);
-assert.ok(start>0 && end>start);
-const dispatchJS=new vm.Script(host.slice(start,end));
+assert.ok(receipt>0 && boot>receipt && start>boot && end>start);
+const dispatchJS=new vm.Script(host.slice(receipt,boot)+host.slice(start,end));
 const binding=rewrite.match(/bindings\.append\("([^"\r\n]+)"\)/)[1];
 function declaration(key,alias=key,source='__stScriptModule') {
   return binding.replaceAll('\\(key)',key).replaceAll('\\(alias)',alias)
@@ -152,6 +154,10 @@ async function page(solo=false) {
   w.runtime.beginGroupGeneration('leaving');select(peer);
   await phase('chat_changed',{chatID:'room'});
   check(!w.captured().busy && w.captured().id===1,'chat change resets both local selections and activity');
+  const done=posts.filter(row=>row.type==='hookDone');
+  check(done.length===4 && done.every(row=>row.phaseID==='phase' && row.failedPhase===false &&
+    typeof row.requestWork==='boolean' && typeof row.output==='boolean' && Array.isArray(row.tools)),
+    'every real phase returns exactly one complete success receipt');
   check(!posts.some(row=>row.type==='scriptError') && !calls.length,'no script errors, network, key, save or model calls');
 }
 {

@@ -38,7 +38,7 @@ function directory(b, otf) {
   return Object.fromEntries(tables);
 }
 
-function trueType(t) {
+function trueType(t, wide) {
   const fmt = t.head.readInt16BE(50);
   assert(fmt === 0 || fmt === 1, 'loca format');
   eq(t.loca.length, fmt ? 16 : 8, 'loca length');
@@ -47,7 +47,7 @@ function trueType(t) {
   assert(0 < loc[2] && loc[2] < loc[3] && loc[3] === t.glyf.length, 'glyph extents');
   const a = t.glyf.subarray(loc[1], loc[2]), c = t.glyf.subarray(loc[2]);
   const header = b => range(5).map(i => b.readInt16BE(i*2));
-  eq(header(a), [1,10,20,90,100], 'simple contour count and bounds');
+  eq(header(a), wide ? [1,10,20,346,356] : [1,10,20,90,100], 'simple contour count and bounds');
   eq(a.readUInt16BE(10), 3, 'end point'); eq(a.readUInt16BE(12), 0, 'instruction length');
   const flags = []; let p = 14;
   while (flags.length < 4) {
@@ -64,14 +64,15 @@ function trueType(t) {
     });
   }
   const xs = axis(2,16), ys = axis(4,32), points = xs.map((x,i) => [x,ys[i]]);
-  eq(points, box, 'simple on-curve contour');
+  eq(points, wide ? [[10,20],[10,356],[346,356],[346,20]] : box, 'simple on-curve contour');
   const padding = (b, pos) => assert(b.length-pos <= 3 && b.subarray(pos).every(x => x === 0), 'glyph padding');
   padding(a, p);
-  eq(header(c), [-1,110,60,190,140], 'composite contour and bounds');
+  eq(header(c), wide ? [-1,110,60,446,396] : [-1,110,60,190,140], 'composite contour and bounds');
   eq(c.readUInt16BE(10), 3, 'single unscaled component with signed word XY offsets');
   eq(c.readUInt16BE(12), 1, 'component glyph ID');
   const dx = c.readInt16BE(14), dy = c.readInt16BE(16); padding(c, 18);
-  eq(points.map(([x,y]) => [x+dx,y+dy]), [[110,60],[110,140],[190,140],[190,60]], 'component contour');
+  eq(points.map(([x,y]) => [x+dx,y+dy]), wide ? [[110,60],[110,396],[446,396],[446,60]]
+    : [[110,60],[110,140],[190,140],[190,60]], 'component contour');
 }
 
 function cff(b) {
@@ -117,7 +118,7 @@ function cff(b) {
   eq(points, [[10,20],[90,20],[90,100],[10,100]], 'implicitly closed Type 2 contour');
 }
 
-export function verify(b, otf) {
+export function verify(b, otf, wide = false) {
   const t = directory(b, otf);
   eq(t.head.length,54); eq(t.head.readUInt32BE(12),0x5f0f3cf5); eq(t.head.readUInt16BE(18),1000);
   eq(t.maxp.length,otf ? 6 : 32); eq(t.maxp.readUInt32BE(0),otf ? 0x5000 : 0x10000);
@@ -130,6 +131,6 @@ export function verify(b, otf) {
   const map = t.cmap.subarray(t.cmap.readUInt32BE(8));
   eq(map.readUInt16BE(0),4); eq(map.readUInt16BE(6),4); eq(map.readUInt16BE(14),otf ? 65 : 66);
   eq(map.readUInt16BE(20),65); eq(map.readInt16BE(24),-64); eq(map.readUInt16BE(28),0);
-  if (otf) cff(t['CFF ']); else trueType(t);
+  if (otf) cff(t['CFF ']); else trueType(t, wide);
   return t;
 }

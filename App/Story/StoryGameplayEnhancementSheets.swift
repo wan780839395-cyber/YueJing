@@ -2124,7 +2124,9 @@ struct StoryCharacterVisualManagerSheet: View {
                     .foregroundStyle(appearance.foreground)
                     .tint(appearance.accent)
                     .storyKeyboardDismissible()
-                    .navigationTitle("生图世界观与角色形象")
+                    .toolbarBackground(appearance.page, for: .navigationBar)
+                    .toolbarBackground(.visible, for: .navigationBar)
+                    .navigationTitle("形象与定妆")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .navigationBarTrailing) {
@@ -2163,6 +2165,11 @@ struct StoryCharacterVisualManagerSheet: View {
 
     private var visualManagerContent: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if !embedded {
+                StoryPortraitAutoToggle()
+                    .padding(14)
+                    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
             worldAnchorCard
 
             if let activeName = autoPortraitCoordinator.activeCharacterName,
@@ -2211,81 +2218,78 @@ struct StoryCharacterVisualManagerSheet: View {
                 .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-                    if let portraitErrorMessage {
-                        Text(portraitErrorMessage)
-                            .font(.caption)
-                            .foregroundStyle(appearance.sealAccent)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if let portraitErrorMessage {
+                Text(portraitErrorMessage)
+                    .font(.caption)
+                    .foregroundStyle(appearance.sealAccent)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            StoryFittingRow(spacing: 10) {
+                Button {
+                    newPerson(StoryCharacterVisualSheet(name: "", appearanceTokens: seedPrompt ?? ""))
+                } label: {
+                    Label("新增角色形象", systemImage: "person.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(appearance.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("story.visuals.add")
+
+                if let protagonistName, !protagonistName.isEmpty,
+                   (autoPortraitCoordinator.profile(sessionID: sessionID) ?? source.profile)?.cast?.activePersona?.usesCharacterProfile != false,
+                   !sheets.contains(where: { $0.sheet.isProtagonist }) {
+                    Button {
+                        newPerson(StoryCharacterVisualSheet(
+                            id: sessionID,
+                            name: protagonistName,
+                            isProtagonist: true,
+                            appearanceTokens: seedPrompt ?? ""
+                        ))
+                    } label: {
+                        Label("登记主角「\(protagonistName)」", systemImage: "sparkles")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(appearance.accentSoft, in: Capsule())
                     }
-                    Text("角色形象采用“核心容貌锁定 + 服饰/武器随剧情变化”机制：跨幕保持主角与配角可辨认，但剧情换装、战损、换武器或日常无械时自动让位，不再僵硬套用旧衣旧剑。")
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if sheets.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: StorySafeSymbol.resolved("person.2.crop.square.stack", fallback: "person.2"))
+                        .font(.title2)
+                        .foregroundStyle(appearance.secondary.opacity(0.7))
+                    Text("暂未登记角色视觉形象")
+                        .font(.subheadline.weight(.semibold))
+                    Text("从主角或配角开始，记下长相，再为这个人选一张定妆照。")
                         .font(.caption)
                         .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 10) {
-                        Button {
-                            newPerson(StoryCharacterVisualSheet(name: "", appearanceTokens: seedPrompt ?? ""))
-                        } label: {
-                            Label("新增角色形象", systemImage: "person.badge.plus")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .background(appearance.accent, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("story.visuals.add")
-
-                        if let protagonistName, !protagonistName.isEmpty,
-                           (autoPortraitCoordinator.profile(sessionID: sessionID) ?? source.profile)?.cast?.activePersona?.usesCharacterProfile != false,
-                           !sheets.contains(where: { $0.sheet.isProtagonist }) {
-                            Button {
-                                newPerson(StoryCharacterVisualSheet(
-                                    id: sessionID,
-                                    name: protagonistName,
-                                    isProtagonist: true,
-                                    appearanceTokens: seedPrompt ?? ""
-                                ))
-                            } label: {
-                                Label("登记主角「\(protagonistName)」", systemImage: "sparkles")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(appearance.accentSoft, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        .multilineTextAlignment(.center)
+                }
+                .padding(28)
+                .frame(maxWidth: .infinity)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(sheets) { target in
+                        StoryVisualLibraryRow(
+                            target: target, sessionID: sessionID, appearance: appearance,
+                            open: { destination = StoryVisualDestination(screen: $0, target: target) },
+                            setLocked: { setLocked($0, for: target) },
+                            onDelete: reload
+                        )
                     }
-
-                    if sheets.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: StorySafeSymbol.resolved("person.2.crop.square.stack", fallback: "person.2"))
-                                .font(.title2)
-                                .foregroundStyle(appearance.secondary.opacity(0.7))
-                            Text("暂未登记角色视觉形象")
-                                .font(.subheadline.weight(.semibold))
-                            Text("可随时登记主角和配角的发色、服饰、武器等特征，生图时将自动保持形象统一。")
-                                .font(.caption)
-                                .foregroundStyle(appearance.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .padding(28)
-                        .frame(maxWidth: .infinity)
-                        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(sheets) { target in
-                                StoryVisualLibraryRow(
-                                    target: target, sessionID: sessionID, appearance: appearance,
-                                    open: { destination = StoryVisualDestination(screen: $0, target: target) },
-                                    setLocked: { setLocked($0, for: target) },
-                                    onDelete: reload
-                                )
-                            }
-                        }
-                    }
+                }
+            }
         }
     }
 
@@ -2312,83 +2316,74 @@ struct StoryCharacterVisualManagerSheet: View {
     }
 
     private var worldAnchorCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: StorySafeSymbol.resolved("globe.asia.australia", fallback: "globe"))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .accessibilityHidden(true)
-                Text("世界观生图锚点")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(effectiveWorldGenre.rawValue)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(appearance.accentSoft, in: Capsule())
-            }
-
-            Toggle(isOn: Binding(
-                get: { worldProfile.enabled },
-                set: { next in
-                    worldProfile.enabled = next
-                    StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
-                }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动绑定世界观人物与环境特征")
-                        .font(.caption.weight(.medium))
-                    Text("确保中式修仙、武侠、现代等题材符合原著文化与建筑风貌，避免生图模型偏移成西幻或异域人种。")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(appearance.accent)
-            .accessibilityIdentifier("story.visuals.worldAnchorToggle")
-
-            if worldProfile.enabled {
-                HStack(spacing: 8) {
-                    Text("世界观题材")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(appearance.secondary)
-                    Spacer()
-                    Picker("世界观题材", selection: Binding<String>(
-                        get: { worldProfile.genreOverride?.rawValue ?? "__auto__" },
-                        set: { value in
-                            worldProfile.genreOverride = (value == "__auto__") ? nil : StoryWorldGenre(rawValue: value)
-                            StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
-                        }
-                    )) {
-                        Text("自动识别（\(defaultWorldGenre.rawValue)）").tag("__auto__")
-                        ForEach(StoryWorldGenre.allCases, id: \.rawValue) { genre in
-                            Text(genre.rawValue).tag(genre.rawValue)
-                        }
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { worldProfile.enabled },
+                    set: { next in
+                        worldProfile.enabled = next
+                        StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
                     }
-                    .pickerStyle(.menu)
-                    .tint(appearance.accent)
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动绑定世界观人物与环境特征")
+                            .font(.caption.weight(.medium))
+                        Text("让人物服饰和场景建筑沿用本局的时代与地域风格。")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .tint(appearance.accent)
+                .accessibilityIdentifier("story.visuals.worldAnchorToggle")
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("补充本局世界观视觉词（可选，如朝代、地域、宗门建筑风格）")
-                        .font(.caption2)
-                        .foregroundStyle(appearance.secondary)
-                    TextField("", text: Binding(
-                        get: { worldProfile.customWorldTokens },
-                        set: { next in
-                            worldProfile.customWorldTokens = next
-                            StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
+                if worldProfile.enabled {
+                    HStack(spacing: 8) {
+                        Text("世界观题材")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                        Spacer()
+                        Picker("世界观题材", selection: Binding<String>(
+                            get: { worldProfile.genreOverride?.rawValue ?? "__auto__" },
+                            set: { value in
+                                worldProfile.genreOverride = (value == "__auto__") ? nil : StoryWorldGenre(rawValue: value)
+                                StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
+                            }
+                        )) {
+                            Text("自动识别（\(defaultWorldGenre.rawValue)）").tag("__auto__")
+                            ForEach(StoryWorldGenre.allCases, id: \.rawValue) { genre in
+                                Text(genre.rawValue).tag(genre.rawValue)
+                            }
                         }
-                    ))
-                    .font(.caption)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .accessibilityIdentifier("story.visuals.worldCustomTokens")
+                        .pickerStyle(.menu)
+                        .tint(appearance.accent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("补充本局世界观视觉词（可选，如朝代、地域、宗门建筑风格）")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                        TextField("", text: Binding(
+                            get: { worldProfile.customWorldTokens },
+                            set: { next in
+                                worldProfile.customWorldTokens = next
+                                StoryWorldVisualStore.save(worldProfile, sessionID: sessionID)
+                            }
+                        ))
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .accessibilityIdentifier("story.visuals.worldCustomTokens")
+                    }
                 }
             }
+            .padding(.top, 10)
+        } label: {
+            StoryToolHeading(appearance: appearance, icon: "globe.asia.australia",
+                             title: "世界观与画面", detail: worldProfile.enabled ? effectiveWorldGenre.rawValue : "不附加题材描述")
         }
+        .accessibilityIdentifier("story.visuals.world")
         .padding(14)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
@@ -4821,6 +4816,7 @@ struct StoryExtensionsAndStateHubSheet: View {
     @State private var pluginChangeError: String?
     @State private var resolvedPresetName: String?
     @State private var isPresentingUniversalHost = false
+    @State private var originalPanelPlugin: StoryDeclarativePluginSpec?
     @State private var loadingPlugins = true
     @State private var loadAttempt = UUID()
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
@@ -4908,6 +4904,10 @@ struct StoryExtensionsAndStateHubSheet: View {
             }
             .sheet(isPresented: $isPresentingUniversalHost) {
                 StoryUniversalExtensionsHostSheet(sessionID: sessionID, service: service, appearance: appearance)
+            }
+            .sheet(item: $originalPanelPlugin) { plugin in
+                StoryInstalledPluginPanel(sessionID: sessionID, plugin: plugin, service: service, appearance: appearance,
+                    buttons: pluginMetadataMap[plugin.id]?.scriptButtons ?? [], reviewed: reviewedInstallations[plugin.id])
             }
         }
         .accessibilityIdentifier("story.extensionsHub.sheet")
@@ -5090,21 +5090,20 @@ struct StoryExtensionsAndStateHubSheet: View {
             }
 
             if hasScript {
+                if !StoryTavernLibrary.isLibrary(plugin.id) {
+                    StoryPluginSettingsLink(plugin: plugin, reviewed: reviewedInstallations[plugin.id],
+                                            sessionID: sessionID, service: service, appearance: appearance)
+                }
                 Text(StoryDeclarativePluginSettings.scriptNotice)
                     .font(.caption)
                     .foregroundStyle(appearance.secondary)
                 Button {
-                    guard reviewedInstallations[plugin.id] == StoryDeclarativePluginSettings.installationIDs[plugin.id],
-                          StoryDeclarativePluginSettings.mayOpen(plugin) else {
-                        pluginChangeError = "扩展已变更或脚本不可用，请重新读取后核对。"
-                        return
-                    }
-                    isPresentingUniversalHost = true
+                    originalPanelPlugin = plugin
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: StorySafeSymbol.resolved("terminal.fill", fallback: "curlybraces"))
                             .font(.caption.weight(.semibold))
-                        Text("前往本局扩展面板")
+                        Text("查看原版面板")
                             .font(.subheadline.weight(.semibold))
                         Spacer(minLength: 4)
                         Image(systemName: StorySafeSymbol.resolved("arrow.up.forward.app", fallback: "arrow.up.right.square"))
@@ -5135,21 +5134,38 @@ struct StoryInstalledPluginPanel: View {
     let service: LibraryService?
     let appearance: LibraryAppearance
     let buttons: [String]
+    var reviewed: UUID? = nil
     @State private var temporarySessionID = UUID()
+    private enum Route: Sendable { case unavailable, resident, standalone }
+    @State private var route: Route?
+
+    nonisolated private static func resolve(_ plugin: StoryDeclarativePluginSpec, inStory: Bool) async -> Route {
+        guard await StoryDeclarativePluginSettings.canOpenInstalledScript(plugin) else { return .unavailable }
+        return inStory || StoryPluginBundleStorage.load(forPluginID: plugin.id)?.files.isEmpty == false
+            ? .resident : .standalone
+    }
 
     var body: some View {
-        if !StoryDeclarativePluginSettings.mayOpen(plugin) {
+        if reviewed != StoryDeclarativePluginSettings.installationIDs[plugin.id] || route == .unavailable {
             StoryWorldEmptyState(
                 motif: .plain, tint: appearance.accent, title: "当前版本未就绪",
                 subtitle: "请先在酒馆工坊核对脚本来源，并启用当前版本。"
             ).padding()
-        } else if let sessionID {
-            StoryUniversalExtensionsHostSheet(sessionID: sessionID, service: service, appearance: appearance)
-        } else if StoryPluginBundleStorage.load(forPluginID: plugin.id)?.files.isEmpty == false {
-            StoryWorldEmptyState(
-                motif: .plain, tint: appearance.accent, title: "请在剧场打开此扩展",
-                subtitle: "此扩展需要一起加载模块和资源。在剧场的「扩展与状态」选择「本局运行」，再打开本局扩展面板。"
-            ).padding()
+        } else if route == nil {
+            ProgressView("正在核对扩展…").task(id: plugin.id) {
+                let checked = await Self.resolve(plugin, inStory: sessionID != nil)
+                guard !Task.isCancelled else { return }
+                route = reviewed == StoryDeclarativePluginSettings.installationIDs[plugin.id] ? checked : .unavailable
+            }
+        } else if route == .resident {
+            if StoryTavernLibrary.isLibrary(plugin.id), let sessionID {
+                StoryUniversalExtensionsHostSheet(sessionID: sessionID, service: service, appearance: appearance)
+            } else if let target = StoryPluginSettingsTarget(plugin, reviewed: reviewed) {
+                StoryPluginSettingsSheet(target: target, sessionID: sessionID, service: service,
+                                         appearance: appearance, startInOriginal: true)
+            } else {
+                Text("这是供其他扩展调用的共享库，请在剧场打开本局扩展面板。").padding()
+            }
         } else {
             let hostTask = StoryPresetScheduledTask(
                 id: plugin.id,
@@ -7490,11 +7506,31 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
               domReady.then(()=>{
                 if(document.head?.appendChild && document.createElement){
                   const style=node('style','',document.head);
+                  document.fonts?.addEventListener?.('loadingerror',event=>{
+                    if(Array.from(event.fontfaces || []).some(font=>font.family.includes('Font Awesome')))
+                      document.documentElement.setAttribute('data-yj-icon-fallback','');
+                  });
                   style.textContent=[
                     '#chat>.mes:not([data-yj-selected]), #chat .mes_text[hidden], #chat .mesAvatarWrapper[hidden], #chat .name_text[hidden],',
                     '#yj-message-tools[hidden], #user_avatar_block[hidden], #send_form>[hidden] {display:none!important}',
                     '#chat>.mes[data-yj-selected] .mes_buttons, #yj-message-tools:not([hidden]), #qr--bar .qr--buttons {display:flex;align-items:center;flex-wrap:wrap;gap:.5em}',
                     '#yj-message-tools {margin:1em 0 .5em} #yj-message-label {overflow-wrap:anywhere;flex:1;text-align:center}',
+                    /* Keep the stock panel operable without the desktop theme or an icon font.
+                       :where supplies defaults only. Extensions can still set their own palette. */
+                    ':where(:root){--mainFontSize:1rem;--SmartThemeBodyColor:#eef1f8;--SmartThemeQuoteColor:#9ebaff;--SmartThemeEmColor:#c4cbe0;--SmartThemeBorderColor:#8892ac66;--SmartThemeBlurTintColor:#202533;--grey50:#a9b2c6;--grey5050a:#8993ab80}',
+                    ':where(#extensions_settings,#extensions_settings2){accent-color:var(--SmartThemeQuoteColor);color-scheme:dark}',
+                    ':is(#extensions_settings,#extensions_settings2) :is(input[type=radio],input[type=checkbox]):not(.sr-only){min-width:1.1em;min-height:1.1em;flex-shrink:0}',
+                    ':is(#extensions_settings,#extensions_settings2) :has(>input[type=checkbox].peer.sr-only+label[for]:empty){position:relative;display:inline-flex;align-items:center;min-width:2.5rem;min-height:2rem;flex-shrink:0}',
+                    ':is(#extensions_settings,#extensions_settings2) input[type=checkbox].peer.sr-only{position:absolute;width:1px;height:1px;clip-path:inset(50%)}',
+                    ':is(#extensions_settings,#extensions_settings2) input[type=checkbox].peer.sr-only+label[for]:empty{display:block;position:relative;inset:auto;width:2.5rem;height:1.5rem;margin:0;border-radius:2rem;cursor:pointer;background:#677189;box-shadow:inset 0 0 0 1px #ffffff42}',
+                    ':is(#extensions_settings,#extensions_settings2) input[type=checkbox].peer.sr-only+label[for]:empty:after{content:"";position:absolute;inset:0.1875rem auto auto 0.1875rem;transform:none;translate:none;width:1.125rem;height:1.125rem;border-radius:50%;background:white;box-shadow:0 1px 4px #0006}',
+                    ':is(#extensions_settings,#extensions_settings2) input[type=checkbox].peer.sr-only:checked+label[for]:empty{background:var(--SmartThemeQuoteColor)}',
+                    ':is(#extensions_settings,#extensions_settings2) input[type=checkbox].peer.sr-only:checked+label[for]:empty:after{left:1.1875rem;background:#142139}',
+                    ':is(#extensions_settings,#extensions_settings2) input:focus-visible+label[for]{outline:2px solid currentColor;outline-offset:2px}',
+                    ':is(#extensions_settings,#extensions_settings2) input:disabled+label[for]{opacity:.55;cursor:default}',
+                    ':where(html:not(:has(style[data-yj-tavern="icons"])),html[data-yj-icon-fallback]) :where(#extensions_settings,#extensions_settings2) :where(.fa-toggle-on,.fa-toggle-off):empty:before{display:inline-block;min-width:2em;text-align:center;font:600 .85rem/1.8 -apple-system,sans-serif;border:1px solid currentColor;border-radius:1em;padding:0 .3em}',
+                    ':where(html:not(:has(style[data-yj-tavern="icons"])),html[data-yj-icon-fallback]) :where(#extensions_settings,#extensions_settings2) :where(.fa-toggle-on):empty:before{content:"开";color:var(--SmartThemeQuoteColor)}',
+                    ':where(html:not(:has(style[data-yj-tavern="icons"])),html[data-yj-icon-fallback]) :where(#extensions_settings,#extensions_settings2) :where(.fa-toggle-off):empty:before{content:"关";color:var(--grey50)}',
                     '#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer {border:1px solid #8885;border-radius:10px;margin:.6em 0;padding:.7em}',
                     '.inline-drawer-toggle {display:flex;align-items:center;justify-content:space-between;cursor:pointer}',
                     '.inline-drawer-content {display:none;padding-top:.5em} .inline-drawer-icon.down:empty:after {content:"⌄"}',
@@ -7864,9 +7900,11 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let budget = limits ?? (try? StoryTavernTokenLimits(preset: preset))
             // Expose only recognized numeric sampler fields. The preset's
             // original provider, URL, headers and arbitrary body stay private.
-            let samplers: [(String, String, Double?)] = [
+            let samplers: [(String, String?, Double?)] = [
                 ("temperature", "temp_openai", runtime?.defaultTemperature),
                 ("top_p", "top_p_openai", runtime?.defaultTopP), ("top_k", "top_k_openai", nil),
+                ("min_p", "min_p_openai", nil), ("top_a", "top_a_openai", nil),
+                ("repetition_penalty", "repetition_penalty_openai", nil), ("seed", nil, nil),
                 ("presence_penalty", "pres_pen_openai", runtime?.defaultPresencePenalty),
                 ("frequency_penalty", "freq_pen_openai", runtime?.defaultFrequencyPenalty)
             ]
@@ -7874,7 +7912,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 guard preset.chatFormat?.customExcludeBodyKeys?.contains(name) != true,
                       let number = preset.parameters[name].flatMap({ Double($0) }) ?? fallback, number.isFinite else { continue }
                 payload[name] = number
-                payload[alias] = number
+                if let alias { payload[alias] = number }
             }
             payload["stream_openai"] = runtime?.streamEnabled
             payload["yj_model_binding"] = modelBinding

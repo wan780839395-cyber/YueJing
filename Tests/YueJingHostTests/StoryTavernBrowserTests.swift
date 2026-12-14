@@ -92,6 +92,122 @@ struct StoryTavernBrowserTests {
         #expect(incoming == [9])
     }
 
+    // Start at file import. Feed the actual serialized page to the production runtime
+    // and pass its unmodified bridge messages through the final native wire builder.
+    @Test func webKitImportedSamplingReachesIndependentChatAndTextRequests() async throws {
+        typealias Coordinator = StoryTaskJSWebViewRepresentable.Coordinator
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = LibraryService(store: try LibraryStore(root: root))
+        let file = root.appendingPathComponent("willow.json")
+        try Data(Self.samplerPreset.utf8).write(to: file)
+        let imported = try await service.importStoryPreset(from: file)
+        let preset = try await service.store.storyPreset(id: imported.summary.id)
+        try #require(preset.summary.canSelect)
+        let session = try await service.startStory(book: nil, roleKind: .original, roleName: "访客",
+                                                   premise: "PRIVATE_STORY", presetID: preset.summary.id)
+        for kind in [StoryModelProtocol.chat, .text] {
+            let url = try #require(StoryModelVault.normalizedEndpoint("https://fixture.invalid", kind: kind,
+                                                                      model: "willow", streamEnabled: false))
+            var profile = StoryModelConfiguration(endpoint: try #require(URL(string: url)), model: "willow",
+                runtime: .init(streamEnabled: false, defaultTemperature: 0.9, defaultTopP: 0.75,
+                               defaultPresencePenalty: 0.7, protocolSettings: .init(kind: kind)))
+            profile.assignedProfileID = UUID()
+            let selected = profile
+            let page = Coordinator.serializeOAISettingsForJS(preset, modelName: selected.model, runtime: selected.runtime,
+                modelBinding: StoryHostGenerationRequest.modelBinding(for: selected))
+            #expect(!page.contains("NOT_PROJECTED"))
+            let script = "const page=\(page), presetName=\(Coordinator.jsonLiteral(preset.summary.name));\n"
+            let paths = try await exercise(script + Self.samplerRequests) { web in
+                let json = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+                    web.evaluateJavaScript("JSON.stringify(window.samplerRequests)") { result, error in
+                        if let error { reply.resume(throwing: error) }
+                        else { reply.resume(returning: result as? String ?? "") }
+                    }
+                }
+                let requests = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]])
+                try #require(requests.count == 4)
+                let backend = FirstTurnBackend()
+                let transport = StoryModelTransport(configuration: selected) { target, body in
+                    #expect(target == selected)
+                    await backend.accept(body)
+                    return "answer"
+                }
+                for payload in requests {
+                    let request = try StoryHostGenerationRequest(payload)
+                    let reply = try await request.perform(service: service, sessionID: session.id,
+                                                          transport: transport, allowCustomEndpoint: false)
+                    #expect(reply == "answer")
+                }
+                let sent = await backend.requests
+                try #require(sent.count == 4)
+                for (index, final) in sent.enumerated() {
+                    let body = try #require(try JSONSerialization.jsonObject(with: final) as? [String: Any])
+                    #expect(body["model"] as? String == "willow")
+                    if kind == .text {
+                        #expect((body["prompt"] as? String)?.contains("ferry") == true && body["messages"] == nil)
+                    } else {
+                        let messages = try #require(body["messages"] as? [[String: String]])
+                        #expect(messages == [["role": "user", "content": "ferry"]] && body["prompt"] == nil)
+                    }
+                    #expect(body["presence_penalty"] == nil)
+                    let wire = String(decoding: final, as: UTF8.self)
+                    #expect(!wire.contains("NOT_PROJECTED") && !wire.contains("PRIVATE_STORY"))
+                    if index == 3 {
+                        #expect(body["min_p"] == nil && body["top_a"] == nil && body["repetition_penalty"] == nil)
+                        #expect(body["seed"] == nil && body["top_k"] == nil && body["temperature"] == nil)
+                    } else {
+                        #expect(body["min_p"] as? Double == (index == 1 ? 0.21 : 0.13))
+                        #expect(body["top_a"] as? Int == 0 && body["top_k"] as? Int == 17)
+                        #expect(body["repetition_penalty"] as? Double == 1.06 && body["seed"] as? Int == 0)
+                        #expect(body["temperature"] as? Double == 0.4 && body["top_p"] as? Double == 0.75)
+                        if index == 1 && kind == .chat {
+                            #expect(body["max_completion_tokens"] as? Int == 31 && body["max_tokens"] == nil)
+                        } else {
+                            #expect(body["max_tokens"] as? Int == (index == 1 ? 31 : 96))
+                        }
+                    }
+                }
+            }
+            #expect(paths.isEmpty)
+        }
+        #expect(try await service.store.storyTurns(sessionID: session.id).isEmpty)
+    }
+
+    private static let samplerPreset = #"""
+    {"name":"Willow","temperature":0.4,"min_p":0.13,"top_a":0,"top_k":17,"repetition_penalty":1.06,"seed":0,
+     "presence_penalty":0.25,"custom_exclude_body":"presence_penalty","openai_max_tokens":96,
+     "custom_url":"https://example.invalid/NOT_PROJECTED","custom_include_body":"{\"extra\":\"NOT_PROJECTED\"}",
+     "prompts":[{"identifier":"chatHistory","marker":true}],
+     "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
+    """#
+
+    private static let samplerRequests = #"""
+    step='imported sampling';
+    const binding=page.yj_model_binding, text=binding.kind==='text';
+    window.__stOpenAIModule={oai_settings:page};
+    context.chatCompletionSettings=page;
+    window.TavernHelper.getLoadedPresetName=()=>presetName;
+    const profiles=[{id:binding.id,name:'Selected',role:'chat',model:binding.model}];
+    context.savedModelProfiles=profiles;
+    context.extensionSettings.connectionManager={enabled:true,profiles};
+    const sent=window.samplerRequests=[];
+    const runtime=window.__yjInstall({session:'synthetic',manual:text},[],[],item=>receipts.push(item),async payload=>{
+      check(payload.type==='generateRaw','only independent generation');
+      sent.push(payload);
+      return 'answer';
+    });
+    const api=window.SillyTavern.getContext(), service=api.ConnectionManagerRequestService;
+    const messages=[{role:'user',content:'ferry'}];
+    check(!('presence_penalty' in page) && !('pres_pen_openai' in page),'exclude both names even with a profile default');
+    await service.sendRequest(binding.id,messages);
+    if(text)await api.TextCompletionService.processRequest({prompt:messages,min_p:0.21,max_new_tokens:31},{presetName});
+    else await api.ChatCompletionService.processRequest({messages,min_p:0.21,max_completion_tokens:31},{presetName});
+    await api.generateRawData({prompt:'ferry',api:text?'textgenerationwebui':'openai'});
+    await service.sendRequest(binding.id,messages,undefined,{includePreset:false});
+    check(sent.length===4 && page.min_p===0.13 && page.openai_max_tokens===96,'one per call, no preset mutation');
+    """#
+
     @Test func promptSaveSurvivesReopeningAndRejectsAStaleReceipt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -142,6 +258,228 @@ struct StoryTavernBrowserTests {
         let retained = try await reopened.storyPreset(id: original.summary.id)
         #expect(retained == current)
         #expect(try Data(contentsOf: file) == bytes)
+    }
+
+    private actor FirstTurnBackend {
+        var requests: [Data] = []
+        var openings = 0
+        var lookups = 0
+        func lookup() -> String { lookups += 1; return "answer" }
+        func accept(_ body: Data) { requests.append(body) }
+        func opening() -> String {
+            openings += 1
+            return """
+            <thinking>待选项不属于玩家发言。</thinking>
+            <opening_prose>门外有雾。</opening_prose>
+            <options><option>靠近门铃</option><option>等候</option></options>
+            """
+        }
+    }
+
+    // Exercise the real editor -> resident page -> model boundary -> commit
+    // path. The disposable host can only reach the in-memory backend below.
+    @Test func webKitFirstTurnAfterOpeningUsesOneLiveProcessorForChoiceAndTypedInput() async throws {
+        try await exerciseFirstTurn(failInitialNavigation: false)
+    }
+
+    // A cold first choice must run with the same libraries even when WebKit
+    // refuses to start the first navigation. Never run the processor twice.
+    @Test func webKitColdFirstTurnRestoresBuiltinsAfterProvisionalFailure() async throws {
+        try await exerciseFirstTurn(failInitialNavigation: true)
+    }
+
+    // The output filter trims both messages. Only the displayed strings may
+    // change. The next request needs the original signed model parts.
+    @Test func webKitGeminiNativeToolSurvivesOutputPreprocessingOnce() async throws {
+        try await exerciseFirstTurn(failInitialNavigation: false, gemini: true)
+    }
+
+    private func exerciseFirstTurn(failInitialNavigation: Bool, gemini: Bool = false) async throws {
+        let defaults = UserDefaults.standard
+        let settings = [StoryTavernToolModeSettings.enabledKey, StoryCustomScheduledTaskStore.masterEnabledKey,
+                        StoryPluginBridgeSettings.virtualFetchBridgeEnabledKey, StoryPluginBridgeSettings.bypassVirtualBridgeKey,
+                        StoryPluginBridgeSettings.allowExternalNetworkKey, "story.globalPresetID", "story.globalPresetDisabled"]
+        let saved = settings.map { ($0, defaults.object(forKey: $0)) }
+        defer { for (key, value) in saved { defaults.set(value, forKey: key) } }
+        for key in settings { defaults.removeObject(forKey: key) }
+        defaults.set(true, forKey: StoryTavernToolModeSettings.enabledKey)
+        StoryPluginBridgeSettings.setAllowExternalNetwork(false)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let service = LibraryService(store: store)
+        let file = root.appendingPathComponent("renamed.json")
+        try Data(#"""
+        {"name":"North","prompts":[{"identifier":"chatHistory","marker":true}],
+        "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
+        "extensions":{"SPreset":{
+          "ToolBindings":{"line":{"enabled":true,"valid":true,"code":"await Promise.resolve(); window.starts=0; window.worldEvents=0; window.eventOn('generation_started',()=>window.starts++); window.eventOn('world_info_activated',()=>{window.worldEvents++; context.registerFunctionTool({name:'from_world',parameters:{type:'object'},action:()=>{throw new Error('unexpected');}});}); return {name:'echo_line',parameters:{type:'object'}, action:a=>{window.calls=(window.calls||0)+1;return a.line;}}"}},
+          "FinalRequestProcessing":{"enabled":true,"script":"request.tools.push({type:'function',function:{name:'context_only',parameters:{type:'object'}}});return request;"},
+          "OutputPreprocessing":{"enabled":true,"script":"return output.trim();","consumeToolCalls":true,
+            "toolCallFormatter":{"enabled":true,"script":"return tool_calls[0].result;"}}
+        }}}
+        """#.utf8).write(to: file)
+        let preset = try await service.importStoryPreset(from: file)
+        let configuration = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        // A late notification must not invalidate the next prepared
+        // workspace. Real writes must still reach its edit checks.
+        for event in ["virtualTurnChunk", "virtualTurnError", "processedReply", "processedPartial", "virtualTurnDone"] {
+            let old = ["turnReqId": "earlier"]
+            #expect(!StoryPersistentWebHost.acceptsCallback(event, fields: old, phase: nil, turn: nil))
+            #expect(!StoryPersistentWebHost.acceptsCallback(event, fields: old, phase: nil, turn: "new"))
+            #expect(StoryPersistentWebHost.acceptsCallback(event, fields: old, phase: nil, turn: "earlier"))
+        }
+        #expect(!StoryPersistentWebHost.acceptsCallback("scriptError", fields: ["phaseID":"old"], phase: "new", turn: nil))
+        #expect(StoryPersistentWebHost.acceptsCallback("setChatMessages", fields: [:], phase: nil, turn: nil))
+        for fromCard in (failInitialNavigation || gemini) ? [true] : [true, false] {
+            let seed = try await service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "北门初遇",
+                                                    presetID: preset.summary.id)
+            let backend = FirstTurnBackend()
+            let openingDraft = try StoryImmersiveOpeningGenerator.prepareOpeningDraft(
+                session: seed, configuration: configuration, preset: preset)
+            let prologue = try await StoryImmersiveOpeningGenerator.generateOpening(openingDraft, completion: { _, _ in
+                await backend.opening()
+            })
+            let room = try await service.updateStoryOpening(sessionID: seed.id, customOpening: prologue, profile: seed.profile)
+            let savedOpening = try #require(room.customOpening)
+            let visible = StoryThinkingExtractor.extract(from: savedOpening).prose
+            let options = StoryActionSuggestions.extractSmallBlock(from: visible).choices
+            try #require(options == ["靠近门铃", "等候"])
+            #expect(await backend.openings == 1)
+            #expect(try await store.storyTurns(sessionID: room.id).isEmpty)
+            var controllers: [WKUserContentController] = []
+            let host = StoryPersistentWebHost(sessionID: room.id, loadDocument: { view, html, url in
+                controllers.append(view.configuration.userContentController)
+                if failInitialNavigation && controllers.count == 1 { return nil }
+                return view.loadHTMLString(html, baseURL: url)
+            }) { adapter, _, headers, chunks in
+                await backend.accept(adapter.body)
+                await headers(200, "application/json", nil)
+                if gemini {
+                    let first = await backend.requests.count == 1
+                    let raw = first
+                        ? #"{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"internal","thoughtSignature":"secret-a"},{"text":"  雾起。 "},{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"secret-b"}]},"finishReason":"STOP"}]}"#
+                        : #"{"candidates":[{"content":{"role":"model","parts":[{"text":" 雾散。 "}]},"finishReason":"STOP"}]}"#
+                    var parser = StoryModelSSEParser(format: .json, allowsTools: true, protocolKind: .gemini, includeReasoning: false)
+                    for byte in raw.utf8 { _ = try parser.feed(byte) }
+                    let packet = try adapter.finish(parser.finishReply())
+                    #expect(!String(decoding: packet, as: UTF8.self).contains("secret-"))
+                    await chunks(packet)
+                    return
+                }
+                await chunks(Data(#"""
+                {"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[
+                  {"id":"unique","type":"function","function":{"name":"echo_line","arguments":"{\"line\":\"雾散了。\"}"}}
+                ]},"finish_reason":"tool_calls"}]}
+                """#.utf8))
+            }
+            host.attach(to: controller.view, interactive: false)
+            let requestID = UUID()
+            defer {
+                host.finishGeneration(requestID: requestID)
+                host.teardown()
+            }
+            let editor = StoryActionDraftStore(cache: StorySessionDraftCache())
+            editor.open(room.id)
+            let warm = Task { @MainActor in
+                guard !failInitialNavigation else { return }
+                await host.prewarmIfNeeded(session: room, presetID: preset.summary.id, service: service)
+            }
+            if fromCard {
+                #expect(editor.insertChoice(options[0], from: .init(sessionID: room.id, sourceID: room.id, previousInput: "")))
+            } else {
+                editor.text = "靠近门铃"
+            }
+            await warm.value
+            if !failInitialNavigation {
+                _ = await host.runHooks(session: room, preset: preset, turns: [], modelName: "fixture",
+                                        service: service, phase: .chatChanged)
+            }
+            host.prepareGeneration(session: room, requestID: requestID, usesHooks: true)
+            let frame = try await store.storyTavernHookWorkspace(for: room, requestID: requestID, turns: [],
+                rewindingLast: nil, action: editor.text, preset: preset, runtime: configuration.runtime)
+            let trace = StoryRequestTrace(kind: .chat)
+            frame.requestTrace = trace
+            frame.requiresBrowserProcessing = true
+            host.prepareGeneration(session: room, requestID: requestID, usesHooks: true)
+            let ready = await host.runHooks(session: room, preset: preset, turns: [], modelName: "fixture",
+                service: service, phase: .preGeneration(.normal, requestID: requestID), workspace: frame)
+            try #require(!frame.isSealed)
+            if failInitialNavigation {
+                try #require(controllers.count == 2)
+                #expect(controllers[0] !== controllers[1])
+                let libraries = StoryTavernBuiltins.resources + [StoryTavernBuiltins.tokenizerResource,
+                                                               StoryTavernBuiltins.classicResource]
+                let installed = controllers[1].userScripts.filter { $0.injectionTime == .atDocumentStart }
+                for name in libraries {
+                    #expect(installed.filter { $0.source.hasPrefix("// YueJing built-in \(name)\n") }.count == 1)
+                }
+                let loaded = try await host.webView.evaluateJavaScript(
+                    "typeof _.debounce==='function' && typeof $.fn.select2==='function' && !!window.SillyTavern")
+                #expect(loaded as? Bool == true)
+            }
+            var tavern = StoryTavernConfiguration()
+            if gemini {
+                let selected = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid/v1beta")),
+                    model: "fixture", runtime: .init(streamEnabled: false, protocolSettings: .init(kind: .gemini)))
+                let body = Data(#"""
+                {"model":"fixture","stream":false,"messages":[{"role":"user","content":"靠近门铃"}],
+                 "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}
+                """#.utf8)
+                let answer = try await StoryBridgedToolConversation.complete(sessionID: room.id, configuration: selected,
+                    body: body, tools: [.init(name: "lookup") { _ in await backend.lookup() }],
+                    requireDirectApproval: false, limit: 1, executor: { _, config, bytes, names, approval, partial in
+                        try await host.performVirtualGeneration(requestID: requestID, configuration: config, body: bytes,
+                            generationType: .normal, nativeToolNames: names, requireDirectApproval: approval, onPartial: partial)
+                    }, partial: { _ in })
+                #expect(answer == "雾起。雾散。")
+                #expect(await backend.lookups == 1)
+                let requests = await backend.requests
+                try #require(requests.count == 2)
+                let wire = String(decoding: requests[1], as: UTF8.self)
+                #expect(wire.contains("  雾起。 ") && wire.contains("secret-a") && wire.contains("secret-b"))
+                #expect(wire.contains("functionResponse") && wire.contains("answer"))
+                editor.close(room.id)
+                continue
+            }
+            tavern.webHookRequestID = requestID
+            tavern.hookWorkspace = frame
+            tavern.requiresBrowserProcessing = true
+            tavern.toolModeEnabled = true
+            tavern.worldBook.entries = [.init("铜铃挂在门边", keywords: ["门铃"])]
+            let draft = try await service.prepareStoryGeneration(session: room, expectedCount: 0, action: editor.text,
+                configuration: configuration, preset: ready.preset, tavern: tavern)
+            #expect(await backend.requests.isEmpty)
+            let turn = try await service.runConfirmedStoryGeneration(draft, trace: trace, analysisCompletion: { _, _ in
+                Issue.record("No secondary request belongs to the first turn")
+                throw CancellationError()
+            }) { config, bytes, tools in
+                let answer = try await StoryBridgedToolConversation.complete(sessionID: room.id, configuration: config,
+                    body: bytes, tools: tools, requireDirectApproval: false, executor: { _, config, body, names, approval, partial in
+                        try await host.performVirtualGeneration(requestID: requestID, configuration: config, body: body,
+                            generationType: .normal, nativeToolNames: names, requireDirectApproval: approval, onPartial: partial)
+                    }, partial: { _ in })
+                return try #require(answer)
+            }
+            let requests = await backend.requests
+            let wire = String(decoding: try #require(requests.first), as: UTF8.self)
+            #expect(requests.count == 1 && wire.contains("context_only") && wire.contains("echo_line") && wire.contains("from_world"))
+            #expect(turn.sequence == 1 && turn.action == "靠近门铃" && turn.narration == "雾散了。")
+            #expect(await backend.openings == 1)
+            #expect(wire.contains("门外有雾。"))
+            #expect(try await store.storyTurns(sessionID: room.id).map(\.id) == [turn.id])
+            #expect(trace.evidence().owner == .script)
+            let counts = try await host.webView.evaluateJavaScript("[window.starts,window.worldEvents,window.calls].join(',')")
+            #expect(counts as? String == "1,1,1")
+            editor.close(room.id)
+        }
     }
 
     // An optional Swift protocol method with a mismatched actor annotation can
@@ -254,6 +592,128 @@ struct StoryTavernBrowserTests {
     @Test func webKitLoadsIsolatedTavernLibrariesAndRejectsMissingExports() async throws {
         let paths = try await exercise(Self.libraries, mountClassic: true)
         #expect(paths == ["/test/box.js"])
+    }
+
+    @Test func webKitPluginControlsShareRealFormEventsWithTheOriginalPanel() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let paths = try await exercise(Self.pluginForms, includeDOM: true) { web in
+            let before = try await readPluginForm(web, edit: nil)
+            let control = try #require(before.rows.first { $0.title == "跟随新消息" })
+            #expect(control.kind == .toggle && control.values == ["0"])
+            let edit = StoryPluginControl.Edit(id: control.id, revision: control.revision, values: ["1"])
+            let after = try await readPluginForm(web, edit: edit)
+            #expect(after.result == "applied" && after.rows.contains { $0.id == control.id && $0.values == ["1"] })
+            try await requireInlineJS(web, "window.__yjExtensionPreferences().sparrow.enabled === true")
+            let stale = try await readPluginForm(web, edit: edit)
+            #expect(stale.result == "stale")
+            let payload = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+                web.evaluateJavaScript("JSON.stringify(window.__yjExtensionPreferences())") { result, error in
+                    if let error { reply.resume(throwing: error) }
+                    else { reply.resume(returning: result as? String ?? "") }
+                }
+            }
+            let store = StoryPluginWebStorageStore(directory: directory)
+            var page = StoryPluginWebStorageStore.Page()
+            page.load(from: store)
+            let saved = page.saveSettings(Data(payload.utf8), to: store)
+            try #require(saved)
+        }
+        #expect(paths.isEmpty)
+        var reopened = StoryPluginWebStorageStore.Page()
+        reopened.load(from: StoryPluginWebStorageStore(directory: directory))
+        let restored = try JSONSerialization.jsonObject(with: reopened.settings)
+        let seed = StoryTavernBrowserRuntime.payload(restored)
+        let next = try await exercise("window.__testPreferences=" + seed + ";" + Self.restoredForms, includeDOM: true)
+        #expect(next.isEmpty)
+    }
+
+    // Read actual DOM receipts, including a rejected number and a replaced text control.
+    // Neither an old success nor a second page with the same IDs owns newer input.
+    @Test func webKitSettingDraftsOnlyClearForTheirConfirmedEdit() async throws {
+        let paths = try await exercise(Self.pluginForms, includeDOM: true) { web in
+            let model = StoryPluginFormModel()
+            let drafts = model.drafts
+            let before = try await readPluginForm(web, edit: nil)
+            let number = try #require(before.rows.first { $0.title == "间隔" })
+            let name = try #require(before.rows.first { $0.title == "别名" })
+            let interval = StoryPluginFormDrafts.Field(document: "first", row: number)
+            let nickname = StoryPluginFormDrafts.Field(document: "first", row: name)
+            drafts.text[interval] = "3"
+            drafts.text[nickname] = "旧稿"
+            let bad = StoryPluginControl.Edit(id: number.id, revision: number.revision, values: ["3"])
+            let refused = try await readPluginForm(web, edit: bad)
+            try #require(refused.result == "refused")
+            drafts.acknowledge(interval, edit: bad, readback: refused)
+            #expect(drafts.text[interval] == "3" && drafts.text[nickname] == "旧稿")
+
+            let good = StoryPluginControl.Edit(id: number.id, revision: number.revision, values: ["6"])
+            drafts.text[interval] = "6"
+            let applied = try await readPluginForm(web, edit: good)
+            try #require(applied.result == "applied")
+            drafts.acknowledge(interval, edit: good, readback: applied)
+            #expect(drafts.text[interval] == nil && drafts.text[nickname] == "旧稿")
+            drafts.text[interval] = "4"
+            drafts.acknowledge(interval, edit: good, readback: applied)
+            #expect(drafts.text[interval] == "4")
+
+            try await requireInlineJS(web, "(()=>{const n=document.getElementById('nickname');n.replaceWith(n.cloneNode(true));return !n.isConnected;})()")
+            let old = StoryPluginControl.Edit(id: name.id, revision: name.revision, values: ["旧稿"])
+            let stale = try await readPluginForm(web, edit: old)
+            try #require(stale.result == "stale")
+            drafts.acknowledge(nickname, edit: old, readback: stale)
+            let fresh = try #require(stale.rows.first { $0.title == "别名" })
+            #expect(fresh.value == name.value)
+            #expect(drafts.text[.init(document: "first", row: fresh)] == nil)
+            model.disconnect()
+            #expect(drafts.text[nickname] == "旧稿")
+            #expect(drafts.text[.init(document: "second", row: name)] == nil)
+            #expect(StoryPluginFormModel().drafts.text.isEmpty)
+        }
+        #expect(paths.isEmpty)
+    }
+
+    @Test func webKitPluginSettingsRespectLateMountsDeclarationsAndRefusedEdits() async throws {
+        let paths = try await exercise(Self.declaredForms, includeDOM: true)
+        #expect(paths.isEmpty)
+    }
+
+    // An earlier callback must not give the next package control of its
+    // settings. Check the live DOM before and after each attempted edit.
+    @Test func webKitInterleavedPanelsAndIndividualRadioRestrictionsStayWithTheirOwner() async throws {
+        let paths = try await exercise(Self.interleavedForms, includeDOM: true)
+        #expect(paths.isEmpty)
+    }
+
+    // The workshop may borrow a page without a theater. Dismissal must end
+    // that page, but a late completion cannot tear down a newer presentation.
+    @Test func workshopDismissalReleasesOnlyAnUnclaimedTemporaryHost() async throws {
+        let pool = StoryPersistentWebHostPool.shared
+        let id = UUID()
+        defer { pool.release(sessionID: id) }
+        let borrowed = pool.host(for: id)
+        let sheet = UIView()
+        borrowed.isInteractivePresented = true
+        borrowed.attach(to: sheet, interactive: true)
+        let close = try #require(borrowed.reclaimToBackgroundIfNeeded(temporary: true))
+        await close.value
+        #expect(pool.existingHost(for: id) == nil)
+        #expect(borrowed.webView.superview == nil && borrowed.webView.navigationDelegate == nil)
+
+        let shared = pool.host(for: id)
+        shared.isInteractivePresented = true
+        shared.attach(to: sheet, interactive: true)
+        let late = try #require(shared.reclaimToBackgroundIfNeeded(temporary: true))
+        let otherSheet = UIView()
+        shared.isInteractivePresented = true
+        shared.attach(to: otherSheet, interactive: true)
+        await late.value
+        #expect(pool.existingHost(for: id) === shared && shared.webView.superview === otherSheet)
+        let theater = UIView()
+        shared.attachIfNotPresented(to: theater)
+        #expect(shared.webView.superview === otherSheet)
+        let relinquished = shared.reclaimToBackgroundIfNeeded(temporary: true)
+        #expect(relinquished == nil && pool.existingHost(for: id) === shared && shared.webView.superview === theater)
     }
 
     @Test func webKitMountsPanelToolsOnProjectedMessagesOnly() async throws {
@@ -418,6 +878,19 @@ struct StoryTavernBrowserTests {
         return visible
     }
 
+    private func readPluginForm(_ web: WKWebView, edit: StoryPluginControl.Edit?) async throws -> StoryPluginForm {
+        let request = StoryPluginForm.Request(plugin: "orchard-47", edit: edit)
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        let raw = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+            web.__callAsyncJavaScript("return await window.__yjPluginForm(request);",
+                                      arguments: ["request": json], inFrame: nil, in: .page) { value, error in
+                if let error { reply.resume(throwing: error) }
+                else { reply.resume(returning: value as? String ?? "") }
+            }
+        }
+        return try JSONDecoder().decode(StoryPluginForm.self, from: Data(raw.utf8))
+    }
+
     private func requireInlineJS(_ web: WKWebView, _ expression: String) async throws {
         let valid = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
             web.evaluateJavaScript(expression) { value, error in
@@ -474,7 +947,8 @@ struct StoryTavernBrowserTests {
     }
 
     private func exercise(_ scenario: String, includeDOM: Bool = false, mountClassic: Bool = false,
-                          bundle: StoryPluginBundleStorage.Bundle? = nil, builtins: Bool = false) async throws -> [String] {
+                          bundle: StoryPluginBundleStorage.Bundle? = nil, builtins: Bool = false,
+                          inspect: (@MainActor (WKWebView) async throws -> Void)? = nil) async throws -> [String] {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let host = UIViewController()
@@ -557,6 +1031,7 @@ struct StoryTavernBrowserTests {
         let done = await XCTWaiter.fulfillment(of: [probe.finished], timeout: 15)
         try #require(done == .completed)
         #expect(probe.status == "ok")
+        if probe.status == "ok" { try await inspect?(web) }
         return probe.paths
     }
 
@@ -915,6 +1390,308 @@ struct StoryTavernBrowserTests {
                                                  {method:'POST'});
       check(status?.status===503 && (await status.json()).error==='offline','local status stays on the virtual bridge');
     } finally { URL.revokeObjectURL(moduleURL); }
+    """#
+
+    private static let pluginForms = #"""
+    step='live settings boot';
+    await window.__yjHostDOMReady;
+    const container=document.getElementById('extensions_settings2');
+    const store={mode:'quiet',enabled:false}, effects=[], disk=[];
+    context.extensionSettings.sparrow=store;
+    context.saveSettingsDebounced=()=>disk.push(JSON.stringify(context.extensionSettings));
+    window.mountSynthetic=()=>{
+      const panel=document.createElement('div');
+      panel.className='inline-drawer';
+      panel.innerHTML=[
+        '<div class="inline-drawer-toggle inline-drawer-header"><b>山雀</b></div>',
+        '<div class="inline-drawer-content synthetic-spacing">',
+        '<fieldset><legend>阅读</legend>',
+        '<div class="setting-row"><div><div class="fixture--title">跟随新消息</div><small>只影响阅读</small></div>',
+        '<div><div class="switch-wrap"><input type="checkbox" class="peer sr-only" id="follow">',
+        '<label for="follow"></label></div></div></div>',
+        '<label>音量<input data-setting-scope="chat" id="volume" type="range" min="0" max="10" step="2" value="4" disabled></label>',
+        '<label>间隔<input type="number" id="interval" min="2" max="8" step="2" value="4"></label>',
+        '<label>别名<input type="text" id="nickname" value="甲" maxlength="3"></label>',
+        '<label>题注<textarea readonly>原文</textarea></label>',
+        '<label>方案<select id="plan"><option value="quiet">安静</option><option value="loud">热烈</option>',
+        '<option value="reserved" disabled>锁定</option></select></label>',
+        '<label>频道<select multiple id="bands"><option selected>一</option><option>二</option></select></label>',
+        '<label>锁定<input disabled type="checkbox"></label>',
+        '<label>密钥<input type="text" id="api_key" value="DO_NOT_COPY"></label>',
+        '<label>密码<input type="password" value="DO_NOT_COPY"></label>',
+        '<label>授权外部联网<input type="checkbox"></label>',
+        '<label data-private>特别选项<input type="text" value="DO_NOT_COPY"></label>',
+        '<input type="hidden" value="DO_NOT_COPY"><input type="checkbox" id="unlabelled">',
+        '<label hidden id="conditional">进阶<input type="checkbox"></label></fieldset>',
+        '<fieldset><legend>方位</legend><label><input type="radio" name="position" checked>左</label>',
+        '<label><input type="radio" name="position">右</label></fieldset>',
+        '<i class="fa-solid fa-toggle-off"></i><button id="editor">复杂编辑器</button></div>'
+      ].join('');
+      container.appendChild(panel);
+      const box=panel.querySelector('#follow');
+      box.checked=store.enabled;
+      box.addEventListener('change',()=>{
+        effects.push(box.checked?'start':'stop');
+        panel.querySelector('#conditional').hidden=!box.checked;
+        panel.querySelector('#volume').disabled=!box.checked;
+        store.enabled=box.checked;
+        window.SillyTavern.getContext().saveSettingsDebounced();
+      });
+      panel.querySelector('#plan').addEventListener('change',event=>{
+        store.mode=event.target.value;
+        effects.push(store.mode);
+        window.SillyTavern.getContext().saveSettingsDebounced();
+      });
+      panel.querySelector('#editor').onclick=()=>effects.push('editor');
+    };
+    const theme=document.createElement('style');
+    theme.textContent='.synthetic-spacing{--spacing:var(--mainFontSize)}.switch-wrap{position:relative;display:inline-block;width:calc(2 * var(--spacing));height:var(--spacing)}.peer.sr-only{position:absolute;clip:rect(0,0,0,0)}.switch-wrap label{position:absolute;inset:0}';
+    document.head.appendChild(theme);
+    let flushes=0;
+    const runtime=install({automatic:false,flushSettingsStorage:()=>{flushes++;}},[],[
+      {id:'orchard-47',name:'山雀',source:'window.mountSynthetic()'},
+      {id:'second',name:'海风',source:'document.getElementById("extensions_settings2").insertAdjacentHTML("beforeend", "<section><label>旁人<input type=checkbox></label></section>")'},
+      {id:'sleeping',disabled:true,source:'throw Error("disabled")'}
+    ]);
+    runtime.setPanelPresented(true);
+    await runtime.boot();
+    await window.__yjFlushDocumentReady();
+    runtime.setPanelPresented(false);
+    const query=async (edit,plugin='orchard-47')=>JSON.parse(await window.__yjPluginForm(JSON.stringify({plugin,edit})));
+    const row=(snapshot,title)=>snapshot.rows.find(item=>item.title===title);
+    const update=(control,...values)=>query({id:control.id,revision:control.revision,values});
+    let snap=await query();
+    check(snap.state==='ready' && snap.rows.length===9 && effects.length===0 && disk.length===0 && flushes===0,'collapsed current controls without side effects');
+    check(!JSON.stringify(snap).includes('DO_NOT_COPY') && !row(snap,'旁人') && !row(snap,'授权外部联网'),'no private or foreign fields');
+    const toggle=row(snap,'跟随新消息');
+    check(toggle && toggle.group==='阅读' && toggle.note==='只影响阅读' && toggle.values[0]==='0','real neighbouring title');
+    check(row(snap,'题注').readOnly && row(snap,'音量').disabled && row(snap,'音量').step===2 && row(snap,'音量').scope==='chat','bounds and read-only');
+    check((await update(row(snap,'锁定'),'1')).result==='stale','disabled protection');
+    const header=document.querySelector('.inline-drawer-toggle');
+    let headers=0;header.addEventListener('click',()=>headers++);
+    runtime.setPanelPresented(true);
+    runtime.revealSettings('orchard-47');
+    check(headers===0 && header.getAttribute('aria-expanded')==='true','original panel revealed without forwarding a click');
+    header.click();await Promise.resolve();
+    check(getComputedStyle(document.querySelector('.inline-drawer-content')).display==='none','original drawer can close');
+    header.click();await Promise.resolve();
+    const painted=document.querySelector('label[for="follow"]');
+    const rect=painted.getBoundingClientRect();
+    const icon=document.querySelector('.fa-toggle-off');
+    check(rect.width>0 && rect.height>0 && getComputedStyle(painted,'::after').content!=='none','visible switch track and thumb');
+    check(icon.getBoundingClientRect().width>0 && getComputedStyle(icon,'::before').content.includes('关'),'font-independent indicator');
+    const before=getComputedStyle(painted).backgroundColor;
+    runtime.setPanelPresented(false);
+    snap=await update(toggle,'1');
+    check(snap.result==='applied' && effects.join()==='start' && store.enabled && disk.length===1 && JSON.parse(disk[0]).sparrow.enabled && flushes>=1,'single plugin change and save');
+    check(!row(snap,'音量').disabled && row(snap,'进阶') && getComputedStyle(painted).backgroundColor!==before,'dependent controls and original page agree');
+    check((await update(toggle,'0')).result==='stale' && disk.length===1,'stale control cannot overwrite');
+    snap=await update(row(snap,'音量'),'6.0');
+    check(snap.result==='applied' && document.getElementById('volume').value==='6','slider change');
+    check((await update(row(snap,'间隔'),'3')).result==='refused' && document.getElementById('interval').value==='4','invalid step rejected before events');
+    snap=await update(row(snap,'间隔'),'8');
+    check(row(snap,'间隔').values[0]==='8','valid number');
+    check((await update(row(snap,'别名'),'甲乙丙丁')).result==='refused' &&
+      document.getElementById('nickname').value==='甲','programmatic edits respect the text limit');
+    snap=await update(row(snap,'别名'),'甲乙');
+    check(document.getElementById('nickname').value==='甲乙','text update');
+    check((await update(row(snap,'方案'),'2')).result==='refused' && store.mode==='quiet','disabled option');
+    snap=await update(row(snap,'方案'),'1');
+    check(store.mode==='loud' && effects.join()==='start,loud' && disk.length===2,'real plugin value from opaque index');
+    snap=await update(row(snap,'频道'),'0','1');
+    check(document.getElementById('bands').selectedOptions.length===2,'multiple choice');
+    snap=await update(row(snap,'方位'),'1');
+    check(document.getElementsByName('position')[1].checked && row(snap,'方位').values[0]==='1','radio group');
+    runtime.stopSettings();
+    runtime.setPanelPresented(true);
+    painted.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    runtime.setPanelPresented(false);
+    snap=await query();
+    check(row(snap,'跟随新消息').values[0]==='0' && !row(snap,'进阶') && disk.length===3 && effects.join()==='start,loud,stop','original to native synchronisation');
+    const old=row(snap,'别名'),oldNode=document.getElementById('nickname');
+    oldNode.replaceWith(oldNode.cloneNode(true));
+    check((await update(old,'无效')).result==='stale','even an identical replacement invalidates the ticket');
+    document.getElementById('editor').click();
+    check(effects.at(-1)==='editor' && !row(snap,'复杂编辑器'),'custom editor stays original');
+    check((await query(null,'sleeping')).state==='unavailable' && (await query(null,'second')).rows.length===1,'separate owners and disabled extension');
+    runtime.stopSettings();
+    check(!receipts.some(item=>item.type==='runtimeIssue') && calls===0,'no new native calls');
+    """#
+
+    private static let restoredForms = #"""
+    step='fresh settings document';
+    await window.__yjHostDOMReady;
+    context.extensionSettings=window.__testPreferences;
+    const origin=context.extensionSettings.sparrow;
+    let writes=0;
+    context.saveSettingsDebounced=()=>{writes++;};
+    window.mountReopened=()=>{
+      const root=document.createElement('section');
+      root.id='orchard-47';
+      root.innerHTML='<label>跟随新消息<input type="checkbox"></label><label>方案<select><option value="quiet">安静</option><option value="loud">热烈</option></select></label>';
+      root.querySelector('input').checked=origin.enabled;
+      root.querySelector('select').value=origin.mode;
+      document.getElementById('extensions_settings2').appendChild(root);
+    };
+    const runtime=install({automatic:false,flushSettingsStorage:()=>{writes++;}},[],[
+      {id:'orchard-47',name:'山雀',source:'window.mountReopened()'}
+    ]);
+    await runtime.boot();
+    runtime.setPanelPresented(true);
+    const restored=JSON.parse(await window.__yjPluginForm(JSON.stringify({plugin:'orchard-47'})));
+    check(origin.mode==='loud' && typeof origin.enabled==='boolean','saved non-default selection');
+    check(restored.rows.length===2 && restored.rows[0].values[0]===(origin.enabled?'1':'0') &&
+      restored.rows[1].values[0]==='1' && writes===0 && calls===0,'new page reads both settings without a write');
+    runtime.stopSettings();
+    """#
+
+    private static let declaredForms = #"""
+    step='late panels and declarations';
+    await window.__yjHostDOMReady;
+    const runtime=install({automatic:false},[],[
+      {id:'ridge',name:'Mountain Rain',folder:'rain-drops',source:'window.ridgeLoaded=true;',
+       manifest:{settingsFields:[{id:'paper',label:'纸张',group:'外观',readOnly:true,scope:'preset'},
+                                 {id:'concealed',hidden:true},{id:'unused',label:'无控件'}]}},
+      {id:'valley',name:'Orchid',source:'window.valleyLoaded=true;'}
+    ]);
+    runtime.setPanelPresented(true);
+    await runtime.boot();
+    const query=edit=>runtime.pluginSettings({plugin:'ridge',edit});
+    check((await query()).state==='missing','unmounted form');
+    const root=document.createElement('section');
+    root.id='rain_drops_settings';
+    root.innerHTML='<label>延时出现<input type="checkbox" id="later"></label><section style="display:none"><label>未显示<input type="checkbox"></label></section>';
+    const box=root.querySelector('input');
+    let clicks=0;
+    box.addEventListener('click',e=>{clicks++;e.preventDefault();});
+    document.getElementById('extensions_settings2').appendChild(root);
+    await new Promise(resolve=>setTimeout(resolve,120));
+    check(receipts.some(event=>event.type==='pluginSettingsChanged'),'observes a delayed mount');
+    let snap=await query();
+    check(snap.rows.length===1 && snap.rows[0].title==='延时出现','alias match and condition');
+    const edit=(control,...values)=>query({id:control.id,revision:control.revision,values});
+    snap=await edit(snap.rows[0],'1');
+    check(snap.result==='refused' && !box.checked && clicks===1 && snap.rows[0].values[0]==='0','cancelled click read back without replay');
+    let writes=0;
+    const option={id:'shade',type:'select',label:'纸张',group:'外观',value:'cream',requiresReload:true,
+      options:[{label:'米黄',value:'cream'},{label:'蓝灰',value:'mist'}],
+      async onChange(value){writes++;await Promise.resolve();this.value=value;}};
+    const veto={id:'autumn',label:'秋天',type:'toggle',value:false,onChange(){throw new Error('not saved');}};
+    const config=window.SillyTavern.getContext().registerExtensionSettings('rain-drops',{fields:[
+      {id:'later',label:'风声',description:'天气',group:'环境'},option,veto,
+      {id:'token',type:'text',label:'保留',value:'NEVER_EXPOSE',onChange(){}}
+    ]});
+    snap=await query();
+    check(snap.rows.length===3 && snap.rows[0].title==='风声' && snap.rows[0].note==='天气' && !JSON.stringify(snap).includes('NEVER_EXPOSE'),'declarations and safe metadata');
+    snap=await edit(snap.rows[1],'1');
+    check(snap.result==='applied' && option.value==='mist' && writes===1 && snap.rows[1].reload,'await declared update once');
+    snap=await edit(snap.rows[2],'1');
+    check(snap.result==='refused' && snap.rows[2].values[0]==='0','declared failure and old state');
+    option.disabled=true;config.refresh();
+    check((await edit(snap.rows[1],'0')).result==='stale' && writes===1,'late disabled change');
+    config.remove();
+    check((await query()).rows.length===1,'declaration removed');
+    root.insertAdjacentHTML('beforeend','<input type="text" id="paper" value="蓝"><label>跳过<input id="concealed" type="text" value="EXCLUDED"></label>');
+    snap=await query();
+    check(snap.rows.length===2 && snap.rows[1].title==='纸张' && snap.rows[1].readOnly &&
+      snap.rows[1].scope==='preset' && !JSON.stringify(snap).includes('EXCLUDED'),'manifest hints pair only with real public fields');
+    root.querySelector('#paper').remove();
+    const custom=document.createElement('button');
+    custom.type='button';custom.setAttribute('role','switch');custom.setAttribute('aria-checked','false');
+    custom.textContent='无边模式';custom.onclick=()=>custom.setAttribute('aria-checked','true');
+    root.appendChild(custom);
+    snap=await query();
+    check(snap.rows[1].title==='无边模式' && snap.rows[1].kind==='toggle','explicit accessible control');
+    snap=await edit(snap.rows[1],'1');
+    check(snap.result==='applied' && custom.getAttribute('aria-checked')==='true','native to original ARIA switch');
+    const other=document.createElement('section');
+    other.dataset.pluginId='valley';
+    other.innerHTML='<label>别的扩展<input type="checkbox"></label>';
+    document.getElementById('extensions_settings2').appendChild(other);
+    await new Promise(resolve=>setTimeout(resolve,100));
+    snap=await query();
+    const unchanged=receipts.length;
+    other.className='new-log';
+    other.querySelector('input').click();
+    await new Promise(resolve=>setTimeout(resolve,100));
+    check(unchanged===receipts.length && snap.rows.length===2,'other panel activity stays outside this observer');
+    runtime.stopSettings();
+    const count=receipts.length;
+    root.appendChild(document.createElement('section'));
+    await new Promise(resolve=>setTimeout(resolve,100));
+    check(count===receipts.length && calls===0,'no idle observation after leaving');
+    """#
+
+    private static let interleavedForms = #"""
+    step='interleaved settings';
+    await window.__yjHostDOMReady;
+    const area=document.getElementById('extensions_settings2');
+    const add=html=>{const root=document.createElement('section');root.innerHTML=html;area.appendChild(root);return root;};
+    let release,delayed,clicks=0;
+    const gate=new Promise(resolve=>release=resolve);
+    window.mountA=()=>{delayed=gate.then(()=>{
+      window.lateRoot=add('<label>迟到的设置<input type="checkbox"></label>');
+      window.lateRoot.querySelector('input').onclick=()=>clicks++;
+      add('<label>有归属的设置<input type="checkbox"></label>').dataset.pluginId='east';
+    });};
+    window.mountB=async()=>{
+      add('<label>同步控件<input type="checkbox"></label>');
+      release();await delayed;
+      const row=add('<fieldset><legend>场次</legend>'+
+        '<label>日<input id="day" type="radio" name="scene" checked></label>'+
+        '<label>夜<input id="night" type="radio" name="scene"></label>'+
+        '<label>雾<input id="mist" type="radio" name="scene"></label>'+
+        '<label>不得显示<input id="cloudyScene" type="radio" name="scene"></label>'+
+        '<label>雨<input id="rain" type="radio" name="scene"></label></fieldset>');
+      row.dataset.extension='west';
+      row.addEventListener('click',()=>clicks++);
+    };
+    const runtime=install({automatic:false},[],[
+      {id:'east',name:'Dawn',source:'window.mountA();'},
+      {id:'west',name:'Dusk',source:'await window.mountB();',manifest:{settingsFields:[
+        {id:'night',readOnly:true},{id:'cloudyScene',hidden:true}]}}
+    ]);
+    runtime.setPanelPresented(true);
+    await runtime.boot();
+    const get=(plugin,edit)=>runtime.pluginSettings({plugin,edit});
+    const east=await get('east'), west=await get('west');
+    check(east.rows.length===1 && east.rows[0].title==='有归属的设置','named delayed root retains explicit owner');
+    check(west.rows.some(r=>r.title==='同步控件') && !west.rows.some(r=>r.title==='迟到的设置'),
+      'no timing-based ownership across an await');
+    const mist={id:'mist',disabled:true};
+    const metadata=window.SillyTavern.getContext().registerExtensionSettings('west',{fields:[mist]});
+    const scan=async()=> (await get('west')).rows.find(r=>r.title==='场次');
+    const apply=(field,i)=>get('west',{id:field.id,revision:field.revision,values:[String(i)]});
+    let row=await scan();
+    check(!!row,'visible radio group');
+    check(row.options.map(o=>o.title).join()==='日,夜,雾,雨' && row.options[1].disabled &&
+      row.options[2].disabled && !row.options[3].disabled,'radio hints, live restrictions and hidden choices');
+    for(const i of [1,2,4])check((await apply(row,i)).result==='refused' && clicks===0,'locked radio cannot be clicked');
+    mist.disabled=false;metadata.refresh();
+    check((await apply(row,2)).result==='stale' && clicks===0,'changed restriction invalidates a prior edit');
+    row=await scan();
+    check((await apply(row,3)).result==='applied' && clicks===1 && document.getElementById('rain').checked,
+      'indices map to the visible original, one click only');
+    const beforeChange=await scan();
+    document.getElementById('cloudyScene').checked=true;
+    check(!await scan() && (await apply(beforeChange,0)).result==='stale' && clicks===1 &&
+      document.getElementById('cloudyScene').checked,'never clear a hidden selection via a visible sibling');
+    document.getElementById('night').checked=true;
+    const locked=await scan();
+    check(locked.readOnly && (await apply(locked,0)).result==='stale' && clicks===1 &&
+      document.getElementById('night').checked,'a selected read-only option cannot be cleared via another option');
+    document.getElementById('day').checked=true;
+    check(!(await scan()).readOnly,'author unlocking the selection restores the group');
+    const claim=window.SillyTavern.getContext().registerExtensionSettings('east',{root:window.lateRoot,fields:[]});
+    const owned=(await get('east')).rows.find(r=>r.title==='迟到的设置');
+    check(owned && !(await get('west')).rows.some(r=>r.title===owned.title),'an explicit root can resolve ambiguity');
+    claim.remove();
+    check((await get('east',{id:owned.id,revision:owned.revision,values:['1']})).result==='stale' && clicks===1,
+      'removed root declaration cannot be replayed');
+    runtime.stopSettings();
+    check(calls===0 && !receipts.some(item=>item.type==='runtimeIssue'),'no model or installation side effects');
     """#
 
     private static let panels = #"""

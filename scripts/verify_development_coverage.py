@@ -280,6 +280,8 @@ def audited_partition(base, revision, run, partition, *, history=False):
                 and identity['configuration'] == 'Debug' and identity['destination'] == dev.GENERIC_SIM
                 and identity['tools'] == tools['identity'] and build['products']
                 and identity['resolved_sha256'] == sha(z.read('task3/Package.resolved')), 'Build inputs drifted')
+        if target == 'YueJingUI' and not history:
+            dev.check_canvas_product(build['products'])
         root = PurePosixPath(tools['root'])
         work = root / 'build/development' / target
         out = root / 'artifacts/development/execution'
@@ -361,6 +363,9 @@ _IDLE_EXIT_PARSER_HASH = '04a5fd5ede3f5830929ce85a3deb29a52162ec4dd3c4eea2434262
 # version pair. ReaderDomainTests has no app host. Pin everything outside the pair
 # too, including target structure, dependencies, build settings and scheme wiring.
 _PROJECT_HASH = '26452d7d85c94405dffd29c71918ee57b8a565f5661b4f54805b2c5e78954856'
+# Module visibility, metadata settings and the canvas build action were
+# reviewed together. No result can cross that boundary during a version bump.
+_MODULE_PROJECT_HASH = '237c50a53e342ef0be23600bcbdac773b192937b3647de5b9f7ec20ab81eb31a'
 _APP_SETTINGS = b'        MARKETING_VERSION: "0.5.1"\n        CURRENT_PROJECT_VERSION: "63"\n'
 _VERSION = rb'((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})'
 _APP_PAIR = re.compile(rb'^        MARKETING_VERSION: "' + _VERSION +
@@ -377,7 +382,7 @@ _POLICY_INPUTS = {
 
 def app_identity(project):
     match = _APP_PAIR.search(project)
-    require(match and sha(project[:match.start()] + _APP_SETTINGS + project[match.end():]) == _PROJECT_HASH,
+    require(match and sha(project[:match.start()] + _APP_SETTINGS + project[match.end():]) in (_PROJECT_HASH, _MODULE_PROJECT_HASH),
             'Expected only the reviewed YueJing application version settings')
     return match.groups()
 
@@ -403,6 +408,8 @@ def check_private_append(old, new, previous, current):
 
 def check_app_bump(old, new, inputs, project, updated):
     previous, current = app_identity(project), app_identity(updated)
+    require(_APP_PAIR.sub(_APP_SETTINGS, project) == _APP_PAIR.sub(_APP_SETTINGS, updated),
+            'Shared project settings cannot change during a version-only update')
     require(all(table.get(path) == value for table in inputs for path, value in _POLICY_INPUTS.items()),
             'Private delivery dependencies changed')
     check_private_append(git('show', old+':'+_POLICY), git('show', new+':'+_POLICY), previous, current)
@@ -427,7 +434,8 @@ def relevant(path, target):
     if path.startswith('Tests/'):
         return (path.startswith(('Tests/ReaderDomainTests/', 'Tests/ProcessingReuseMeasurementTests/'))
                 if target == 'ReaderDomain'
-                else path.startswith(('Tests/YueJingHostTests/', 'Tests/YueJingUITests/', 'Tests/YueJingEPUBUITests/')))
+                else path.startswith(('Tests/YueJingHostTests/', 'Tests/YueJingUITests/',
+                                      'Tests/YueJingEPUBUITests/', 'Tests/YueJingCanvasTests/')))
     # The execution contract and all parsers remain inputs. Inventory and selection are
     # checked per declaration, group, parameter expansion and command in the archive.
     if path.startswith('scripts/'):

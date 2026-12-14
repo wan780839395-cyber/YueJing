@@ -788,6 +788,12 @@ struct StoryPersistentWebHostInteractiveSheet: View {
     let sessionID: UUID
     let service: LibraryService?
     let appearance: LibraryAppearance
+    var settingsTarget: StoryPluginSettingsTarget? = nil
+    var startInOriginal = false
+    var temporary = false
+    @State private var original: Bool?
+    @StateObject private var formModel = StoryPluginFormModel()
+    private var native: Bool { settingsTarget != nil && !(original ?? startInOriginal) }
     @Environment(\.dismiss) private var dismiss
     @State private var panel = StoryHostPanelState()
     private var isBooting: Bool { panel.phase == .loading }
@@ -805,15 +811,32 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                         .yueRevealTransition()
                 }
 
-                if let service {
-                    StoryPresetSwitchBar(sessionID: sessionID, service: service) { dismiss() }
+                if settingsTarget != nil {
+                    Picker("插件设置方式", selection: Binding<Bool>(
+                        get: { !native }, set: { original = $0 }
+                    )) {
+                        Text("阅境设置").tag(false)
+                        Text("原版面板").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .disabled(formModel.saving)
+                    .accessibilityIdentifier("story.plugin.options.mode")
                 }
-                StoryPluginFileExportBar(files: files)
-                StoryPluginTurnBar(sessionID: sessionID, appearance: appearance)
+                if !native {
+                    if let service {
+                        StoryPresetSwitchBar(sessionID: sessionID, service: service) { dismiss() }
+                    }
+                    StoryPluginFileExportBar(files: files)
+                    StoryPluginTurnBar(sessionID: sessionID, appearance: appearance)
+                }
                 StoryPersistentWebHostInteractiveRepresentable(
                     sessionID: sessionID,
                     service: service,
                     files: files,
+                    native: native,
+                    originalPlugin: settingsTarget?.id,
                     onStatus: { [ticket = panel.attempt] msg in
                         if ticket == panel.attempt { statusText = msg }
                     },
@@ -825,6 +848,8 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                 )
                 .id(panel.attempt)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(!native)
+                .accessibilityHidden(native)
                 .overlay {
                     if isBooting {
                         ProgressView("正在载入本局扩展…")
@@ -833,37 +858,48 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                             .yuePaper(appearance)
                     } else if !ready {
                         unavailablePanel.background(appearance.page).yueRevealTransition()
+                    } else if native, let settingsTarget {
+                        StoryNativePluginForm(
+                            sessionID: sessionID, target: settingsTarget, files: files,
+                            appearance: appearance, model: formModel, openOriginal: { original = true }
+                        )
                     }
                 }
-                if ready {
+                if ready && !native {
                     StoryHelperEnvironmentView(sessionID: sessionID, appearance: appearance, booting: isBooting)
                 }
             }
             .background(appearance.page.ignoresSafeArea())
-            .navigationTitle("本局扩展面板")
+            .interactiveDismissDisabled(formModel.saving)
+            .navigationTitle(settingsTarget?.title ?? "本局扩展面板")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("身份") {
-                        guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
-                              let offer = host.personaOffer(owner: files) else {
-                            statusText = "请先在本局保存身份，等待扩展面板就绪并结束其他操作。"
-                            return
+                if !native {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("身份") {
+                            guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
+                                  let offer = host.personaOffer(owner: files) else {
+                                statusText = "请先在本局保存身份，等待扩展面板就绪并结束其他操作。"
+                                return
+                            }
+                            personaOffer = offer
                         }
-                        personaOffer = offer
+                        .disabled(!ready)
                     }
-                    .disabled(!ready)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .disabled(formModel.saving)
+                        .accessibilityIdentifier("story.plugin.panel.done")
                         .font(AppVisualStyle.actionFont)
                         .foregroundStyle(appearance.accent)
                 }
             }
             .onDisappear {
+                formModel.disconnect()
                 files.cancel()
                 if let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID), host.interactiveFiles === files {
-                    host.reclaimToBackgroundIfNeeded()
+                    host.reclaimToBackgroundIfNeeded(temporary: temporary)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { note in
@@ -927,6 +963,7 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                 }
                 .buttonStyle(YuePressStyle())
                 .accessibilityIdentifier("story.host.retry")
+                if native { StoryUnconfirmedPluginDrafts(drafts: formModel.drafts) }
             }
             .padding(18)
             .yuePaper(appearance)
@@ -940,12 +977,16 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
     let sessionID: UUID
     let service: LibraryService?
     let files: StoryPluginFileExport
+    let native: Bool
+    let originalPlugin: String?
     let onStatus: (String) -> Void
     let onDocument: (StoryHostPanelState.Event) -> Void
 
     @MainActor
     final class Coordinator {
         var loading: Task<Void, Never>?
+        var native = false
+        var ready = false
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -957,19 +998,32 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         // while the current chat and its visibility rules are being read.
         container.isHidden = true
         let host = StoryPersistentWebHostPool.shared.host(for: sessionID)
+        let coordinator = context.coordinator
+        coordinator.native = native
+        if host.isInteractivePresented, host.interactiveFiles != nil, host.interactiveFiles !== files {
+            coordinator.loading = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                onStatus("本局扩展面板已在其他窗口打开。关闭后再试。")
+                onDocument(.loaded(false))
+            }
+            return container
+        }
         if host.interactiveFiles !== files { host.revokeSharedPersonas() }
         host.interactiveFiles = files
         host.isInteractivePresented = true
         host.interactiveNoticeHandler = onStatus
         host.interactiveDocumentHandler = nil
         host.attach(to: container, interactive: true)
-        context.coordinator.loading = Task { @MainActor [weak container] in
+        host.webView.isHidden = native
+        coordinator.loading = Task { @MainActor [weak container, weak coordinator] in
             guard let container, !Task.isCancelled, host.interactiveFiles === files,
                   host.webView.superview === container else { return }
             let canPresent = await host.ensureBootstrappedForInteractiveSheet(service: service, owner: container)
             guard !Task.isCancelled, host.interactiveFiles === files, host.isInteractivePresented else { return }
             if canPresent, host.webView.superview === container {
                 container.isHidden = false
+                coordinator?.ready = true
+                if coordinator?.native == false, let originalPlugin { host.revealPluginSettings(originalPlugin) }
                 // A SwiftUI overlay alone does not make a WKWebView invisible
                 // to the native foreground permission gate.
                 host.interactiveDocumentHandler = { [weak container] event in
@@ -987,7 +1041,19 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         return container
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
+              host.interactiveFiles === files, host.webView.superview === uiView else { return }
+        // Opacity alone would keep foreground-only grants available to a covered page.
+        let coordinator = context.coordinator
+        let switched = coordinator.native != native
+        coordinator.native = native
+        host.webView.isHidden = native
+        if switched, coordinator.ready {
+            host.updateOriginalPanelVisibility()
+            if !native, let originalPlugin { host.revealPluginSettings(originalPlugin) }
+        }
+    }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.loading?.cancel()
@@ -1068,7 +1134,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
-    struct PluginInput: Equatable {
+    struct PluginInput: Equatable, Sendable {
         let id: String
         let name: String
         let source: String
@@ -1092,6 +1158,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let preprocessOutput: Bool
         var stream = StoryVirtualOutputStream()
         var previewTask: Task<Void, Never>?
+        var validationTask: Task<Void, Never>?
         var lastPreview = ""
         var completing = false
         var parser: StoryModelSSEParser?
@@ -1099,6 +1166,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         var accumulatedRaw = ""
         let continuation: CheckedContinuation<StoryVirtualGenerationResult?, Error>
         var verifiedReply: StoryVirtualResponseParser.Outcome? = nil
+        var formatOnly: Set<String> = []
+        var continuationBody: Data?
     }
 
     private struct NetworkAttempt {
@@ -1120,11 +1189,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let nativeToolNames: Set<String>
         let scriptToolNames: Set<String>
         let requireDirectApproval: Bool
-        var disablesNativeToolLoop = false
-        var conflictNotice: String?
+        let trace: StoryRequestTrace?
+        let history: StoryTavernWireHistory?
+        var policies: [String: StoryTurnToolPolicy] = [:]
+        var bodies: [String: Data] = [:]
         var lastUpstreamError: Error?
         var latestBackendRequestID: String?
-        var reconciledBody: Data?
         var deadline: Task<Void, Never>?
         var backendStreamTasks: [String: Task<Void, Never>] = [:]
     }
@@ -1137,6 +1207,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     fileprivate var interactiveDocumentHandler: ((StoryHostPanelState.Event) -> Void)?
 
     private weak var backgroundContainer: UIView?
+    private var presentationID = UUID()
     private var loadedFingerprint: String?
     private var loadedScriptRevision: Data?
     private let helperGzipPage = StoryHelperGzipPage()
@@ -1163,6 +1234,24 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         var buttonNames: [String]?
         var inlineEvents: [(String, [Any])] = []
         var running = true
+        var webWork: Bool?
+        // Set only for a failure of the phase itself. An optional extension
+        // reporting a warning does not invalidate unrelated processors.
+        var phaseFailed = false
+        var output: Bool?
+        var tools: Set<String>?
+        let master = StoryCustomScheduledTaskStore.isMasterEnabled()
+        let toolMode = StoryTavernToolModeSettings.isEnabled()
+        let virtual = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+        let external = StoryPluginBridgeSettings.allowsExternalNetwork()
+        let installations = StoryDeclarativePluginSettings.installationIDs
+        var settingsMatch: Bool {
+            master == StoryCustomScheduledTaskStore.isMasterEnabled() &&
+            toolMode == StoryTavernToolModeSettings.isEnabled() &&
+            virtual == StoryPluginBridgeSettings.isVirtualFetchBridgeActive() &&
+            external == StoryPluginBridgeSettings.allowsExternalNetwork() &&
+            installations == StoryDeclarativePluginSettings.installationIDs
+        }
         var needsReload = false
         var executionFailed = false
 
@@ -1200,6 +1289,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var projection: HookProjection?
 
     private func reportStorageFailure() {
+        invalidateConflictingSettings()
         let summary = StoryTavernBrowserRuntime.issue("storage")
         StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID,
             pluginID: "browser-preferences", pluginName: "插件设置",
@@ -1219,7 +1309,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var rewinding: Bool { workspace?.rewinding == true }
     private func checkHookWrites() -> Bool {
         guard let projection else { return true }
-        if projection.executionFailed && projection.workspace.hasChanges {
+        if projection.phaseFailed || (projection.executionFailed && projection.workspace.hasChanges) {
+            projection.workspace.requestTrace?.fail(collectingHookWrites ? .beforeGeneration : .handoff, .scriptFailure)
             projection.workspace.cancel()
             refuseHookEdit([:], reason: "部分脚本执行失败，未提交这轮的分支改动。请检查脚本后重试。")
         }
@@ -1281,6 +1372,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var isPageLoaded = false
     private var pageID = UUID().uuidString
     private var bootNavigation: ObjectIdentifier?
+    private var navigationDidNotStart = false
     private var pageOperations: [UUID: Task<Void, Never>] = [:]
     private var serviceOperations: [String: UUID] = [:]
     private var agentCallID: String?
@@ -1359,6 +1451,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             self.commandCall = nil
             commandCall.reply.resume(throwing: StoryPluginCommandIssue.changed)
         }
+        if let settingsCall {
+            self.settingsCall = nil
+            settingsCall.reply.resume(throwing: StoryPluginCommandIssue.changed)
+        }
+        observedDocument = nil
+        settingsRejected = false
         pageID = UUID().uuidString
         bootNavigation = nil
         for task in pageOperations.values { task.cancel() }
@@ -1419,8 +1517,23 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var activeVirtualTurns: [String: ActiveVirtualTurn] = [:]
     private var externalFetchTasks: [String: Task<Void, Never>] = [:]
 
-    init(sessionID: UUID) {
+    typealias Backend = @Sendable (
+        StoryTavernWireAdapter, Bool, @escaping @Sendable (Int, String, String?) async -> Void,
+        @escaping @Sendable (Data) async -> Void
+    ) async throws -> Void
+    private let sendBackend: Backend
+    typealias DocumentLoader = @MainActor (WKWebView, String, URL?) -> WKNavigation?
+    private let loadDocument: DocumentLoader
+
+    init(sessionID: UUID,
+         loadDocument: @escaping DocumentLoader = { $0.loadHTMLString($1, baseURL: $2) },
+         sendBackend: @escaping Backend = { adapter, approval, headers, chunks in
+        try await StoryModelTransport.streamTavernExchange(adapter, requireDirectApproval: approval,
+                                                          onHTTPHeaders: headers, onChunk: chunks)
+    }) {
         self.sessionID = sessionID
+        self.loadDocument = loadDocument
+        self.sendBackend = sendBackend
         webView = Self.makeWebView(handler: schemeHandler, ephemeral: false)
         super.init()
         connectWebView()
@@ -1456,6 +1569,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private func replaceWebView(ephemeral: Bool) {
         interactiveFiles?.cancel()
         let container = webView.superview
+        let covered = isInteractivePresented && webView.isHidden
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "xbTaskBridge")
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -1463,12 +1577,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         webView.removeFromSuperview()
         webView.loadHTMLString("<!doctype html><title></title>", baseURL: nil)
         webView = Self.makeWebView(handler: schemeHandler, ephemeral: ephemeral)
+        webView.isHidden = covered
         connectWebView()
         if let container { attach(to: container, interactive: isInteractivePresented) }
     }
 
     private func finishPageWaiters(error: Error) {
         let discardIsolatedPage = workspace != nil
+        workspace?.requestTrace?.fail(.handoff, .pageChanged)
         workspace?.cancel()
         projection = nil
         metadataPage.replace(nil)
@@ -1486,6 +1602,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         activeVirtualTurns.removeAll()
         for turn in turns.values {
             turn.previewTask?.cancel()
+            turn.validationTask?.cancel()
             turn.continuation.resume(throwing: error)
         }
         finishHook(timedOut: true)
@@ -1519,6 +1636,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     func attach(to container: UIView, interactive: Bool) {
         if !interactive {
             backgroundContainer = container
+        } else {
+            presentationID = UUID()
         }
         if webView.superview !== container {
             webView.removeFromSuperview()
@@ -1541,7 +1660,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         webView.evaluateJavaScript(script + "\n; void 0;", completionHandler: nil)
     }
 
-    func reclaimToBackgroundIfNeeded() {
+    @discardableResult
+    func reclaimToBackgroundIfNeeded(temporary: Bool = false) -> Task<Void, Never>? {
         StoryPluginTurnCenter.shared.requests[sessionID]?.cancel()
         revokeSharedPersonas()
         cancelTranscript()
@@ -1549,20 +1669,48 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         cancelStandaloneAgent()
         interactiveFiles?.cancel()
         interactiveFiles = nil
+        settingsObserver = nil
+        let usedOriginal = presentedOriginalDocument == pageID
+        presentedOriginalDocument = nil
+        webView.isHidden = false
         helperEnvironment?.cancel()
-        if isPageLoaded { runScriptIgnoringResult("window.__yjRuntime?.setPanelPresented?.(false);") }
+        if isPageLoaded {
+            runScriptIgnoringResult("window.__yjRuntime?.stopSettings?.();window.__yjRuntime?.setPanelPresented?.(false);")
+        }
         isInteractivePresented = false
         interactiveNoticeHandler = nil
         interactiveDocumentHandler = nil
         // A refused or superseded panel never displayed this document.
         // Dismissing it must not trigger a save inside another turn's preview.
-        if !tornDown, isPageLoaded, webView.superview?.isHidden == false, workspace == nil,
-           eligibility.requestID == nil, commandGenerationID == nil {
-            runScriptIgnoringResult("window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();")
+        let flushOriginal = usedOriginal && !tornDown && isPageLoaded && webView.superview?.isHidden == false &&
+            workspace == nil && eligibility.requestID == nil && commandGenerationID == nil
+        let flush = "window.syncPresetEntriesToHost && window.syncPresetEntriesToHost();"
+        if temporary && backgroundContainer == nil {
+            let closing = presentationID
+            return Task { @MainActor [weak self] in
+                guard let self else { return }
+                @MainActor func stillUnowned() -> Bool {
+                    !self.tornDown && self.presentationID == closing && !self.isInteractivePresented &&
+                        self.backgroundContainer == nil && self.workspace == nil && self.eligibility.requestID == nil &&
+                        self.commandGenerationID == nil &&
+                        StoryPersistentWebHostPool.shared.existingHost(for: self.sessionID) === self
+                }
+                guard stillUnowned() else { return }
+                // Wait for the original panel's final storage messages and
+                // accepted follow-up writes before tearing down its timers.
+                if flushOriginal {
+                    _ = try? await self.webView.evaluateJavaScript(flush + "void 0;")
+                }
+                let settled: Bool? = await self.pageWrites.readSettled { true }
+                guard settled == true, stillUnowned() else { return }
+                StoryPersistentWebHostPool.shared.release(sessionID: self.sessionID)
+            }
         }
+        if flushOriginal { runScriptIgnoringResult(flush) }
         if let bg = backgroundContainer {
             attach(to: bg, interactive: false)
         }
+        return nil
     }
 
     @discardableResult
@@ -1640,8 +1788,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if webView === retired, !tornDown { replaceWebView(ephemeral: false) }
     }
 
-    fileprivate func prepareGeneration(session: StorySession, requestID: UUID, usesHooks: Bool) {
+    func prepareGeneration(session: StorySession, requestID: UUID, usesHooks: Bool) {
         guard !tornDown, session.id == sessionID else { return }
+        // The theater announces the request before workspace creation. The
+        // script runner must not retire that page when it sees the same ID.
+        if usesHooks, commandGenerationID == requestID, eligibility.requestID == requestID { return }
         if personaReceiptPage == pageID { retireProjection() }
         revokeSharedPersonas()
         cancelTranscript()
@@ -1651,6 +1802,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         helperEnvironment?.pageRetired()
         // A command belongs to the committed page only. Do not let a pending
         // Promise or a late approval enter a preview, even for scriptless turns.
+        cancelSettingsCall()
         if let commandCall { cancelCommandCall(commandCall.id) }
         if let previous = workspace?.requestID ?? eligibility.requestID, previous != requestID || !usesHooks {
             finishGeneration(requestID: previous)
@@ -1670,7 +1822,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         if usesHooks, eligibility.requestID != requestID { eligibility.begin(requestID) }
     }
 
-    fileprivate func finishGeneration(requestID: UUID) {
+    func finishGeneration(requestID: UUID) {
         if commandGenerationID == requestID { commandGenerationID = nil }
         guard eligibility.requestID == requestID || workspace?.requestID == requestID else { return }
         eligibility.invalidate(requestID)
@@ -1709,11 +1861,21 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         phase: HookPhase,
         workspace requestedWorkspace: StoryTavernHookWorkspace? = nil
     ) async -> (preset: StoryPresetVersion?, updatedTurns: [StoryTurn]) {
-        guard await acquireHost() else { requestedWorkspace?.cancel(); return (preset, []) }
+        let trace = requestedWorkspace?.requestTrace
+        trace?.step(.hostBoot)
+        guard await acquireHost() else {
+            trace?.fail(.hostBoot, .hostMissing)
+            requestedWorkspace?.cancel()
+            return (preset, [])
+        }
         defer { releaseHost() }
         let preparingID: UUID?
         if case .preGeneration(_, let id) = phase {
-            guard eligibility.preparing(id), workspace == nil else { requestedWorkspace?.cancel(); return (preset, []) }
+            guard eligibility.preparing(id), workspace == nil else {
+                trace?.fail(.beforeGeneration, workspace == nil ? .ticketExpired : .busy)
+                requestedWorkspace?.cancel()
+                return (preset, [])
+            }
             if let requestedWorkspace {
                 guard requestedWorkspace.sessionID == session.id, requestedWorkspace.requestID == id,
                       !requestedWorkspace.isSealed else { requestedWorkspace.cancel(); return (preset, []) }
@@ -1725,6 +1887,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         var didBind = false
         defer {
+            // Cover early exits before the projection was even installed.
+            if !didBind, let requestedWorkspace, requestedWorkspace.requiresBrowserProcessing {
+                trace?.fail(.beforeGeneration, .hookMissing)
+                requestedWorkspace.cancel()
+            }
             if let requestedWorkspace, workspace === requestedWorkspace {
                 projection?.running = false
                 if !didBind {
@@ -1839,7 +2006,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
 
         await pendingSave?.value
-        guard current(), isPageLoaded, loadedFingerprint == fingerprint else { return (preset, []) }
+        guard current(), isPageLoaded, loadedFingerprint == fingerprint else {
+            trace?.fail(.hostBoot, isPageLoaded ? .pageChanged : .initializationTimeout)
+            return (preset, [])
+        }
+        guard projection?.phaseFailed != true else { return (preset, []) }
+        trace?.step(.beforeGeneration)
         let dispatchPage = pageID
         let phaseTurns = turns.map { snapshotTurnsByID[$0.id] ?? $0 }
         let timedOut = await dispatchPhaseEvent(
@@ -1857,6 +2029,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         // A pending variable write changes the same optimistic snapshot as a
         // narration edit. Finish it before committing the phase's text edits.
         await pendingSave?.value
+        if timedOut { trace?.fail(.beforeGeneration, .eventTimeout) }
         if timedOut, !Task.isCancelled, !tornDown, !current() {
             StoryPluginExecutionLogCenter.shared.record(.init(
                 sessionID: sessionID, pluginID: "persistent-host", pluginName: "常驻宿主",
@@ -1956,6 +2129,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
         if case .preGeneration(let type, let id) = phase, current(), !timedOut,
            isPageLoaded, loadedFingerprint == fingerprint, loadedScriptRevision == scriptRevision {
+            if let projection {
+                guard projection.settingsMatch else {
+                    trace?.fail(.beforeGeneration, .settingsChanged)
+                    return (preset, [])
+                }
+                if projection.workspace.requiresBrowserProcessing && projection.webWork != true {
+                    trace?.fail(.beforeGeneration, .hookMissing)
+                    return (preset, [])
+                }
+            }
+            if let projection, projection.webWork == true, projection.virtual {
+                projection.workspace.requiresBrowserProcessing = true
+            }
             eligibility.bind(id, generation: type, page: pageID)
             if let workspace = requestedWorkspace {
                 let document = pageID
@@ -1964,7 +2150,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     try await self.activateWorldInfo(json, workspace: workspace, document: document)
                 }
             }
-            didBind = true
+            didBind = eligibility.rejection(id, generation: type, page: pageID) == nil
+        } else if preparingID != nil, loadedScriptRevision != scriptRevision {
+            trace?.fail(.beforeGeneration, .scriptChanged)
         }
         if preparingID == nil, current(), !timedOut, isInteractivePresented, dispatchPage == pageID,
            isPageLoaded, loadedFingerprint == fingerprint, loadedScriptRevision == scriptRevision {
@@ -1984,7 +2172,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 eligibility.requestID == workspace.requestID && self.workspace === workspace &&
                 !workspace.isSealed && loadedScriptRevision == scriptRevision
         }
-        guard current(), let bound = projection, !bound.running, !bound.needsReload else {
+        workspace.requestTrace?.step(.worldInfo)
+        guard current(), let bound = projection, !bound.running, !bound.needsReload, bound.settingsMatch else {
+            let cause: StoryRequestDiagnostic.Code
+            if pageID != document || !isPageLoaded { cause = .pageChanged }
+            else if loadedScriptRevision != scriptRevision { cause = .scriptChanged }
+            else if projection?.settingsMatch == false { cause = .settingsChanged }
+            else if projection?.running == true { cause = .busy }
+            else { cause = .workspaceChanged }
+            workspace.requestTrace?.fail(.worldInfo, cause)
             workspace.cancel()
             throw StoryGenerationError.browserUnavailable
         }
@@ -1995,9 +2191,23 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             self.runScriptIgnoringResult("window.__yjActivateWorldInfo(\(rows), \(phase));")
         }
         if !timedOut, current() { await pendingSave?.value }
-        guard !timedOut, current(), checkHookWrites() else {
+        guard !timedOut, current(), !bound.needsReload, bound.settingsMatch, checkHookWrites() else {
+            let cause: StoryRequestDiagnostic.Code
+            if timedOut { cause = .eventTimeout }
+            else if !bound.settingsMatch { cause = .settingsChanged }
+            else if scriptRevision != loadedScriptRevision { cause = .scriptChanged }
+            else { cause = .workspaceChanged }
+            workspace.requestTrace?.fail(.worldInfo, cause)
             workspace.cancel()
             try Task.checkCancellation()
+            throw StoryGenerationError.browserUnavailable
+        }
+        // WORLD_INFO_ACTIVATED can legitimately register a handler. Capture
+        // the final capabilities before the preview crosses to the sender.
+        if bound.virtual, bound.webWork == true { workspace.requiresBrowserProcessing = true }
+        if workspace.requiresBrowserProcessing, bound.webWork != true {
+            workspace.requestTrace?.fail(.worldInfo, .hookMissing)
+            workspace.cancel()
             throw StoryGenerationError.browserUnavailable
         }
     }
@@ -2029,8 +2239,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 session = supplied
                 selected = presetID
             } else {
-                guard let sessions = try? await service.store.storySessions(),
-                      let current = sessions.first(where: { $0.id == self.sessionID }) else { return nil }
+                guard let current = try? await service.store.storyCastSnapshot(self.sessionID) else { return nil }
                 session = current
                 selected = StoryPresetSelection.active(sessionPresetID: session.presetID)
             }
@@ -2053,20 +2262,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let preset = page.preset
         let turns = page.turns
         retireOtherSpeaker(session, turns: turns)
-        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks = masterEnabled ? StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
-            .filter(\.autoRuns).map(\.task) : []
-        let plugins = Self.enabledPluginInputs(session: session)
-        guard !hookTasks.isEmpty || !plugins.isEmpty || (masterEnabled && preset?.hasBrowserProcessors == true) else {
+        let settings = HostSettings()
+        let inputs = await Self.pageInputs(session, preset: preset, turns: turns, settings: settings)
+        guard !tornDown, !Task.isCancelled, workspace == nil, eligibility.requestID == nil,
+              settings == HostSettings(), StoryPresetSelection.active(sessionPresetID: session.presetID) == presetID else { return }
+        let plugins = inputs.plugins, hookTasks = inputs.tasks
+        guard !hookTasks.isEmpty || !plugins.isEmpty || (settings.master && preset?.hasBrowserProcessors == true) else {
             if isPageLoaded, StoryPersistentWebHostPool.shared.existingHost(for: sessionID) === self {
                 StoryPersistentWebHostPool.shared.release(sessionID: sessionID)
             }
             return
         }
-        let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
-        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
-        let fp = Self.makeFingerprint(session: session, preset: preset, hookTasks: hookTasks, plugins: plugins,
-                                      allowExternalNet: allowExt, hearingScope: hearing)
+        let allowExt = settings.network, hearing = inputs.hearing, fp = inputs.fingerprint
         guard loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision else { return }
 
         let vars = page.variables
@@ -2124,15 +2331,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let turns = snapshot.turns
         retireOtherSpeaker(session, turns: turns)
         self.activeService = service
-        let plugins = Self.enabledPluginInputs(session: session)
-        let masterEnabled = StoryCustomScheduledTaskStore.isMasterEnabled()
-        let hookTasks = masterEnabled ? StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
-            .filter(\.autoRuns).map(\.task) : []
-        let allowExt = StoryPluginBridgeSettings.allowsExternalNetwork()
-        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
-        let fp = Self.makeFingerprint(session: session, preset: preset, hookTasks: hookTasks, plugins: plugins,
-                                      allowExternalNet: allowExt, hearingScope: hearing)
-        if retryBuiltins || loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision {
+        let settings = HostSettings()
+        let inputs = await Self.pageInputs(session, preset: preset, turns: turns, settings: settings)
+        guard available(), settings == HostSettings() else { return unavailable() }
+        let plugins = inputs.plugins, hookTasks = inputs.tasks
+        let allowExt = settings.network, hearing = inputs.hearing, fp = inputs.fingerprint
+        var stalePreferences = settingsRejected
+        if isPageLoaded, loadedFingerprint == fp {
+            let baseline = preferencePage
+            let upToDate = await Task.detached(priority: .userInitiated) { baseline.isCurrent() }.value
+            guard available() else { return false }
+            stalePreferences = stalePreferences || !upToDate
+        }
+        if retryBuiltins || stalePreferences || loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision {
             let vars = snapshot.variables
             invalidatePage()
             loadedFingerprint = nil
@@ -2169,9 +2380,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             runScriptIgnoringResult(metadataPage.script)
         }
         guard available() else { return false }
-        guard isPageLoaded, loadedFingerprint == fp, projectedHearingScope == hearing,
-              Self.enabledPluginInputs(session: session) == plugins,
-              StoryPluginBridgeSettings.allowsExternalNetwork() == allowExt else { return unavailable() }
+        let mountedDocument = pageID
+        let matches = await Self.installedScriptsMatch(plugins, session: session, settings: settings)
+        guard available(), mountedDocument == pageID, isPageLoaded, loadedFingerprint == fp,
+              projectedHearingScope == hearing, matches, settings == HostSettings() else { return unavailable() }
         // Warm-up may have failed before a sheet was listening. Only repeat
         // the app's fixed issue descriptions, never an exception or script.
         if let issue = startupErrors.values.sorted().first {
@@ -2181,7 +2393,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         // A warm page can return from the hidden host without a navigation.
         // Only this presentation may finish a delayed character edit.
-        runScriptIgnoringResult(characterReviewEpochScript + "window.__yjRuntime?.setPanelPresented?.(true);")
+        updateOriginalPanelVisibility()
         return true
     }
 
@@ -2201,7 +2413,20 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         try Task.checkCancellation()
         guard !tornDown else { throw CancellationError() }
         // A prewarm or an old character's page must not intercept another speaker's turn.
-        guard eligibility.claim(requestID, generation: generationType, page: pageID) else { return nil }
+        let trace = StoryRequestTrace.current ?? workspace?.requestTrace
+        trace?.step(.handoff, kind: configuration.runtime.protocolSettings.kind)
+        func unavailable(_ code: StoryRequestDiagnostic.Code) -> StoryGenerationError {
+            trace?.fail(.handoff, code)
+            return .browserUnavailable
+        }
+        guard eligibility.claim(requestID, generation: generationType, page: pageID) else {
+            // A missed claim on a prepared workspace is terminal. Another
+            // request cannot obtain a replacement ticket via this path.
+            if workspace?.requestID == requestID || commandGenerationID == requestID {
+                throw unavailable(eligibility.rejection(requestID, generation: generationType, page: pageID) ?? .ticketExpired)
+            }
+            return nil
+        }
         let bound = projection
         var awaitingTool = false
         defer {
@@ -2210,20 +2435,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         if let bound {
             guard bound.workspace.requestID == requestID, !bound.workspace.isSealed,
-                  !bound.running, !bound.needsReload else { throw StoryGenerationError.browserUnavailable }
+                  !bound.running, !bound.needsReload else { throw unavailable(bound.running ? .busy : .workspaceChanged) }
+            guard bound.settingsMatch else { throw unavailable(.settingsChanged) }
             bound.running = true
         }
         let document = pageID
-        let requiresProcessing = StoryCustomScheduledTaskStore.isMasterEnabled() &&
-            activePreset?.needsBrowserProcessing(allowTools: StoryTavernToolModeSettings.isEnabled()) == true
-        guard loadedScriptRevision == scriptRevision else {
-            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
-            throw CancellationError()
-        }
+        let requiresProcessing = bound?.workspace.requiresBrowserProcessing == true || bound?.webWork == true ||
+            (StoryCustomScheduledTaskStore.isMasterEnabled() &&
+             activePreset?.needsBrowserProcessing(allowTools: StoryTavernToolModeSettings.isEnabled()) == true)
+        guard loadedScriptRevision == scriptRevision else { throw unavailable(.scriptChanged) }
         guard StoryPluginBridgeSettings.isVirtualFetchBridgeActive(), isPageLoaded,
               hasApprovedCardScripts || !Self.enabledPluginInputs().isEmpty ||
                 StoryTavernHostPlan.hasWork(preset: activePreset, sessionID: sessionID) else {
-            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
+            if requiresProcessing { throw unavailable(isPageLoaded ? .hookMissing : .pageChanged) }
             return nil
         }
 
@@ -2241,11 +2465,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             })()
             """)
         guard let hook = hookedSource as? [String: Any], let source = hook["source"] as? String else {
-            if requiresProcessing { throw StoryGenerationError.browserUnavailable }
+            if requiresProcessing { throw unavailable(isPageLoaded ? .hookMissing : .pageChanged) }
             return nil
         }
-        guard hook["output"] as? Bool == preprocess else { throw StoryGenerationError.browserUnavailable }
-        let scriptToolNames = Set(hook["tools"] as? [String] ?? []).subtracting(nativeToolNames)
+        guard hook["output"] as? Bool == preprocess, bound?.output.map({ $0 == preprocess }) != false
+        else { throw unavailable(.outputChanged) }
+        let scriptToolNames = Set(hook["tools"] as? [String] ?? [])
+        guard bound?.tools.map({ $0 == scriptToolNames }) != false else { throw unavailable(.scriptChanged) }
         let pluginBody = StoryToolCoordinationGuard.prepareVirtualPluginRequestBody(
             body, generationType: generationType, chatCompletionSource: source
         )
@@ -2260,7 +2486,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 activeService, sessionID: sessionID, character: speaker.characterName, preset: activePreset,
                 session: speaker, workspace: bound.workspace
             )
-            guard projection === bound, !bound.workspace.isSealed else { throw CancellationError() }
+            try Task.checkCancellation()
+            guard projection === bound, !bound.workspace.isSealed, !bound.needsReload else { throw unavailable(.workspaceChanged) }
+            guard bound.settingsMatch else { throw unavailable(.settingsChanged) }
             metadataPage.replace(bound.workspace.metadata)
             let globals = StoryTavernBrowserRuntime.payload(bound.workspace.globalVariables)
             let metadata = StoryTavernBrowserRuntime.payload(metadataPage.projection)
@@ -2270,7 +2498,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         try Task.checkCancellation()
         guard !tornDown, isPageLoaded, pageID == document, eligibility.requestID == requestID,
-              projection === bound, workspace?.isSealed != true, loadedScriptRevision == scriptRevision else { throw CancellationError() }
+              projection === bound, workspace?.isSealed != true else { throw unavailable(.pageChanged) }
+              guard loadedScriptRevision == scriptRevision else { throw unavailable(.scriptChanged) }
         guard activeVirtualRequestContext == nil else { throw StoryGenerationError.busy }
         let turnReqID = "vturn_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.activeVirtualRequestContext = VirtualRequestContext(
@@ -2280,7 +2509,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             processingPreset: requiresProcessing ? activePreset : nil,
             nativeToolNames: nativeToolNames,
             scriptToolNames: scriptToolNames,
-            requireDirectApproval: requireDirectApproval
+            requireDirectApproval: requireDirectApproval,
+            trace: trace, history: StoryTavernWireHistory.current
         )
         var completed = false
         defer {
@@ -2291,7 +2521,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<StoryVirtualGenerationResult?, Error>) in
                 self.activeVirtualTurns[turnReqID] = ActiveVirtualTurn(
                     onPartial: onPartial,
-                    allowsTools: !nativeToolNames.isEmpty || !scriptToolNames.isEmpty,
+                    allowsTools: true,
                     preprocessOutput: preprocess,
                     parser: nil,
                     streamedContentType: nil,
@@ -2311,14 +2541,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 (() => {
                   if (typeof window.__stExecuteTurnFetch !== 'function') return false;
                   \(refresh)
-                  void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral));
+                  void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral), \(StoryTavernBrowserRuntime.payload(Array(nativeToolNames))));
                   return true;
                 })()
                 """
                 self.webView.evaluateJavaScript(js) { [weak self] value, error in
                     guard let self else { return }
                     if error != nil {
-                        self.abortVirtualTurn(turnReqID, error: StoryModelTransportError.network)
+                        self.activeVirtualRequestContext?.trace?.fail(.handoff, .scriptFailure)
+                        self.abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
                     } else if (value as? Bool) != true {
                         self.fallbackIfNotStarted(turnReqID)
                     }
@@ -2332,7 +2563,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         await pendingSave?.value
         try Task.checkCancellation()
         guard eligibility.requestID == requestID, pageID == document, projection === bound,
-              checkHookWrites() else { throw CancellationError() }
+              checkHookWrites() else { throw unavailable(.workspaceChanged) }
         completed = result != nil
         // The parent may send a tool continuation through this same host. A
         // different phase or a page reload revokes this single-use handoff.
@@ -2343,7 +2574,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private func fallbackIfNotStarted(_ turnReqID: String) {
         guard let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
         // Never replay a request that may already have reached the upstream service.
-        guard ctx.processingPreset == nil else {
+        guard ctx.processingPreset == nil, projection?.webWork != true else {
+            ctx.trace?.fail(.handoff, .hookMissing)
             abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
             return
         }
@@ -2357,6 +2589,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private func abortVirtualTurn(_ turnReqID: String, error: Error) {
         guard let entry = activeVirtualTurns.removeValue(forKey: turnReqID) else { return }
         entry.previewTask?.cancel()
+        entry.validationTask?.cancel()
         finishBackendStreams(turnReqID: turnReqID, abort: true)
         entry.continuation.resume(throwing: error)
     }
@@ -2420,7 +2653,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 return !self.tornDown && self.isPageLoaded && self.pageID == document
                     && self.webView === webView && self.isInteractivePresented && self.interactiveFiles === files
                     && self.workspace == nil && self.commandGenerationID == nil && self.eligibility.requestID == nil
-                    && webView.superview?.isHidden == false && webView.isUserInteractionEnabled
+                    && !webView.isHidden && webView.superview?.isHidden == false && webView.isUserInteractionEnabled
                     && webView.window?.windowScene?.activationState == .foregroundActive
                     && StoryPersistentWebHostPool.shared.existingHost(for: self.sessionID) === self
             }
@@ -2454,11 +2687,25 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                             withError error: Error) {
+        guard let navigation else { return }
+        let token = ObjectIdentifier(navigation), viewID = ObjectIdentifier(webView)
+        let cancelled = (error as? URLError)?.code == .cancelled
+        Task { @MainActor [weak self] in
+            guard let self, ObjectIdentifier(self.webView) == viewID, self.bootContinuation != nil,
+                  self.bootNavigation == token else { return }
+            self.navigationDidNotStart = !cancelled
+            self.finishBoot()
+        }
+    }
+
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let navigation else { return }
-        let fingerprint = ObjectIdentifier(navigation)
+        let fingerprint = ObjectIdentifier(navigation), viewID = ObjectIdentifier(webView)
         Task { @MainActor [weak self] in
-            guard let self, self.bootContinuation != nil, self.bootNavigation == fingerprint else { return }
+            guard let self, ObjectIdentifier(self.webView) == viewID, self.bootContinuation != nil,
+                  self.bootNavigation == fingerprint else { return }
             self.isPageLoaded = true
             self.finishBoot()
         }
@@ -2485,6 +2732,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     ) async {
         while let running = inFlightBootTask {
             await running.value
+            if inFlightBootTask == running { inFlightBootTask = nil }
         }
         guard !tornDown, !Task.isCancelled, activeVirtualRequestContext == nil,
               loadedFingerprint != fingerprint || !isPageLoaded || loadedScriptRevision != scriptRevision else { return }
@@ -2528,6 +2776,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         pluginErrorsByID.removeAll()
         isPageLoaded = false
         eligibility.discardDocument()
+        let document = pageID
         loadedScriptRevision = scriptRevision
         projectedSpeaker = session
         let access = StoryCardExtensionAccess(session: session)
@@ -2538,16 +2787,16 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         guard !Task.isCancelled, !tornDown else { return }
         await StoryTavernBuiltins.prepare()
         await metadataPage.refresh(service: activeService, sessionID: sessionID, workspace: workspace)
-        guard access == StoryCardExtensionAccess(session: session) else { return }
-        guard !Task.isCancelled, !tornDown, Self.enabledPluginInputs(session: session) == plugins,
-              StoryPluginBridgeSettings.allowsExternalNetwork() == allowExternalNet else { return }
-        if !StoryTavernBuiltins.install(into: webView.configuration.userContentController) {
-            startupErrors[StoryTavernBuiltins.startupIssue] = StoryTavernBuiltins.unavailable
-        } else {
-            startupErrors.removeValue(forKey: StoryTavernBuiltins.startupIssue)
-        }
+        let settings = HostSettings()
+        guard !Task.isCancelled, !tornDown, document == pageID,
+              let boot = await Self.bootPreferences(plugins, session: session, settings: settings),
+              !Task.isCancelled, !tornDown, document == pageID,
+              access == StoryCardExtensionAccess(session: session),
+              settings == HostSettings(), settings.network == allowExternalNet else { return }
+        preferencePage = boot.page
         let html = makePersistentHostHTML(
             catalogPayload: catalogPayload,
+            initialButtonsPayload: boot.buttons,
             session: session,
             preset: preset,
             hookTasks: hookTasks,
@@ -2557,12 +2806,51 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             modelName: modelName,
             allowExternalNet: allowExternalNet
         )
+        await navigateHost(html)
+        if navigationDidNotStart, !Task.isCancelled, !tornDown, pageID == document,
+           let projection, let trace = projection.workspace.requestTrace,
+           !projection.workspace.isSealed, !projection.needsReload, !projection.executionFailed,
+           pendingNativeRequests.isEmpty, externalFetchTasks.isEmpty, activeVirtualRequestContext == nil {
+            // Only WebKit's provisional failure (or no navigation object)
+            // proves that the new document could not have run a script.
+            let id = projection.workspace.requestID
+            let unchanged = projection.settingsMatch && loadedScriptRevision == scriptRevision &&
+                commandGenerationID == id && trace.evidence().code == .finished
+            if eligibility.recoverProvisionalNavigation(id, neverCommitted: navigationDidNotStart,
+                                                       unchanged: unchanged, delivery: trace.evidence().delivery) {
+                replaceWebView(ephemeral: rewinding)
+                await navigateHost(html)
+            }
+            if !isPageLoaded { trace.fail(.hostBoot, unchanged ? .navigationFailed : .settingsChanged) }
+        }
+        guard !Task.isCancelled, isPageLoaded else { return }
+        // Navigation completion alone says nothing about APP_READY. Allow
+        // the same event budget as the rest of the host, plus lifecycle work.
+        let bootFailed = await waitForHookDrain(timeoutNanoseconds: 4_500_000_000 + bootLifecycleTime) { phaseLiteral in
+            let js = self.metadataPage.script + "window.__stBootPluginsOnce && window.__stBootPluginsOnce(\(phaseLiteral));"
+            self.runScriptIgnoringResult(js)
+        }
+        if bootFailed { workspace?.requestTrace?.fail(.hostBoot, .initializationTimeout) }
+        if !collectingHookWrites { await pendingSave?.value }
+    }
+
+    private func navigateHost(_ html: String) async {
+        // Recovery creates a different userContentController. Install the prepared
+        // document-start scripts on the controller that will actually navigate.
+        if StoryTavernBuiltins.install(into: webView.configuration.userContentController) {
+            startupErrors.removeValue(forKey: StoryTavernBuiltins.startupIssue)
+        } else {
+            startupErrors[StoryTavernBuiltins.startupIssue] = StoryTavernBuiltins.unavailable
+        }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.finishBoot()
+            self.navigationDidNotStart = false
+            self.bootNavigation = nil
             self.bootContinuation = cont
-            if let navigation = self.webView.loadHTMLString(html, baseURL: URL(string: self.documentAddress)) {
+            if let navigation = self.loadDocument(self.webView, html, URL(string: self.documentAddress)) {
                 self.bootNavigation = ObjectIdentifier(navigation)
             } else {
+                self.navigationDidNotStart = true
                 self.finishBoot()
                 return
             }
@@ -2573,13 +2861,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 self.finishBoot()
             }
         }
-        guard !Task.isCancelled, isPageLoaded else { return }
-        // Give initial synchronous/microtask plugin registrations a tick before resolving
-        await waitForHookDrain(timeoutNanoseconds: 1_500_000_000 + bootLifecycleTime) { phaseLiteral in
-            let js = self.metadataPage.script + "window.__stBootPluginsOnce && window.__stBootPluginsOnce(\(phaseLiteral));"
-            self.runScriptIgnoringResult(js)
-        }
-        if !collectingHookWrites { await pendingSave?.value }
     }
 
     private func dispatchPhaseEvent(
@@ -2727,10 +3008,33 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
+    /// A delayed callback on a reused page belongs to its own phase
+    /// or stream. Reject it before the paused-workspace write check.
+    /// Actual edit requests still go through the workspace policy.
+    static func acceptsCallback(_ type: String, fields: [String: Any],
+                                phase: String?, turn: String?) -> Bool {
+        switch type {
+        case "scriptError", "hookDone":
+            return phase != nil && fields["phaseID"] as? String == phase
+        case "virtualTurnNotHooked", "virtualTurnChunk", "virtualTurnDone",
+             "virtualTurnError", "processedPartial", "processedReply":
+            return turn != nil && fields["turnReqId"] as? String == turn
+        default:
+            return true
+        }
+    }
+
     private func handleBridgeMessage(_ rawBody: Any) {
         guard personaReceiptPage != pageID else { return }
         guard let dict = rawBody as? [String: Any], dict["pageID"] as? String == pageID,
-              let type = dict["type"] as? String else { return }
+              let type = dict["type"] as? String,
+              Self.acceptsCallback(type, fields: dict, phase: pendingPhaseID,
+                                   turn: activeVirtualRequestContext?.turnReqID) else { return }
+        if type == "pluginSettingsChanged" {
+            if workspace == nil, isInteractivePresented, !settingsRejected { settingsObserver?.refresh() }
+            return
+        }
+        if settingsRejected && (type == "syncWebStorage" || type == "syncExtensionSettings") { return }
 
         if let projection {
             if !projection.running || projection.workspace.isSealed {
@@ -2740,6 +3044,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                      "runtimeIssue", "helperProbe", "libraryLoaded", "refreshIframeHeights", "syncScriptButtons", "notice": return
                 default:
                     projection.needsReload = true
+                    projection.workspace.requestTrace?.fail(.handoff, .workspaceChanged)
                     refuseHookEdit(dict, reason: "本轮脚本已暂停，请在预览结束后重试。")
                     return
                 }
@@ -2923,6 +3228,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
         case "hookDone":
             guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID else { return }
+            if let projection, projection.running, eligibility.requestID == projection.workspace.requestID,
+               let work = dict["requestWork"] as? Bool {
+                projection.webWork = work
+                projection.output = dict["output"] as? Bool
+                projection.tools = Set(dict["tools"] as? [String] ?? [])
+            }
+            if dict["failedPhase"] as? Bool == true, let projection, projection.running {
+                projection.phaseFailed = true
+                let stage: StoryRequestDiagnostic.Stage = dict["boot"] as? Bool == true ? .hostBoot :
+                    (eligibility.preparing(projection.workspace.requestID) ? .beforeGeneration : .worldInfo)
+                projection.workspace.requestTrace?.fail(stage, .scriptFailure)
+            }
             finishHook(timedOut: false)
 
         case "claimLifecycle":
@@ -3318,7 +3635,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                         guard host.isPageLoaded, projection == nil, host.eligibility.requestID == nil,
                               host.commandGenerationID == nil, host.pendingPhaseID == nil else { return false }
                         return host.commandCall?.running == true || (host.isInteractivePresented &&
-                            host.webView.superview?.isHidden == false && host.webView.isUserInteractionEnabled)
+                            !host.webView.isHidden && host.webView.superview?.isHidden == false && host.webView.isUserInteractionEnabled)
                     }
                 )
                 guard host.pageID == document, host.projection === projection else { return }
@@ -3391,11 +3708,22 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         let rawBodyText = (dict["body"] as? String) ?? "{}"
         let pluginData = Data(rawBodyText.utf8)
+        ctx.trace?.step(.adapt)
+        guard (try? JSONSerialization.jsonObject(with: pluginData)) is [String: Any] else {
+            ctx.trace?.fail(.adapt, .requestRejected)
+            abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+            return
+        }
+        // shouldRegister and the final hook have both run. A name from this
+        // message can narrow the live capability set, never expand it.
+        let registered = ctx.scriptToolNames.intersection(dict["registered"] as? [String] ?? [])
+        let collisions = Set(dict["conflicts"] as? [String] ?? [])
+        let formatted = Set(dict["wrappers"] as? [String] ?? [])
         let reconciled = StoryToolCoordinationGuard.reconcile(
             originalBody: ctx.originalBody,
             pluginBody: pluginData,
             nativeToolNames: ctx.nativeToolNames,
-            registeredScriptTools: ctx.scriptToolNames
+            registeredScriptTools: registered
         )
         // Use the preset snapshot from the start of this request. A later script
         // edit cannot turn off cleanup of a control tag it was asked to handle.
@@ -3408,8 +3736,21 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 backendBody = reconciled.mergedBody
             }
         } catch {
+            ctx.trace?.fail(.adapt, .requestRejected)
             sendJSStreamError(reqID: reqID, message: "Invalid request processing result.")
             abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+            return
+        }
+        let policy: StoryTurnToolPolicy
+        let adapter: StoryTavernWireAdapter
+        do {
+            policy = try StoryTurnToolPolicy(original: ctx.originalBody, final: backendBody, native: ctx.nativeToolNames,
+                registered: registered, collisions: collisions, formatOnly: formatted, trace: ctx.trace)
+            adapter = try StoryTavernWireAdapter(configuration: ctx.configuration, chat: backendBody, history: ctx.history)
+        } catch {
+            ctx.trace?.fail(.adapt, .unrepresentable)
+            sendJSStreamError(reqID: reqID, message: "Tool selection is inconsistent.")
+            abortVirtualTurn(turnReqID, error: error)
             return
         }
         let modelApproval = StoryToolCoordinationGuard.approvalForBackendFetch(
@@ -3440,28 +3781,31 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 guard !Task.isCancelled, let self, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
                 if let modelApproval {
                     try await StoryHostModelApproval.confirm(modelApproval, configuration: config,
-                        body: backendBody, sessionID: self.sessionID, interactive: self.isInteractivePresented)
+                        body: adapter.body, sessionID: self.sessionID, interactive: self.isInteractivePresented)
                 }
                 guard !Task.isCancelled, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
-                guard self.checkHookWrites() else { throw StoryGenerationError.browserUnavailable }
+                guard self.projection?.settingsMatch != false, self.loadedScriptRevision == self.scriptRevision else {
+                    ctx.trace?.fail(.handoff, self.projection?.settingsMatch == false ? .settingsChanged : .scriptChanged)
+                    throw StoryGenerationError.browserUnavailable
+                }
+                guard self.projection?.needsReload != true, self.checkHookWrites() else {
+                    ctx.trace?.fail(.handoff, .workspaceChanged)
+                    throw StoryGenerationError.browserUnavailable
+                }
                 // Denied retries must not replace the previous tool context or mutate the body
                 // used by a native continuation.
-                if reconciled.disablesNativeToolLoop { self.activeVirtualRequestContext?.disablesNativeToolLoop = true }
-                if let notice = reconciled.conflictNotice { self.activeVirtualRequestContext?.conflictNotice = notice }
+                self.activeVirtualRequestContext?.policies[reqID] = policy
+                self.activeVirtualRequestContext?.bodies[reqID] = backendBody
                 self.activeVirtualRequestContext?.latestBackendRequestID = reqID
-                self.activeVirtualRequestContext?.reconciledBody = backendBody
                 self.activeVirtualRequestContext?.lastUpstreamError = nil
-                try await StoryModelTransport.streamRawExchange(
-                    configuration: config,
-                    body: backendBody,
-                    requireDirectApproval: approval,
-                    onHTTPHeaders: { status, contentType, retry in
+                let send = self.sendBackend
+                try await StoryRequestTrace.$current.withValue(ctx.trace) {
+                    try await send(adapter, approval, { status, contentType, retry in
                         await dispatchHeaders(status, contentType, retry)
-                    },
-                    onChunk: { chunkData in
+                    }, { chunkData in
                         await dispatchChunk(chunkData.base64EncodedString())
-                    }
-                )
+                    })
+                }
                 guard !Task.isCancelled, self.ownsBackendStream(turnReqID: turnReqID, reqID: reqID) else { return }
                 self.activeVirtualRequestContext?.backendStreamTasks.removeValue(forKey: reqID)
                 self.finishAttempt(turnReqID: turnReqID, reqID: reqID, failed: false)
@@ -3557,7 +3901,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func handleVirtualTurnChunk(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
-              var entry = activeVirtualTurns[turnReqID], !entry.completing, entry.verifiedReply == nil,
+              var entry = activeVirtualTurns[turnReqID], !entry.completing, entry.verifiedReply == nil, entry.validationTask == nil,
               activeVirtualRequestContext?.turnReqID == turnReqID else { return }
         let status = (dict["status"] as? Int) ?? 200
         let contentType = (dict["contentType"] as? String) ?? "text/event-stream"
@@ -3571,7 +3915,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         entry.accumulatedRaw += chunkText
         if isStream {
             let input = entry.parser == nil ? entry.accumulatedRaw : chunkText
-            var parser = entry.parser ?? StoryModelSSEParser(format: .stream, allowsTools: entry.allowsTools)
+            var parser = entry.parser ?? StoryModelSSEParser(format: .stream, allowsTools: entry.allowsTools, includeReasoning: false)
             var cursor = entry.stream
             var packets: [[String: Any]] = []
             var shouldEmitPartial = false
@@ -3649,7 +3993,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func handleVirtualTurnDone(_ dict: [String: Any]) {
         guard let turnReqID = dict["turnReqId"] as? String,
-              var entry = activeVirtualTurns[turnReqID], entry.verifiedReply == nil, !entry.completing,
+              var entry = activeVirtualTurns[turnReqID], entry.verifiedReply == nil, entry.validationTask == nil, !entry.completing,
               let ctx = activeVirtualRequestContext, ctx.turnReqID == turnReqID else { return }
         let status = (dict["status"] as? Int) ?? 200
         let contentType = (dict["contentType"] as? String) ?? entry.streamedContentType ?? "text/event-stream"
@@ -3659,28 +4003,92 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             return
         }
 
+        guard status != 206 else {
+            abortVirtualTurn(turnReqID, error: StoryModelTransportError.truncated)
+            return
+        }
         let effectiveRaw = fullText.isEmpty ? entry.accumulatedRaw : fullText
-        do {
-            let parsed = try StoryVirtualResponseParser.validatedResponse(
-                rawBody: effectiveRaw,
-                contentType: contentType,
-                allowsTools: !ctx.disablesNativeToolLoop && entry.allowsTools
+        let originalID = dict["sourceRequest"] as? String
+        let sourceID = originalID ?? (ctx.policies.count == 1 ? ctx.policies.keys.first : nil)
+        let input = VirtualReplyInput(id: turnReqID, sequence: entry.stream.sequence, raw: effectiveRaw,
+            type: contentType, original: ctx.originalBody, native: ctx.nativeToolNames,
+            policy: sourceID.flatMap { ctx.policies[$0] }, body: sourceID.flatMap { ctx.bodies[$0] },
+            restored: originalID == nil && dict["restored"] as? Bool == true, error: ctx.lastUpstreamError, trace: ctx.trace)
+        entry.accumulatedRaw = ""
+        entry.validationTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await input.validate()
+                guard !Task.isCancelled, let self, self.activeVirtualRequestContext?.turnReqID == turnReqID,
+                      var live = self.activeVirtualTurns[turnReqID], !live.completing else { return }
+                live.validationTask = nil
+                live.verifiedReply = result.decision.outcome
+                live.formatOnly = result.decision.formatted
+                live.continuationBody = result.continuation
+                self.activeVirtualTurns[turnReqID] = live
+                self.runScriptIgnoringResult("window.__yjProcessReply(\(result.arguments));")
+            } catch {
+                guard !Task.isCancelled, let self, self.activeVirtualRequestContext?.turnReqID == turnReqID,
+                      var live = self.activeVirtualTurns[turnReqID], !live.completing else { return }
+                live.validationTask = nil
+                // Never flush a withheld raw tail around an output processor.
+                if !live.preprocessOutput, let preview = live.parser?.text, !preview.isEmpty {
+                    self.enqueuePreview(preview, id: turnReqID, entry: &live)
+                }
+                self.completeAfterPreviews(.failure(error), id: turnReqID, entry: live)
+            }
+        }
+        activeVirtualTurns[turnReqID] = entry
+    }
+
+    /// The page and its continuation stay on the UI actor. Parse the completed
+    /// stream, check the entire call batch and serialize the payload off it.
+    private struct VirtualReplyInput: Sendable {
+        let id: String
+        let sequence: Int
+        let raw: String
+        let type: String
+        let original: Data
+        let native: Set<String>
+        let policy: StoryTurnToolPolicy?
+        let body: Data?
+        let restored: Bool
+        let error: Error?
+        let trace: StoryRequestTrace?
+
+        nonisolated func validate() async throws -> (decision: StoryTurnToolPolicy.Decision, continuation: Data?, arguments: String) {
+            try Task.checkCancellation()
+            trace?.step(.response)
+            let received = try StoryVirtualResponseParser.validatedResponse(
+                rawBody: raw, contentType: type, allowsTools: true, includeReasoning: false
             )
-            try StoryToolCoordinationGuard.validateCalls(parsed.toolCalls, in: ctx.reconciledBody, originalBody: ctx.originalBody)
-            activeVirtualTurns[turnReqID]?.verifiedReply = parsed
+            try Task.checkCancellation()
+            let decision: StoryTurnToolPolicy.Decision
+            let continuation: Data?
+            if let policy, let body {
+                trace?.step(.tools)
+                decision = try policy.resolve(received, restored: restored, trace: trace)
+                continuation = decision.outcome.toolCalls.contains(where: { native.contains($0.name) })
+                    ? StoryToolCoordinationGuard.nativeFollowUpBody(body, scriptTools: policy.nonNativeNames) : nil
+            } else {
+                // A synthetic response or a transformed multi-fetch response
+                // has no unambiguous provider request. It can only supply text.
+                guard received.toolCalls.isEmpty, error == nil else {
+                    trace?.fail(.tools, .unregistered)
+                    throw error ?? StoryModelTransportError.unsupportedTools
+                }
+                let plan = try StoryTurnToolPolicy(original: original, final: original, native: native, registered: [], trace: trace)
+                decision = try plan.resolve(received, restored: true, trace: trace)
+                continuation = nil
+            }
+            try Task.checkCancellation()
+            trace?.step(.output)
+            let parsed = decision.outcome
             let wireCalls = parsed.toolCalls.map { ["id": $0.id, "name": $0.name, "arguments": $0.arguments] }
             let arguments = StoryTavernBrowserRuntime.payload([
-                "id": turnReqID, "sequence": entry.stream.sequence, "text": parsed.text,
-                "calls": wireCalls, "native": Array(ctx.nativeToolNames)
+                "id": id, "sequence": sequence, "text": parsed.text,
+                "calls": wireCalls, "native": Array(native), "formatted": Array(decision.formatted)
             ] as [String: Any])
-            runScriptIgnoringResult("window.__yjProcessReply(\(arguments));")
-        } catch {
-            // Never hand raw SSE text to a preview when an output filter is
-            // active. An incomplete stream cannot flush its withheld tail.
-            if !entry.preprocessOutput, let preview = entry.parser?.text, !preview.isEmpty {
-                enqueuePreview(preview, id: turnReqID, entry: &entry)
-            }
-            completeAfterPreviews(.failure(error), id: turnReqID, entry: entry)
+            return (decision, continuation, arguments)
         }
     }
 
@@ -3692,9 +4100,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let expected = parsed.toolCalls.filter { !ctx.nativeToolNames.contains($0.name) }
         let native = parsed.toolCalls.filter { ctx.nativeToolNames.contains($0.name) }
         guard dict["sequence"] as? Int == entry.stream.sequence,
-              expected.allSatisfy({ ctx.scriptToolNames.contains($0.name) }),
+              expected.allSatisfy({ ctx.scriptToolNames.contains($0.name) || entry.formatOnly.contains($0.name) }),
               let handled = dict["handled"] as? [String], handled == expected.map(\.id),
-              let text = dict["text"] as? String, !native.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              let text = dict["text"] as? String, !native.isEmpty || StoryVirtualResponseParser.hasVisibleAnswer(text) else {
+            ctx.trace?.fail(.output, .outputFailed)
             abortVirtualTurn(id, error: StoryModelTransportError.unsupportedTools)
             return
         }
@@ -3704,9 +4113,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         if entry.stream.sequence > 0 { enqueuePreview(text, id: id, entry: &entry) }
         let result = StoryVirtualGenerationResult(
-            text: text, rawCalls: native, disablesNativeToolLoop: ctx.disablesNativeToolLoop,
-            conflictNotice: ctx.conflictNotice,
-            reconciledBody: StoryToolCoordinationGuard.nativeFollowUpBody(ctx.reconciledBody, scriptTools: ctx.scriptToolNames)
+            text: text, rawCalls: native, reconciledBody: entry.continuationBody,
+            nativeContinuationText: !native.isEmpty && ctx.configuration.runtime.protocolSettings.kind == .gemini
+                ? parsed.text : nil
         )
         completeAfterPreviews(.success(result), id: id, entry: entry)
     }
@@ -3720,6 +4129,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
         // Plugin exceptions may contain endpoint details or raw response data.
         let upstreamError = activeVirtualRequestContext?.lastUpstreamError
+        if upstreamError == nil {
+            if dict["stage"] as? String == "output" {
+                activeVirtualRequestContext?.trace?.fail(.output, .outputFailed)
+            } else if activeVirtualRequestContext?.attemptCount == 0 {
+                activeVirtualRequestContext?.trace?.fail(.beforeGeneration, .scriptFailure)
+            }
+        }
         abortVirtualTurn(turnReqID, error: upstreamError ?? StoryModelTransportError.network)
     }
 
@@ -3840,7 +4256,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private var acceptsAgentRequest: Bool {
-        !tornDown && isPageLoaded && isInteractivePresented && activeService != nil && projectedSpeaker != nil &&
+        !tornDown && isPageLoaded && isInteractivePresented && !webView.isHidden &&
+        activeService != nil && projectedSpeaker != nil &&
         projection == nil && eligibility.requestID == nil && commandGenerationID == nil && commandCall == nil &&
         activeVirtualRequestContext == nil && activeVirtualTurns.isEmpty && !collectingHookWrites &&
         pendingPhaseID == nil && inFlightBootTask == nil && !rewinding
@@ -3856,10 +4273,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private func handleAgentRequest(callID: String, body: String) async {
+        let trace = StoryRequestTrace()
         do {
             guard acceptsAgentRequest, agentCallID == callID,
                   let config = try Self.boundModel(for: projectedSpeaker) else { throw StoryHostGenerationRequest.Failure.target }
             let allowEndpoint = externalAllowedOnBoot && StoryPluginBridgeSettings.allowsExternalNetwork()
+            trace.step(.adapt, kind: config.runtime.protocolSettings.kind)
             let request = try StoryHostAgentRequest(payload: Data(body.utf8), configuration: config,
                                                     allowCustomEndpoint: allowEndpoint, previous: agentContinuation)
             try await StoryHostModelApproval.confirm(.script, configuration: config, body: request.body,
@@ -3867,10 +4286,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             try Task.checkCancellation()
             guard acceptsAgentRequest, agentCallID == callID, try request.matches(Self.boundModel(for: projectedSpeaker)),
                   !allowEndpoint || StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
-            let result = try await request.sendAfterReview()
+            let result = try await StoryRequestTrace.$current.withValue(trace) {
+                try await request.sendAfterReview()
+            }
             try Task.checkCancellation()
             guard acceptsAgentRequest, agentCallID == callID, try request.matches(Self.boundModel(for: projectedSpeaker)),
                   !allowEndpoint || StoryPluginBridgeSettings.allowsExternalNetwork() else { throw CancellationError() }
+            if (200..<300).contains(result.status) {
+                StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .script, trace: trace)
+            } else {
+                StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .script,
+                    error: StoryModelTransportError.http(result.status), trace: trace)
+            }
             agentContinuation = result.continuation
             // Resolving the promise may immediately post a tool result for the
             // next independently reviewed exchange.
@@ -3879,9 +4306,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         } catch {
             guard !Task.isCancelled, agentCallID == callID else { return }
             agentCallID = nil
+            if error is CancellationError {
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .script, trace: trace)
+            } else {
+                StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .script, error: error, trace: trace)
+            }
             let detail = error is CancellationError ? "AbortError"
-                : (error as? StoryHostGenerationRequest.Failure)?.errorDescription ??
-                  "独立工具请求失败，请检查当前聊天补全档案、工具声明和成对的工具结果。"
+                : (error as? StoryHostGenerationRequest.Failure)?.errorDescription ?? trace.evidence(for: error).code.message
             await resolveHostCallRaw(callId: callID, rawJSON: "null", error: detail)
         }
     }
@@ -4126,7 +4557,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     // MARK: - Static Utilities
 
     static func enabledPluginInputs(session: StorySession? = nil) -> [PluginInput] {
-        var list: [PluginInput] = StoryDeclarativePluginSettings.enabledPlugins().compactMap { plugin in
+        pluginInputs(session: session, installations: StoryDeclarativePluginSettings.installationIDs)
+    }
+
+    nonisolated private static func pluginInputs(session: StorySession?, installations: [String: UUID],
+                                                 installed: [StoryDeclarativePluginSpec] = StoryDeclarativePluginSettings.enabledPlugins()) -> [PluginInput] {
+        var list: [PluginInput] = installed.compactMap { plugin in
             let trimmed = plugin.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !trimmed.isEmpty else { return nil }
             return PluginInput(
@@ -4134,7 +4570,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 name: plugin.name,
                 source: trimmed,
                 usesBrowserNetworkHook: StoryTavernPluginMapper.requiresBrowserNetworkHook(trimmed),
-                installationID: StoryDeclarativePluginSettings.installationIDs[plugin.id]
+                installationID: installations[plugin.id]
             )
         }
         if let cardScripts = session?.speakerCard?.enabledHelperScripts {
@@ -4204,8 +4640,63 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         return trimmed.isEmpty ? "Character" : trimmed
     }
 
-    private static func sharedQuickReplies(_ session: StorySession) -> Data {
+    nonisolated private static func sharedQuickReplies(_ session: StorySession) -> Data {
         (try? StoryQuickReplySharing.catalog(for: session, library: StoryQuickActionSettings.loadAll())) ?? Data("[]".utf8)
+    }
+
+    private struct HostSettings: Sendable, Equatable {
+        let installations: [String: UUID]
+        let extras: String
+        let master: Bool
+        let tools: Bool
+        let network: Bool
+
+        @MainActor init() {
+            installations = StoryDeclarativePluginSettings.installationIDs
+            extras = StoryTavernExtrasConnection.shared.current?.id.uuidString ?? ""
+            master = StoryCustomScheduledTaskStore.isMasterEnabled()
+            tools = StoryTavernToolModeSettings.isEnabled()
+            network = StoryPluginBridgeSettings.allowsExternalNetwork()
+        }
+    }
+
+    private struct PageInputs: Sendable {
+        let plugins: [PluginInput]
+        let tasks: [StoryPresetScheduledTask]
+        let hearing: String?
+        let fingerprint: String
+    }
+
+    nonisolated private static func installedScriptsMatch(_ plugins: [PluginInput], session: StorySession,
+                                                          settings: HostSettings) async -> Bool {
+        pluginInputs(session: session, installations: settings.installations) == plugins
+    }
+
+    // One read of the enabled set for both the boot check and the plugin
+    // buttons. Neither script file I/O nor preferences decoding needs WebKit.
+    nonisolated private static func bootPreferences(_ plugins: [PluginInput], session: StorySession,
+                                                    settings: HostSettings) async -> (page: StoryPluginWebStorageStore.Page, buttons: String)? {
+        let installed = StoryDeclarativePluginSettings.enabledPlugins()
+        guard pluginInputs(session: session, installations: settings.installations, installed: installed) == plugins else { return nil }
+        let metadata = StoryDeclarativePluginSettings.loadMetadataMap()
+        let buttons = installed.flatMap { metadata[$0.id]?.scriptButtons ?? [] }
+        var page = StoryPluginWebStorageStore.Page()
+        page.load()
+        let encoded = (try? JSONEncoder().encode(buttons)) ?? Data("[]".utf8)
+        return (page, String(decoding: encoded, as: UTF8.self))
+    }
+
+    // File reads, plugin analysis and hashing are independent of WebKit.
+    // Recheck the captured installation and model connection on return.
+    nonisolated private static func pageInputs(_ session: StorySession, preset: StoryPresetVersion?,
+                                               turns: [StoryTurn], settings: HostSettings) async -> PageInputs {
+        let plugins = pluginInputs(session: session, installations: settings.installations)
+        let entries = StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
+        let tasks = settings.master ? entries.filter(\.autoRuns).map(\.task) : []
+        let hearing = StoryTavernChatProjection.scopeKey(session: session, turns: turns)
+        let fingerprint = hostDigest(session, preset: preset, entries: entries, plugins: plugins,
+                                     allowExternalNet: settings.network, hearingScope: hearing, settings: settings)
+        return .init(plugins: plugins, tasks: tasks, hearing: hearing, fingerprint: fingerprint)
     }
 
     private static func makeFingerprint(
@@ -4216,13 +4707,19 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         allowExternalNet: Bool,
         hearingScope: String?
     ) -> String {
+        hostDigest(session, preset: preset, entries: StoryTavernHostPlan.entries(preset: preset, sessionID: session.id),
+                   plugins: plugins, allowExternalNet: allowExternalNet, hearingScope: hearingScope, settings: HostSettings())
+    }
+
+    nonisolated private static func hostDigest(_ session: StorySession, preset: StoryPresetVersion?,
+        entries: [StoryTavernHostPlan.TaskEntry], plugins: [PluginInput], allowExternalNet: Bool,
+        hearingScope: String?, settings: HostSettings) -> String {
         func digest(_ text: String) -> String {
             Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // A panel can invoke a manual task after another editor changes its template or profile.
-        let entries = StoryTavernHostPlan.entries(preset: preset, sessionID: session.id)
         let taskSig = Data(SHA256.hash(data: (try? encoder.encode(entries)) ?? Data())).base64EncodedString()
         let hostSig = [preset?.toolBindingsJSON, preset?.spresetJSON, preset?.helperVariablesJSON]
             .compactMap { $0 }.map(digest).joined(separator: ",")
@@ -4234,20 +4731,21 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let activeCast = (cast?.presentMembers ?? []).map { [$0.id.uuidString, $0.card.promptName] }
         let identity = digest(StoryTavernBrowserRuntime.payload([
             session.playerName, session.characterName, session.speakerID?.uuidString ?? "", hearingScope ?? "",
-            StoryTavernExtrasConnection.shared.current?.id.uuidString ?? "",
+            settings.extras,
             Data(SHA256.hash(data: sharedQuickReplies(session))).base64EncodedString(),
             StoryCardExtensionAccess(session: session)?.fingerprint ?? "",
             cast?.activePersona?.id.uuidString ?? "", session.speakerCard?.sourceID ?? "", activeCast
         ] as [Any]))
         let regexes = [preset?.regexRules ?? [], session.speakerCard?.regexRules ?? []]
         let regexSig = Data(SHA256.hash(data: (try? encoder.encode(regexes)) ?? Data())).base64EncodedString()
-        return "\(preset?.summary.id ?? "nil")|\(identity)|\(taskSig)|\(hostSig)|\(pluginSig)|regex:\(regexSig)|ext:\(allowExternalNet)|tasks:\(StoryCustomScheduledTaskStore.isMasterEnabled())|tools:\(StoryTavernToolModeSettings.isEnabled())"
+        return "\(preset?.summary.id ?? "nil")|\(identity)|\(taskSig)|\(hostSig)|\(pluginSig)|regex:\(regexSig)|ext:\(allowExternalNet)|tasks:\(settings.master)|tools:\(settings.tools)"
     }
 
     // MARK: - Persistent ST-Host HTML Builder
 
     private func makePersistentHostHTML(
         catalogPayload: String,
+        initialButtonsPayload: String,
         session: StorySession,
         preset: StoryPresetVersion,
         hookTasks: [StoryPresetScheduledTask],
@@ -4272,19 +4770,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         )
         let variablesPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeVariablesForJS(variables)
         let savedProfilesPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeSavedProfilesForJS()
-        preferencePage.load()
         let persistedStoragePayload = rewinding ? "{}" : StoryTavernBrowserRuntime.payload(preferencePage.storage)
         let persistedExtSettingsPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializePersistedExtensionSettingsForJS(
             preferencePage.settings, rewindSessionID: rewinding ? sessionID : nil
         )
-        let initialButtonsPayload: String = {
-            let btns = StoryDeclarativePluginSettings.enabledPlugins().flatMap { plugin in
-                StoryDeclarativePluginSettings.loadMetadataMap()[plugin.id]?.scriptButtons ?? []
-            }
-            guard let data = try? JSONSerialization.data(withJSONObject: btns),
-                  let str = String(data: data, encoding: .utf8) else { return "[]" }
-            return str
-        }()
         let globalVarsPayload: String = {
             let g = workingGlobals
             guard let data = try? JSONSerialization.data(withJSONObject: g),
@@ -4532,6 +5021,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               415:'Unsupported Media Type',422:'Unprocessable Entity',429:'Too Many Requests',
               500:'Internal Server Error',501:'Not Implemented',502:'Bad Gateway',503:'Service Unavailable',504:'Gateway Timeout'
             };
+            const requestForResponse=new WeakMap();
             window.__stVirtualStreamHeaders = function(reqId, status, contentType, retryAfter) {
               const entry = pendingStreams[reqId];
               if (!entry || entry.resolved) return;
@@ -4563,7 +5053,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 },
                 cancel: function() { cancelStream(reqId, entry, true); }
               });
-              entry.resolve(new Response(stream, { status, statusText, headers }));
+              const response=new Response(stream, { status, statusText, headers });
+              requestForResponse.set(response,reqId);
+              entry.resolve(response);
             };
 
             window.__stVirtualStreamChunk = function(reqId, b64) {
@@ -4631,10 +5123,17 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               }
               return true;
             }
-            async function fetchAgent(body,signal) {
+            async function requestAgentEnvelope(body,signal) {
+              if(!canStartAgent('/api/backends/chat-completions/generate',null,{method:'POST'},signal))
+                throw new DOMException('Aborted','AbortError');
               const data=JSON.parse(body);
-              if(data?.stream!==false || data?.n!==1 || data?.tool_choice!=='auto' || !Array.isArray(data.tools))
-                throw new Error('Expected one non-streaming agent request with declared tools');
+              const modern=data?.tools!==undefined || data?.tool_choice!==undefined;
+              const legacy=data?.functions!==undefined || data?.function_call!==undefined;
+              if(!Array.isArray(data?.messages) || !data.messages.length || (data.n!==undefined && data.n!==1) ||
+                 (data.stream!==undefined && typeof data.stream!=='boolean') || (modern && legacy) ||
+                 (data.tools!==undefined && !Array.isArray(data.tools)) ||
+                 (data.functions!==undefined && !Array.isArray(data.functions)))
+                throw new Error('Expected one independent chat request with a single tool protocol');
               if(agentAbortController)throw new Error('A separate agent request is already active');
               const controller=agentAbortController=new AbortController();
               const cancel=()=>controller.abort();
@@ -4644,15 +5143,29 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 const reply=await nativePageCall({type:'agentToolRequest',body},undefined,controller.signal);
                 if(controller.signal.aborted || Object.keys(abortControllersByTurn).length)
                   throw new DOMException('Aborted','AbortError');
-                const status=reply.status, headers={'Content-Type':'application/json'};
-                if(reply.retryAfter)headers['Retry-After']=reply.retryAfter;
-                return new Response([204,205,304].includes(status)?null:JSON.stringify(reply.body),{
-                  status,statusText:responseReasons[status] || '',headers
-                });
+                return reply;
               } finally {
                 signal?.removeEventListener('abort',cancel);
                 if(agentAbortController===controller)agentAbortController=null;
               }
+            }
+
+            async function fetchAgent(body,signal) {
+              const reply=await requestAgentEnvelope(body,signal);
+              const data=JSON.parse(body);
+              const status=reply.status, headers={'Content-Type':'application/json'};
+              if(reply.retryAfter)headers['Retry-After']=reply.retryAfter;
+              let result=[204,205,304].includes(status)?null:JSON.stringify(reply.body);
+              if(data.stream && status>=200 && status<300 && result!==null) {
+                // Only a sanitized, complete invocation can leave native
+                // validation. The caller still owns execution and retries.
+                const [choice]=reply.body.choices, delta={...choice.message};
+                if(Array.isArray(delta.tool_calls))delta.tool_calls=delta.tool_calls.map((call,index)=>({...call,index}));
+                const event={choices:[{index:0,delta,finish_reason:choice.finish_reason}]};
+                result='data: '+JSON.stringify(event)+'\\n\\ndata: [DONE]\\n\\n';
+                headers['Content-Type']='text/event-stream';
+              }
+              return new Response(result,{status,statusText:responseReasons[status] || '',headers});
             }
 
             // Request and URL resolve relative paths against the current document.
@@ -4716,7 +5229,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     entry.onAbort = () => cancelStream(reqId, entry, false);
                     signal.addEventListener('abort', entry.onAbort, { once: true });
                   }
-                  postBridge({ type: 'virtualBackendFetch', turnReqId: turnReqId, reqId: reqId, body: bodyText ?? '{}' });
+                  const reply=outputTurn?.id===turnReqId?outputTurn.reply:null;
+                  postBridge({ type: 'virtualBackendFetch', turnReqId: turnReqId, reqId: reqId, body: bodyText ?? '{}',
+                    registered:reply?Array.from(reply.tools.keys()):[],
+                    conflicts:reply?Array.from(reply.conflicts):[],wrappers:reply?Array.from(reply.wrappers):[] });
                 });
               }
               if (lower.indexOf('/proxy/') >= 0 || lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0) {
@@ -5238,8 +5754,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 postBridge({...payload,callId});
               });
             const runtime = window.__yjInstall({...\(runtimeConfig),catalog:\(catalogPayload),metadata:\(metadataPayload),
+              flushSettingsStorage:flushPendingStorage,
               acceptChatVariables:values=>{currentVariables=values;}
-            }, initialTasks, \(scriptsArrayJSON), postBridge, nativePageCall);
+            }, initialTasks, \(scriptsArrayJSON), postBridge, nativePageCall, requestAgentEnvelope);
             window.__yjTaskProgress=(id,text,streaming)=>pendingHostCalls[id]?.progress?.(text,streaming);
             // Capture the registry before extensions start. A list refresh
             // never calls a command. Arguments are WebKit values, not JS source.
@@ -5271,8 +5788,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               runtime.refresh(catalog,metadata);
               if (Array.isArray(pending)) runtime.stagePending(pending[0],false);
             };
+            const phaseResult=(phaseID,failedPhase)=>({
+              type:'hookDone',phaseID,failedPhase,
+              requestWork:typeof window.fetch==='function' && (window.fetch!==window.__stOrigFetch || runtime.hasRequestWork()),
+              output:runtime.hasOutputProcessor(),tools:runtime.toolNames()
+            });
             let bootPromise;
             window.__stBootPluginsOnce = async function(phaseID) {
+              let failedPhase=false;
               try {
                 if (!bootPromise) bootPromise = window.__yjHostDOMReady.then(()=>runtime.boot())
                   .then(()=>window.__yjFlushDocumentReady?.())
@@ -5281,22 +5804,25 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 await bootPromise;
                 hostHelper.appendInexistentScriptButtons();
               } catch (_) {
+                failedPhase=true;
                 postBridge({type:'runtimeIssue', kind:'load', pluginID:'host'});
-              } finally {await runtime.drainWrites();flushPendingStorage();postBridge({type:'hookDone',phaseID});}
+              } finally {await runtime.drainWrites();flushPendingStorage();postBridge({type:'hookDone',phaseID,boot:true,failedPhase});}
             };
 
             let announcedUser=null,projecting=false;
             window.__yjActivateWorldInfo=async function(rowsJSON,phaseID) {
+              let failedPhase=false;
               try {
                 runtime.lockPending();
                 const rows=JSON.parse(rowsJSON);
                 if (Array.isArray(rows) && rows.length) await stEventSource.emit(stEventTypes.WORLD_INFO_ACTIVATED,rows);
               } catch (_) {
+                failedPhase=true;
                 postBridge({type:'scriptError',phaseID,kind:'event',pluginID:'persistent-host'});
-              } finally {await runtime.drainWrites(projecting);flushPendingStorage();postBridge({type:'hookDone',phaseID});}
+              } finally {await runtime.drainWrites(projecting);flushPendingStorage();postBridge(phaseResult(phaseID,failedPhase));}
             };
             window.__stDispatchHostPhase = async function(stateJSON, phaseID) {
-              let replyGroupID=null;
+              let replyGroupID=null,failedPhase=false;
               try {
                 await bootPromise;
                 const s = JSON.parse(stateJSON || '{}');
@@ -5359,6 +5885,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 }
                 syncPresetEntriesToHost();
               } catch (e) {
+                failedPhase=true;
                 postBridge({ type: 'scriptError', phaseID, kind: 'event', pluginID: 'persistent-host' });
               } finally {
                 runtime.endGroupGeneration(replyGroupID);
@@ -5366,7 +5893,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               await runtime.drainWrites(projecting);
               flushPendingStorage();
               runtime.lockPending();
-              postBridge({ type: 'hookDone', phaseID });
+              postBridge(phaseResult(phaseID,failedPhase));
             };
 
             let outputTurn=null;
@@ -5394,7 +5921,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 } else if ((args.sequence ?? 0)!==turn.sequence) {
                   throw new Error('Incomplete output stream');
                 }
-                const result=final?await runtime.processReply(args.text,args.calls,args.native,turn.reply):
+                const result=final?await runtime.processReply(args.text,args.calls,args.native,turn.reply,args.formatted):
                   {text:await runtime.processPartial(turn.reply,args.delta,args.redraw)};
                 if (!current()) return;
                 if (turn.sequence && result.text!==turn.lastPreview) {
@@ -5413,7 +5940,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 if (!current()) return;
                 stopOutput(turn.id);
                 postBridge({type:'runtimeIssue',kind:'output',pluginID:'SPreset'});
-                postBridge({type:'virtualTurnError',turnReqId:turn.id});
+                postBridge({type:'virtualTurnError',turnReqId:turn.id,stage:'output'});
               });
               return turn.tail;
             }
@@ -5431,7 +5958,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             };
             window.__yjProcessPartial=args=>enqueueOutput(args,false);
             window.__yjProcessReply=args=>enqueueOutput(args,true);
-            window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON) {
+            window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON, boundNativeNames) {
               let turn;
               try {
                 if (typeof window.fetch !== 'function' || (window.fetch === window.__stOrigFetch && !runtime.hasRequestWork())) {
@@ -5445,7 +5972,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 agentAbortController?.abort();
                 abortControllersByTurn[turnReqId] = ac;
                 turnBySignal.set(ac.signal, turnReqId);
-                const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply);
+                const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply,boundNativeNames);
                 if(!ac.signal.aborted && outputTurn===turn) {
                   runtime.beginHostTransfer(turnReqId,ac,prepared.stream===true);
                   // A cancellation may land after fetch resolved, while output
@@ -5503,7 +6030,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 }
                 if (turn!==outputTurn) return;
                 syncPresetEntriesToHost();
-                postBridge({ type: 'virtualTurnDone', turnReqId: turnReqId, status: status, contentType: ct, fullText: fullText });
+                postBridge({ type: 'virtualTurnDone', turnReqId: turnReqId, status: status, contentType: ct, fullText: fullText,
+                  sourceRequest:requestForResponse.get(res) || null,restored:!requestForResponse.has(res) });
               } catch (error) {
                 if (turn?.cancelled || (outputTurn && outputTurn.id!==turnReqId)) return;
                 stopOutput(turnReqId);
@@ -6275,13 +6803,149 @@ extension StoryPersistentWebHost {
         probe.begin(in: webView)
     }
 
+    // MARK: - Native projection of the active extension form
+
+    private var presentedOriginalDocument: String?
+
+    fileprivate func updateOriginalPanelVisibility() {
+        guard isPageLoaded, isInteractivePresented, workspace == nil else { return }
+        if webView.isHidden {
+            // No foreground-only browser commands or invisible HTML dialogs beneath the native form.
+            cancelStandaloneAgent()
+            cancelTranscript()
+            cancelSpeakerBook()
+            revokeSharedPersonas()
+            runScriptIgnoringResult("window.__yjRuntime?.setPanelPresented?.(false);")
+        } else {
+            presentedOriginalDocument = pageID
+            runScriptIgnoringResult(characterReviewEpochScript + "window.__yjRuntime?.setPanelPresented?.(true);")
+        }
+    }
+
+    fileprivate func revealPluginSettings(_ id: String) {
+        guard isPageLoaded, isInteractivePresented, workspace == nil, !webView.isHidden else { return }
+        let name = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(id)
+        runScriptIgnoringResult("window.__yjRuntime?.revealSettings?.(" + name + ");")
+    }
+
+    private weak var settingsObserver: StoryPluginFormModel?
+    private var observedDocument: String?
+    private var settingsCall: CommandCall?
+    private var settingsRejected = false
+
+    func observePluginSettings(_ model: StoryPluginFormModel, owner: StoryPluginFileExport) -> String? {
+        guard interactiveFiles === owner else { return nil }
+        settingsObserver = model
+        observedDocument = pageID
+        return pageID
+    }
+
+    func stopObservingPluginSettings(_ model: StoryPluginFormModel, owner: StoryPluginFileExport) {
+        guard interactiveFiles === owner, settingsObserver === model else { return }
+        settingsObserver = nil
+        observedDocument = nil
+        if isPageLoaded { runScriptIgnoringResult("window.__yjRuntime?.stopSettings?.();") }
+    }
+
+    private func invalidateConflictingSettings() {
+        guard !settingsRejected, isInteractivePresented, workspace == nil, isPageLoaded else { return }
+        settingsRejected = true
+        let document = pageID
+        Task { @MainActor [weak self] in
+            guard let self, self.pageID == document, self.workspace == nil, self.settingsRejected else { return }
+            self.retireProjection()
+            self.interactiveNoticeHandler?("设置保存失败或另一局已修改，已停用旧页面。重新载入可查看已保存的值。")
+        }
+    }
+
+    func pluginSettings(
+        _ target: StoryPluginSettingsTarget, edit: StoryPluginControl.Edit?, owner: StoryPluginFileExport
+    ) async throws -> StoryPluginForm {
+        let document = pageID
+        guard await acquireHost() else { throw CancellationError() }
+        defer { releaseHost() }
+        @MainActor func current() throws {
+            try checkCommandOwner(document, interactive: true)
+            guard interactiveFiles === owner, settingsObserver != nil, observedDocument == document, !settingsRejected,
+                  target.installation == StoryDeclarativePluginSettings.installationIDs[target.id],
+                  projectedSpeaker?.id == sessionID,
+                  StoryPresetSelection.active(sessionPresetID: projectedSpeaker?.presetID)
+                    == (hasRealPreset ? activePreset?.summary.id : nil) else { throw StoryPluginCommandIssue.changed }
+        }
+        try current()
+        if edit != nil {
+            // Match the selected speaker, branch, preset and installed scripts again, just as
+            // for a reviewed browser command. Passive DOM notifications never reload the chat.
+            guard let speaker = projectedSpeaker else { throw StoryPluginCommandIssue.unavailable }
+            _ = try await commandProjection(speaker, presetID: hasRealPreset ? activePreset?.summary.id : nil,
+                                            document: document, interactive: true)
+        } else {
+            try await verifyCommittedScript()
+        }
+        try current()
+        let request = StoryPluginForm.Request(plugin: target.id, edit: edit)
+        let payload = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        let token = UUID()
+        let raw: String = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { reply in
+                guard !Task.isCancelled else { reply.resume(throwing: CancellationError()); return }
+                settingsCall = CommandCall(id: token, running: edit != nil, reply: reply)
+                webView.__callAsyncJavaScript(
+                    "return await window.__yjPluginForm(request);",
+                    arguments: ["request": payload], inFrame: nil, in: .page
+                ) { [weak self] value, error in
+                    let result = error == nil ? value as? String : nil
+                    Task { @MainActor [weak self] in
+                        guard let self, let call = self.settingsCall, call.id == token else { return }
+                        self.settingsCall = nil
+                        if let result { call.reply.resume(returning: result) }
+                        else { call.reply.resume(throwing: StoryPluginCommandIssue.failed) }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.settingsCall?.id == token else { return }
+                self.cancelSettingsCall()
+            }
+        }
+        try await verifyCommittedScript()
+        try current()
+        // The page is shared by all plugins. A settings/storage delta cannot
+        // attest to this field, even if it arrived while its edit was pending.
+        return try JSONDecoder().decode(StoryPluginForm.self, from: Data(raw.utf8))
+    }
+
+    private func cancelSettingsCall() {
+        guard let call = settingsCall else { return }
+        settingsCall = nil
+        if call.running { retireProjection() }
+        call.reply.resume(throwing: CancellationError())
+    }
+
     private func checkCommandPage(_ document: String, interactive: Bool = false) throws {
+        try checkCommandOwner(document, interactive: interactive)
+        guard loadedScriptRevision == scriptRevision else { throw StoryPluginCommandIssue.changed }
+    }
+
+    // A form always belongs to a committed page. Hash its branch file off
+    // the main actor, then recheck the owner immediately before using it.
+    private func verifyCommittedScript() async throws {
+        let revision = await Self.committedScriptRevision(sessionID)
+        guard loadedScriptRevision == revision else { throw StoryPluginCommandIssue.changed }
+    }
+
+    nonisolated private static func committedScriptRevision(_ id: UUID) async -> Data? {
+        StoryTavernScriptState.snapshot(sessionID: id).map { Data(SHA256.hash(data: $0)) }
+    }
+
+    private func checkCommandOwner(_ document: String, interactive: Bool) throws {
         try Task.checkCancellation()
         guard !tornDown, isPageLoaded, loadedFingerprint != nil,
               StoryPersistentWebHostPool.shared.existingHost(for: sessionID) === self else {
             throw StoryPluginCommandIssue.unavailable
         }
-        guard pageID == document, loadedScriptRevision == scriptRevision else { throw StoryPluginCommandIssue.changed }
+        guard pageID == document else { throw StoryPluginCommandIssue.changed }
         guard isInteractivePresented == interactive, commandGenerationID == nil, workspace == nil, eligibility.requestID == nil,
               activeVirtualRequestContext == nil, activeVirtualTurns.isEmpty, !collectingHookWrites,
               pendingPhaseID == nil, inFlightBootTask == nil else { throw StoryPluginCommandIssue.busy }
@@ -6292,9 +6956,8 @@ extension StoryPersistentWebHost {
         guard let service = activeService, sessionID == session.id, let loaded = projectedSpeaker else {
             throw StoryPluginCommandIssue.unavailable
         }
-        let sessions = try await service.store.storySessions()
-        guard let current = sessions.first(where: { $0.id == sessionID }),
-              [session, loaded].allSatisfy({ value in
+        let current = try await service.store.storyCastSnapshot(sessionID)
+        guard [session, loaded].allSatisfy({ value in
                   value.id == current.id && value.speakerID == current.speakerID &&
                   value.speakerCard?.sourceID == current.speakerCard?.sourceID &&
                   value.profile?.cast?.activePersona?.id == current.profile?.cast?.activePersona?.id &&
@@ -6308,25 +6971,29 @@ extension StoryPersistentWebHost {
         var preset: StoryPresetVersion?
         if let presetID { preset = try await service.store.storyPreset(id: presetID) }
         let turns = try await service.store.storyTurns(sessionID: sessionID)
-        try checkCommandPage(document, interactive: interactive)
-        let visible = current.heardTurns(turns)
-        let scope = StoryTavernChatProjection.scopeKey(session: current, turns: visible)
-        let tasks = StoryCustomScheduledTaskStore.isMasterEnabled()
-            ? StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).filter(\.autoRuns).map(\.task) : []
-        let plugins = Self.enabledPluginInputs(session: current)
-        if interactive, plugins.isEmpty, !StoryTavernHostPlan.hasWork(preset: preset, sessionID: sessionID) {
+        try checkCommandOwner(document, interactive: interactive)
+        let settings = HostSettings()
+        let snapshot = snapshotTurnsByID
+        let (visible, inputs, sameTurns) = await Self.checkedPage(current, preset: preset, turns: turns,
+                                                                snapshot: snapshot, settings: settings)
+        try await verifyCommittedScript()
+        try checkCommandOwner(document, interactive: interactive)
+        if interactive, inputs.plugins.isEmpty, inputs.tasks.isEmpty, !(settings.master && preset?.hasBrowserProcessors == true) {
             throw StoryPluginCommandIssue.unavailable
         }
-        let fingerprint = Self.makeFingerprint(
-            session: current, preset: preset, hookTasks: tasks, plugins: plugins,
-            allowExternalNet: StoryPluginBridgeSettings.allowsExternalNetwork(), hearingScope: scope
-        )
-        guard StoryPresetSelection.active(sessionPresetID: current.presetID) == presetID,
-              loadedFingerprint == fingerprint, projectedHearingScope == scope,
-              StoryTavernChatProjection.editableOriginals(visible, session: current) == snapshotTurnsByID else {
+        guard settings == HostSettings(), StoryPresetSelection.active(sessionPresetID: current.presetID) == presetID,
+              loadedFingerprint == inputs.fingerprint, projectedHearingScope == inputs.hearing,
+              sameTurns, snapshot == snapshotTurnsByID else {
             throw StoryPluginCommandIssue.changed
         }
         return visible
+    }
+
+    nonisolated private static func checkedPage(_ session: StorySession, preset: StoryPresetVersion?, turns: [StoryTurn],
+        snapshot: [UUID: StoryTurn], settings: HostSettings) async -> ([StoryTurn], PageInputs, Bool) {
+        let visible = session.heardTurns(turns)
+        let inputs = await pageInputs(session, preset: preset, turns: visible, settings: settings)
+        return (visible, inputs, StoryTavernChatProjection.editableOriginals(visible, session: session) == snapshot)
     }
 
     private func cancelCommandCall(_ id: UUID) {

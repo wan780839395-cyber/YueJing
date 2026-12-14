@@ -87,6 +87,12 @@ public struct StoryIllustrationSource: Codable, Hashable, Sendable {
         return copy
     }
 
+    fileprivate var withoutTitle: Self {
+        var copy = self
+        copy.chapterTitle = nil
+        return copy
+    }
+
     /// A known candidate or speaker may never be silently substituted. An
     /// in-place edit can add a previously absent speaker to the same old row.
     func identifies(_ current: Self) -> Bool {
@@ -505,7 +511,13 @@ public enum StoryImageGalleryArchive {
     public typealias Record = StoryImageGalleryRecord
     // A deletion makes already-running network callbacks ineligible to recreate the folder.
     // The lock serializes the file transaction, never a model request or any UI work.
-    private static let gate = OSAllocatedUnfairLock(initialState: Set<URL>())
+    private struct State: Sendable {
+        var deleted = Set<URL>()
+        // If even the small recovery file cannot be written, keep only the
+        // unsaved suffix in memory until a retry succeeds or the story is deleted.
+        var unsaved: [URL: [Relink]] = [:]
+    }
+    private static let gate = OSAllocatedUnfairLock(initialState: State())
 
     private static func directory(_ id: UUID?, root: URL?) -> URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -557,31 +569,63 @@ public enum StoryImageGalleryArchive {
 
     public static func isDeleted(sessionID: UUID, root: URL? = nil) -> Bool {
         let folder = directory(sessionID, root: root)
-        return gate.withLock { $0.contains(folder) }
+        return gate.withLock { $0.deleted.contains(folder) }
     }
 
     public static func records(sessionID: UUID?, root: URL? = nil) throws -> [Record] {
         let folder = directory(sessionID, root: root)
-        return try gate.withLock { deleted in
-            if deleted.contains(folder) { return [] }
+        return try gate.withLock { state in
+            if state.deleted.contains(folder) { return [] }
             return try read(folder, sessionID: sessionID)
         }
     }
 
-    public struct Edit: Equatable, Sendable {
+    public struct Edit: Codable, Equatable, Sendable {
         public let sessionID: UUID
         public let previous: StoryIllustrationSource
         public let current: StoryIllustrationSource
     }
     public static let didReconcileEdit = Notification.Name("YueJing.story.illustrationEdit")
+    public static let didDeferReconciliation = Notification.Name("YueJing.story.illustrationDeferred")
 
-    private struct Relink: Sendable {
-        let edit: Edit
-        let archived: StoryIllustrationSource?
+    private struct Relink: Codable, Sendable {
+        var edit: Edit
+        var archived: StoryIllustrationSource?
         let order: StoryShotOrder
-        let counts: [String: Int]
+        let countsByDigest: [String: Int]
 
-        func apply(to row: inout Record) -> Bool {
+        init(edit: Edit, archived: StoryIllustrationSource?, order: StoryShotOrder, counts: [String: Int]) {
+            self.edit = edit
+            self.archived = archived
+            self.order = order
+            countsByDigest = Dictionary(uniqueKeysWithValues: counts.map { (Self.promptKey($0.key), $0.value) })
+        }
+
+        // Prompt counts use Swift String equality. Keep canonically equivalent
+        // spellings together while StoryShotOrder verifies each exact slot.
+        private static func promptKey(_ prompt: String) -> String {
+            StoryIllustrationSource.digest(prompt.precomposedStringWithCanonicalMapping)
+        }
+
+        var recoveryCopy: Self {
+            var copy = self
+            copy.edit = Edit(sessionID: edit.sessionID, previous: edit.previous.withoutTitle,
+                             current: edit.current.withoutTitle)
+            copy.archived = archived?.withoutTitle
+            return copy
+        }
+
+        func belongs(to sessionID: UUID) -> Bool {
+            let old = edit.previous, current = edit.current
+            guard edit.sessionID == sessionID, old.sequence > 0, old.sequence == current.sequence,
+                  old.turnID != nil, current.turnID != nil, old.speakerDigest == current.speakerDigest else { return false }
+            guard let archived else { return old.turnID == current.turnID && old.candidate == current.candidate }
+            return old.turnID != current.turnID && archived.turnID == old.turnID &&
+                archived.sequence == old.sequence && archived.contentDigest == old.contentDigest &&
+                archived.speakerDigest == old.speakerDigest
+        }
+
+        func apply(to row: inout Record, preserving choices: Set<String> = []) -> Bool {
             let old = edit.previous, current = edit.current
             guard !row.isPluginImageCopy, let card = row.cards.first(where: {
                 guard let source = $0.scene.source else { return false }
@@ -596,7 +640,7 @@ public enum StoryImageGalleryArchive {
             if let archived, rebind {
                 row.updateCard(scene.cardKey, scene: scene.withSource(archived.atChapter(title)))
             }
-            guard let count = counts[scene.originalPrompt],
+            guard let count = countsByDigest[Self.promptKey(scene.originalPrompt)],
                   let ordinal = order.ordinal(proposed: scene.imageIndex,
                                               slot: scene.imageIndex == nil ? scene.slot : nil,
                                               original: scene.originalPrompt) else {
@@ -604,11 +648,13 @@ public enum StoryImageGalleryArchive {
             }
             let next = StoryIllustrationScene(source: current.atChapter(title), slot: scene.slot,
                 originalPrompt: scene.originalPrompt, imageIndex: ordinal, promptCount: count)
+            let superseded = !choices.isEmpty && choices.contains(next.cardKey)
             if archived == nil {
-                row.updateCard(scene.cardKey, scene: next)
-            } else if !row.cards.contains(where: { $0.scene.cardKey == next.cardKey }) {
+                row.updateCard(scene.cardKey, scene: next, selected: superseded ? false : nil)
+            } else {
+                guard !row.cards.contains(where: { $0.scene.cardKey == next.cardKey }) else { return rebind }
                 if row.continuedCards == nil { row.continuedCards = [] }
-                row.continuedCards?.append(.init(scene: next, selected: card.selected))
+                row.continuedCards?.append(.init(scene: next, selected: card.selected && !superseded))
             }
             return true
         }
@@ -620,6 +666,7 @@ public enum StoryImageGalleryArchive {
         let sessionID: UUID
         let sequence: Int
         var links: [Relink] = []
+        var pickedCards: Set<String> = []
     }
     private static let pending = OSAllocatedUnfairLock(initialState: [UUID: Waiting]())
 
@@ -627,7 +674,7 @@ public enum StoryImageGalleryArchive {
         fileprivate let id = UUID()
 
         public init(sessionID: UUID?, scene: StoryIllustrationScene) {
-            guard let sessionID, let number = scene.source?.sequence, number > 0 else { return }
+            guard let sessionID, let number = scene.source?.sequence else { return }
             let key = id
             StoryImageGalleryArchive.pending.withLock { $0[key] = Waiting(sessionID: sessionID, sequence: number) }
         }
@@ -683,20 +730,136 @@ public enum StoryImageGalleryArchive {
             counts: unchanged ? plan.counts : [:]), root: root)
     }
 
+    /// Only call after the text transaction commits. A failed index write has
+    /// its own local recovery path and must never trigger another generation.
+    static func reconcileAfterCommit(from original: StoryTurn, prefix: StoryTurn? = nil,
+                                     to saved: StoryTurn, sessionID: UUID, root: URL? = nil) {
+        do {
+            if let prefix {
+                try reconcileContinuation(from: original, prefix: prefix, to: saved, sessionID: sessionID, root: root)
+            } else {
+                try reconcileEdit(from: original, to: saved, sessionID: sessionID, root: root)
+            }
+        } catch Failure.deletedSession {
+            return
+        } catch {
+            guard root == nil else { return }
+            let previous = StoryIllustrationSource(turn: original).atCandidate((prefix ?? original).envelope?.swipeIndex ?? 0)
+            let edit = Edit(sessionID: sessionID, previous: previous, current: StoryIllustrationSource(turn: saved))
+            NotificationCenter.default.post(name: didDeferReconciliation, object: edit)
+        }
+    }
+
+    private static func recoveryFile(_ folder: URL) -> URL {
+        folder.appendingPathComponent("pending-links.json")
+    }
+
+    private static func deferred(in folder: URL, sessionID: UUID, state: State) throws -> [Relink] {
+        let file = recoveryFile(folder)
+        let suffix = state.unsaved[folder] ?? []
+        guard FileManager.default.fileExists(atPath: file.path) else { return suffix }
+        try validateFolder(folder)
+        try check(file, directory: false)
+        let saved = try JSONDecoder().decode([Relink].self, from: Data(contentsOf: file))
+        guard saved.allSatisfy({ $0.belongs(to: sessionID) }) else { throw Failure.invalidIndex }
+        return saved + suffix
+    }
+
+    // An unreadable recovery file must not stop a fork or an unrelated
+    // successful edit. Retrying and saving still require the full prefix.
+    private static func availableLinks(in folder: URL, sessionID: UUID, state: State) -> (links: [Relink], complete: Bool) {
+        do { return (try deferred(in: folder, sessionID: sessionID, state: state), true) }
+        catch { return (state.unsaved[folder] ?? [], false) }
+    }
+
+    /// A partial list is unsafe for automatic generation. Propagate any error
+    /// reading the on-disk prefix even if this process holds a newer suffix.
+    public static func pendingReconciliationSequences(sessionID: UUID, root: URL? = nil) throws -> Set<Int> {
+        let folder = directory(sessionID, root: root)
+        return try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { return [] }
+            let links = try deferred(in: folder, sessionID: sessionID, state: state)
+            return Set(links.map { $0.edit.current.sequence })
+        }
+    }
+
+    static func allowsAutomaticRender(sessionID: UUID, sequence: Int?, root: URL? = nil) -> Bool {
+        guard let pending = try? pendingReconciliationSequences(sessionID: sessionID, root: root) else { return false }
+        guard let sequence else { return pending.isEmpty }
+        return !pending.contains(sequence)
+    }
+
+    /// Re-read the latest records instead of replacing the index with a stale
+    /// snapshot. A later manual choice on the destination card takes priority.
+    private static func replay(_ links: [Relink], into rows: inout [Record]) -> Bool {
+        var changed = false
+        for link in links {
+            let chosen = Set(rows.flatMap(\.cards).filter(\.selected).map { $0.scene.cardKey })
+            for index in rows.indices where link.apply(to: &rows[index], preserving: chosen) { changed = true }
+        }
+        return changed
+    }
+
+    /// Retry only the association. No model call, image write, new render
+    /// permission or replay of plug-in outputs is involved.
+    public static func retryReconciliation(sessionID: UUID, root: URL? = nil) throws -> Bool {
+        let folder = directory(sessionID, root: root)
+        return try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { throw Failure.deletedSession }
+            let links = try deferred(in: folder, sessionID: sessionID, state: state)
+            guard !links.isEmpty else { return false }
+            try validateFolder(folder)
+            try check(folder.appendingPathComponent("index.json"), directory: false)
+            var rows = try read(folder, sessionID: sessionID)
+            if replay(links, into: &rows) { try write(rows, into: folder) }
+            let file = recoveryFile(folder)
+            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            state.unsaved[folder] = nil
+            return true
+        }
+    }
+
+    private enum RecoveryError: Error { case predecessorPending }
+
     private static func apply(_ link: Relink, root: URL?) throws -> Edit {
         let edit = link.edit, sessionID = edit.sessionID
         let folder = directory(sessionID, root: root)
-        try gate.withLock { deleted in
-            guard !deleted.contains(folder) else { throw Failure.deletedSession }
-            var rows = try read(folder, sessionID: sessionID)
-            var changed = false
-            for index in rows.indices where link.apply(to: &rows[index]) { changed = true }
-            if changed { try write(rows, into: folder) }
+        try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { throw Failure.deletedSession }
+            // A render already in flight must follow the commit even when
+            // updating the on-disk associations temporarily fails.
             pending.withLock { active in
                 for key in Array(active.keys) where active[key]?.sessionID == sessionID &&
                     active[key]?.sequence == edit.previous.sequence {
                     active[key]?.links.append(link)
                 }
+            }
+            do {
+                let earlier = availableLinks(in: folder, sessionID: sessionID, state: state)
+                // Keep dependent edits in order until their common prefix can
+                // be restored. Unrelated turns remain independently writable.
+                guard !earlier.links.contains(where: {
+                    $0.edit.current.sequence == edit.previous.sequence &&
+                    $0.edit.current.contentDigest == edit.previous.contentDigest &&
+                    $0.edit.current.identifies(edit.previous)
+                }) else { throw RecoveryError.predecessorPending }
+                var rows = try read(folder, sessionID: sessionID)
+                var changed = false
+                for index in rows.indices where link.apply(to: &rows[index]) { changed = true }
+                if changed { try write(rows, into: folder) }
+                // A restored index can still be one edit behind an unreadable
+                // recovery file. Keep this step for any cards that reappear
+                // when that prefix becomes readable, including other versions.
+                guard earlier.complete else { throw RecoveryError.predecessorPending }
+            } catch {
+                state.unsaved[folder, default: []].append(link.recoveryCopy)
+                // Don't discard the in-memory suffix if the recovery file
+                // itself is inaccessible. No original files are overwritten.
+                try validateFolder(folder)
+                let links = try deferred(in: folder, sessionID: sessionID, state: state)
+                try JSONEncoder().encode(links).write(to: recoveryFile(folder), options: .atomic)
+                state.unsaved[folder] = nil
+                throw error
             }
         }
         if root == nil { NotificationCenter.default.post(name: didReconcileEdit, object: edit) }
@@ -719,12 +882,19 @@ public enum StoryImageGalleryArchive {
                               styleID: String, image: Data, previousID: UUID? = nil, root: URL? = nil,
                               take: StoryCinemaTake? = nil, ticket: RenderTicket? = nil) throws -> [Record] {
         let folder = directory(sessionID, root: root)
-        return try gate.withLock { deleted in
-            guard !deleted.contains(folder) else { throw Failure.deletedSession }
+        return try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { throw Failure.deletedSession }
             try Task.checkCancellation()
             guard !image.isEmpty else { throw Failure.missingItem }
             var records = try read(folder, sessionID: sessionID)
             let key = scene.cardKey
+            let waiting = ticket.flatMap { ticket -> Waiting? in
+                let active = withExtendedLifetime(ticket) { pending.withLock { $0[ticket.id] } }
+                guard let active, active.sessionID == sessionID, active.sequence == scene.source?.sequence else { return nil }
+                return active
+            }
+            let keepPick = waiting?.pickedCards.contains(key) == true
+            let links = waiting?.links ?? []
             var previous: UUID?
             let detached = records.first(where: { $0.id == previousID })?.displayScene
             let linkKey = detached?.source == nil && scene.source != nil ? detached?.cardKey : nil
@@ -741,20 +911,35 @@ public enum StoryImageGalleryArchive {
                    (linkKey != nil && records[index].scene?.cardKey == linkKey) {
                     records[index].scene = scene
                 }
-                if let recovered, recovered != key { records[index].updateCard(recovered, scene: scene) }
-                if records[index].id == previousID, records[index].cards.contains(where: { $0.scene.cardKey == key }) {
+                // A redraw may have started on the old revision. Never move
+                // already migrated versions backwards to that stale digest.
+                if let recovered, recovered != key, links.isEmpty { records[index].updateCard(recovered, scene: scene) }
+                if records[index].id == previousID,
+                   recovered != nil || records[index].cards.contains(where: { $0.scene.cardKey == key }) {
                     previous = previousID
                 }
-                records[index].updateCard(key, selected: false)
+                if !keepPick { records[index].updateCard(key, selected: false) }
             }
             let id = UUID(), file = id.uuidString + ".image"
             var record = Record(id: id, sessionID: sessionID, prompt: prompt, fileName: file, updatedAt: Date(),
-                                scene: scene, selected: true, basePrompt: basePrompt, styleID: styleID,
+                                scene: scene, selected: !keepPick, basePrompt: basePrompt, styleID: styleID,
                                 sourceSessionID: sessionID, sourceImageID: id, previousImageID: previous,
                                 sourceSequence: scene.source?.sequence, take: take)
-            if let ticket, let active = withExtendedLifetime(ticket, { pending.withLock { $0[ticket.id] } }),
-               active.sessionID == sessionID, active.sequence == scene.source?.sequence, !active.links.isEmpty {
-                for link in active.links { _ = link.apply(to: &record) }
+            if !links.isEmpty {
+                var pickedDuringRender = keepPick
+                for link in links where link.apply(to: &record) {
+                    if let linked = record.displayScene?.cardKey, waiting?.pickedCards.contains(linked) == true {
+                        pickedDuringRender = true
+                    }
+                }
+                // An in-place edit also carried the selection from which
+                // this redraw started. Only replace that exact version, and
+                // only if the user has not picked again along the edit chain.
+                if !pickedDuringRender, let previous, let recovered, recovered != key,
+                   record.displayScene?.cardKey == recovered,
+                   let index = records.firstIndex(where: { $0.id == previous }) {
+                    records[index].updateCard(recovered, selected: false)
+                }
                 // A later explicit pick in the new answer must outlive a
                 // slower request that was started from the older answer.
                 let chosen = Set(records.flatMap(\.cards).filter(\.selected).map { $0.scene.cardKey })
@@ -780,8 +965,8 @@ public enum StoryImageGalleryArchive {
     public static func select(_ id: UUID, sessionID: UUID?, root: URL? = nil,
                               for scene: StoryIllustrationScene? = nil) throws -> [Record] {
         let folder = directory(sessionID, root: root)
-        return try gate.withLock { deleted in
-            guard !deleted.contains(folder) else { throw Failure.deletedSession }
+        return try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { throw Failure.deletedSession }
             var records = try read(folder, sessionID: sessionID)
             guard let chosen = records.first(where: { $0.id == id }), let key = scene?.cardKey ?? chosen.displayScene?.cardKey,
                   chosen.cards.contains(where: { $0.scene.cardKey == key }) else {
@@ -794,6 +979,14 @@ public enum StoryImageGalleryArchive {
             }
             try Task.checkCancellation()
             try write(records, into: folder)
+            if let sessionID, let sequence = (scene ?? chosen.displayScene)?.source?.sequence {
+                pending.withLock { active in
+                    for ticket in Array(active.keys) where active[ticket]?.sessionID == sessionID &&
+                        active[ticket]?.sequence == sequence {
+                        active[ticket]?.pickedCards.insert(key)
+                    }
+                }
+            }
             return records
         }
     }
@@ -803,8 +996,8 @@ public enum StoryImageGalleryArchive {
     public static func chooseStyleReference(_ id: UUID?, sessionID: UUID, root: URL? = nil,
                                             for scene: StoryIllustrationScene? = nil) throws -> [Record] {
         let folder = directory(sessionID, root: root)
-        return try gate.withLock { deleted in
-            guard !deleted.contains(folder) else { throw Failure.deletedSession }
+        return try gate.withLock { state in
+            guard !state.deleted.contains(folder) else { throw Failure.deletedSession }
             var records = try read(folder, sessionID: sessionID)
             var approved: StoryIllustrationSource?
             if let id {
@@ -897,19 +1090,22 @@ public enum StoryImageGalleryArchive {
     public static func fork(from source: UUID, to destination: UUID, through sequence: Int,
                             remapped: [Int: Int] = [:], retainedTurns: [StoryTurn] = [], root: URL? = nil) throws {
         let original = directory(source, root: root), child = directory(destination, root: root)
-        try gate.withLock { deleted in
+        try gate.withLock { state in
             guard sequence >= 0, source != destination else { throw Failure.invalidIndex }
             guard remapped.allSatisfy({ $0.key > sequence && $0.value > sequence }),
                   Set(remapped.values).count == remapped.count else { throw Failure.invalidIndex }
-            guard !deleted.contains(original), !deleted.contains(child) else { throw Failure.deletedSession }
+            guard !state.deleted.contains(original), !state.deleted.contains(child) else { throw Failure.deletedSession }
             try Task.checkCancellation()
             let fm = FileManager.default
             guard !fm.fileExists(atPath: child.path) else { throw Failure.duplicateSession }
-            let included = try read(original, sessionID: source).filter {
+            var included = try read(original, sessionID: source).filter {
                 guard let number = $0.scene?.source?.sequence else { return false }
                 return number >= 0 && (number <= sequence || remapped[number] != nil)
             }
             guard !included.isEmpty else { return }
+            // Copy the recovered projection without mutating the parent's
+            // choices or moving its private retry state into the new branch.
+            _ = replay(availableLinks(in: original, sessionID: source, state: state).links, into: &included)
             let restored = try legacyLinks(included, sessionID: source, retainedTurns: retainedTurns)
             let ids = Dictionary(uniqueKeysWithValues: included.map { ($0.id, UUID()) })
             let staging = child.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -962,9 +1158,10 @@ public enum StoryImageGalleryArchive {
 
     public static func clear(sessionID: UUID, root: URL? = nil) throws {
         let folder = directory(sessionID, root: root)
-        try gate.withLock { deleted in
+        try gate.withLock { state in
             try validateFolder(folder)
-            deleted.insert(folder)
+            state.deleted.insert(folder)
+            state.unsaved[folder] = nil
             if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
         }
     }

@@ -93,8 +93,9 @@ def child(mode):
               and Path(inventory.__file__).resolve() == ROOT / "scripts/task3_test_inventory.py",
               "inventory_resolves_from_repository", checks)
         report = inventory.validate_source(ROOT)  # declarations only; no test execution
-        check(inventory.TOTAL == report["selected"] == 144 and report["all_declared"] == 145
-              and report["native_executions"] == 0, "reviewed_144_selected_declarations", checks)
+        check(inventory.TOTAL == report["selected"] == 1335 and report["all_declared"] == 1336
+              and report["selected_executions"] == 1343 and report["native_executions"] == 0,
+              "reviewed_1335_selected_declarations", checks)
         if mode == "blocked_commands":
             for label, operation in (("subprocess", lambda: subprocess.run(["offline-command-must-not-launch"])),
                                      ("os_system", lambda: os.system("offline-command-must-not-launch"))):
@@ -133,8 +134,8 @@ def main():
     without_path = "\n".join(ast.get_source_segment(loader, node) for i, node in enumerate(nodes) if i != 2)
     results = []
     for mode, source in (("positive", loader), ("without_path", without_path), ("blocked_commands", loader)):
-        result = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--child", mode],
-                                cwd=ROOT, input=json.dumps(dict(loader=source)), text=True,
+        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()), "--child", mode],
+                                cwd=ROOT, input=json.dumps(dict(loader=source)), text=True, encoding="utf-8",
                                 capture_output=True, timeout=30, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         if result.returncode:
             raise AssertionError(mode + " child failed:\n" + result.stdout + result.stderr)

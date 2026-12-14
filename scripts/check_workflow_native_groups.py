@@ -179,8 +179,8 @@ class GroupedChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed during linkage'):
                 dev.app_linkage(products, hashes)
 
-    def exercises(self, corrupt, *, failed_build=False, bad_link=False, partition=None, plan=PLAN):
-        blocked = failed_build or bad_link
+    def exercises(self, corrupt, *, failed_build=False, bad_link=False, missing_canvas=False, partition=None, plan=PLAN):
+        blocked = failed_build or bad_link or missing_canvas
         selected = dev.partition_specs(plan, partition)
         scheduled = [s for s in selected if not blocked or s['scheme'] != 'YueJingUI']
         builds, tests = [], []
@@ -200,11 +200,17 @@ class GroupedChecks(unittest.TestCase):
                     app = product/'Debug-iphonesimulator/YueJing.app'
                     app.mkdir(parents=True)
                     (app/'YueJing').write_bytes(linkage.synthetic())
+                    canvas = app.parent/'YueJingCanvasTests.xctest'
+                    canvas.mkdir()
+                    (canvas/'Info.plist').write_bytes(b'fixture')
+                    if not missing_canvas:
+                        (canvas/'YueJingCanvasTests').write_bytes(linkage.synthetic())
                     if bad_link:
                         (app/'YueJing.debug.dylib').write_bytes(linkage.synthetic(0xC))
                 path.write_bytes(b'fixture')
             else:
                 self.assertEqual(cmd[1], 'test-without-building')
+                self.assertLess(len(tests), len(scheduled), 'Tests started without the required build products')
                 spec = scheduled[len(tests)]
                 self.assertEqual(spec['scheme'], scheme)
                 tests.append(scheme)
@@ -227,7 +233,9 @@ class GroupedChecks(unittest.TestCase):
             if 'YueJingUI' in builds:
                 ui = data['builds'][-1]
                 self.assertEqual(ui['status'], 'failed' if blocked else 'passed')
-                self.assertEqual('simulator_linkage' in ui, not failed_build)
+                self.assertEqual('simulator_linkage' in ui, not (failed_build or missing_canvas))
+                if missing_canvas:
+                    self.assertIn('YueJingCanvasTests', ui['error'])
                 if bad_link:
                     self.assertIn('overlay', ui['error'])
             self.assertEqual(data['selected_declarations'], len(data['cases']))
@@ -290,6 +298,10 @@ class GroupedChecks(unittest.TestCase):
             change(altered)
             with self.assertRaises(ValueError):
                 verify([altered, reports[1]])
+
+    def test_grouped_app_build_requires_canvas_binary_without_claiming_canvas_tests(self):
+        self.exercises(False, missing_canvas=True, partition='YueJingUI')
+        self.assertFalse(any(spec['target'] == 'YueJingCanvasTests' for spec in SPECS))
 
     def test_failed_app_build_never_inspects_missing_products(self):
         self.exercises(False, failed_build=True)

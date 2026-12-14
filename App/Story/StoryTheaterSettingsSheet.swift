@@ -4,6 +4,7 @@ import SwiftUI
 
 struct StorySettingsBadgeSnapshot: Equatable {
     var imageModelName: String? = nil
+    var deckCount: Int? = nil
     var recapEntryCount: Int = 0
     var characterVisualCount: Int = 0
 }
@@ -48,6 +49,7 @@ final class StorySettingsPresentationHolder: ObservableObject {
 @MainActor
 struct StorySettingsSheetHost: View {
     @ObservedObject var store: StorySettingsPresentationStore
+    let service: LibraryService?
     let sessionID: UUID
     let onReturnToStage: @MainActor () -> Void
     let appearance: LibraryAppearance
@@ -73,6 +75,8 @@ struct StorySettingsSheetHost: View {
     let onOpenBranchGraph: () -> Void
     let onOpenImageGallery: () -> Void
     let onOpenOpeningEditor: () -> Void
+    let onOpenPeople: () -> Void
+    let onOpenDeck: () -> Void
     let onOpenCharacterVisuals: () -> Void
     let onOpenRequestLog: () -> Void
     let onDeleteSession: (() -> Void)?
@@ -81,6 +85,7 @@ struct StorySettingsSheetHost: View {
         Color.clear
             .sheet(isPresented: $store.isPresented, onDismiss: { store.completeDismissal(onReturnToStage: onReturnToStage) }) {
                 StoryTheaterSettingsSheet(
+                    service: service,
                     appearance: appearance,
                     style: style,
                     currentSequence: currentSequence,
@@ -92,6 +97,7 @@ struct StorySettingsSheetHost: View {
                     recapEntryCount: store.badgeSnapshot.recapEntryCount,
                     sessionID: sessionID,
                     characterVisualCount: store.badgeSnapshot.characterVisualCount,
+                    deckCount: store.badgeSnapshot.deckCount,
                     hasCustomOpening: hasCustomOpening,
                     isImmersiveReading: isImmersiveReading,
                     canDelete: canDelete,
@@ -108,6 +114,8 @@ struct StorySettingsSheetHost: View {
                     onOpenBranchGraph: onOpenBranchGraph,
                     onOpenImageGallery: onOpenImageGallery,
                     onOpenOpeningEditor: onOpenOpeningEditor,
+                    onOpenPeople: onOpenPeople,
+                    onOpenDeck: onOpenDeck,
                     onOpenCharacterVisuals: onOpenCharacterVisuals,
                     onOpenRequestLog: onOpenRequestLog,
                     onDeleteSession: onDeleteSession
@@ -120,6 +128,7 @@ struct StorySettingsSheetHost: View {
 // sections can then be constructed as they approach the scroll viewport.
 @MainActor
 private struct StoryTheaterSettingsSheet: View {
+    let service: LibraryService?
     let appearance: LibraryAppearance
     let style: StoryResolvedStyle
     let currentSequence: Int
@@ -131,6 +140,7 @@ private struct StoryTheaterSettingsSheet: View {
     let recapEntryCount: Int
     let sessionID: UUID
     let characterVisualCount: Int
+    let deckCount: Int?
     let hasCustomOpening: Bool
     let isImmersiveReading: Bool
     let canDelete: Bool
@@ -147,6 +157,8 @@ private struct StoryTheaterSettingsSheet: View {
     let onOpenBranchGraph: () -> Void
     let onOpenImageGallery: () -> Void
     let onOpenOpeningEditor: () -> Void
+    let onOpenPeople: () -> Void
+    let onOpenDeck: () -> Void
     let onOpenCharacterVisuals: () -> Void
     let onOpenRequestLog: () -> Void
     let onDeleteSession: (() -> Void)?
@@ -156,8 +168,10 @@ private struct StoryTheaterSettingsSheet: View {
         case sessionProgress
         case readingDisplay
         case livingWorld
+        case activity
         case illustrationRules
         case extensionsWorkshop
+        case pluginSettings
     }
 
     var body: some View {
@@ -176,14 +190,18 @@ private struct StoryTheaterSettingsSheet: View {
                         onOpenRequestLog: onOpenRequestLog
                     )
 
+                    StoryFeatureShortcuts(
+                        appearance: appearance, sessionID: sessionID, deckCount: deckCount,
+                        visualCount: characterVisualCount, onOpenDeck: onOpenDeck,
+                        onOpenPeople: onOpenPeople, onOpenCharacterVisuals: onOpenCharacterVisuals
+                    )
+
                     StoryTheaterArchiveSettings(
                         appearance: appearance,
                         pendingMemoryCount: pendingMemoryCount,
                         recapEntryCount: recapEntryCount,
                         sessionID: sessionID,
-                        characterVisualCount: characterVisualCount,
-                        onOpenImageGallery: onOpenImageGallery,
-                        onOpenCharacterVisuals: onOpenCharacterVisuals
+                        onOpenImageGallery: onOpenImageGallery
                     )
 
                     StoryConfigGroupCard(title: "阅读表现与配图", appearance: appearance) {
@@ -227,6 +245,7 @@ private struct StoryTheaterSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
+                        .accessibilityIdentifier("story.settings.done")
                         .font(AppVisualStyle.actionFont)
                         .foregroundStyle(appearance.accent)
                 }
@@ -256,8 +275,13 @@ private struct StoryTheaterSettingsSheet: View {
                     )
                 case .livingWorld:
                     StoryWorldPanel(sessionID: sessionID, appearance: appearance, currentSequence: currentSequence)
+                case .activity:
+                    StoryWorldActivityPage(sessionID: sessionID, turn: currentSequence, appearance: appearance)
+                        .id(sessionID)
                 case .illustrationRules:
                     StoryIllustrationSettingsSubpage(appearance: appearance)
+                case .pluginSettings:
+                    AnyView(StoryPluginListView(service: service, appearance: appearance, sessionID: sessionID))
                 case .extensionsWorkshop:
                     StoryTheaterWorkshopSettings(
                         appearance: appearance,
@@ -287,16 +311,25 @@ private struct StoryTheaterSettingsOverview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(currentSequence > 0 ? "本局 · 第 \(currentSequence) 幕" : "本局 · 序幕")
-                .font(.system(.title2, design: .serif).weight(.semibold)).accessibilityAddTraits(.isHeader)
-            Button(action: onOpenVisualStyle) {
-                Label(style.shortLabel, systemImage: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed"))
-                    .font(.footnote.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(appearance.accentSoft, in: Capsule()).frame(minHeight: 44)
+            StoryFittingRow(spacing: 10) {
+                Text(currentSequence > 0 ? "第 \(currentSequence) 幕" : "序幕")
+                    .font(.system(.title2, design: .serif).weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button(action: onOpenVisualStyle) {
+                    Label(style.shortLabel, systemImage: StorySafeSymbol.resolved(style.worldMotif.symbol, fallback: "book.closed"))
+                        .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(appearance.surface, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(appearance.accent)
             }
-            .foregroundStyle(appearance.accent)
-            Text("主对话  \(modelName ?? "未配置")").font(.subheadline)
-            Text("叙事预设  \(activePresetName ?? "原生默认")").font(.subheadline)
+            Label("主对话  \(modelName ?? "未配置")", systemImage: "bubble.left")
+                .font(.subheadline)
+            Label("叙事预设  \(activePresetName ?? "原生默认")", systemImage: "text.book.closed")
+                .font(.subheadline)
             if queuedFailureCount > 0 || modelName == nil {
                 Button(action: queuedFailureCount > 0 ? onOpenRequestLog : onOpenModelConfig) {
                     Label(queuedFailureCount > 0 ? "查看 \(queuedFailureCount) 条待处理通知" : "配置主对话模型", systemImage: "exclamationmark.circle")
@@ -307,8 +340,90 @@ private struct StoryTheaterSettingsOverview: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(colors: [appearance.accentSoft, appearance.surface], startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+    }
+}
+
+/// Keep the first screen cheap. Only the selected destination reads its model,
+/// character files, scene snapshot or scheduler. All six controls share a layout.
+@MainActor
+private struct StoryFeatureShortcuts: View {
+    let appearance: LibraryAppearance
+    let sessionID: UUID
+    let deckCount: Int?
+    let visualCount: Int
+    let onOpenDeck: () -> Void
+    let onOpenPeople: () -> Void
+    let onOpenCharacterVisuals: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.storyWorldAccess) private var access
+    @State private var showDirector = false
+
+    var body: some View {
+        let columns: [GridItem] = typeSize >= .xxLarge
+            ? [GridItem(.flexible())]
+            : [GridItem(.adaptive(minimum: 146), spacing: 10)]
+        let pure = access.sessionID == sessionID && access.pure
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
+            Button(action: onOpenDeck) {
+                tile("角色手牌", icon: "rectangle.stack", detail: deckCount.map { "\($0) 张 · 翻看卡牌" } ?? "翻看卡牌")
+            }
+            .accessibilityIdentifier("story.settings.hand")
+            Button(action: onOpenPeople) {
+                tile("人物册", icon: "person.2", detail: "分组、羁绊与经历")
+            }
+            .accessibilityIdentifier("story.settings.people")
+            NavigationLink(value: StoryTheaterSettingsSheet.SettingsSubpageRoute.livingWorld) {
+                tile("世界与场记", icon: "globe.asia.australia.fill", detail: pure ? "纯酒馆模式" : "约定、见闻与年鉴")
+            }
+            .accessibilityIdentifier("story.settings.world")
+            NavigationLink(value: StoryTheaterSettingsSheet.SettingsSubpageRoute.activity) {
+                tile("任务与用量", icon: "chart.bar.doc.horizontal", detail: pure ? "纯酒馆模式" : "重试、预算与模型")
+            }
+            .accessibilityIdentifier("story.settings.activity")
+            Button { showDirector = true } label: {
+                tile("电影导演", icon: "film", detail: "分镜、画风与预设")
+            }
+            .accessibilityIdentifier("story.settings.cinema")
+            Button(action: onOpenCharacterVisuals) {
+                tile("形象与定妆", icon: "person.crop.rectangle", detail: visualCount > 0 ? "\(visualCount) 位 · 形象库" : "造型与定妆照")
+            }
+            .accessibilityIdentifier("story.settings.characterVisuals")
+        }
+        .buttonStyle(YuePressStyle())
+        .sheet(isPresented: $showDirector) {
+            StoryCinemaSettingsSheet(appearance: appearance, sessionID: sessionID)
+        }
+    }
+
+    private func tile(_ name: String, icon: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                StorySettingIcon(name: icon, appearance: appearance)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    .foregroundStyle(appearance.secondary).accessibilityHidden(true)
+            }
+            Text(name).font(.system(.headline, design: .serif)).foregroundStyle(appearance.foreground)
+            Text(detail).font(.caption).foregroundStyle(appearance.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(.leading)
+        .padding(13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.55), lineWidth: 0.7)
+                .allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -319,18 +434,23 @@ private struct StorySettingsGalleryButton: View {
     let appearance: LibraryAppearance
     let open: () -> Void
     @State private var count = 0
+    @State private var pendingLinks = false
 
     var body: some View {
         Button(action: open) {
             StoryConfigActionRow(
                 appearance: appearance, icon: "photo.stack", title: "生图画廊",
-                subtitle: "查看本局已生成与本地缓存的全部场景插画",
+                subtitle: pendingLinks ? "有旧图待关联，打开画廊可在本地恢复" : "查看本局插图、切换版本或重拍",
                 badgeText: count > 0 ? "\(count) 张" : "暂无",
                 isHighlighted: count > 0
             )
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("story.settings.imageGallery")
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$linkIssues
+            .map { $0[sessionID] != nil }.removeDuplicates()) { next in
+                if next != pendingLinks { pendingLinks = next }
+            }
         .onReceive(StoryGeneratedImageGalleryStore.shared.$items
             .map { rows in rows.lazy.filter { $0.sessionID == sessionID }.count }
             .removeDuplicates()) { next in
@@ -345,12 +465,10 @@ private struct StoryTheaterArchiveSettings: View {
     let pendingMemoryCount: Int
     let recapEntryCount: Int
     let sessionID: UUID
-    let characterVisualCount: Int
     let onOpenImageGallery: () -> Void
-    let onOpenCharacterVisuals: () -> Void
 
     var body: some View {
-        StoryConfigGroupCard(title: "本局档案与画廊", appearance: appearance) {
+        StoryConfigGroupCard(title: "剧情与画廊", appearance: appearance) {
             VStack(spacing: 0) {
                 NavigationLink(value: StoryTheaterSettingsSheet.SettingsSubpageRoute.sessionProgress) {
                     StoryConfigActionRow(
@@ -366,25 +484,6 @@ private struct StoryTheaterArchiveSettings: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("story.settings.sessionProgress")
-
-                StoryConfigRowDivider(appearance: appearance)
-
-                NavigationLink(value: StoryTheaterSettingsSheet.SettingsSubpageRoute.livingWorld) {
-                    StoryConfigActionRow(appearance: appearance, icon: "globe.asia.australia.fill",
-                        title: "世界与场记", subtitle: "人物动向 · 见闻与约定 · 请求队列", badgeText: "查看", isHighlighted: false)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.settings.world")
-
-                StoryConfigRowDivider(appearance: appearance)
-
-                Button(action: onOpenCharacterVisuals) {
-                    StoryConfigActionRow(appearance: appearance, icon: "person.2.crop.square.stack", title: "生图角色形象库",
-                        subtitle: "管理外貌、服装与 3:4 定妆照。轻点剧场页边的星标可打开角色手牌。",
-                        badgeText: characterVisualCount > 0 ? "\(characterVisualCount) 位" : "管理", isHighlighted: characterVisualCount > 0)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("story.settings.characterVisuals")
 
                 StoryConfigRowDivider(appearance: appearance)
 
@@ -455,7 +554,7 @@ private struct StoryTheaterModelSettings: View {
                         appearance: appearance,
                         icon: "puzzlepiece.extension",
                         title: "扩展与酒馆工坊",
-                        subtitle: "循环任务 · 故事配置中心 · 世界书与正则工坊",
+                        subtitle: "插件设置 · 循环任务 · 世界书与正则工坊",
                         badgeText: "进入",
                         isHighlighted: false
                     )
@@ -643,6 +742,19 @@ private struct StoryTheaterWorkshopSettings: View {
             VStack(alignment: .leading, spacing: 24) {
                 StoryConfigGroupCard(title: "扩展脚本与酒馆配置", appearance: appearance) {
                     VStack(spacing: 0) {
+                        NavigationLink(value: StoryTheaterSettingsSheet.SettingsSubpageRoute.pluginSettings) {
+                            StoryConfigActionRow(
+                                appearance: appearance, icon: "slider.horizontal.3", title: "插件设置",
+                                subtitle: "调整已安装插件的选项，或使用原版面板",
+                                badgeText: "进入", isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyWithTurn)
+                        .accessibilityIdentifier("story.settings.pluginOptions")
+
+                        StoryConfigRowDivider(appearance: appearance)
+
                         Button(action: onOpenExtensionsHub) {
                             StoryConfigActionRow(
                                 appearance: appearance,

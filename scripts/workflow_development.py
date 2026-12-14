@@ -27,7 +27,7 @@ PACKAGE_TARGETS = {'GRDB', 'GRDB_GRDB', 'CSQLite', 'ZIPFoundation', 'ZIPFoundati
 DEPENDENCIES = {'ReaderDomain': {'TXTCore', 'ReaderDomain', 'ReaderDomainTests'} | PACKAGE_TARGETS,
                 'YueJingHost': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingHostTests'} | PACKAGE_TARGETS,
                 'YueJingUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingHostTests',
-                               'YueJingUITests', 'YueJingEPUBUITests'} | PACKAGE_TARGETS,
+                               'YueJingUITests', 'YueJingEPUBUITests', 'YueJingCanvasTests'} | PACKAGE_TARGETS,
                 'YueJingReadingUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingUITests'} | PACKAGE_TARGETS,
                 'YueJingEPUBUI': {'TXTCore', 'ReaderDomain', 'YueJing', 'YueJingEPUBUITests'} | PACKAGE_TARGETS}
 
@@ -289,6 +289,14 @@ def validate_build(receipt, identity, products):
     require(receipt.get('products') == tree_fingerprints(products), 'Build product bytes drift')
 
 
+def check_canvas_product(hashes):
+    """A build-only target must leave its executable in the fresh simulator products."""
+    require(any(path.startswith('Debug-iphonesimulator/') and
+                path.endswith('/YueJingCanvasTests.xctest/YueJingCanvasTests') and
+                isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)
+                for path, digest in hashes.items()), 'Missing YueJingCanvasTests simulator executable')
+
+
 def app_linkage(products, hashes):
     """Check the actual host before spending the simulator budget on repeated launches."""
     import check_webkit_linkage as linkage
@@ -477,6 +485,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                 else:
                     build.update(identity=identity, products=tree_fingerprints(derived/'Build/Products'))
                     if grouped and scheme == 'YueJingUI':
+                        check_canvas_product(build['products'])
                         report = app_linkage(derived/'Build/Products', build['products'])
                         build['simulator_linkage'] = report
                         require(all(item['passed'] for item in report.values()),

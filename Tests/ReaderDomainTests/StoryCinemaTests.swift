@@ -64,6 +64,292 @@ struct StoryCinemaTests {
         #expect(try StoryIllustrationDirector.plan("<场记>\n尚未闭合", limit: 2) == nil)
     }
 
+    @Test func directOpeningSendsVisibleSceneAndOneIdentityWithNoTextRequest() async throws {
+        let fixture = try EPUBLibraryFixture()
+        defer { fixture.remove() }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("directImage", forKey: StoryInlineImageGuidance.modeKey)
+        #expect(StoryCinemaScope.load(defaults: defaults) == .scene)
+        let clothes = "沈知微只是普通学子，身着青衫，腰间未佩内门紫金腰牌。"
+        let gesture = "顾临皱眉，收指，斜睨沈知微。"
+        let mockery = "顾临讥讽道：“你手里那破糖纸也值得护着？”"
+        let instant = "“我要替师妹捡东西！”"
+        let source = [
+            "<think_nya>不可见的想法</think_nya>", "<game>", clothes,
+            "<script>window.privateState = 77</script>", "<summary>幕末机密</summary>",
+            gesture, mockery, instant, "随后院门打开。", "</game>"
+        ].joined(separator: "\n")
+        let picker = try #require(try StoryIllustrationDirector.plan(source, limit: 1))
+        let marked = try picker.directImage(pace: .highlights)
+        #expect(marked.prompts == [instant])
+        #expect(StoryInlineImageGuidance.historyText(marked.text) == source)
+        let cast = StoryCast(playerName: "沈知微", characterName: "顾临", isPureTavern: false)
+        let session = try await fixture.service.startStory(book: nil, roleKind: .original, roleName: "沈知微", premise: "",
+            profile: cast.applying(to: .init()), customOpening: marked.text, title: "山门")
+        let opening = try #require(session.displayOpening)
+        let origin = StoryIllustrationSource(opening: opening)
+        let shot = StoryIllustrationScene(source: origin, slot: "0-text-1", originalPrompt: instant, imageIndex: 0)
+        let loaded = try await fixture.store.directCinemaPage(sessionID: session.id, source: origin)
+        let page = try #require(loaded)
+        let display = StoryCinemaDisplay(sessionID: session.id, pipeline: .init(), turns: [])
+        let direct = try #require(try StoryDirectCinema.resolve(page: page, display: display, scene: shot, base: instant,
+                                                              scope: StoryCinemaScope.load(defaults: defaults)))
+        let image = try #require(Data(base64Encoded: Self.tiny))
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        try image.write(to: path)
+        defer { try? FileManager.default.removeItem(at: path) }
+        var student = StoryCharacterVisualSheet(name: "沈知微", isProtagonist: true,
+                                               appearanceTokens: "杏眼，身穿华丽白袍，腰间佩有内门紫金腰牌",
+                                               outfitTokens: "绣金锦衣", referenceImagePath: path.path)
+        student.dossier.gender = "女性"
+        student.dossier.privateNotes = "档案私密备注"
+        let speaker = StoryCharacterVisualSheet(name: "顾临", appearanceTokens: "长眉")
+        let offstage = StoryCharacterVisualSheet(name: "苏荷", aliases: ["师妹"], appearanceTokens: "翠发")
+        let frame = StoryCinemaFrame(sheets: [student, speaker, offstage])
+        let old = try StoryCinemaShot.plan(base: instant, retake: .init(), style: .builtInPresets[0], genre: .general,
+                                           frame: frame, cinema: .init(), size: "1024x1024", defaults: defaults)
+        #expect(!old.prompt.contains(clothes) && !old.prompt.contains(gesture))
+        let plan = try StoryCinemaShot.plan(base: instant, retake: .init(), style: .builtInPresets[0], genre: .general,
+                                            frame: frame, cinema: .init(), size: "1024x1024", direct: direct, defaults: defaults)
+        #expect(plan.paths == [path.path])
+        #expect(plan.labels == [StoryCinemaReferencePurpose.identity.label(for: student.name)])
+        let count = Counter()
+        let url = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let render = try await StoryCinemaShot.submit(plan, base: instant, retake: .init(),
+            configuration: .init(endpoint: url, model: "fixture"), automatic: false, sessionID: session.id, turn: 0,
+            preflight: {}, fetch: { request in
+                await count.increment()
+                #expect(request.url == url && request.value(forHTTPHeaderField: "Authorization") == nil)
+                let data = try #require(request.httpBody)
+                let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let prompt = try #require(body["prompt"] as? String)
+                for line in [clothes, gesture, mockery, instant, "嘲称不作定名", "意图不作已发生的动作", "不合并", "女性", "杏眼"] {
+                    #expect(prompt.contains(line))
+                }
+                #expect(prompt.components(separatedBy: "糖纸").count == 2)
+                #expect(prompt.components(separatedBy: "紫金腰牌").count == 2)
+                #expect(!prompt.contains("华丽") && !prompt.contains("绣金锦衣"))
+                for hidden in ["捡起糖纸", "师妹捡起", "华丽白袍", "苏荷", "翠发", "随后", "机密", "不可见", "privateState", "私密备注", "阅境直绘"] {
+                    #expect(!prompt.contains(hidden))
+                }
+                let attachments = try #require(body["reference_images"] as? [String])
+                #expect(attachments.count == 1 && attachments.first?.hasSuffix(Self.tiny) == true)
+                return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+            })
+        #expect(await count.total() == 1)
+        #expect(render.basePrompt == instant && render.take.receipt.sent == 1)
+        #expect(render.take.film?.beat == "对话反应")
+        let direction = try #require(render.take.film)
+        #expect(!direction.camera.isEmpty && render.prompt.contains(direction.camera))
+        #expect(!direction.acting.isEmpty && render.prompt.contains("不摆拍"))
+        let evidence = try #require(render.take.evidence)
+        #expect(evidence.people == ["沈知微", "顾临"] && evidence.scope == .scene)
+        #expect(evidence.excerpt(in: render.prompt) == direct.script.excerpt)
+        #expect(evidence.excerpt(in: render.prompt.replacingOccurrences(of: "青衫", with: "白衣")) == nil)
+        let stored = try JSONEncoder().encode(render.take)
+        #expect(try JSONDecoder().decode(StoryCinemaTake.self, from: stored) == render.take)
+        #expect(!String(decoding: stored, as: UTF8.self).contains(clothes))
+        #expect(try await fixture.store.isCurrentIllustrationSource(origin, sessionID: session.id))
+    }
+
+    @Test func directScopeUsesVisiblePrefixAndTheRightDuplicateWithoutARecorder() throws {
+        let id = UUID()
+        let beat = "“快看那边！”"
+        let tag = StoryInlineImageGuidance.directTag(for: beat)
+        let prose = [
+            "西厢里，林初铺开地图。", beat, tag, "次日，东门。", "一行不再展示的数据",
+            "<private>幕后消息</private>", "<details>折叠机密</details>", "<!--评语-->",
+            "山风吹乱顾临的衣襟。", beat, tag, "未来才出现的客人。"
+        ].joined(separator: "\n")
+        let row = StoryTurn(id: UUID(), sequence: 4, action: "私人玩家行动", narration: prose)
+        let source = StoryIllustrationSource(turn: row)
+        let session = StoryCinemaPage(sessionID: id, text: prose, turn: row)
+        let pipeline = StoryRegexPipeline([try .init(.display, pattern: "一行不再展示的数据", replacement: "变量派生的秘密")])
+        let display = StoryCinemaDisplay(sessionID: id, pipeline: pipeline, turns: [row])
+        func resolve(_ scope: StoryCinemaScope, _ index: Int?, _ base: String) throws -> StoryDirectCinema? {
+            let scene = StoryIllustrationScene(source: source, slot: "unmapped", originalPrompt: beat, imageIndex: index)
+            return try StoryDirectCinema.resolve(page: session, display: display, scene: scene, base: base, scope: scope)
+        }
+        let first = try #require(try resolve(.scene, 0, beat))
+        let fragment = try #require(try resolve(.fragment, 1, beat))
+        let sameScene = try #require(try resolve(.scene, 1, beat))
+        let until = try #require(try resolve(.throughMoment, 1, beat))
+        #expect(first.script.excerpt.contains("西厢") && !first.script.excerpt.contains("东门"))
+        #expect(!fragment.script.hasContext && !fragment.script.excerpt.contains("山风"))
+        #expect(sameScene.script.excerpt.contains("东门") && sameScene.script.excerpt.contains("山风"))
+        #expect(!sameScene.script.excerpt.contains("西厢") && sameScene.script.crossedScene)
+        #expect(until.script.excerpt.contains("西厢") && until.script.excerpt.contains("东门"))
+        #expect(until.script.cues == sameScene.script.cues && !until.script.cues.contains("林初"))
+        for secret in ["未来", "私人", "幕后", "机密", "评语", "阅境直绘", "不再展示", "变量派生"] {
+            #expect(!until.script.excerpt.contains(secret))
+        }
+        #expect(try resolve(.scene, nil, beat) == nil)
+        #expect(try resolve(.scene, 1, "我手写的画面") == nil)
+        // The display regex hid the first of two identical tags. The remaining
+        // ordinal 0 must not be rebound to the earlier scene at the west wing.
+        let firstAtDoor = NSRegularExpression.escapedPattern(for: tag + "\n次日，东门。")
+        let hidden = StoryRegexPipeline([try .init(.display, pattern: firstAtDoor, replacement: "次日，东门。")])
+        let changed = StoryCinemaDisplay(sessionID: id, pipeline: hidden, turns: [row])
+        let single = StoryIllustrationScene(source: source, slot: "unmapped", originalPrompt: beat, imageIndex: 0, promptCount: 1)
+        #expect(throws: StoryCinemaIssue.stale) {
+            try StoryDirectCinema.resolve(page: session, display: changed, scene: single, base: beat, scope: .scene)
+        }
+        #expect(throws: StoryCinemaIssue.stale) {
+            try StoryDirectCinema.resolve(page: session, display: display, scene: single, base: beat, scope: .scene)
+        }
+        let authored = "作者不希望送出的前文。\n\(beat)\n" + StoryImageTagParser.tag(for: beat)
+        let manual = StoryIllustrationScene(source: .init(opening: authored), slot: "manual", originalPrompt: beat, imageIndex: 0)
+        #expect(try StoryDirectCinema.resolve(page: .init(sessionID: id, text: authored, turn: nil),
+            display: display, scene: manual, base: beat, scope: .throughMoment) == nil)
+    }
+
+    @Test func directSourcesFollowForkAndRejectStaleSwipesAndRestrictedReplies() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(playerName: "旅人", characterName: "舟子", isPureTavern: false)
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "",
+                                                     profile: cast.applying(to: .init()), title: "暮渡")
+        let id = session.id
+        let moment = "舟子伸手。"
+        let prose = "河上只有两人。\n" + moment + "\n" + StoryInlineImageGuidance.directTag(for: moment)
+        let row = try await f.service.writeStoryMessage(prose, kind: .assistant, session: session, after: nil)
+        let source = StoryIllustrationSource(turn: row)
+        let scene = StoryIllustrationScene(source: source, slot: "first", originalPrompt: moment, imageIndex: 0)
+        let parentDisplay = StoryCinemaDisplay(sessionID: id, pipeline: .init(), turns: [row])
+        let parent = try #require(try await f.store.directCinemaPage(sessionID: id, source: source))
+        let current = try #require(try StoryDirectCinema.resolve(page: parent, display: parentDisplay, scene: scene,
+                                                                base: moment, scope: .scene))
+        let child = try await f.service.forkStory(sessionID: id, after: 1, expectedCount: 1)
+        let copied = try #require(try await f.store.directCinemaPage(sessionID: child.id, source: source))
+        let turns = try await f.store.storyTurns(sessionID: child.id)
+        let childDisplay = StoryCinemaDisplay(sessionID: child.id, pipeline: .init(), turns: turns)
+        #expect(try StoryDirectCinema.resolve(page: copied, display: parentDisplay, scene: scene, base: moment, scope: .scene) == nil)
+        #expect(try StoryDirectCinema.resolve(page: copied, display: childDisplay, scene: scene, base: moment, scope: .scene) == current)
+        let sibling = StoryTurn(id: row.id, sequence: row.sequence, action: row.action, narration: prose,
+                                envelope: .init(kind: .assistant, swipeIndex: 2))
+        let otherSource = StoryIllustrationSource(turn: sibling)
+        await #expect(throws: StoryCinemaIssue.stale) {
+            try await f.store.directCinemaPage(sessionID: id, source: otherSource)
+        }
+        let other = try #require(turns.first)
+        try await f.store.updateStoryTurnNarration(sessionID: child.id, turnID: other.id,
+                                                  narration: prose.replacingOccurrences(of: "两人", with: "三人"))
+        await #expect(throws: StoryCinemaIssue.stale) {
+            try await f.store.directCinemaPage(sessionID: child.id, source: source)
+        }
+        #expect(try await f.store.directCinemaPage(sessionID: id, source: source)?.text == prose)
+        let speaker = try #require(session.speakerID)
+        var hearing = try await f.service.storyHearingPlan(for: session)
+        let first = try #require(hearing.lines.first)
+        hearing.setHearing(.absent, for: speaker, at: first)
+        _ = try await f.service.saveStoryHearing(hearing)
+        #expect(try await f.store.directCinemaPage(sessionID: id, source: source) == nil)
+        let pure = try await f.service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "",
+                                                  customOpening: prose, title: "纯酒馆")
+        #expect(try await f.store.directCinemaPage(sessionID: pure.id, source: .init(opening: prose)) == nil)
+    }
+
+    @Test func directRetakeKeepsAliasesAmbiguityCurrentLookAndManualPermissionsSeparate() throws {
+        let key = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        defaults.set("directImage", forKey: StoryInlineImageGuidance.modeKey)
+        defaults.set("sequential", forKey: StoryInlineImageGuidance.batchModeKey)
+        defaults.set(true, forKey: StoryInlineImageGuidance.reuseSceneReferenceKey)
+        let lines = ["昨日，顾南离开西厢。", "次日，东门。", "小禾的白发拂过青衫。", "阿宁蹙眉。", "“顾南没来吗？”"]
+        let direct = try StoryDirectCinema.select(original: lines, visible: lines, scope: .throughMoment)
+        let subject = StoryCharacterVisualSheet(name: "沈禾", aliases: ["小禾"], appearanceTokens: "杏眼，黑发", outfitTokens: "白袍")
+        let old = StoryCharacterVisualSheet(name: "顾南", appearanceTokens: "红发")
+        let both = StoryAppearance.directIdentities(in: "小禾的白发拂过顾南的肩头。", matching: [subject, old], viewpoint: nil)
+        #expect(both.count == 2 && !both[0].contains("黑发") && both[0].contains("杏眼"))
+        #expect(both.last?.contains("红发") == true)
+        let first = StoryCharacterVisualSheet(name: "阿宁", appearanceTokens: "猫耳")
+        let second = StoryCharacterVisualSheet(name: "阿宁", appearanceTokens: "角冠")
+        var unknown = StoryCharacterVisualSheet(name: "东门", appearanceTokens: "龙角")
+        unknown.dossier.isKnown = false
+        let frame = StoryCinemaFrame(sheets: [subject, old, first, second, unknown],
+            locations: [.init(name: "东门", features: "青砖"), .init(name: "西厢", features: "雕花窗")])
+        let instant = try #require(lines.last)
+        let retake = StoryCinemaRetake(action: .custom, detail: "镜头低一些")
+        let shot = try StoryCinemaShot.plan(base: instant, retake: retake, style: .builtInPresets[0],
+            genre: .general, frame: frame, cinema: .init(), size: "1024x1024", priorSetting: "/unused",
+            direct: direct, defaults: defaults)
+        #expect(shot.people == ["沈禾"] && shot.paths.isEmpty)
+        let speech = ["小禾：顾南回来了吗？"]
+        let dialogue = try StoryDirectCinema.select(original: speech, visible: speech, scope: .scene)
+        let namedSpeaker = try StoryCinemaShot.plan(base: speech[0], retake: .init(), style: .builtInPresets[0],
+            genre: .general, frame: frame, cinema: .init(), size: "1024x1024", direct: dialogue, defaults: defaults)
+        #expect(namedSpeaker.people == ["沈禾"] && namedSpeaker.prompt.contains(speech[0]))
+        #expect(!namedSpeaker.prompt.contains("红发"))
+        #expect(shot.notes.contains { $0.contains("同名") })
+        #expect(shot.prompt.contains("杏眼") && shot.prompt.contains("青砖") && shot.prompt.contains("白发"))
+        for excluded in ["白袍", "黑发", "红发", "猫耳", "角冠", "龙角", "雕花窗"] {
+            #expect(!shot.prompt.contains(excluded))
+        }
+        #expect(shot.prompt.contains(retake.detail) && !direct.script.excerpt.contains(retake.detail))
+        StoryInlineImageGuidance.setSendReferenceImages(false, defaults: defaults)
+        let override = StoryCinemaRetake(references: [.init(purpose: .identity, subject: "小禾", data: Data([1]))])
+        #expect(throws: StoryCinemaIssue.disabledReferences) {
+            try StoryCinemaShot.plan(base: instant, retake: override, style: .builtInPresets[0], genre: .general,
+                                     frame: frame, cinema: .init(), size: "1024x1024", direct: direct, defaults: defaults)
+        }
+        let next = try StoryCinemaShot.plan(base: instant, retake: .init(), style: .builtInPresets[0], genre: .general,
+            frame: frame, cinema: .init(), size: "1024x1024", direct: direct, defaults: defaults)
+        #expect(next.paths.isEmpty && !next.prompt.contains(retake.detail))
+    }
+
+    @Test func directMomentWithoutJournalStopsAtTheNewBeatAndUsesOnlyTheHistoricalViewpoint() throws {
+        let id = UUID()
+        let first = "你身着青衫，腰间未佩腰牌。"
+        let anchor = "“路上当心！”"
+        let after = "石门关上。"
+        let hidden = "很久以后才揭晓的事情。"
+        let prose = [first, anchor, StoryInlineImageGuidance.directTag(for: anchor), after, hidden].joined(separator: "\n")
+        let scene = StoryIllustrationScene(source: .init(opening: prose), slot: "0-text-1", originalPrompt: anchor, imageIndex: 0)
+        let page = StoryCinemaPage(sessionID: id, text: prose, turn: nil, player: "青禾")
+        let display = StoryCinemaDisplay(sessionID: id, pipeline: .init(), turns: [])
+        let moments = try #require(try StoryDirectCinema.moments(page: page, display: display, scene: scene))
+        #expect(moments.anchor == 1 && moments.paragraphs == [first, anchor, after, hidden])
+        let early = try #require(try StoryDirectCinema.resolve(page: page, display: display, scene: scene, base: first,
+                                                             scope: .throughMoment, offset: -1))
+        let late = try #require(try StoryDirectCinema.resolve(page: page, display: display, scene: scene, base: after,
+                                                            scope: .scene, offset: 1))
+        #expect(early.script.excerpt.contains(first) && !early.script.excerpt.contains(anchor))
+        #expect(late.script.excerpt.contains(after) && late.script.excerpt.contains(anchor))
+        #expect(!late.script.excerpt.contains(hidden))
+        #expect(try StoryDirectCinema.resolve(page: page, display: display, scene: scene, base: "手写想法",
+                                               scope: .scene, offset: 1) == nil)
+        let original = StoryCharacterVisualSheet(name: "青禾", isProtagonist: true, appearanceTokens: "杏眼")
+        let another = StoryCharacterVisualSheet(name: "远舟", isProtagonist: true, appearanceTokens: "银瞳")
+        let plan = try StoryCinemaShot.plan(base: first, retake: .init(action: .moment, offset: -1),
+            style: .builtInPresets[0], genre: .general, frame: .init(sheets: [another, original]),
+            cinema: .init(), size: "1024x1024", direct: early)
+        #expect(plan.people == ["青禾"] && plan.prompt.contains("杏眼") && !plan.prompt.contains("远舟"))
+        let quote = ["“你身着青衫，甚是合适。”"]
+        let heard = try StoryDirectCinema.select(original: quote, visible: quote, scope: .scene, player: "青禾")
+        #expect(heard.viewpoint == nil)
+        let changed = StoryCinemaDisplay(sessionID: id, pipeline: .init([
+            try .init(.display, pattern: after, replacement: "插件写入了另一段话")
+        ]), turns: [])
+        #expect(throws: StoryCinemaIssue.noMoment) {
+            try StoryDirectCinema.moments(page: page, display: changed, scene: scene)
+        }
+        let ledger = try #require(try StoryIllustrationDirector.plan("只剩本段。\n【幕后】\n隐藏剧情！", limit: 1))
+        #expect(ledger.paragraphs.map(\.text) == ["只剩本段。"])
+        let privateParts = [
+            first, "{{setvar::note}}", "这段不公开！", "{{/setvar}}",
+            "{{setvar::key::{{getvar::nested}}", "这一句也不公开！", "}}",
+            "{{//}}", "注释！", "{{///}}", after, "{{setvar::unfinished::", "仍在变量内！"
+        ].joined(separator: "\n")
+        let safe = try #require(try StoryIllustrationDirector.plan(privateParts, limit: 2))
+        #expect(safe.paragraphs.map(\.text) == [first, after])
+        let annotated = try safe.directImage(pace: .sequence)
+        #expect(annotated.prompts == [first, after])
+        #expect(StoryInlineImageGuidance.historyText(annotated.text) == privateParts)
+    }
+
     @Test func directModeLeavesNarrationModelAloneAndRespectsOwner() throws {
         var session = StorySession(id: UUID(), bookID: "b", versionID: "v", bookTitle: "渡口", roleKind: .original,
                                    roleName: "舟子", premise: "", opening: "夜航", presetID: nil, createdAt: Date())
@@ -544,7 +830,12 @@ struct StoryCinemaTests {
                                      image: Data([1]), root: root)
         let previous = try #require(one.first)
         let receipt = StoryImageReferenceReceipt(requested: 1, sent: 1, accepted: true, rejectedStatus: nil)
-        let take = StoryCinemaTake(action: .moment, offset: -1, labels: ["构图"], receipt: receipt, size: "1536x1024")
+        let oldTake = StoryCinemaTake(action: .moment, offset: -1, labels: ["构图"], receipt: receipt, size: "1536x1024")
+        let oldBytes = try JSONEncoder().encode(oldTake)
+        #expect(try JSONDecoder().decode(StoryCinemaTake.self, from: oldBytes).evidence == nil)
+        let evidence = try #require(StoryCinemaEvidence(scope: .scene, people: ["旅人"], excerpt: "新", submitted: "新"))
+        let take = StoryCinemaTake(action: .moment, offset: -1, labels: ["构图"], receipt: receipt,
+                                   size: "1536x1024", evidence: evidence)
         let two = try Archive.append(sessionID: source, scene: scene, prompt: "新", basePrompt: "旧窗", styleID: "default",
                                      image: Data([2]), previousID: previous.id, root: root, take: take)
         #expect(two.first?.previousImageID == previous.id)
@@ -561,11 +852,409 @@ struct StoryCinemaTests {
         #expect(fork.count == 2 && fork.first(where: \.isSelected)?.take == nil)
         let copy = try #require(fork.first { $0.take != nil })
         #expect(copy.scene?.imageIndex == 2 && copy.take == take && copy.styleReference == true)
+        #expect(copy.take?.evidence?.excerpt(in: copy.prompt) == "新")
         _ = try Archive.chooseStyleReference(nil, sessionID: child, root: root)
         #expect(try Archive.styleReferencePath(for: scene, sessionID: child, root: root) == nil)
         #expect(try Archive.styleReferencePath(for: scene, sessionID: source, root: root) != nil)
         #expect(try Data(contentsOf: Archive.imageURL(for: copy, root: root)) == Data([2]))
         _ = try Archive.select(copy.id, sessionID: child, root: root)
         #expect(try Archive.records(sessionID: source, root: root).first(where: \.isSelected)?.id == previous.id)
+    }
+
+    @Test func openingDirectorAdviceExplainsTheMissingStepWithoutChoosingAnotherRoute() throws {
+        typealias Route = StoryDirectorRouting
+        let url = try #require(URL(string: "https://fixture.invalid/v1/chat/completions"))
+        let text = "旧渡口，灯船靠岸。"
+        let model = StoryModelConfiguration(endpoint: url, model: "scene")
+        var read = [Route.Role]()
+        let selected = try Route.choose(dedicated: false, followChat: true) { role -> String? in
+            read.append(role)
+            return role == .chat ? "chat" : nil
+        }
+        #expect(selected.role == .chat && read == [.summary, .chat])
+        read.removeAll()
+        do {
+            _ = try Route.choose(dedicated: true, followChat: true) { role -> String? in
+                read.append(role)
+                return nil
+            }
+            Issue.record("A deleted profile must remain visible as a problem")
+        } catch let issue as Route.Issue {
+            #expect(issue == .unavailable(.director) && issue.destination == .director)
+        }
+        #expect(read == [.director])
+        read.removeAll()
+        do {
+            _ = try Route.choose(dedicated: false, followChat: true) { role -> String? in
+                read.append(role)
+                throw StoryCinemaIssue.unavailable
+            }
+            Issue.record("An unreadable summary profile must not fall back to chat")
+        } catch let issue as Route.Issue {
+            #expect(issue == .unavailable(.summary) && issue.destination == .summary)
+        }
+        #expect(read == [.summary])
+
+        var textReads = 0, imageReads = 0
+        func check(_ mode: StoryInlineImageGuidance.Mode, prose: String? = nil, automatic: Bool = true,
+                   select: Bool = true, draw: Bool = true, image: Bool = true,
+                   problem: Route.Issue? = nil) -> StoryOpeningIllustration {
+            StoryOpeningIllustration.decide(prose ?? text, mode: mode, automatic: automatic,
+                selectAutomatically: select, drawAutomatically: draw, resolve: {
+                    textReads += 1
+                    if let problem { throw problem }
+                    return (.summary, model)
+                }, hasImage: {
+                    imageReads += 1
+                    return image
+                })
+        }
+        #expect(check(.off) == .skip)
+        #expect(check(.inline) == .skip)
+        #expect(check(.directorAPI, select: false) == .skip)
+        #expect(check(.directorAPI, draw: false) == .skip)
+        #expect(check(.directorAPI, prose: text + "\n[img: boats at dusk]") == .skip)
+        #expect(check(.directorAPI, prose: "<summary>待续</summary>") == .skip)
+        #expect(textReads == 0 && imageReads == 0)
+        #expect(check(.directImage) == .ready)
+        #expect(check(.directImage, image: false) == .attention(.missingImage))
+        #expect(textReads == 0 && imageReads == 2)
+        #expect(check(.directorAPI, problem: .missingDirector) == .attention(.missingDirector))
+        #expect(check(.directorAPI, problem: .unavailable(.director)) == .attention(.unavailable(.director)))
+        #expect(imageReads == 2)
+        #expect(check(.directorAPI, image: false) == .attention(.missingImage))
+        #expect(check(.directorAPI) == .attention(.needsConsent(.summary)))
+        #expect(check(.directorAPI, automatic: false) == .ready)
+        #expect(Route.Issue.missingDirector.destination == .summary && Route.Issue.missingImage.destination == .image)
+        #expect(Route.Issue.unavailable(.chat).destination == .chat)
+    }
+
+    @Test func openingIllustrationsPreserveGreetingMacrosAndCannotRaceAnEditOrFirstTurn() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(playerName: "闻溪", characterName: "沈禾", isPureTavern: false)
+        let template = "{{user}}抬眼望去。\n{{char}}在桥边举起一盏灯。"
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "闻溪", premise: "",
+            profile: cast.applying(to: .init()), customOpening: template, title: "桥畔")
+        let opening = try #require(session.displayOpening)
+        let plan = try #require(try StoryIllustrationDirector.plan(opening, limit: 2))
+        let local = try plan.directImage(pace: .sequence)
+        let annotated = try await f.store.attachOpeningIllustrations(local, expected: session)
+        let stored = try #require(annotated.customOpening)
+        let shown = try #require(annotated.displayOpening)
+        var raw = stored
+        for prompt in local.prompts {
+            raw = raw.replacingOccurrences(of: "\n" + StoryInlineImageGuidance.directTag(for: prompt) + "\n", with: "")
+        }
+        #expect(raw == template)
+        #expect(StoryInlineImageGuidance.historyText(shown) == opening)
+        #expect(stored.contains("{{char}}") && stored.contains("{{user}}"))
+        #expect(!StoryIllustrationDirector.canIllustrateProse(shown))
+        do {
+            _ = try await f.store.attachOpeningIllustrations(local, expected: session)
+            Issue.record("The unannotated opening is stale even before a turn is added")
+        } catch StoryTurnError.staleCount {}
+        let restored = try await f.store.updateStoryProfileAndOpening(sessionID: session.id, profile: nil, customOpening: template)
+        let professional = try plan.applying(#"[{"paragraph":2,"prompt":"River light"}]"#)
+        #expect(try professional.annotatedGreeting(for: restored).contains("{{char}}"))
+        let row = try await f.service.writeStoryMessage("第一幕已开始。", kind: .assistant, session: restored, after: nil)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = StoryCinemaDisplay(sessionID: session.id, pipeline: .init(), turns: [row], defaults: defaults)
+        let previous = await display.previous(before: .init(turn: row), store: f.store)
+        #expect(previous?.source.sequence == 0 && previous?.source.contentDigest == StoryIllustrationSource.digest(opening))
+        defaults.set(StoryCinemaScope.fragment.rawValue, forKey: StoryCinemaScope.key)
+        let fragment = StoryCinemaDisplay(sessionID: session.id, pipeline: .init(), turns: [row], defaults: defaults)
+        #expect(await fragment.previous(before: .init(turn: row), store: f.store) == nil)
+        do {
+            _ = try await f.store.attachOpeningIllustrations(professional, expected: restored)
+            Issue.record("A late director must not revise the prologue under an active turn")
+        } catch StoryTurnError.staleCount {}
+        let rows = try await f.store.storyTurns(sessionID: session.id)
+        #expect(rows.count == 1 && rows.first?.narration == "第一幕已开始。")
+    }
+
+    @Test func modelContextIsOptInAndBoundToThisBranchCandidateAndText() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = UUID()
+        let base = "Lamp reflected in the stream"
+        let text = "入夜，溪水微涨。\n沈禾蹲下看着灯影。\n[img: \(base)]\n随后水面冻结。"
+        let row = StoryTurn(id: UUID(), sequence: 1, action: "靠近", narration: text)
+        let source = StoryIllustrationSource(turn: row)
+        let scene = StoryIllustrationScene(source: source, slot: "tag", originalPrompt: base, imageIndex: 0)
+        let page = StoryCinemaPage(sessionID: id, text: text, turn: row)
+        func resolve(_ origin: StoryFilmOrigin?) throws -> StoryDirectCinema? {
+            let display = StoryCinemaDisplay(sessionID: id, pipeline: .init(), turns: [row], defaults: defaults)
+            return try StoryDirectCinema.resolve(page: page, display: display, scene: scene, base: base, scope: .scene,
+                                                 origin: origin)
+        }
+        for kind in [StoryFilmOrigin.Kind.inline, .directorAPI] {
+            let origin = StoryFilmOrigin(kind: kind, sessionID: id, source: source)
+            defaults.set(kind.rawValue, forKey: StoryInlineImageGuidance.modeKey)
+            defaults.removeObject(forKey: StoryCinemaScope.modelContextKey)
+            #expect(try resolve(origin) == nil)
+            defaults.set(true, forKey: StoryCinemaScope.modelContextKey)
+            #expect(try resolve(nil) == nil)
+            let wrong = StoryFilmOrigin(kind: kind, sessionID: UUID(), source: source)
+            #expect(try resolve(wrong) == nil)
+            let other = StoryTurn(id: row.id, sequence: 1, action: row.action, narration: text,
+                                  envelope: .init(kind: .assistant, swipeIndex: 1))
+            #expect(!origin.matches(sessionID: id, source: .init(turn: other)))
+            let changed = StoryTurn(id: row.id, sequence: 1, action: row.action, narration: text + "晚回")
+            #expect(!origin.matches(sessionID: id, source: .init(turn: changed)))
+            let verified = try #require(try resolve(origin))
+            let request = try StoryCinemaShot.plan(base: base, retake: .init(), style: .builtInPresets[0],
+                genre: .general, frame: .init(), cinema: .init(), size: "1024x1024", direct: verified, defaults: defaults)
+            #expect(request.film?.origin == origin && request.film?.camera == "")
+            #expect(request.prompt.contains("溪水微涨") && request.prompt.contains("沈禾蹲下"))
+            #expect(request.prompt.components(separatedBy: base).count == 2 && !request.prompt.contains("水面冻结"))
+            defaults.set("off", forKey: StoryInlineImageGuidance.modeKey)
+            #expect(!origin.permits(.off, defaults: defaults))
+            #expect(try resolve(origin) == nil)
+        }
+    }
+
+    @Test func directionUsesOnlyVisibleGesturesAndTheCurrentBodyPlaceAndBeat() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("directImage", forKey: StoryInlineImageGuidance.modeKey)
+        var actor = StoryCharacterVisualSheet(name: "沈禾", aliases: ["阿禾"], appearanceTokens: "杏眼")
+        let other = StoryCharacterVisualSheet(name: "顾临", appearanceTokens: "长眉")
+        actor.dossier[.personality] = "沉静"
+        actor.dossier[.habits] = "紧张时摩挲玉戒"
+        actor.dossier[.past] = "曾遭到背叛，另有未说出的过往"
+        actor.dossier[.innerSelf] = "想逃回暗巷"
+        actor.dossier.privateNotes = "绝密信物"
+        actor.dossier.mood = "紧张"
+        var bond = StoryPersonBond()
+        bond.assign("高", axis: .vigilance, origin: .story, turn: 1)
+        bond.assign("深", axis: .trust, origin: .story, turn: 2)
+        actor.dossier.relations[other.id] = bond
+        let place = StoryCinemaLocation(name: "松亭", features: "石桌")
+        let remote = StoryCinemaLocation(name: "江楼", features: "飞檐")
+        let sites = [place, remote]
+        let earlier = "松亭的石桌上放着折扇。阿禾站在左侧，右手拿着纸伞，衣袖湿透，肩头受伤，望向顾临。"
+        let turn = StoryTurn(id: UUID(), sequence: 1, action: "等候", narration: earlier)
+        let prior = StoryFilmCarry(source: .init(turn: turn), cues: earlier, people: [actor, other], locations: sites)
+        let now = "松亭中，沈禾对顾临点头。"
+        var cinema = StoryCinemaSettings()
+        func prepare(_ text: String, scope: StoryCinemaScope = .scene, index: Int = 2,
+                     action: StoryCinemaAction = .redraw) throws -> StoryCinemaShot.Plan {
+            let direct = try StoryDirectCinema.select(original: [text], visible: [text], scope: scope)
+            return try StoryCinemaShot.plan(base: text, retake: .init(action: action), style: .builtInPresets[0],
+                genre: .general, frame: .init(sheets: [actor, other], locations: sites), cinema: cinema,
+                size: "1024x1024", direct: direct, prior: prior, turn: index, defaults: defaults)
+        }
+        let shot = try prepare(now)
+        let film = try #require(shot.film)
+        #expect(film.previousTurn == 1 && film.people == ["沈禾", "顾临"])
+        for visible in ["石桌上放着折扇", "站在左侧", "拿着纸伞", "衣袖湿透", "肩头受伤", "望向顾临", "先观察", "戒面", "保留距离"] {
+            #expect(shot.prompt.contains(visible))
+        }
+        for hidden in ["摩挲玉戒", "背叛", "未说出的过往", "暗巷", "绝密信物", "关切中仍留", "飞檐"] {
+            #expect(!shot.prompt.contains(hidden))
+        }
+        let intended = try prepare("松亭中，沈禾皱眉，打算把伞交给顾临。")
+        #expect(intended.film?.beat == "神态" && intended.prompt.contains("拿着纸伞"))
+        let denied = try prepare("松亭中，沈禾并没有把伞交给顾临。")
+        #expect(denied.film?.beat != "人物互动" && denied.prompt.contains("拿着纸伞"))
+        let changed = try prepare("松亭的石桌上空无一物。沈禾把伞交给顾临。沈禾移到右边，伤口已愈合，衣袖干透，闭眼，松了口气。")
+        #expect(changed.film?.continuity.isEmpty == true)
+        #expect(!changed.prompt.contains("戒面") && changed.prompt.contains("肩颈稍松"))
+        let table = try prepare("松亭中，沈禾走到桌边。沈禾看向桌上的东西。")
+        #expect(table.film?.continuity.contains(where: { $0.contains("折扇") }) == true)
+        let empty = try prepare("松亭中，沈禾走到桌边。石桌已经成了空桌。")
+        #expect(empty.film?.continuity.contains(where: { $0.contains("折扇") }) == false)
+        let taken = try prepare("松亭中，沈禾走到桌边。沈禾取走了桌上的折扇。")
+        #expect(taken.film?.continuity.contains(where: { $0.contains("折扇") }) == false)
+        let away = try prepare("沈禾独自坐下。")
+        #expect(!away.prompt.contains("顾临") && !away.prompt.contains("折扇"))
+        #expect(try prepare("江楼里，沈禾沉默。").film?.previousTurn == nil)
+        #expect(try prepare("翌日，沈禾守在松亭。").film?.previousTurn == nil)
+        #expect(try prepare(now, scope: .fragment).film?.previousTurn == nil)
+        #expect(try prepare(now, index: 3).film?.previousTurn == nil)
+        var player = actor
+        player.isProtagonist = true
+        let seen = StoryFilmCarry(source: .init(turn: turn), cues: "你站在门边，右手提灯。", people: [player],
+                                  viewpoint: player.name)
+        #expect(seen.observations[player.id]?.contains(where: { $0.text == "右手提灯" }) == true)
+        let unknown = StoryFilmCarry(source: .init(turn: turn), cues: "你站在门边，右手提灯。", people: [player])
+        #expect(unknown.observations.isEmpty)
+        actor.bodyIdentity = UUID()
+        #expect(try !prepare("沈禾抬起头。").prompt.contains("纸伞"))
+        cinema[.performance].enabled = false
+        cinema[.continuity].enabled = false
+        let closer = try prepare(now, action: .closer)
+        #expect(closer.film?.camera == "" && closer.film?.acting.isEmpty == true)
+        #expect(closer.film?.previousTurn == nil && closer.prompt.contains("Move closer"))
+        cinema[.identity].enabled = false
+        #expect(try prepare(now).people.isEmpty)
+    }
+
+    @Test func cinematicArtAndApprovedPreferencesStayIndependentOfStoryAndPresetTransfers() throws {
+        let key = UUID().uuidString, destination = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: key))
+        let imported = try #require(UserDefaults(suiteName: destination))
+        defer {
+            defaults.removePersistentDomain(forName: key)
+            imported.removePersistentDomain(forName: destination)
+        }
+        var cinema = StoryCinemaSettings()
+        cinema.design[.architecture] = "保留木构榫卯"
+        cinema.design[.palette] = "青灰色调"
+        cinema.design[.effects] = "微光映在周围"
+        cinema.design[.character] = "保留个体差异"
+        cinema.design[.wardrobe] = "布料有重量"
+        cinema.design.motifs = [.init(name: "青云宗", design: "云纹压边")]
+        try cinema.save(defaults: defaults)
+        #expect(StoryCinemaSettings.load(defaults: defaults) == cinema)
+        var actor = StoryCharacterVisualSheet(name: "阿禾", appearanceTokens: "杏眼")
+        actor.dossier.faction = "青云宗"
+        let note = StoryCinemaTaste(module: .camera, text: "喜欢窗棂框景")
+        #expect(StoryCinemaTaste.load(defaults: defaults).isEmpty)
+        try StoryCinemaTaste.save([note], defaults: defaults)
+        func plan(_ text: String, action: StoryCinemaAction = .redraw) throws -> StoryCinemaShot.Plan {
+            try StoryCinemaShot.plan(base: text, retake: .init(action: action), style: .builtInPresets[0],
+                genre: .general, frame: .init(sheets: [actor]), cinema: cinema, size: "1024x1024", defaults: defaults)
+        }
+        let individual = try plan("阿禾走过街角。")
+        #expect(individual.prompt.contains("仅用于阿禾的服饰细节 · 云纹压边"))
+        #expect(individual.prompt.contains("喜欢窗棂框景") && individual.film?.art.count == 6)
+        let original = try StoryCinemaShot.plan(base: "阿禾走过街角。", retake: .init(), style: .builtInPresets[0],
+            genre: .general, frame: .init(sheets: [actor]), cinema: cinema, size: "1024x1024", filmEnabled: false, defaults: defaults)
+        #expect(original.film == nil && !original.prompt.contains("喜欢窗棂框景") && !original.prompt.contains("云纹压边"))
+        var future = StoryCharacterVisualSheet(name: "访客")
+        future.dossier.assign("青云宗", key: StoryPersonField.faction.rawValue, origin: .story, turn: 8)
+        let atSeven = cinema.design.directions(cinema, cues: "访客沏茶。", people: [future], turn: 7)
+        #expect(!atSeven.joined().contains("云纹压边"))
+        #expect(try !plan("灯光落在街角。").prompt.contains("云纹压边"))
+        #expect(try plan("青云宗的山门。").prompt.contains("青云宗 · 云纹压边"))
+        #expect(try !plan("阿禾走过街角。", action: .wider).prompt.contains("喜欢窗棂框景"))
+        let package = try StoryCinemaPreset.export([.art], defaults: defaults)
+        let json = String(decoding: package, as: UTF8.self)
+        #expect(!json.contains("喜欢窗棂框景") && json.contains("云纹压边"))
+        try StoryCinemaPreset.apply(package, defaults: imported)
+        #expect(StoryCinemaSettings.load(defaults: imported).design == cinema.design)
+        #expect(StoryCinemaTaste.load(defaults: imported).isEmpty)
+        let onlyLight = try StoryCinemaPreset.export([.lighting], defaults: defaults)
+        #expect(!String(decoding: onlyLight, as: UTF8.self).contains("云纹压边"))
+        var update = note
+        update.text = "多用留白"
+        update.enabled = false
+        try StoryCinemaTaste.save([update], defaults: defaults)
+        #expect(StoryCinemaTaste.load(defaults: defaults) == [update])
+        #expect(try plan("阿禾回头。").film?.preferences.isEmpty == true)
+        update.enabled = true
+        try StoryCinemaTaste.save([update], defaults: defaults)
+        #expect(try plan("阿禾回头。").prompt.contains("多用留白"))
+        cinema[.art].enabled = false
+        cinema[.camera].enabled = false
+        let disabled = try plan("阿禾回头。")
+        #expect(disabled.film?.art.isEmpty == true && disabled.film?.preferences.isEmpty == true)
+        try StoryCinemaTaste.save([], defaults: defaults)
+        #expect(StoryCinemaTaste.load(defaults: defaults).isEmpty)
+        #expect(actor.dossier.faction == "青云宗")
+    }
+
+    // A display-only preset must not send hidden text or computed replacements
+    // to a second model. Editing its numbered answer must still use raw offsets.
+    @Test func directorUsesOnlyUnchangedTheaterLinesForOpeningCurrentAndPriorTurns() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "摆渡人", premise: "",
+            profile: StoryCast(playerName: "摆渡人", characterName: "船客", isPureTavern: false).applying(to: .init()),
+            title: "灯火")
+        let rules = StoryRegexPipeline([
+            try .init(.display, pattern: "灰页[^\\r\\n]*", replacement: ""),
+            try .init(.display, pattern: "墨页[^\\r\\n]*", replacement: "仅供屏幕显示的变量")
+        ])
+        let old = try await f.service.writeStoryMessage("旧桥亮起一盏灯。\n灰页前一幕的结局", kind: .assistant, session: session, after: nil)
+        let prior = try await f.service.writeStoryMessage("船靠岸了。\n墨页上幕的幕后指令", kind: .assistant, session: session, after: old)
+        let raw = "灰页未揭晓的身份\n岸上有一只🐈。\n墨页未显示的人名\n她放下船桨。"
+        let row = try await f.service.writeStoryMessage(raw, kind: .assistant, session: session, after: prior)
+        let history = try await f.store.storyIllustrationContext(session: session, before: row.sequence, includeFacts: true)
+        let display = StoryCinemaDisplay(sessionID: session.id, pipeline: rules, turns: [old, prior, row])
+        let page = StoryCinemaPage(sessionID: session.id, text: row.narration, turn: row)
+        let plan = try #require(try StoryIllustrationDirector.plan(page: page, display: display, limit: 2))
+        #expect(plan.paragraphs.map(\.text) == ["岸上有一只🐈。", "她放下船桨。"])
+        let isolated = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: isolated))
+        defer { defaults.removePersistentDomain(forName: isolated) }
+        var cinema = StoryCinemaSettings()
+        cinema[.continuity].enabled = true
+        func script() throws -> [String: Any] {
+            let data = try StoryIllustrationDirector.requestBody(model: "synthetic", plan: plan, session: session,
+                turn: row.sequence, priorTurns: history.history, display: display, sheets: [], cinema: cinema, defaults: defaults)
+            let wire = String(decoding: data, as: UTF8.self)
+            for secret in ["灰页", "墨页", "仅供屏幕", "结局", "幕后指令", "未揭晓", "未显示"] {
+                #expect(!wire.contains(secret))
+            }
+            let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let messages = try #require(body["messages"] as? [[String: String]])
+            let json = try #require(messages.last?["content"])
+            return try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        }
+        let payload = try script()
+        #expect((payload["recentFacts"] as? [String]) == ["旧桥亮起一盏灯。", "船靠岸了。"])
+        let passages = try #require(payload["paragraphs"] as? [[String: Any]])
+        #expect(passages.compactMap { $0["paragraph"] as? Int } == [1, 2])
+        StoryInlineImageGuidance.setIncludeSceneFacts(false, defaults: defaults)
+        let withoutHistory = try script()
+        #expect((withoutHistory["recentFacts"] as? [String]) == [])
+        let result = try plan.applying(#"[{"paragraph":1,"prompt":"a cat"}]"#)
+        #expect(result.text == raw.replacingOccurrences(of: "🐈。", with: "🐈。\n" + StoryImageTagParser.tag(for: "a cat") + "\n"))
+        let saved = try await f.store.attachStoryIllustration(result, sessionID: session.id, expected: row)
+        #expect(saved.narration.utf8.elementsEqual(result.text.utf8))
+        let opening = StoryCinemaPage(sessionID: session.id, text: "灰页序幕\n渔火渐近。", turn: nil)
+        let start = try #require(try StoryIllustrationDirector.plan(page: opening, display: display, limit: 1))
+        #expect(try start.directImage(pace: .sequence).prompts == ["渔火渐近。"])
+        let hidden = StoryCinemaPage(sessionID: session.id, text: "灰页只有隐藏内容", turn: nil)
+        #expect(try StoryIllustrationDirector.plan(page: hidden, display: display, limit: 1) == nil)
+        let stale = StoryCinemaDisplay(sessionID: session.id, pipeline: rules, turns: [old, prior])
+        #expect(throws: StoryIllustrationDirector.Failure.displayChanged) {
+            try StoryIllustrationDirector.plan(page: page, display: stale, limit: 1)
+        }
+    }
+
+    @Test func oneDirectorScriptPlansSeveralFramesAndNeverExposesPrivateBackstory() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(playerName: "旅人", characterName: "沈禾", isPureTavern: false)
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "",
+                                                     profile: cast.applying(to: .init()), title: "暮渡")
+        let key = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let script = "<thinking>隐藏理由</thinking>沈禾在河边停住。\n沈禾皱眉：“要是阿舟也在就好。”\n水面只剩涟漪。"
+        let plan = try #require(try StoryIllustrationDirector.plan(script, limit: 3))
+        var actor = StoryCharacterVisualSheet(name: "沈禾", appearanceTokens: "杏眼")
+        actor.dossier[.past] = "曾遭到背叛，认得失踪的船夫"
+        actor.dossier.privateNotes = "深藏的秘密"
+        let absent = StoryCharacterVisualSheet(name: "阿舟", appearanceTokens: "绿眸")
+        let cinema = StoryCinemaSettings()
+        let bytes = try StoryIllustrationDirector.requestBody(model: "test-director", plan: plan, session: session,
+            turn: 1, priorTurns: [], display: .init(sessionID: session.id, pipeline: .init(), turns: []),
+            sheets: [actor, absent], cinema: cinema, defaults: defaults)
+        let json = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let messages = try #require(json["messages"] as? [[String: String]])
+        #expect((json["model"] as? String) == "test-director" && messages.count == 2)
+        let system = try #require(messages.first?["content"])
+        #expect(system.contains("1 to 3") && system.contains("JSON array") && !system.contains("[img:"))
+        let user = try #require(messages.last?["content"])
+        for hidden in ["隐藏理由", "背叛", "失踪的船夫", "深藏的秘密", "绿眸"] { #expect(!user.contains(hidden)) }
+        #expect(user.contains("杏眼") && user.contains("先观察"))
+        let scriptJSON = try #require(try JSONSerialization.jsonObject(with: Data(user.utf8)) as? [String: Any])
+        let paragraphs = try #require(scriptJSON["paragraphs"] as? [[String: Any]])
+        #expect(paragraphs.count == 3)
+        let answer = #"[{"paragraph":1,"prompt":"At the river"},{"paragraph":2,"prompt":"A frown"},{"paragraph":3,"prompt":"Ripples"}]"#
+        let annotated = try plan.applying(answer)
+        #expect(annotated.prompts == ["At the river", "A frown", "Ripples"])
+        #expect(annotated.belongs(to: script) && !annotated.belongs(to: annotated.text))
+        let next = StoryInlineImageGuidance.formatGuidance(defaults: defaults)
+        #expect(!next.contains("先观察") && !next.contains("失踪的船夫"))
     }
 }

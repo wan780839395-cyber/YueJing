@@ -55,6 +55,32 @@ def future_fixture():
             rejects(message, device.check_freeze, batch, source)
 
 
+def check_pending(row):
+    """Review local inputs without inventing a product SHA or enabling dispatch."""
+    import re
+    import private_kokoro_delivery as delivery
+    import workflow_development as development
+
+    require = registry.require
+    require(set(row) == {'batch', 'version', 'build', 'plan_sha256'}, 'Unexpected pending fields')
+    key = row['batch']
+    require(isinstance(key, str) and re.fullmatch('[a-z][a-z0-9-]+', key)
+            and key not in registry.BATCHES and key not in registry.DEVICE_SCOPES, 'Batch already active or invalid')
+    current = (registry.ROOT / registry.REGISTRY_PATH).read_bytes()
+    require(current == device.git('show', 'HEAD:' + registry.REGISTRY_PATH), 'Pending review must preserve registry')
+    defaults = json.loads(current)['defaults']
+    project = device.expected_project_identity(registry.ROOT / 'project.yml')
+    pair = (row['version'], row['build'])
+    require(pair == (project['version'], project['build']), 'Pending version differs')
+    require(delivery.policy(*pair, 'development-targeted') == 'cms40', 'Missing development protection')
+    raw = (registry.ROOT / defaults['plan_path']).read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == row['plan_sha256'], 'Pending plan digest differs')
+    plan = json.loads(raw)
+    require(plan['branch'] == defaults['branch'] and plan['scope'] == 'development-targeted', 'Pending route differs')
+    development.inventory.validate_source(registry.ROOT)
+    return development.selection_summary(plan)
+
+
 def admission_replay(tmp):
     batch = registry.BATCHES[OLD]
     raw = device.git('show', batch.product + ':' + batch.plan_path)
@@ -122,7 +148,17 @@ def archive_replay(archive, tmp):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact-030', type=Path, help='original extracted task3-unsigned-ipa artifact')
+    parser.add_argument('--pending', type=Path, help='check a pre-commit candidate without activating it')
     args = parser.parse_args()
+    if args.pending:
+        row = json.loads(args.pending.read_bytes())
+        review = check_pending(row)
+        rejects('fields', check_pending, {**row, 'product': None})
+        rejects('already active', check_pending, {**row, 'batch': OLD})
+        rejects('version differs', check_pending, {**row, 'build': '0'})
+        rejects('digest differs', check_pending, {**row, 'plan_sha256': ''})
+        print(f"Pending {row['batch']}, {review['planned_invocations']} groups, "
+              f"{review['planned_executions']} planned executions, not frozen")
     future_fixture()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

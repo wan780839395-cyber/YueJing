@@ -277,6 +277,11 @@ public enum StoryImageGenerator {
     /// Injected transports receive credential-free requests. Only the built-in transport reads the image key for the POST.
     public typealias Fetch = @Sendable (URLRequest) async throws -> Data
 
+    // An injected transport still goes through admission and the image
+    // limiter. Keep its receipts and budget separate from real requests.
+    typealias Queues = (scheduler: StoryTaskScheduler, limiter: StoryImageGenerationLimiter)
+    @TaskLocal static var transportQueues: Queues?
+
     // Keep the original function type (including trailing-closure and function-reference clients).
     public static func generate(prompt: String, configuration: StoryImageModelConfiguration, fetch: Fetch?) async throws -> Data {
         try await generate(prompt: prompt, configuration: configuration, onQueueStateChange: nil, fetch: fetch)
@@ -596,8 +601,12 @@ public enum StoryImageGenerator {
                 guard !portrait || StoryPortraitFiles.isImage(image) else { throw StoryPortraitIssue.invalidImage }
                 return image
             }
-            guard let sessionID, fetch == nil else { return try await work() }
+            guard let sessionID else { return try await work() }
+            let queues: Queues
+            if fetch == nil { queues = (.shared, .shared) }
+            else { queues = transportQueues ?? (StoryTaskScheduler(policy: .init()), StoryImageGenerationLimiter()) }
             return try await submitImage(sessionID: sessionID, turn: turn, portrait: portrait, automatic: automatic,
+                                         scheduler: queues.scheduler, limiter: queues.limiter,
                                          onQueueStateChange: onQueueStateChange, admissionCheck: {
                 if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
                 try await sourceCheck?()

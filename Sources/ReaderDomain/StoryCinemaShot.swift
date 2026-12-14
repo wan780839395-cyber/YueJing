@@ -122,15 +122,19 @@ public struct StoryCinemaTake: Codable, Equatable, Sendable {
     public let receipt: StoryImageReferenceReceipt
     public let size: String
     public let notes: [String]?
+    public let evidence: StoryCinemaEvidence?
+    public let film: StoryFilmReport?
 
     public init(action: StoryCinemaAction, offset: Int, labels: [String], receipt: StoryImageReferenceReceipt, size: String,
-                notes: [String]? = nil) {
+                notes: [String]? = nil, evidence: StoryCinemaEvidence? = nil, film: StoryFilmReport? = nil) {
         self.action = action
         self.offset = offset
         self.labels = labels
         self.receipt = receipt
         self.size = size
         self.notes = notes
+        self.evidence = evidence
+        self.film = film
     }
 }
 
@@ -171,12 +175,14 @@ public struct StoryCinemaFrame: Sendable {
     }
 
     static func snapshot(sessionID: UUID?, scene: StoryIllustrationScene, prompt: String, offset: Int,
-                         includeLocations: Bool = true) -> Self {
+                         includeLocations: Bool = true, direct: StoryDirectCinema? = nil) -> Self {
         guard let sessionID, let source = scene.source else { return .init() }
         let shot = StorySceneContinuity.shot(sessionID: sessionID, source: source,
                                              imageIndex: scene.imageIndex, prompt: prompt, slot: scene.slot,
-                                             original: scene.originalPrompt, offset: offset)
-        return .init(sheets: shot.sheets, context: shot.context, world: StoryWorldVisualStore.load(sessionID: sessionID),
+                                             original: scene.originalPrompt, offset: offset,
+                                             directShot: direct != nil)
+        let context = direct?.script.crossedScene == true ? "" : shot.context
+        return .init(sheets: shot.sheets, context: context, world: StoryWorldVisualStore.load(sessionID: sessionID),
                      locations: includeLocations ? StoryCinemaLocationStore.load(sessionID: sessionID, through: source.sequence) : [])
     }
 
@@ -184,12 +190,25 @@ public struct StoryCinemaFrame: Sendable {
         snapshot(sessionID: sessionID, scene: scene, prompt: prompt, offset: offset, includeLocations: false)
     }
 
-    public static func moments(sessionID: UUID?, scene: StoryIllustrationScene) async -> StoryCinemaMoments? {
-        guard let sessionID, let source = scene.source,
-              let values = StorySceneContinuity.moments(sessionID: sessionID, source: source,
-                                                        imageIndex: scene.imageIndex, slot: scene.slot,
-                                                        original: scene.originalPrompt) else { return nil }
-        return .init(anchor: values.index, paragraphs: values.paragraphs)
+    public static func moments(sessionID: UUID?, scene: StoryIllustrationScene,
+                               store: LibraryStore? = nil, display: StoryCinemaDisplay? = nil) async -> StoryCinemaMoments? {
+        guard let sessionID, let source = scene.source else { return nil }
+        let recorded = StorySceneContinuity.moments(sessionID: sessionID, source: source,
+                                                   imageIndex: scene.imageIndex, slot: scene.slot,
+                                                   original: scene.originalPrompt)
+        if StoryInlineImageGuidance.mode() == .directImage, let store, let display {
+            do {
+                guard display.sessionID == sessionID, await display.isCurrent(),
+                      let page = try await store.directCinemaPage(sessionID: sessionID, source: source) else { return nil }
+                if let choices = try StoryDirectCinema.moments(page: page, display: display, scene: scene) {
+                    if let recorded, recorded.index != choices.anchor || recorded.paragraphs.count != choices.paragraphs.count {
+                        return nil
+                    }
+                    return choices
+                }
+            } catch { return nil }
+        }
+        return recorded.map { StoryCinemaMoments(anchor: $0.index, paragraphs: $0.paragraphs) }
     }
 }
 
@@ -209,11 +228,16 @@ public enum StoryCinemaShot {
         let size: String
         let notes: [String]
         var styleSource: StoryIllustrationSource?
+        var direct: StoryDirectCinema?
+        var people: [String] = []
+        var film: StoryFilmReport?
     }
 
     static func plan(base: String, retake: StoryCinemaRetake, style: StoryImageStylePreset,
                      genre: StoryWorldGenre, frame: StoryCinemaFrame, cinema: StoryCinemaSettings,
                      size: String, priorSetting: String? = nil, editBase: String? = nil, styleReference: String? = nil,
+                     direct: StoryDirectCinema? = nil, prior: StoryFilmCarry? = nil,
+                     position: Int = 0, turn: Int? = nil, filmEnabled: Bool = true,
                      defaults: UserDefaults = .standard) throws -> Plan {
         let text = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw StoryCinemaIssue.unavailable }
@@ -222,24 +246,62 @@ public enum StoryCinemaShot {
         let usesArt = cinema[.art].enabled
         guard usesArt || retake.action != .style else { throw StoryCinemaIssue.disabledArt }
 
-        let resolved = StoryCharacterVisualStore.resolveSceneVisualContext(for: text,
-            sheets: cinema[.identity].enabled ? frame.sheets : [])
-        let current = resolved.consistency.prompt
+        let people = cinema[.identity].enabled ? frame.sheets.filter { $0.dossier.isKnown } : []
+        var cues = direct?.script.cues ?? text
+        var viewpoint: StoryCharacterVisualSheet?
+        if let player = direct?.viewpoint, let index = StoryPeople.uniqueIndex(name: player, in: people),
+           people[index].isProtagonist, people[index].locked {
+            viewpoint = people[index]
+            cues += "\n" + player
+        }
+        let resolved = StoryCharacterVisualStore.resolveSceneVisualContext(for: cues, sheets: people,
+                                                                            preserveText: direct != nil)
+        let current = direct == nil ? resolved.consistency.prompt : ""
         let anchor = cinema[.scene].enabled ?
             StoryWorldVisualStore.applyWorldAnchor(to: current, genre: genre, profile: frame.world).prompt : current
         let styled = StoryImageStylePreset.composePrompt(base: anchor, style: usesArt ? style : nil)
-        let facts = cinema[.continuity].enabled && StoryInlineImageGuidance.includeSceneFacts(defaults: defaults)
-            ? StoryAppearance.correct(frame.context, matching: resolved.matchedSheets) : ""
-        var lines = [styled]
+        let useFacts = cinema[.continuity].enabled && StoryInlineImageGuidance.includeSceneFacts(defaults: defaults)
+        let facts = !useFacts ? "" : (direct == nil ? StoryAppearance.correct(frame.context, matching: resolved.matchedSheets) : frame.context)
+        var lines = styled.isEmpty ? [] : [styled]
+        if let direct {
+            if direct.descriptionOrigin != nil {
+                lines.append("【原镜头描述，保留构图与意图，事实服从当时原文】\n" + text)
+            }
+            lines.append(direct.script.excerpt)
+            let identities = StoryAppearance.directIdentities(in: direct.script.cues, matching: resolved.matchedSheets,
+                                                               viewpoint: viewpoint?.id)
+            if !identities.isEmpty {
+                lines.append("【已知人物，仅供辨认，服饰、外貌变化与动作按此刻原文】\n" + identities.joined(separator: "\n"))
+            }
+            lines.append(direct.script.guidance)
+        }
         if !facts.isEmpty { lines.append("State at this instant\n" + facts) }
         if cinema[.scene].enabled {
-            let scene = text + "\n" + facts
+            let scene = cues + "\n" + facts
             for location in frame.locations where location.appears(in: scene) {
                 lines.append("\(location.name) · \(location.features)")
             }
         }
 
         var notes: [String] = []
+        if let direct {
+            if !direct.script.hasContext && direct.scope != .fragment {
+                notes.append("此刻之前没有可核对的同场前文，仅使用当前片段。")
+            }
+            if direct.script.hasDialogue {
+                notes.append("引语保留原话与语气。仅在引语中出现的称呼不用于匹配定妆照。")
+            }
+            if cinema[.identity].enabled {
+                let names = StoryPeople.Names(people)
+                if names.hasAmbiguousMention(in: cues) {
+                    notes.append("同名或共用别名无法单独确认身份，未按该称呼指定定妆照。")
+                } else if resolved.matchedSheets.isEmpty {
+                    notes.append("没有可唯一匹配的已知形象，未自动指定人物。")
+                }
+            } else {
+                notes.append("已关闭人物档案，未自动匹配定妆照。")
+            }
+        }
         var paths: [String] = []
         var labels: [String] = []
         var assigned = Set<UUID>()
@@ -269,11 +331,13 @@ public enum StoryCinemaShot {
             labels.append("Base image for a local edit. Follow the requested change only.")
         }
         if canReference {
+            var missingPortrait = false
             // Preserve the exact first-mention ordering even when one face was overridden manually.
             for path in resolved.referenceImagePaths {
                 guard let person = resolved.matchedSheets.first(where: { $0.portraitDisplayPath == path }),
                       !assigned.contains(person.id) else { continue }
                 guard let valid = person.portraitReferencePath else {
+                    missingPortrait = true
                     notes.append("\(person.name)的定妆照文件无法读取，本镜头依照文字。")
                     continue
                 }
@@ -282,27 +346,61 @@ public enum StoryCinemaShot {
             }
             let changedBody = frame.sheets.contains { person in
                 person.bodyIdentity != nil && ([person.name] + person.aliases).contains {
-                    !StoryPeople.Names.ranges(of: StoryPeople.key($0), in: text).isEmpty
+                    !StoryPeople.Names.ranges(of: StoryPeople.key($0), in: cues).isEmpty
                 }
             }
-            if labels.isEmpty, notes.isEmpty, retake.action != .correctIdentity, retake.action != .edit,
+            if labels.isEmpty, !missingPortrait, retake.action != .correctIdentity, retake.action != .edit,
                cinema[.continuity].enabled, cinema[.scene].enabled,
                StoryInlineImageGuidance.batchMode(defaults: defaults) == .sequential,
                StoryInlineImageGuidance.reuseSceneReference(defaults: defaults),
-               !changedBody,
+               !changedBody, direct?.script.crossedScene != true,
                let priorSetting {
                 paths.append(priorSetting)
                 labels.append(StoryCinemaReferencePurpose.setting.label())
             }
         }
-        if StoryInlineImageGuidance.mode(defaults: defaults) != .off {
-            var excluded: Set<StoryCinemaModule> = StoryInlineImageGuidance.mode(defaults: defaults) == .directImage ? [] : [.storyboard]
+        var film: StoryFilmReport?
+        let mode = StoryInlineImageGuidance.mode(defaults: defaults)
+        if mode != .off {
+            var excluded: Set<StoryCinemaModule> = mode == .directImage ? [] : [.storyboard]
+            if filmEnabled {
+                let focus = direct?.script.excerpt.split(separator: "\n").last.map(String.init) ?? text
+                let fromScript = direct != nil && direct?.descriptionOrigin == nil
+                let carry = direct?.script.crossedScene == false && direct?.scope != .fragment ? prior : nil
+                var report = StoryFilmDirection.build(
+                    focus: focus, cues: cues, facts: facts, prior: carry, position: position, turn: turn,
+                    people: resolved.matchedSheets, settings: cinema, action: retake.action, defaults: defaults,
+                    source: direct?.descriptionOrigin?.kind.title ?? (fromScript ? "直绘 · 取景原文" : "本镜已有描述"),
+                    places: frame.locations, leadIn: direct?.script.leadIn ?? "", viewpoint: viewpoint?.name)
+                // Inline, preset and hand-written descriptions keep their own staging.
+                // A retake's explicit instructions supersede any suggested camera.
+                if !fromScript || retake.action == .edit {
+                    report.beat = ""
+                    report.camera = ""
+                    report.light = ""
+                }
+                // Direct scope omits the long default template. Keep a brief
+                // natural-performance cue even before a new actor has a dossier.
+                if fromScript, retake.action != .edit, report.acting.isEmpty,
+                   cinema[.performance].enabled, cinema[.performance].optionID == "natural",
+                   cinema[.performance].note.isEmpty,
+                   !resolved.matchedSheets.isEmpty || direct?.script.hasDialogue == true {
+                    report.acting = ["若有人入画，让视线和重心跟着现场动作走，剧情需要时才看镜头。"]
+                }
+                if !report.camera.isEmpty && cinema[.camera].note.isEmpty { excluded.insert(.camera) }
+                if !report.light.isEmpty && cinema[.lighting].note.isEmpty { excluded.insert(.lighting) }
+                if !report.beat.isEmpty, cinema[.storyboard].optionID == "adaptive",
+                   cinema[.storyboard].note.isEmpty { excluded.insert(.storyboard) }
+                lines += report.directions
+                report.origin = direct?.descriptionOrigin
+                film = report
+            }
             if labels.isEmpty { excluded.insert(.references) }
             if retake.action.changesCamera {
                 excluded.insert(.camera)
                 if cinema[.storyboard].optionID == "pov" { excluded.insert(.storyboard) }
             }
-            let direction = cinema.direction(excluding: excluded, singleFrame: true)
+            let direction = cinema.direction(forStory: direct != nil, excluding: excluded, singleFrame: true)
             if !direction.isEmpty { lines.append(direction) }
             lines.append("Render one concrete instant, without captions, watermarks or panel borders. Let visible action and the surrounding space carry the emotion.")
         }
@@ -311,7 +409,8 @@ public enum StoryCinemaShot {
         let detail = retake.detail.trimmingCharacters(in: .whitespacesAndNewlines)
         if !retake.action.instruction.isEmpty { lines.append(retake.action.instruction) }
         if !detail.isEmpty { lines.append("For this take, apply the reader's correction\n" + detail) }
-        return .init(prompt: lines.joined(separator: "\n"), paths: paths, labels: labels, size: requested, notes: notes)
+        return .init(prompt: lines.joined(separator: "\n"), paths: paths, labels: labels, size: requested,
+                     notes: notes, direct: direct, people: resolved.matchedSheets.map(\.name), film: film)
     }
 
     /// Local selection is repeated after a queue wait to avoid sending a superseded body,
@@ -320,13 +419,61 @@ public enum StoryCinemaShot {
                               genre: StoryWorldGenre, retake: StoryCinemaRetake, configuration: StoryImageModelConfiguration,
                               automatic: Bool, priorSetting: String? = nil, editBase: String? = nil,
                               store: LibraryStore? = nil, priorSource: StoryIllustrationSource? = nil,
+                              display: StoryCinemaDisplay? = nil, origin: StoryFilmOrigin? = nil,
                               onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                               fetch: StoryImageGenerator.Fetch? = nil) async throws -> StoryCinemaRender {
         try Task.checkCancellation()
+        // A local edit can fail after a shot is queued. Check again at the
+        // network boundary so a delayed notification cannot cause a redraw.
+        @Sendable func checkLinks() throws {
+            if automatic, let sessionID,
+               !StoryImageGalleryArchive.allowsAutomaticRender(sessionID: sessionID, sequence: scene.source?.sequence) {
+                throw CancellationError()
+            }
+        }
+        try checkLinks()
+        let direct: StoryDirectCinema?
+        let mode = StoryInlineImageGuidance.mode()
+        let verifiedOrigin: StoryFilmOrigin?
+        if let origin, let sessionID, let source = scene.source, origin.matches(sessionID: sessionID, source: source) {
+            verifiedOrigin = origin
+        } else {
+            verifiedOrigin = nil
+        }
+        if let display, mode != display.mode { throw StoryCinemaIssue.stale }
+        let expanded = verifiedOrigin?.permits(mode) == true && display?.modelContext == true && retake.offset == 0
+        if mode == .directImage || expanded,
+           retake.offset != 0 || base.utf8.elementsEqual(scene.originalPrompt.utf8), let sessionID, let store,
+           let display, let source = scene.source {
+            // A now-hidden answer may still be in a queued image card. Do not
+            // fall through to sending that old card's prompt without projection.
+            guard display.sessionID == sessionID,
+                  let page = try await store.directCinemaPage(sessionID: sessionID, source: source)
+            else { throw StoryCinemaIssue.stale }
+            direct = try StoryDirectCinema.resolve(page: page, display: display, scene: scene, base: base,
+                                                   scope: display.scope, offset: retake.offset, origin: expanded ? verifiedOrigin : nil)
+        } else {
+            direct = nil
+        }
+        try Task.checkCancellation()
+        let carry: StoryFilmCarry?
+        if let direct, !direct.script.crossedScene, direct.scope != .fragment, let source = scene.source,
+           let display, let store, StoryFilmCarry.allowed(.load()) {
+            carry = await display.previous(before: source, store: store)
+        } else {
+            carry = nil
+        }
+        try Task.checkCancellation()
         @Sendable func prepare() throws -> Plan {
             let settings = StoryCinemaSettings.load()
-            let frame = StoryCinemaFrame.snapshot(sessionID: sessionID, scene: scene, prompt: base, offset: retake.offset,
-                                                  includeLocations: settings[.scene].enabled)
+            if let direct {
+                if StoryInlineImageGuidance.mode() != mode || StoryCinemaScope.load() != direct.scope {
+                    throw StoryCinemaIssue.stale
+                }
+                if let origin = direct.descriptionOrigin, !origin.permits(mode) { throw StoryCinemaIssue.stale }
+            }
+            let frame = StoryCinemaFrame.snapshot(sessionID: sessionID, scene: scene, prompt: direct?.script.cues ?? base,
+                                                  offset: retake.offset, includeLocations: settings[.scene].enabled, direct: direct)
             var guide: (path: String, source: StoryIllustrationSource)?
             if let sessionID, style.id == "style-reference", settings[.art].enabled, settings[.references].enabled,
                StoryInlineImageGuidance.sendReferenceImages(), !retake.textOnly,
@@ -334,7 +481,14 @@ public enum StoryCinemaShot {
                 guide = try StoryImageGalleryArchive.styleReferencePathAndSource(for: scene, sessionID: sessionID, targetOffset: retake.offset)
             }
             var candidate = try plan(base: base, retake: retake, style: style, genre: genre, frame: frame, cinema: settings,
-                                     size: configuration.size, priorSetting: priorSetting, editBase: editBase, styleReference: guide?.path)
+                                     size: configuration.size, priorSetting: priorSetting, editBase: editBase,
+                                     styleReference: guide?.path, direct: direct, prior: carry,
+                                     position: scene.imageIndex ?? 0, turn: scene.source?.sequence,
+                                     filmEnabled: display != nil && (direct != nil || verifiedOrigin != nil))
+            if let verifiedOrigin {
+                candidate.film?.origin = verifiedOrigin
+                if direct == nil { candidate.film?.source = verifiedOrigin.kind.title + " · 镜头描述" }
+            }
             candidate.styleSource = guide?.source
             return candidate
         }
@@ -344,9 +498,6 @@ public enum StoryCinemaShot {
                 if prepared.styleSource != nil { throw StoryCinemaIssue.staleStyle }
                 return
             }
-            if let source = scene.source, try await store.isCurrentIllustrationSource(source, sessionID: sessionID) == false {
-                throw StoryCinemaIssue.stale
-            }
             if let guide = prepared.styleSource, guide != scene.source,
                try await store.isCurrentIllustrationSource(guide, sessionID: sessionID) == false {
                 throw StoryCinemaIssue.staleStyle
@@ -355,15 +506,33 @@ public enum StoryCinemaShot {
                try await store.isCurrentIllustrationSource(priorSource, sessionID: sessionID) == false {
                 throw StoryCinemaIssue.stale
             }
+            if let carry, prepared.film?.previousTurn != nil {
+                guard let display, let source = scene.source,
+                      StoryFilmCarry.allowed(.load()), display.scope != .fragment else { throw StoryCinemaIssue.stale }
+                let previous = await display.previous(before: source, store: store)
+                guard previous == carry else { throw StoryCinemaIssue.stale }
+            }
+            guard let source = scene.source else { return }
+            if direct != nil || prepared.film != nil {
+                guard let display, display.sessionID == sessionID,
+                      let page = try await store.directCinemaPage(sessionID: sessionID, source: source),
+                      direct?.viewpoint == nil || page.player == direct?.viewpoint,
+                      await display.isCurrent() else { throw StoryCinemaIssue.stale }
+            } else if try await store.isCurrentIllustrationSource(source, sessionID: sessionID) == false {
+                throw StoryCinemaIssue.stale
+            }
         }
-        let render = try await submit(prepared, base: base, retake: retake, configuration: configuration, automatic: automatic,
+        // Admission and the actual POST both recheck disclosure. After a
+        // successful POST the receipt belongs to that submitted shot. The
+        // archive owns cancellation, deletion and any proven relinks under
+        // its write lock. Requiring the old text again would discard the file.
+        return try await submit(prepared, base: base, retake: retake, configuration: configuration, automatic: automatic,
                                 sessionID: sessionID, turn: scene.source?.sequence, onQueueStateChange: onQueueStateChange,
                                 sourceCheck: checkSavedSource, preflight: {
                                     if let sessionID, StoryImageGalleryArchive.isDeleted(sessionID: sessionID) { throw CancellationError() }
                                     guard try prepare() == prepared else { throw StoryCinemaIssue.stale }
+                                    try checkLinks()
                                 }, fetch: fetch)
-        try await checkSavedSource()
-        return render
     }
 
     static func submit(_ prepared: Plan, base: String, retake: StoryCinemaRetake, configuration: StoryImageModelConfiguration,
@@ -387,9 +556,12 @@ public enum StoryCinemaShot {
             automatic: automatic, sessionID: sessionID, turn: turn, admissionCheck: admission, sourceCheck: sourceCheck, preflight: preflight, fetch: fetch
         )
         try Task.checkCancellation()
+        let evidence = prepared.direct.flatMap {
+            StoryCinemaEvidence(scope: $0.scope, people: prepared.people, excerpt: $0.script.excerpt, submitted: delivery.submittedPrompt)
+        }
         let take = StoryCinemaTake(action: retake.action, offset: retake.offset, labels: prepared.labels,
                                    receipt: delivery.referenceReceipt, size: prepared.size,
-                                   notes: prepared.notes.isEmpty ? nil : prepared.notes)
+                                   notes: prepared.notes.isEmpty ? nil : prepared.notes, evidence: evidence, film: prepared.film)
         return .init(prompt: delivery.submittedPrompt, basePrompt: base, size: prepared.size, imageData: delivery.imageData, take: take)
     }
 }

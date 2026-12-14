@@ -79,6 +79,39 @@ class AppVersionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prove(self.base, following)
 
+    def test_canvas_is_built_but_only_run_by_its_own_scheme(self):
+        schemes = self.base['project.yml'].split(b'\nschemes:\n', 1)[1]
+        grouped = schemes.split(b'\n  YueJingUI:\n', 1)[1].split(b'\n  YueJingHost:\n', 1)[0]
+        build, run = grouped.split(b'\n    test:\n', 1)
+        self.assertIn(b'        YueJingCanvasTests: [test]', build.splitlines())
+        self.assertNotIn(b'YueJingCanvasTests', run)
+        self.assertIn(b'- name: YueJingCanvasTests', schemes.split(b'\n  YueJingCanvas:\n', 1)[1])
+        self.assertIn('YueJingCanvasTests', dev.DEPENDENCIES['YueJingUI'])
+        self.assertTrue(proof.relevant('Tests/YueJingCanvasTests/ReadingCanvasRenderingTests.swift', 'YueJingUI'))
+
+    def test_module_search_and_metadata_cannot_cross_a_version_bump(self):
+        def prior(project):
+            result = []
+            in_domain = False
+            # Before this batch the canvas was only built by its standalone scheme.
+            project = project.replace(b'        YueJingCanvasTests: [test]\n', b'', 1)
+            for line in project.splitlines(keepends=True):
+                if line.startswith(b'  ') and not line.startswith(b'   '):
+                    in_domain = line == b'  ReaderDomain:\n'
+                if line.startswith((b'        # These three Swift targets', b'        # ReaderDomain imports',
+                                    b'        LM_SKIP_METADATA_EXTRACTION:')):
+                    continue
+                if line.startswith(b'        SWIFT_INCLUDE_PATHS:') and not in_domain:
+                    continue
+                result.append(line)
+            return b''.join(result)
+        old = {**self.base, 'project.yml':prior(self.base['project.yml'])}
+        old_bump = {**self.bump, 'project.yml':prior(self.bump['project.yml'])}
+        self.assertEqual(self.prove(old, old_bump), ['project.yml', self.policy])
+        for before, after in ((old, self.bump), (self.base, old_bump), (old, self.base)):
+            with self.assertRaises(ValueError):
+                self.prove(before, after)
+
     def test_no_one_sided_or_shared_changes(self):
         for path in ('project.yml', self.policy):
             with self.subTest(path=path), self.assertRaises(ValueError):

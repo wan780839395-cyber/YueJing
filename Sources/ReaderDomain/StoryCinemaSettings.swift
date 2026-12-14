@@ -139,6 +139,12 @@ public struct StoryCinemaSettings: Codable, Equatable, Sendable {
     public var ratio: StoryCinemaRatio = .configured
     public var pace: StoryCinemaPace = .adaptive
     private var overrides: [String: StoryCinemaRule] = [:]
+    private var savedArt: StoryCinemaArt?
+
+    public var design: StoryCinemaArt {
+        get { savedArt ?? .init() }
+        set { savedArt = newValue.isEmpty ? nil : newValue }
+    }
     public init() {}
 
     public subscript(_ module: StoryCinemaModule) -> StoryCinemaRule {
@@ -216,6 +222,7 @@ public struct StoryCinemaPreset: Codable, Sendable {
     private let pace: StoryCinemaPace?
     private let ratio: StoryCinemaRatio?
     private let style: StoryImageStylePreset?
+    private let design: StoryCinemaArt?
 
     // A built-in ID always resolves to the local definition. Never preview an imported
     // label or prompt while actually using a different built-in style at request time.
@@ -236,7 +243,8 @@ public struct StoryCinemaPreset: Codable, Sendable {
         let preset = Self(version: 1, rules: rules,
                           pace: modules.contains(.storyboard) ? settings.pace : nil,
                           ratio: modules.contains(.camera) ? settings.ratio : nil,
-                          style: modules.contains(.art) ? StoryImageStyleStore.selectedPreset(defaults: defaults) : nil)
+                          style: modules.contains(.art) ? StoryImageStyleStore.selectedPreset(defaults: defaults) : nil,
+                          design: modules.contains(.art) && !settings.design.isEmpty ? settings.design : nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(preset)
@@ -248,6 +256,7 @@ public struct StoryCinemaPreset: Codable, Sendable {
         if !rule.enabled { pieces.append("已关闭") }
         if module == .art, let style = effectiveStyle {
             pieces.append(style.name)
+            if let design { pieces += design.summary }
             if !style.isBuiltIn { pieces.append(style.promptTokens) }
         } else if let option = module.options.first(where: { $0.id == rule.optionID }) {
             pieces.append(option.title)
@@ -275,6 +284,7 @@ public struct StoryCinemaPreset: Codable, Sendable {
             guard let rule = rules[module.rawValue],
                   module.options.contains(where: { $0.id == rule.optionID }) else { throw Failure.invalid }
         }
+        if let design, !included.contains(.art) || !design.valid { throw Failure.invalid }
         if let style {
             guard effectiveStyle != nil,
                   !style.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -299,6 +309,7 @@ public struct StoryCinemaPreset: Codable, Sendable {
             if let rule = rules[module.rawValue] { settings[module] = rule }
         }
         if included.contains(.camera), let ratio { settings.ratio = ratio }
+        if included.contains(.art), let design { settings.design = design }
         if included.contains(.storyboard), let pace { settings.pace = pace }
         try settings.save(defaults: defaults)
         if included.contains(.art), let style = effectiveStyle {

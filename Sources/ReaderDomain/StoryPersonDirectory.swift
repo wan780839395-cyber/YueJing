@@ -1,10 +1,11 @@
 import Foundation
 
 public enum StoryPersonShelf: String, StoryPersonChoice {
-    case everyone, favorites, here, company, departed, absent, missing, rumors, memorial, archived
+    case everyone, hand, favorites, here, company, departed, absent, missing, rumors, memorial, archived
     public var title: String {
         switch self {
         case .everyone: "全部"
+        case .hand: "常用手牌"
         case .favorites: "置顶"
         case .here: "在场"
         case .company: "同行"
@@ -127,6 +128,7 @@ public struct StoryPersonDirectory: Sendable {
         let d = sheet.dossier
         switch shelf {
         case .everyone: return true
+        case .hand: return StoryPeople.handScope(for: sheet) == .common
         case .favorites: return d.isPinned
         case .here: return d.presence == .present && d.life != .deceased
         case .company: return d.companionship == .travelling && d.life != .deceased
@@ -175,7 +177,7 @@ extension StoryPeople {
         return 0
     }
 
-    static func visible(_ sheets: [StoryCharacterVisualSheet]) -> [StoryCharacterVisualSheet] {
+    public static func visible(_ sheets: [StoryCharacterVisualSheet]) -> [StoryCharacterVisualSheet] {
         let hidden = Set(sheets.lazy.filter { !$0.dossier.isKnown }.map(\.id))
         var seen: Set<UUID> = []
         return sheets.filter { sheet in
@@ -183,21 +185,62 @@ extension StoryPeople {
         }
     }
 
-    /// Partition once, independently of the fan's drag and redraw cycle.
+    public enum HandScope: String, Sendable {
+        case common, collection
+
+        public static func preferenceKey(sessionID: UUID) -> String {
+            "story.hand.scope." + sessionID.uuidString
+        }
+    }
+
+    /// Only a display projection. Unclassified pre-directory sheets may be browsed
+    /// without inventing a sighting, making them a companion or submitting them to AI.
+    public struct HandSelection: Sendable {
+        public let common: [StoryCharacterVisualSheet]
+        public let others: [StoryCharacterVisualSheet]
+
+        /// The stage can always show its player's card, even before there is a portrait.
+        public func cardCount(preference: String?) -> Int {
+            1 + common.lazy.filter { !$0.isProtagonist }.count + (scope(preference: preference) == .collection ? others.count : 0)
+        }
+
+        public func scope(preference: String?) -> HandScope {
+            if let preference, let saved = HandScope(rawValue: preference) { return saved }
+            return !others.isEmpty && common.allSatisfy(\.isProtagonist) ? .collection : .common
+        }
+    }
+
     public static func hand(_ sheets: [StoryCharacterVisualSheet]) -> [StoryCharacterVisualSheet] {
+        handSelection(sheets).common
+    }
+
+    /// The caller supplies a visible, deduplicated sheet. Being browsable does
+    /// not imply the person is on stage, alive or willing to travel.
+    public static func handScope(for sheet: StoryCharacterVisualSheet) -> HandScope? {
+        let d = sheet.dossier
+        guard d.isKnown else { return nil }
+        if sheet.isProtagonist { return .common }
+        if d.isArchived || d.life == .deceased { return nil }
+        if d.isPinned { return .common }
+        if d.life == .missing || d.life == .rumoredDead { return .collection }
+        return d.presence == .present || d.companionship == .travelling ? .common : .collection
+    }
+
+    /// Partition once, independently of the fan's drag and redraw cycle.
+    public static func handSelection(_ sheets: [StoryCharacterVisualSheet]) -> HandSelection {
         var player: [StoryCharacterVisualSheet] = []
         var favorites: [StoryCharacterVisualSheet] = []
         var present: [StoryCharacterVisualSheet] = []
         var companions: [StoryCharacterVisualSheet] = []
+        var others: [StoryCharacterVisualSheet] = []
         for sheet in visible(sheets) {
-            let d = sheet.dossier
-            if sheet.isProtagonist { player.append(sheet) }
-            else if d.life == .deceased || d.isArchived { continue }
-            else if d.isPinned { favorites.append(sheet) }
-            else if d.life == .missing || d.life == .rumoredDead { continue }
-            else if d.presence == .present { present.append(sheet) }
-            else if d.companionship == .travelling { companions.append(sheet) }
+            guard let scope = handScope(for: sheet) else { continue }
+            if scope == .collection { others.append(sheet) }
+            else if sheet.isProtagonist { player.append(sheet) }
+            else if sheet.dossier.isPinned { favorites.append(sheet) }
+            else if sheet.dossier.presence == .present { present.append(sheet) }
+            else { companions.append(sheet) }
         }
-        return player + favorites + present + companions
+        return HandSelection(common: player + favorites + present + companions, others: others)
     }
 }

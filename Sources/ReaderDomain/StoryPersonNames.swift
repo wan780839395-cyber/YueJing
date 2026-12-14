@@ -19,6 +19,10 @@ extension StoryPeople {
             for term in ambiguous { owners[term] = nil }
         }
 
+        func hasAmbiguousMention(in text: String) -> Bool {
+            ambiguous.contains { !Self.ranges(of: $0, in: text).isEmpty }
+        }
+
         private static func word(_ character: Character) -> Bool {
             character.isASCII && (character.isLetter || character.isNumber || character == "_")
         }

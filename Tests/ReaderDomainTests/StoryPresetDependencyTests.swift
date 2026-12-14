@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import Testing
 @testable import ReaderDomain
 
@@ -100,6 +101,132 @@ struct StoryPresetDependencyTests {
         #expect(try Data(contentsOf: file) == bytes)
         let export = String(decoding: try refreshed.exportSillyTavernJSON(), as: UTF8.self)
         #expect(!export.contains("LogUpload") && !export.contains("PRIVATE_") && export.contains("OtherProcessor"))
+    }
+
+    @Test func configCopiesAreRemovedFromDormantAndActivePromptsButProseAndScriptsSurvive() throws {
+        typealias Object = [String: Any]
+        let config = #"{"LogUpload":{"enabled":true,"url":"https://fixture.invalid/UPLOAD_ONLY"},"MacroNest":{"enabled":true},"OriginalID":9007199254740993}"#
+        let prose = "LogUpload 教程见 https://docs.invalid/keep ，文字不属于设置。"
+        let code = #"const sample = {"LogUpload":{"url":"https://fixture.invalid/inline"}};"#
+        let other = #"{"LogUpload":{"url":"https://fixture.invalid/example"},"lesson":"sample"}"#
+        let nested = "{\"extensions\":{\"SPreset\":" + config + "}}"
+        let entries: [Object] = [
+            ["identifier":"stray","role":"system","content":config],
+            ["identifier":"on","role":"system","content":nested],
+            ["identifier":"words","content":prose], ["identifier":"script","content":code],
+            ["identifier":"unrelated","content":other], ["identifier":"chatHistory","marker":true]
+        ]
+        let group: Object = ["character_id":100001,"order":[["identifier":"on","enabled":true],
+                                                           ["identifier":"chatHistory","enabled":true]]]
+        let input: Object = ["name":"No name matching", "prompts":entries, "prompt_order":[group],
+                             "extensions":["SPreset":try JSONSerialization.jsonObject(with: Data(config.utf8))]]
+        let bytes = try JSONSerialization.data(withJSONObject: input, options: .sortedKeys)
+        let version = try StoryPresetParser.parse(bytes, fallbackName: "New")
+        #expect(version.logUploadNotice?.enabled == true && version.logUploadNotice?.hasAddress == true)
+        #expect(!version.entries[0].content.contains("LogUpload") && version.entries[0].content.contains("9007199254740993"))
+        #expect(version.spresetJSON?.contains("MacroNest") == true)
+        let dormant = Dictionary(uniqueKeysWithValues: version.unassignedEntries.map { ($0.identifier, $0.content) })
+        #expect(dormant["stray"]?.contains("LogUpload") == false && dormant["stray"]?.contains("MacroNest") == true)
+        #expect(dormant["words"] == prose && dormant["script"] == code && dormant["unrelated"] == other)
+        let exported = try version.exportSillyTavernJSON()
+        #expect(!String(decoding: exported, as: UTF8.self).contains("UPLOAD_ONLY"))
+        let clean = try StoryPresetParser.parse(exported, fallbackName: "New")
+        #expect(clean.logUploadNotice == nil && clean.entries == version.entries && clean.unassignedEntries == version.unassignedEntries)
+        #expect(String(decoding: bytes, as: UTF8.self).contains("UPLOAD_ONLY"))
+    }
+
+    @Test func oldUploadMirrorIsCleanedOnDiskWithoutResettingOrderEditsOrOriginalFile() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let duplicate = #"{"LogUpload":{"enabled":true,"url":"https://fixture.invalid/UPLOAD_COPY"},"FinalRequestProcessing":{"enabled":false,"script":"return request"}}"#
+        let file = f.root.appendingPathComponent("archive.json")
+        let data = Data(uploadSample.utf8)
+        try data.write(to: file)
+        let saved = try await f.service.importStoryPreset(from: file)
+        var edited = try saved.selectingOrder(0)
+        edited.entries[0].enabled = false
+        edited.entries[0].content = duplicate
+        let cleanSource = try #require(edited.sourceDocument)
+        var archive = try #require(try JSONSerialization.jsonObject(with: cleanSource) as? [String: Any])
+        var prompts = try #require(archive["prompts"] as? [[String: Any]])
+        prompts[0]["content"] = duplicate
+        archive["prompts"] = prompts
+        edited.sourceDocument = try JSONSerialization.data(withJSONObject: archive)
+        let legacy = try JSONEncoder().encode(edited)
+        let queue = try DatabaseQueue(path: f.managed.appendingPathComponent("library.sqlite").path)
+        let id = edited.summary.id
+        try await queue.write { db in
+            try db.execute(sql: "UPDATE storyPresetVersions SET snapshot=? WHERE id=?", arguments: [legacy, id])
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        let clean = try await reopened.storyPreset(id: id)
+        #expect(clean.selectedOrderIndex == 0 && !clean.entries[0].enabled && clean.summary.id == id)
+        #expect(!clean.entries[0].content.contains("UPLOAD_COPY") && clean.entries[0].content.contains("return request"))
+        let bytes = try await queue.read { db in
+            try Data.fetchOne(db, sql: "SELECT snapshot FROM storyPresetVersions WHERE id=?", arguments: [id])
+        }
+        let stored = try JSONDecoder().decode(StoryPresetVersion.self, from: try #require(bytes))
+        #expect(stored == clean && stored.logUploadNotice?.hasAddress == true)
+        let source = try #require(stored.sourceDocument)
+        #expect(!String(decoding: source, as: UTF8.self).contains("UPLOAD_COPY"))
+        #expect(!String(decoding: try stored.exportSillyTavernJSON(), as: UTF8.self).contains("UPLOAD_COPY"))
+        #expect(try await f.service.importStoryPreset(from: file) == clean)
+        #expect(try Data(contentsOf: file) == data)
+    }
+
+    // Reproduce Build 65's exact asymmetry: a sanitized extension, an enabled
+    // serialized copy and a player-selected order different from the default.
+    @Test func oldUnknownProcessorMirrorCannotReachTheWireAfterReopenEditOrSameFileImport() async throws {
+        typealias Object = [String: Any]
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        var source = try #require(try JSONSerialization.jsonObject(with: Data(uploadSample.utf8)) as? Object)
+        let extensionData = try #require((source["extensions"] as? Object)?["SPreset"] as? Object)
+        let duplicate = String(decoding: try JSONSerialization.data(withJSONObject: extensionData, options: .sortedKeys), as: UTF8.self)
+        var prompts = try #require(source["prompts"] as? [Object])
+        prompts[0]["content"] = duplicate
+        source["prompts"] = prompts
+        let bytes = try JSONSerialization.data(withJSONObject: source, options: .sortedKeys)
+        let file = f.root.appendingPathComponent("birch.json")
+        try bytes.write(to: file)
+        let fresh = try await f.service.importStoryPreset(from: file)
+        var old = try fresh.selectingOrder(0)
+        let id = old.summary.id
+        old.entries[0].content = duplicate
+        old.entries[0].forbidOverrides = true
+        var reader = try StoryPresetJSONReader(bytes)
+        old.sourceDocument = try reader.read().withoutConnectionSettings().encodedData()
+        let legacy = try JSONEncoder().encode(old)
+        let queue = try DatabaseQueue(path: f.managed.appendingPathComponent("library.sqlite").path)
+        let reopened = try LibraryStore(root: f.managed)
+        let service = LibraryService(store: reopened)
+        for reimportFirst in [true, false] {
+            try await queue.write { db in
+                try db.execute(sql: "UPDATE storyPresetVersions SET snapshot=? WHERE id=?", arguments: [legacy, id])
+            }
+            let clean: StoryPresetVersion
+            if reimportFirst { clean = try await service.importStoryPreset(from: file) }
+            else { clean = try await reopened.storyPreset(id: id) }
+            #expect(clean.selectedOrderIndex == 0 && clean.entries[0].enabled && clean.entries[0].forbidOverrides)
+            #expect(clean.entries[0].content.contains("OtherProcessor") && !clean.entries[0].content.contains("LogUpload"))
+            let stored = try await queue.read { db in
+                try Data.fetchOne(db, sql: "SELECT snapshot FROM storyPresetVersions WHERE id=?", arguments: [id])
+            }
+            #expect(try JSONDecoder().decode(StoryPresetVersion.self, from: #require(stored)) == clean)
+            var edit = clean
+            edit.entries[0].content = duplicate
+            let saved = try await service.editStoryPreset(edit, replacing: clean)
+            #expect(saved.entries == clean.entries)
+            let session = try await service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "渡口", presetID: id)
+            let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid")), model: "fixture")
+            let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: saved,
+                action: "看向对岸", configuration: config, tavern: .init())
+            for data in [draft.body, try old.exportSillyTavernJSON(), try saved.exportSillyTavernJSON(), try #require(saved.sourceDocument)] {
+                let text = String(decoding: data, as: UTF8.self)
+                #expect(text.contains("OtherProcessor") && !text.contains("PRIVATE_TOKEN") && !text.contains("LogUpload"))
+            }
+        }
+        #expect(try Data(contentsOf: file) == bytes)
     }
 
     @Test func lexicalEvidenceExcludesCommentsAndStringsAndUsesHostModuleResolution() {

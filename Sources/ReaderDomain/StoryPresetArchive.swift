@@ -237,6 +237,8 @@ public extension StoryPresetVersion {
         root["prompt_order"] = .array(groups)
         root["prompts"] = .array(definitions)
         try mergeTaskEdits(into: &root)
+        var upload = logUploadNotice
+        _ = try StoryPresetUploadPrivacy.document(&root, notice: &upload)
         let result = StoryPresetJSON.object(root)
         if result == original { return sourceDocument }
         return try result.encodedData()

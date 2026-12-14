@@ -49,7 +49,15 @@ public actor LibraryStore {
     }
 
     public func storyPreset(id: String) throws -> StoryPresetVersion {
-        try StoryPresetRows.protect { try queue.read { db in try StoryPresetRows.read(id, in: db) } }
+        try StoryPresetRows.protect {
+            let inspected = try queue.read { db in try StoryPresetRows.inspected(id, in: db) }
+            if let prior = inspected.prior {
+                try queue.write { db in
+                    try StoryPresetRows.rewriteCleanSnapshot(inspected.value, replacing: prior, in: db)
+                }
+            }
+            return inspected.value
+        }
     }
 
     func saveStoryPreset(_ value: StoryPresetVersion) throws -> StoryPresetVersion {
@@ -78,6 +86,40 @@ public actor LibraryStore {
 
     func updateStoryOpening(sessionID: UUID, customOpening: String?) throws -> StorySession {
         try updateStoryProfileAndOpening(sessionID: sessionID, profile: nil, customOpening: customOpening)
+    }
+
+    private static func verifyOpening(_ expected: StorySession, in db: Database) throws {
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                         arguments: [expected.id.uuidString]),
+              try Int.fetchOne(db, sql: "SELECT 1 FROM storyTurns WHERE sessionID=? LIMIT 1",
+                               arguments: [expected.id.uuidString]) == nil
+        else { throw StoryTurnError.staleCount }
+        let current = try StoryRows.decode(row)
+        guard current.isPureTavern == expected.isPureTavern,
+              current.roleName == expected.roleName, current.profile == expected.profile,
+              let raw = current.customOpening, let prior = expected.customOpening, raw.utf8.elementsEqual(prior.utf8)
+        else { throw StoryTurnError.staleCount }
+    }
+
+    func verifyOpeningForIllustration(_ expected: StorySession) throws {
+        try queue.read { try Self.verifyOpening(expected, in: $0) }
+    }
+
+    /// An asynchronous director may finish after an edit or after the first
+    /// reply has landed. Commit only the original template's new annotations.
+    public func attachOpeningIllustrations(_ result: StoryIllustrationDirector.Result,
+                                           expected: StorySession) throws -> StorySession {
+        let annotated = try result.annotatedGreeting(for: expected)
+        return try queue.write { db in
+            try Task.checkCancellation()
+            try Self.verifyOpening(expected, in: db)
+            try db.execute(sql: "UPDATE storySessions SET customOpening=? WHERE id=?",
+                           arguments: [annotated, expected.id.uuidString])
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                             arguments: [expected.id.uuidString]) else { throw StoryTurnError.unavailableSession }
+            try Task.checkCancellation()
+            return try StoryRows.decode(row)
+        }
     }
 
     /// A nil profile edits only the prologue; never erase an existing character dossier implicitly.
@@ -172,7 +214,7 @@ public actor LibraryStore {
         correction?.publishCorrection(to: review.snapshot.speaker.id)
         if let previous = review.snapshot.turns.last, let saved = receipt.turns.last,
            previous.id == saved.id, !previous.narration.utf8.elementsEqual(saved.narration.utf8) {
-            try? StoryImageGalleryArchive.reconcileEdit(from: previous, to: saved, sessionID: review.snapshot.speaker.id)
+            StoryImageGalleryArchive.reconcileAfterCommit(from: previous, to: saved, sessionID: review.snapshot.speaker.id)
         }
         return receipt
     }
@@ -298,6 +340,7 @@ public actor LibraryStore {
         try? StoryImageGalleryArchive.clear(sessionID: id)
         StoryWorldVisualStore.clear(sessionID: id)
         StoryCharacterVisualStore.clear(sessionID: id)
+        UserDefaults.standard.removeObject(forKey: StoryPeople.HandScope.preferenceKey(sessionID: id))
         StoryCinemaLocationStore.clear(sessionID: id)
         StoryWorldJournal.clear(id)
         Task { await StoryTaskScheduler.shared.clear(sessionID: id) }
@@ -356,7 +399,7 @@ public actor LibraryStore {
         return fork
     }
 
-    func storyCastSnapshot(_ sessionID: UUID) throws -> StorySession {
+    public func storyCastSnapshot(_ sessionID: UUID) throws -> StorySession {
         try queue.read { db in try StoryWorldBookOwnership.session(sessionID, in: db) }
     }
 
@@ -1456,7 +1499,49 @@ extension LibraryStore {
         }
     }
 
+    /// Resolve one saved answer, never a swipe's alternatives, plugin variables or a transcript.
+    /// A fork owns its own row ID even when it shares its parent's illustration.
+    private static func cinemaOpening(_ session: StorySession) -> StoryCinemaPage? {
+        guard !session.isPureTavern else { return nil }
+        let opening = session.profile?.cast == nil ? session.customOpening : session.displayOpening
+        guard let text = opening?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        let player = session.profile?.cast?.renderGreeting("{{user}}", originalIdentities: true) ?? session.roleName
+        return StoryCinemaPage(sessionID: session.id, text: text, turn: nil, player: player)
+    }
+
+    func precedingCinemaOpening(sessionID: UUID) throws -> StoryCinemaPage? {
+        try queue.read { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                             arguments: [sessionID.uuidString]) else { return nil }
+            return try Self.cinemaOpening(StoryRows.decode(row))
+        }
+    }
+
+    func directCinemaPage(sessionID: UUID, source: StoryIllustrationSource) throws -> StoryCinemaPage? {
+        try queue.read { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
+                                             arguments: [sessionID.uuidString]) else { throw StoryCinemaIssue.stale }
+            let session = try StoryRows.decode(row)
+            guard !session.isPureTavern else { return nil }
+            if source.sequence == 0 {
+                guard let page = Self.cinemaOpening(session),
+                      source.contentDigest == StoryIllustrationSource.digest(page.text) else { throw StoryCinemaIssue.stale }
+                return page
+            }
+            guard let turn = try Self.illustrationTurn(sessionID, source.sequence, in: db) else { throw StoryCinemaIssue.stale }
+            let current = StoryIllustrationSource(turn: turn)
+            guard source.identifies(current), source.contentDigest == current.contentDigest else { throw StoryCinemaIssue.stale }
+            guard turn.canContinueReply, !session.heardTurn(turn).isHearingProjection else { return nil }
+            let player = turn.playerName ?? (session.profile?.cast == nil ? session.roleName : nil)
+            return StoryCinemaPage(sessionID: sessionID, text: turn.narration, turn: turn, player: player)
+        }
+    }
+
     private static func illustrationSource(_ sessionID: UUID, _ sequence: Int, in db: Database) throws -> StoryIllustrationSource? {
+        try illustrationTurn(sessionID, sequence, in: db).map { StoryIllustrationSource(turn: $0) }
+    }
+
+    private static func illustrationTurn(_ sessionID: UUID, _ sequence: Int, in db: Database) throws -> StoryTurn? {
         guard let row = try Row.fetchOne(db, sql: """
             SELECT narration, id, sequence, action, messageJSON FROM storyTurns WHERE sessionID=? AND sequence=?
             """, arguments: [sessionID.uuidString, sequence]),
@@ -1464,7 +1549,7 @@ extension LibraryStore {
         let turn = StoryTurn(id: turnID, sequence: row["sequence"], action: row["action"],
                              narration: row["narration"], envelope: try StoryMessageEnvelope.decode(row["messageJSON"]))
         guard !turn.narration.isEmpty else { return nil }
-        return StoryIllustrationSource(turn: turn)
+        return turn
     }
 
     /// Fetch only the visible ending beats used by the standalone director. The hearing
@@ -1592,9 +1677,9 @@ extension LibraryStore {
             }
         }
         projection?.publishCorrection(to: sessionID)
-        if original.narration != updated.narration {
+        if !original.narration.utf8.elementsEqual(updated.narration.utf8) {
             // A failed image-index migration must never undo a completed text edit.
-            try? StoryImageGalleryArchive.reconcileEdit(from: original, to: updated, sessionID: sessionID)
+            StoryImageGalleryArchive.reconcileAfterCommit(from: original, to: updated, sessionID: sessionID)
         }
         if narration != nil, projection != nil, let session = try? storyCastSnapshot(sessionID), !session.isPureTavern,
            let current = try? worldTip(sessionID: sessionID, asReader: session), current.turn?.id == updated.id {
@@ -1740,7 +1825,7 @@ extension LibraryStore {
         else { projection?.publish(to: draft.session.id) }
         // The story is durable here. Never fail or resend it because a supplemental projection failed.
         if let archived, let prefix = draft.illustrationPrefix {
-            try? StoryImageGalleryArchive.reconcileContinuation(from: archived, prefix: prefix,
+            StoryImageGalleryArchive.reconcileAfterCommit(from: archived, prefix: prefix,
                 to: saved, sessionID: draft.session.id)
         }
         if draft.writesTurn, !draft.session.isPureTavern, draft.hearingFrom == nil {

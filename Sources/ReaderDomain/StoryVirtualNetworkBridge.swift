@@ -107,7 +107,8 @@ struct StoryChatToolWire {
         }
     }
 
-    func check(_ calls: [StoryToolCall], requireDeclarations: Bool) throws {
+    @discardableResult
+    func check(_ calls: [StoryToolCall], requireDeclarations: Bool) throws -> [String: Object] {
         guard let first = calls.first, !first.legacy || calls.count == 1,
               !legacy || first.legacy,
               (!requireDeclarations && !first.legacy) || declared != nil,
@@ -127,22 +128,31 @@ struct StoryChatToolWire {
                 forced = name
             }
         }
-        let names = declared.map { Set($0.compactMap { $0["name"] as? String }) }
+        var definitions: [String: Object] = [:]
+        for definition in declared ?? [] {
+            if let name = definition["name"] as? String { definitions[name] = definition }
+        }
+        var arguments: [String: Object] = [:]
         for call in calls {
             guard call.legacy == first.legacy, !call.id.isEmpty, !call.name.isEmpty,
-                  names?.contains(call.name) != false, forced == nil || forced == call.name else {
+                  declared == nil || definitions[call.name] != nil, forced == nil || forced == call.name else {
                 throw StoryModelTransportError.unsupportedTools
             }
-            guard (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) is Object else {
+            guard let args = try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? Object else {
                 throw StoryModelTransportError.malformed
             }
+            guard StoryToolArgumentSchema.accepts(args, schema: definitions[call.name]?["parameters"]) else {
+                throw StoryModelTransportError.unsupportedTools
+            }
+            arguments[call.id] = args
         }
+        return arguments
     }
 }
 
 /// Reconciles YueJing's native `tools` declarations with request payload edits made by a plugin's
-/// `window.fetch` hook: preserves native `tools` by default, and yields gracefully with diagnostics
-/// when a plugin injects or overrides its own foreign tool wrapper shell.
+/// `window.fetch` hook. The summary is for display. Only StoryTurnToolPolicy
+/// may decide who can handle the calls actually present in a reply.
 public enum StoryToolCoordinationGuard {
     public enum ModelApproval: Sendable, Equatable {
         case script, additional, changedModel, multipleCandidates
@@ -315,18 +325,25 @@ public enum StoryToolCoordinationGuard {
 
     public static func validateCalls(_ calls: [StoryVirtualResponseParser.ParsedCall], in body: Data?,
                                      originalBody: Data? = nil) throws {
-        guard !calls.isEmpty else { return }
+        _ = try checkedArguments(calls, in: body, originalBody: originalBody)
+    }
+
+    static func checkedArguments(_ calls: [StoryVirtualResponseParser.ParsedCall], in body: Data?,
+                                 originalBody: Data?) throws -> [String: [String: Any]] {
+        guard !calls.isEmpty else { return [:] }
         guard let body, let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
             throw StoryModelTransportError.unsupportedTools
         }
         let batch = calls.map(\.wireCall)
-        try StoryChatToolWire(root).check(batch, requireDeclarations: true)
-        if let originalBody, let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] {
+        let checked = try StoryChatToolWire(root).check(batch, requireDeclarations: true)
+        if let originalBody, originalBody != body,
+           let original = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] {
             let originalChoice = original["tool_choice"] ?? original["function_call"]
             if originalChoice is [String: Any] || originalChoice as? String == "none" {
                 try StoryChatToolWire(original).check(batch, requireDeclarations: true)
             }
         }
+        return checked
     }
 
     public static func reconcile(
@@ -372,6 +389,8 @@ public enum StoryToolCoordinationGuard {
         let foreignToolNames = pluginToolNames.subtracting(coordinated).sorted()
         let forcedChoiceName = forcedFunctionName(in: merged[choiceKey])
         let choiceIsForeign = forcedChoiceName.map { !coordinated.contains($0) } ?? false
+        // A passive extra declaration cannot veto an unrelated live handler.
+        let replacedAll = !foreignToolNames.isEmpty && pluginToolNames.isDisjoint(with: coordinated)
 
         var disablesNativeLoop = false
         var nativePreserved = !nativeToolNames.isEmpty
@@ -388,14 +407,19 @@ public enum StoryToolCoordinationGuard {
             merged[choiceKey] = "none"
             notice = "本轮明确关闭了工具调用，未启用原生工具。"
         } else if !nativeToolNames.isEmpty {
-            if !foreignToolNames.isEmpty || choiceIsForeign {
+            if replacedAll || choiceIsForeign {
                 disablesNativeLoop = true
                 nativePreserved = false
                 let namesText = (foreignToolNames.isEmpty ? forcedChoiceName.map { [$0] } ?? [] : foreignToolNames)
                     .prefix(4)
                     .joined(separator: "、")
                 notice = "检测到插件注入了自有工具外壳（\(namesText)），本轮已自动避让原生工具循环。"
-            } else if pluginTools == nil || pluginTools?.isEmpty == true {
+            } else if pluginTools?.isEmpty == true {
+                // An explicit empty list removes all declarations. Only a
+                // missing field may inherit the original when no override exists.
+                disablesNativeLoop = true
+                nativePreserved = false
+            } else if pluginTools == nil, merged[declarations] == nil {
                 let originalLegacy = originalObj["functions"] != nil
                 if originalLegacy == legacy || (merged[choiceKey] == nil && pluginTools == nil) {
                     let originalKey = originalLegacy ? "functions" : "tools"
@@ -406,8 +430,10 @@ public enum StoryToolCoordinationGuard {
                     disablesNativeLoop = true
                     nativePreserved = false
                 }
+            } else {
+                nativePreserved = nativeToolNames.isSubset(of: pluginToolNames)
             }
-        } else if !foreignToolNames.isEmpty || choiceIsForeign {
+        } else if replacedAll || choiceIsForeign {
             disablesNativeLoop = true
             nativePreserved = false
         }
@@ -491,24 +517,42 @@ public enum StoryVirtualResponseParser {
     }
 
     public static func isEventStream(_ text: String, contentType: String?) -> Bool {
+        // Some gateways buffer the whole answer and leave the SSE header.
+        // A complete JSON object cannot itself be an event stream.
+        if text.first(where: { !$0.isWhitespace && $0 != "\u{feff}" }) == "{" { return false }
         if contentType?.lowercased().hasPrefix("text/event-stream") == true { return true }
         return text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
             .contains { $0.hasPrefix("data:") || $0.hasPrefix("\u{feff}data:") }
     }
 
+    // A script may return prose beginning with a wiki link or quoted
+    // dialogue. An array payload or an unfinished batch of objects is
+    // not a standalone answer, even when another tool also failed.
+    static func isArrayPayload(_ trimmed: String) -> Bool {
+        guard trimmed.hasPrefix("[") else { return false }
+        let first = trimmed.first(where: { !$0.isWhitespace && $0 != "[" })
+        return first == "{" || (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) is [Any]
+    }
+
     /// Protocol failures are terminal. Only a separate plugin envelope may use permissive extraction.
     public static func validatedResponse(
-        rawBody: String, contentType: String?, allowsTools: Bool
+        rawBody: String, contentType: String?, allowsTools: Bool, includeReasoning: Bool = true
     ) throws -> Outcome {
         guard rawBody.utf8.count <= StoryModelSSEParser.maxBytes else { throw StoryModelTransportError.responseTooLarge }
-        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
         guard !trimmed.isEmpty else { throw StoryModelTransportError.empty }
         let stream = isEventStream(rawBody, contentType: contentType)
         if !stream {
-            guard trimmed.hasPrefix("{") else { return Outcome(text: rawBody, toolCalls: []) }
+            guard trimmed.hasPrefix("{") else {
+                guard !isArrayPayload(trimmed) else { throw StoryModelTransportError.malformed }
+                guard includeReasoning || hasVisibleAnswer(trimmed) else { throw StoryModelTransportError.empty }
+                return Outcome(text: rawBody, toolCalls: [])
+            }
             guard let root = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any] else {
                 throw StoryModelTransportError.malformed
             }
+            guard root["tool_calls"] == nil, root["function_call"] == nil,
+                  root["arguments"] == nil, root["refusal"] == nil else { throw StoryModelTransportError.malformed }
             let choices = root["choices"] as? [[String: Any]]
             let choice = choices?.first
             let message = choice?["message"] as? [String: Any]
@@ -516,12 +560,13 @@ public enum StoryVirtualResponseParser {
             let standalone = choices?.count == 1 && choice?["finish_reason"] == nil && choice?["delta"] == nil
                 && message?["tool_calls"] == nil && message?["function_call"] == nil && message?["refusal"] == nil
             if root["error"] == nil, root["choices"] == nil || standalone,
-               let text = extractTextFromJSON(root), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+               let text = extractTextFromJSON(root, includeReasoning: includeReasoning), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard includeReasoning || hasVisibleAnswer(text) else { throw StoryModelTransportError.empty }
                 return Outcome(text: text, toolCalls: [])
             }
         }
-        var parser = StoryModelSSEParser(format: stream ? .stream : .json, allowsTools: allowsTools)
-        for byte in rawBody.utf8 { _ = try parser.feed(byte) }
+        var parser = StoryModelSSEParser(format: stream ? .stream : .json, allowsTools: allowsTools, includeReasoning: includeReasoning)
+        for byte in (stream ? rawBody : trimmed).utf8 { _ = try parser.feed(byte) }
         if stream, !parser.hasTerminalStop {
             // Some proxies close after a single line ending on the final data: [DONE].
             // Supply only the missing SSE separator, never synthesize a terminal event.
@@ -532,11 +577,19 @@ public enum StoryVirtualResponseParser {
         let calls = reply.calls.map {
             ParsedCall(id: $0.id, name: $0.name, arguments: $0.arguments, legacy: $0.legacy, thoughtSignature: $0.thoughtSignature)
         }
+        guard includeReasoning || !calls.isEmpty || hasVisibleAnswer(reply.text) else {
+            throw StoryModelTransportError.empty
+        }
         return Outcome(text: reply.text, toolCalls: calls)
     }
 
+    public static func hasVisibleAnswer(_ text: String) -> Bool {
+        let visible = text.contains("<") ? StoryThinkingExtractor.extract(from: text, allowUnclosed: true).prose : text
+        return !visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Only explicit provider metadata separates reasoning. Never guess from language or prose syntax.
-    private static func splitStructuredText(_ parts: [[String: Any]]) -> String? {
+    private static func splitStructuredText(_ parts: [[String: Any]], includeReasoning: Bool) -> String? {
         var thinking = "", prose = ""
         for part in parts {
             let type = part["type"] as? String
@@ -550,19 +603,20 @@ public enum StoryVirtualResponseParser {
             }
         }
         guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        guard !thinking.isEmpty else { return prose }
+        guard includeReasoning, !thinking.isEmpty else { return prose }
         // Delimiters inside the reasoning must not close the wrapper or start a Markdown fence.
         let safe = thinking.replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: "`", with: "&#96;")
         return "<think>\n\(safe)\n</think>\n" + prose
     }
 
-    private static func extractTextFromJSON(_ root: [String: Any]) -> String? {
+    private static func extractTextFromJSON(_ root: [String: Any], includeReasoning: Bool) -> String? {
         if let choices = root["choices"] as? [[String: Any]], let first = choices.first {
             if let message = first["message"] as? [String: Any],
                let content = message["content"] as? String {
                 let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String)
-                if let reasoning, !reasoning.isEmpty {
+                guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            if includeReasoning, let reasoning, !reasoning.isEmpty {
                     return "<think>\n\(reasoning)\n</think>\n\(content)"
                 }
                 return content
@@ -570,12 +624,12 @@ public enum StoryVirtualResponseParser {
             if let text = first["text"] as? String { return text }
         }
         if let content = root["content"] as? [[String: Any]] {
-            return splitStructuredText(content)
+            return splitStructuredText(content, includeReasoning: includeReasoning)
         }
         if let candidates = root["candidates"] as? [[String: Any]],
            let content = candidates.first?["content"] as? [String: Any],
            let parts = content["parts"] as? [[String: Any]] {
-            return splitStructuredText(parts)
+            return splitStructuredText(parts, includeReasoning: includeReasoning)
         }
         if let content = root["content"] as? String { return content }
         if let reply = root["reply"] as? String { return reply }
@@ -612,6 +666,9 @@ public struct StoryVirtualOutputStream: Sendable {
 
 public struct StoryVirtualGenerationResult: Sendable {
     public let text: String
+    /// The verified assistant content before display-only output processing.
+    /// Only used to reconstruct a signed Gemini tool turn.
+    let nativeContinuationText: String?
     public let rawCalls: [StoryVirtualResponseParser.ParsedCall]
     public let disablesNativeToolLoop: Bool
     public let conflictNotice: String?
@@ -622,9 +679,11 @@ public struct StoryVirtualGenerationResult: Sendable {
         rawCalls: [StoryVirtualResponseParser.ParsedCall] = [],
         disablesNativeToolLoop: Bool = false,
         conflictNotice: String? = nil,
-        reconciledBody: Data? = nil
+        reconciledBody: Data? = nil,
+        nativeContinuationText: String? = nil
     ) {
         self.reconciledBody = reconciledBody
+        self.nativeContinuationText = nativeContinuationText
         self.text = text
         self.rawCalls = rawCalls
         self.disablesNativeToolLoop = disablesNativeToolLoop
@@ -639,6 +698,7 @@ public struct StoryVirtualGenerationEligibility: Sendable {
     private var generation: StoryGenerationType?
     private var page: String?
     private var inFlight = false
+    private var replacedProvisionalView = false
 
     public init() {}
 
@@ -649,14 +709,31 @@ public struct StoryVirtualGenerationEligibility: Sendable {
 
     public func preparing(_ id: UUID) -> Bool { requestID == id && page == nil }
 
+    /// This covers a view that could not start navigation, never a timeout
+    /// or a failed JavaScript event. A used handoff cannot be recreated.
+    public mutating func recoverProvisionalNavigation(_ id: UUID, neverCommitted: Bool,
+                                                     unchanged: Bool, delivery: StoryRequestDiagnostic.Delivery) -> Bool {
+        guard preparing(id), !replacedProvisionalView, neverCommitted, unchanged, delivery == .notSent else {
+            return false
+        }
+        replacedProvisionalView = true
+        return true
+    }
+
     public mutating func bind(_ id: UUID, generation: StoryGenerationType, page: String) {
         guard preparing(id), !page.isEmpty else { return }
         self.generation = generation
         self.page = page
     }
 
+    public func rejection(_ id: UUID, generation: StoryGenerationType, page: String) -> StoryRequestDiagnostic.Code? {
+        guard requestID == id, self.generation == generation else { return .ticketExpired }
+        guard self.page == page else { return .pageChanged }
+        return inFlight ? .busy : nil
+    }
+
     public mutating func claim(_ id: UUID, generation: StoryGenerationType, page: String) -> Bool {
-        guard requestID == id, self.generation == generation, self.page == page, !inFlight else { return false }
+        guard rejection(id, generation: generation, page: page) == nil else { return false }
         inFlight = true
         return true
     }

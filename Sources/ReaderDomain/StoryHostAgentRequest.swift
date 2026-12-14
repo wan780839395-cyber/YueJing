@@ -2,7 +2,7 @@ import CoreFoundation
 import CryptoKit
 import Foundation
 
-/// A single, independently reviewed Chat Completions exchange. The caller
+/// A single, independently reviewed chat-shaped exchange. The caller
 /// owns its tool loop. No native tool, script, branch history or retry is added.
 public struct StoryHostAgentRequest: Sendable {
     typealias Object = [String: Any]
@@ -18,20 +18,24 @@ public struct StoryHostAgentRequest: Sendable {
     public struct Continuation: Sendable {
         fileprivate let configuration: StoryModelConfiguration
         fileprivate var batches: [String: Seal]
+        fileprivate let wireHistory: StoryTavernWireHistory
 
         fileprivate func matches(_ target: StoryModelConfiguration) -> Bool {
-            configuration == target && configuration.credentialScope == target.credentialScope &&
-                configuration.embeddingBindingID == target.embeddingBindingID
+            configuration.matchesSelection(target)
         }
     }
 
     public struct Response: Sendable {
+        public let status: Int
         public let json: String
         public let continuation: Continuation
     }
 
     public let body: Data
     private let history: Continuation
+    private let chat: Data
+    private let adapter: StoryTavernWireAdapter
+    private let policy: StoryTurnToolPolicy
     private let prefix: Data
     private let previousCallIDs: Set<String>
 
@@ -42,16 +46,19 @@ public struct StoryHostAgentRequest: Sendable {
 
     public init(payload: Data, configuration: StoryModelConfiguration, allowCustomEndpoint: Bool,
                 previous: Continuation? = nil) throws {
-        guard configuration.runtime.protocolSettings.kind == .chat else { throw StoryModelWireError.unsupportedBridge }
         guard payload.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
         guard var root = try JSONSerialization.jsonObject(with: payload) as? Object,
-              Self.isFalse(root.removeValue(forKey: "stream")),
-              let n = root.removeValue(forKey: "n"), let count = StoryHostGenerationRequest.number(n),
-              count.compare(NSNumber(value: 1)) == .orderedSame,
               let model = root["model"] as? String, model.utf8.elementsEqual(configuration.model.utf8),
-              let rows = root.removeValue(forKey: "messages") as? [Object], !rows.isEmpty,
-              let tools = root.removeValue(forKey: "tools") as? [Object],
-              root.removeValue(forKey: "tool_choice") as? String == "auto" else { throw Failure.parameters }
+              let rows = root.removeValue(forKey: "messages") as? [Object], !rows.isEmpty else { throw Failure.parameters }
+        let stream = root.removeValue(forKey: "stream") ?? false
+        guard Self.isBoolean(stream), let n = StoryHostGenerationRequest.number(root.removeValue(forKey: "n") ?? 1),
+              n.compare(NSNumber(value: 1)) == .orderedSame else { throw Failure.parameters }
+        let declared = try StoryChatToolWire(root)
+        let legacy = declared.legacy
+        let declarationKey = legacy ? "functions" : "tools"
+        let selectionKey = legacy ? "function_call" : "tool_choice"
+        let tools = (root.removeValue(forKey: declarationKey) as? [Object]) ?? []
+        let choice = root.removeValue(forKey: selectionKey) ?? "auto"
         if let url = try StoryHostGenerationRequest.assertedEndpoint(root) {
             guard allowCustomEndpoint else { throw Failure.disabled }
             guard StoryHostGenerationRequest.matches(url, configuration: configuration) else { throw Failure.target }
@@ -74,11 +81,12 @@ public struct StoryHostAgentRequest: Sendable {
                   floor >= 0 else { throw Failure.parameters }
         }
         var wire = try StoryHostGenerationRequest.checkedParameters(root)
-        wire["stream"] = false
+        wire["stream"] = stream
         wire["n"] = 1
-        let schema = try StoryChatToolWire(["tools": tools, "tool_choice": "auto"])
+        let schema = try StoryChatToolWire([declarationKey: tools, selectionKey: "auto"])
         for item in tools {
-            guard item.count == 2, item["type"] as? String == "function", let fn = item["function"] as? Object,
+            guard legacy || (item.count == 2 && item["type"] as? String == "function"),
+                  let fn = legacy ? Optional(item) : (item["function"] as? Object),
                   Set(fn.keys).isSubset(of: ["name", "description", "parameters", "strict"]),
                   let name = fn["name"] as? String, Self.isIdentifier(name),
                   fn["description"] == nil || fn["description"] is String,
@@ -88,24 +96,42 @@ public struct StoryHostAgentRequest: Sendable {
                   params["required"] == nil || params["required"] is [String]
             else { throw StoryModelTransportError.unsupportedTools }
         }
-        if !tools.isEmpty {
-            wire["tools"] = tools
-            wire["tool_choice"] = "auto"
+        if !tools.isEmpty || choice as? String != "auto" {
+            if !tools.isEmpty { wire[declarationKey] = tools }
+            wire[selectionKey] = choice
         }
-        var history = Continuation(configuration: configuration, batches: [:])
+        let priorHistory = previous.flatMap { $0.matches(configuration) ? $0.wireHistory : nil }
+        var history = Continuation(configuration: configuration, batches: [:],
+                                   wireHistory: priorHistory ?? StoryTavernWireHistory())
         let prior = previous?.matches(configuration) == true ? previous?.batches ?? [:] : [:]
-        var digest = try Self.extend(Data(), with: tools)
+        // A signature is specific to the tool definitions as well as the
+        // exact message prefix, local page and credential.
+        var digest = try Self.extend(Data(), with: [declarationKey: tools])
+        var awaitingLegacy: String?
         var messages: [Object] = [], seen = Set<String>(), outstanding = Set<String>()
         for var row in rows {
             guard let role = row["role"] as? String, row["content"] is String else { throw Failure.messages }
             digest = try Self.extend(digest, with: row)
-            if role == "tool" {
+            if let expected = awaitingLegacy {
+                guard role == "function", row.count == 3, row["name"] as? String == expected else {
+                    throw Failure.messages
+                }
+                awaitingLegacy = nil
+            } else if role == "tool" {
                 guard row.count == 3, let id = row["tool_call_id"] as? String, outstanding.remove(id) != nil else {
                     throw Failure.messages
                 }
             } else {
                 guard outstanding.isEmpty, ["system", "assistant", "user"].contains(role) else { throw Failure.messages }
-                if let values = row["tool_calls"] {
+                if let function = row["function_call"] as? Object {
+                    guard legacy, role == "assistant", row.count == 3, function.count == 2,
+                          let name = function["name"] as? String, let args = function["arguments"] as? String else {
+                        throw Failure.messages
+                    }
+                    try schema.check([.init(id: "legacy_function_call", name: name, arguments: args, legacy: true)],
+                                     requireDeclarations: true)
+                    awaitingLegacy = name
+                } else if let values = row["tool_calls"] {
                     guard role == "assistant", row.count == 3, var calls = values as? [Object],
                           let first = calls.first?["id"] as? String else { throw Failure.messages }
                     let batch = try calls.map { call -> StoryToolCall in
@@ -131,12 +157,18 @@ public struct StoryHostAgentRequest: Sendable {
             }
             messages.append(row)
         }
-        guard outstanding.isEmpty else { throw Failure.messages }
+        guard outstanding.isEmpty, awaitingLegacy == nil else { throw Failure.messages }
         wire["messages"] = messages
-        let encoded = try StoryModelWire.encode(configuration: configuration,
-                                                body: JSONSerialization.data(withJSONObject: wire, options: .sortedKeys))
-        guard encoded.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        body = encoded
+        chat = try JSONSerialization.data(withJSONObject: wire, options: .sortedKeys)
+        let names = Set((declared.declared ?? []).compactMap { $0["name"] as? String })
+        policy = try StoryTurnToolPolicy(original: chat, final: chat, native: [], registered: names)
+        // A caller-owned tool cannot be dispatched from a partial argument.
+        // Keep its requested upstream mode but collect and validate the whole
+        // exchange before returning one sanitized message to this page.
+        adapter = try StoryTavernWireAdapter(configuration: configuration, chat: chat, history: history.wireHistory,
+                                             bufferReply: true)
+        guard adapter.body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
+        body = adapter.body
         self.history = history
         prefix = digest
         previousCallIDs = seen
@@ -164,6 +196,7 @@ public struct StoryHostAgentRequest: Sendable {
     /// through an upstream error body, response header set, or provider ID.
     func response(status: Int, mime: String, retryAfter: String?, data: Data) throws -> Response {
         guard (200...599).contains(status) else { throw StoryModelTransportError.unsupportedResponse }
+        guard status != 206 else { throw StoryModelTransportError.truncated }
         var envelope: Object = ["status": status]
         var next = history
         if let hint = StoryModelTransport.safeRetryAfter(retryAfter) { envelope["retryAfter"] = hint }
@@ -175,17 +208,26 @@ public struct StoryHostAgentRequest: Sendable {
                   let root = try JSONSerialization.jsonObject(with: data) as? Object, root["error"] == nil,
                   let choices = root["choices"] as? [Object], choices.count == 1, let choice = choices.first,
                   let message = choice["message"] as? Object, message["role"] as? String == "assistant",
-                  let end = choice["finish_reason"] as? String, ["stop", "tool_calls"].contains(end),
+                  let end = choice["finish_reason"] as? String, ["stop", "tool_calls", "function_call"].contains(end),
                   message["content"] == nil || message["content"] is NSNull || message["content"] is String,
-                  let request = try JSONSerialization.jsonObject(with: body) as? Object
+                  let request = try JSONSerialization.jsonObject(with: chat) as? Object
             else { throw StoryModelTransportError.malformed }
-            let result = try StoryVirtualResponseParser.validatedResponse(rawBody: raw, contentType: mime, allowsTools: true)
+            let result = try StoryVirtualResponseParser.validatedResponse(rawBody: raw, contentType: mime,
+                                                                             allowsTools: true, includeReasoning: false)
             let calls = result.toolCalls.map(\.wireCall)
             let text = message["content"] as? String ?? ""
             var clean: Object = ["role": "assistant", "content": text]
-            if let first = calls.first {
-                guard !first.legacy, end == "tool_calls" else { throw StoryModelTransportError.unsupportedTools }
-                try StoryChatToolWire(request).check(calls, requireDeclarations: true)
+            // resolve validates the complete batch against the reviewed request
+            // before returning any calls to the independent page.
+            let decision = try policy.resolve(result, trace: StoryRequestTrace.current)
+            guard !decision.textOnly else { throw StoryModelTransportError.unsupportedTools }
+            if let first = calls.first, first.legacy {
+                guard end == "function_call", calls.count == 1, try StoryChatToolWire(request).legacy else {
+                    throw StoryModelTransportError.unsupportedTools
+                }
+                clean["function_call"] = ["name": first.name, "arguments": first.arguments]
+            } else if let first = calls.first {
+                guard end == "tool_calls" else { throw StoryModelTransportError.unsupportedTools }
                 // The shared parser can join fragments by index for SSE.
                 // Independent JSON must have one complete record per call.
                 guard let received = message["tool_calls"] as? [Object], received.count == calls.count else {
@@ -205,7 +247,7 @@ public struct StoryHostAgentRequest: Sendable {
                     signatures[call.id] = call.thoughtSignature
                     return ["id": call.id, "type": "function", "function": ["name": call.name, "arguments": call.arguments]]
                 }
-                if !signatures.isEmpty {
+                if !signatures.isEmpty || history.configuration.runtime.protocolSettings.kind == .gemini {
                     next.batches[first.id] = Seal(prefix: try Self.extend(prefix, with: clean), signatures: signatures)
                 }
             } else {
@@ -217,17 +259,22 @@ public struct StoryHostAgentRequest: Sendable {
             envelope["body"] = ["choices": [output]]
         }
         let json = try JSONSerialization.data(withJSONObject: envelope, options: .sortedKeys)
-        return Response(json: String(decoding: json, as: UTF8.self), continuation: next)
+        return Response(status: status, json: String(decoding: json, as: UTF8.self), continuation: next)
     }
 
     public func sendAfterReview() async throws -> Response {
         try Task.checkCancellation()
         let buffer = Buffer()
-        try await StoryModelTransport.streamRawExchange(
-            configuration: history.configuration, body: body,
-            onHTTPHeaders: { status, type, retry in await buffer.headers(status, type, retry) },
-            onChunk: { part in await buffer.append(part) }
-        )
+        do {
+            try await StoryModelTransport.streamTavernExchange(
+                adapter,
+                onHTTPHeaders: { status, type, retry in await buffer.headers(status, type, retry) },
+                onChunk: { part in await buffer.append(part) }
+            )
+        } catch StoryModelTransportError.http {
+            // Non-chat exchanges throw after the header callback. Use that
+            // same response to return just the status and safe retry hint.
+        }
         try Task.checkCancellation()
         return try await buffer.finish(self)
     }

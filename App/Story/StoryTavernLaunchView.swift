@@ -162,6 +162,7 @@ struct StoryTavernLaunchView: View {
             .accessibilityIdentifier("story.config.card.greetingPicker")
             if greetingID == "custom" {
                 TextField("输入开场，支持 {{char}} 和 {{user}}", text: $customGreeting, axis: .vertical)
+                    .accessibilityIdentifier("story.tavern.customGreeting")
             }
             if let opening {
                 StoryGreetingPreview(appearance: appearance, speaker: cast.speaker?.card.promptName ?? "执笔者",

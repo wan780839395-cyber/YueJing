@@ -15,7 +15,7 @@ function equal(value,expected,note) {
 }
 async function reject(promise,pattern) {await assert.rejects(promise,pattern);checks++;}
 let syntheticRequests=0;
-async function page({binding,profiles=[],manual=false,review,mainApi='openai'}={}) {
+async function page({binding,profiles=[],manual=false,review,mainApi='openai',presetName=''}={}) {
   const events=[],calls=[],notices=[],hooks=new Map();
   const eventSource={
     on(key,fn){hooks.set(key,fn);},
@@ -46,7 +46,7 @@ async function page({binding,profiles=[],manual=false,review,mainApi='openai'}={
     Image:class {set src(url){assert.match(url,/^data:image\//);this.width=1024;this.height=512;this.onload();}},
     toastr:{error:message=>notices.push(message)},
     __stScriptModule:{},__stOpenAIModule:{oai_settings:state},__stEventSource:eventSource,
-    SillyTavern:{getContext:()=>context},TavernHelper:{getVariables:()=>({}),replaceVariables:()=>assert.fail('storage write')}};
+    SillyTavern:{getContext:()=>context},TavernHelper:{getLoadedPresetName:()=>presetName,getVariables:()=>({}),replaceVariables:()=>assert.fail('storage write')}};
   sandbox.window=sandbox;
   vm.createContext(sandbox);
   runtime.runInContext(sandbox);
@@ -288,6 +288,8 @@ stops.addEphemeralStoppingString('END');
 equal(stops.getCustomStoppingStrings(),['Lee','END'],'expanded permanent plus unique ephemeral');
 equal(stops.getCustomStoppingStrings(1),['Lee'],'caller-specified stop limit');
 const params=openai.createGenerationParameters(state,state.model,'normal',plain);
+const sampled=openai.createGenerationParameters({...state,min_p:0.13,top_a_openai:0.42},state.model,'normal',plain);
+equal([sampled.generate_data.min_p,sampled.generate_data.top_a],[0.13,0.42],'preserve preset sampling aliases');
 equal(params.generate_data.stop,['Lee','END'],'stops used in prepared request');
 check(!params.stream && !params.canMultiSwipe && !params.generate_data.headers,'no unreviewed transport metadata');
 const second=await page();
@@ -432,6 +434,51 @@ const profiles=[
   {id:'first',model:'mock',name:'A',role:'chat',endpoint:'https://not-projected.invalid'},
   {id:'second',model:'mock',name:'B',role:'summary'},{id:'other',model:'mock',name:'C',role:'chat'}
 ];
+// This is a source check on the Swift projection, plus a live exercise of the embedded JS.
+// Only the matching WebKit test imports, serializes and builds the final native request.
+{
+  const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8');
+  const projection=read('App/Story/StoryGameplayEnhancementSheets.swift')
+    .split('let samplers:')[1].split('for (name, alias, fallback)')[0];
+  const names=[...projection.matchAll(/\("(\w+)",\s*(?:"(\w+)"|nil),/g)].map(([,key,alias])=>[key,alias]);
+  const parser=read('Sources/ReaderDomain/StoryPresetParser.swift').split('enum StoryPresetSampling {')[1].split('static func supports')[0];
+  const recognized=[...parser.matchAll(/"(\w+)":/g)].map(([,key])=>key).filter(key=>key!=='max_tokens');
+  equal(names.map(([key])=>key).sort(),recognized.sort(),'all non-budget samplers must reach the page');
+  const input=JSON.parse(read('Tests/YueJingHostTests/StoryTavernBrowserTests.swift').split('let samplerPreset = #"""')[1].split('"""#')[0]);
+  for(const selected of [binding,textBinding]) {
+    const text=selected.kind==='text';
+    const p=await page({binding:selected,profiles,manual:text,presetName:input.name});
+    const c=p.api, service=c.ConnectionManagerRequestService;
+    for(const [key,alias] of names) {
+      if(input.custom_exclude_body===key || input[key]==null)continue;
+      p.state[key]=input[key];
+      if(alias)p.state[alias]=input[key];
+    }
+    p.state.openai_max_tokens=input.openai_max_tokens;
+    const before=structuredClone(p.state);
+    await service.sendRequest(selected.id,plain);
+    const opts={presetName:input.name};
+    if(text)await c.TextCompletionService.processRequest({prompt:plain,min_p:0.21,max_new_tokens:31,stopping_strings:['end']},opts);
+    else await c.ChatCompletionService.processRequest({messages:plain,min_p:0.21,max_completion_tokens:31},opts);
+    await c.generateRawData({prompt:'ask',api:text?'textgenerationwebui':'openai'});
+    await service.sendRequest(selected.id,plain,undefined,{includePreset:false});
+    equal(p.calls.length,4,'one request per explicit call');
+    const parameters=p.calls.map(item=>item.payload.parameters);
+    for(const [index,values] of parameters.slice(0,3).entries()) {
+      equal([values.min_p,values.top_a,values.repetition_penalty,values.seed,values.top_k,values.temperature],
+        [index===1?0.21:0.13,0,1.06,0,17,0.4],'inherited, overridden and zero values '+selected.kind+' '+index);
+      check(!('presence_penalty' in values) && !JSON.stringify(values).includes('NOT_PROJECTED'),'excluded and private fields');
+    }
+    equal(parameters[3],{model:'mock'},'opting out omits all inherited values');
+    check(parameters[0].max_tokens===96 && parameters[2].max_tokens===96,'original output limit');
+    if(text)equal([parameters[1].max_tokens,parameters[1].stop],[31,['end']],'explicit text aliases replace inherited controls');
+    else check(parameters[1].max_completion_tokens===31 && !('max_tokens' in parameters[1]),'explicit chat length');
+    equal(p.state,before,'an override never edits the current preset');
+    await reject(c.ChatCompletionService.processRequest({messages:plain},{presetName:'different'}),/Preset/);
+    check(p.calls.length===4,'unavailable preset not sent');
+  }
+}
+
 const chat=await page({binding,profiles});
 const chatAPI=chat.api, managerService=chatAPI.ConnectionManagerRequestService;
 const [selected]=managerService.getSupportedProfiles();
@@ -516,7 +563,7 @@ await reject(textService.sendRequest({...request,max_new_tokens:58}),/Conflictin
 await reject(textService.sendRequest({...request,stop:['x'],stopping_strings:['y']}),/Conflicting stop/);
 await reject(textService.sendRequest({...request,api_server:'https://other.invalid'}),/server override/);
 await reject(textService.sendRequest({...request,api_type:'ollama'}),/text profile/);
-await reject(textService.sendRequest({...request,min_p:0.5}),/Unsupported/);
+await reject(textService.sendRequest({...request,unsupported_sampling_field:0.5}),/Unsupported/);
 await reject(textService.sendRequest({...request,model:'other'}),/conflicts/);
 await reject(textService.sendRequest({...request,prompt:''}),/exact text/);
 await reject(textService.processRequest({prompt:plain},{instructName:'unknown'}),/Instruct preset/);
@@ -524,8 +571,8 @@ await reject(textService.processRequest({prompt:plain},{presetName:'unknown'}),/
 await reject(textService.processRequest({prompt:[{...plain[0],image:'x'}]}),/text messages/);
 await reject(textManager.sendRequest('first','ask',25),/not bound/);
 check(!textPage.calls.length,'no fallback to unrelated text services or other configured profiles');
-equal(await textService.sendRequest(request),{content:'first last',reasoning:''},'raw text reply extraction');
-equal(textPage.calls[0].payload,{type:'generateRaw',parameters:{model:'mock',max_tokens:59},scope:'preset',taskID:'',
+equal(await textService.sendRequest({...request,min_p:0.5,top_a:0}),{content:'first last',reasoning:''},'raw text reply extraction');
+equal(textPage.calls[0].payload,{type:'generateRaw',parameters:{model:'mock',max_tokens:59,min_p:0.5,top_a:0},scope:'preset',taskID:'',
   prompt:exactText,textCompletion:true,modelBinding:textBinding},'literal preformatted prompt with no chat wrapper');
 const multi=[{role:'system',content:'system'},...plain];
 const response=await textService.processRequest({prompt:multi,stopping_strings:['end']},{},false);

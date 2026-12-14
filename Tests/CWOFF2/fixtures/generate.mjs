@@ -12,21 +12,25 @@ const zeros = n => Buffer.alloc(n);
 const words = (...v) => cat(...v.map(x => bytes(x >> 8, x)));
 const longs = (...v) => cat(...v.map(x => words(x >>> 16, x)));
 const pad = b => cat(b, zeros((-b.length) & 3));
-const rect = words(10, 20, 90, 100);
-const moved = words(110, 60, 190, 140);
+const moved = wide => wide ? words(110, 60, 446, 396) : words(110, 60, 190, 140);
 const component = words(3, 1, 100, 40); // word-sized XY translation of glyph 1
 
-function truetype() {
+function truetype(wide) {
   // One unhinted, on-curve rectangle, then its translated component.
-  const simple = pad(cat(words(1), rect, words(3, 0), bytes(55, 53, 51, 21, 10, 80, 20, 80, 80)));
-  const glyf = cat(simple, pad(cat(words(-1), moved, component)));
+  const rect = wide ? words(10, 20, 346, 356) : words(10, 20, 90, 100);
+  // Side 336 requires signed 16-bit deltas on both axes, including a negative Y.
+  const points = wide ? cat(bytes(55, 17, 33, 17, 10), words(336), bytes(20), words(336, -336))
+                      : bytes(55, 53, 51, 21, 10, 80, 20, 80, 80);
+  const simple = pad(cat(words(1), rect, words(3, 0), points));
+  const glyf = cat(simple, pad(cat(words(-1), moved(wide), component)));
   return { glyf, loca: words(0, 0, simple.length / 2, glyf.length / 2) };
 }
 
-function transformedGlyf() {
+function transformedGlyf(wide) {
   // Seven WOFF2 streams; empty .notdef, four triplets, one component.
-  const streams = [words(0, 1, -1), bytes(4), bytes(27, 1, 11, 0),
-    bytes(0x93, 80, 80, 80, 0), component, cat(bytes(0x20, 0, 0, 0), moved), zeros(0)];
+  const flags = wide ? bytes(27, 3, 13, 2) : bytes(27, 1, 11, 0);
+  const streams = [words(0, 1, -1), bytes(4), flags,
+    bytes(0x93, 80, 80, 80, 0), component, cat(bytes(0x20, 0, 0, 0), moved(wide)), zeros(0)];
   return cat(words(0, 0, 3, 0), longs(...streams.map(s => s.length)), ...streams);
 }
 
@@ -63,13 +67,14 @@ function names() {
   return cat(words(0, values.length, 6 + 12 * values.length), ...records, ...strings);
 }
 
-function tables(otf) {
-  const last = otf ? 65 : 66, right = otf ? 90 : 190, top = otf ? 100 : 140;
+function tables(otf, wide) {
+  const last = otf ? 65 : 66;
+  const [right, top] = otf ? [90, 100] : wide ? [446, 396] : [190, 140];
   const fmt4 = words(4, 32, 0, 4, 4, 1, 0, last, 0xffff, 0, 65, 0xffff, -64, 1, 0, 0);
   return {
     'head': cat(longs(0x10000, 0x10000, 0, 0x5f0f3cf5), words(0x803, 1000),
       longs(0, 3660681600, 0, 3660681600), words(10, 20, right, top, 0, 8, 2, 0, 0)),
-    'hhea': cat(longs(0x10000), words(800, -200, 0, 540, 10, otf ? 450 : 350, right,
+    'hhea': cat(longs(0x10000), words(800, -200, 0, 540, 10, 540 - right, right,
       1, 0, 0, 0, 0, 0, 0, 0, 2)),
     'maxp': otf ? cat(longs(0x5000), words(2)) : cat(longs(0x10000),
       words(3, 4, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1)),
@@ -79,7 +84,7 @@ function tables(otf) {
     'post': cat(longs(0x30000, 0), words(-75, 50), zeros(20)),
     'OS/2': cat(words(0, 540, 400, 5, 0, 650, 600, 0, 75, 650, 600, 0, 350, 50, 300, 0),
       zeros(10), longs(1, 0, 0, 0), ascii('YJFX'), words(0x40, 65, last, 800, -200, 0, 800, 200)),
-    ...(otf ? { 'CFF ': cff() } : truetype())
+    ...(otf ? { 'CFF ': cff() } : truetype(wide))
   };
 }
 
@@ -110,17 +115,17 @@ function base128(n) {
   return bytes(...v);
 }
 
-export const cases = ['tt-null', 'tt-glyf', 'tt-glyf-hmtx', 'tt-null-glyf-hmtx', 'otf-cff'];
+export const cases = ['tt-null', 'tt-glyf', 'tt-glyf-wide', 'tt-glyf-hmtx', 'tt-null-glyf-hmtx', 'otf-cff'];
 export function fixture(id) {
-  const otf = id === 'otf-cff', g = id === 'tt-glyf' || id === 'tt-glyf-hmtx', h = id.endsWith('-hmtx');
-  const t = tables(otf), flavor = otf ? ascii('OTTO') : longs(0x10000), original = sfnt(t, flavor);
+  const otf = id === 'otf-cff', wide = id === 'tt-glyf-wide', g = id.startsWith('tt-glyf'), h = id.endsWith('-hmtx');
+  const t = tables(otf, wide), flavor = otf ? ascii('OTTO') : longs(0x10000), original = sfnt(t, flavor);
   const keys = ['cmap','head','hhea','hmtx','maxp','name','OS/2','post','cvt ','fpgm','glyf','loca','prep','CFF '];
   const tags = ['head','hhea','maxp',...(otf ? ['CFF '] : ['glyf','loca']),'hmtx','cmap','name','OS/2','post'];
   const dir = [], data = [];
   for (const tag of tags) {
     const outline = tag === 'glyf' || tag === 'loca';
     const version = outline ? (g ? 0 : 3) : (tag === 'hmtx' && h ? 1 : 0);
-    const x = outline && g ? (tag === 'glyf' ? transformedGlyf() : zeros(0)) :
+    const x = outline && g ? (tag === 'glyf' ? transformedGlyf(wide) : zeros(0)) :
       tag === 'hmtx' && h ? cat(bytes(3), words(400, 540)) : null;
     dir.push(bytes(version * 64 + keys.indexOf(tag)), base128(t[tag].length));
     if (x !== null) dir.push(base128(x.length));
@@ -144,7 +149,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const { original, woff, otf } = fixture(id);
       writeFileSync(join(dest, id + '.woff2'), woff);
       writeFileSync(join(dest, id + '.sfnt'), original);
-      verify(original, otf);
+      verify(original, otf, id === 'tt-glyf-wide');
       console.log(`PASS source ${id} (${woff.length} WOFF2 bytes)`);
     } catch (err) { console.error(`FAIL source ${id}`, err); process.exitCode = 1; }
   }

@@ -120,14 +120,19 @@ enum StoryGeminiTools {
         // Validate the entire batch before invoking even its first handler. Handler
         // implementations are supplied by this request, never by the model.
         let work = try calls.map { call -> (StoryBoundTool, Data) in
-            guard allowed.contains(call.name), advertised.contains(call.name),
-                  let handler = tools.first(where: { $0.name == call.name }) else {
+            guard allowed.contains(call.name), advertised.contains(call.name) else {
                 throw StoryModelTransportError.unsupportedTools
             }
+            let handler = try StoryBoundTool.resolve(call.name, in: tools)
             let data = Data(call.arguments.utf8)
-            guard (try? JSONSerialization.jsonObject(with: data)) is Object else { throw StoryModelTransportError.malformed }
+            guard let args = try? JSONSerialization.jsonObject(with: data) as? Object else { throw StoryModelTransportError.malformed }
+            let declaration = declarations.first { $0["name"] as? String == call.name }
+            guard StoryToolArgumentSchema.accepts(args, schema: declaration?["parametersJsonSchema"] ?? declaration?["parameters"]) else {
+                throw StoryModelTransportError.unsupportedTools
+            }
             return (handler, data)
         }
+        StoryRequestTrace.current?.tools(.native)
         contents.append(["role": "model", "parts": try parts.map { try $0.wireValue() }])
         var outputs: [Object] = []
         for (call, (tool, data)) in zip(calls, work) {

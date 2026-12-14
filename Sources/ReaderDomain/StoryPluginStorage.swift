@@ -186,7 +186,20 @@ public enum StoryDeclarativePluginStorage {
         return try encoder.encode(copy(left, enabled: false, source: nil)) == encoder.encode(copy(right, enabled: false, source: nil))
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    static var panelFixtureRoot: URL? {
+        let env = ProcessInfo.processInfo.environment
+        guard env["YUEJING_UI_TEST_V1"] == "pluginSettings", let raw = env["YUEJING_UI_TEST_SESSION"],
+              let id = UUID(uuidString: raw) else { return nil }
+        return FileManager.default.temporaryDirectory.appendingPathComponent("YueJing-UI-Fixtures", isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+    #endif
+
     public static func defaultDirectory() -> URL {
+        #if DEBUG && targetEnvironment(simulator)
+        if let panelFixtureRoot { return panelFixtureRoot.appendingPathComponent("Scripts", isDirectory: true) }
+        #endif
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("YueJing/StoryPlugins", isDirectory: true)
@@ -259,12 +272,26 @@ public enum StoryDeclarativePluginStorage {
     /// A leftover file never grants a declarative row execution rights. Preserve
     /// stored local choices during the old inline-to-disk migration.
     public static func loadAll(defaults: UserDefaults = .standard, directory: URL? = nil) -> [StoryDeclarativePluginSpec] {
+        load(defaults: defaults, directory: directory, enabledOnly: false, matching: nil)
+    }
+
+    /// A panel or turn only needs the enabled scripts. Filter the lightweight
+    /// declarations before opening files. Only a full load migrates old data.
+    public static func loadEnabled(matching id: String? = nil, defaults: UserDefaults = .standard,
+                                   directory: URL? = nil) -> [StoryDeclarativePluginSpec] {
+        load(defaults: defaults, directory: directory, enabledOnly: true, matching: id)
+    }
+
+    private static func load(defaults: UserDefaults, directory: URL?, enabledOnly: Bool,
+                             matching id: String?) -> [StoryDeclarativePluginSpec] {
         storageLock.lock(); defer { storageLock.unlock() }
         guard let data = defaults.data(forKey: defaultsKey),
               let decoded = try? JSONDecoder().decode([StoryDeclarativePluginSpec].self, from: data) else { return [] }
         let flags = defaults.dictionary(forKey: hasScriptMapKey) as? [String: Bool] ?? [:]
         var hasLegacy = false
-        let hydrated: [StoryDeclarativePluginSpec] = decoded.map { spec in
+        let hydrated: [StoryDeclarativePluginSpec] = decoded.compactMap { spec in
+            if enabledOnly && !spec.enabled { return nil }
+            if let id, id != spec.id { return nil }
             if source(spec) != nil {
                 hasLegacy = true
                 return spec
@@ -274,7 +301,7 @@ public enum StoryDeclarativePluginStorage {
             let diskScript = (try? Data(contentsOf: file)).flatMap { String(data: $0, encoding: .utf8) }
             return copy(spec, enabled: spec.enabled, source: diskScript)
         }
-        if hasLegacy {
+        if hasLegacy && !enabledOnly {
             // Only write legacy payloads. A failed read of an unrelated file
             // cannot erase it, and a failed migration leaves inline data intact.
             _ = saveAll(decoded, defaults: defaults, directory: directory)
@@ -615,6 +642,21 @@ public final class StoryPluginWebStorageStore: @unchecked Sendable {
             settings = store.loadExtensionSettingsJSONData()
         }
 
+        /// A warm document may outlive a different session's settings edit. Compare the
+        /// page's own baseline, including JSON types, before presenting it interactively.
+        public func isCurrent(in store: StoryPluginWebStorageStore = .shared) -> Bool {
+            store.lock.withLock {
+                do {
+                    guard storage == (try store.readStorage()) else { return false }
+                    let current = try store.readSettings()
+                    if current == settings { return true }
+                    return try StoryPluginWebStorageStore.equivalent(
+                        JSONSerialization.jsonObject(with: settings), JSONSerialization.jsonObject(with: current)
+                    )
+                } catch { return false }
+            }
+        }
+
         public mutating func saveStorage(_ next: [String: String], to store: StoryPluginWebStorageStore = .shared) -> Bool {
             guard store.replaceLocalStorage(next, matching: storage) else { return false }
             storage = next
@@ -686,6 +728,11 @@ public enum StoryPluginBundleStorage {
     public static let maxBundleBytes = StoryBuffer.maxBytes
 
     public static func defaultDirectory() -> URL {
+        #if DEBUG && targetEnvironment(simulator)
+        if let root = StoryDeclarativePluginStorage.panelFixtureRoot {
+            return root.appendingPathComponent("Bundles", isDirectory: true)
+        }
+        #endif
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("YueJing/StoryPluginBundles", isDirectory: true)

@@ -46,8 +46,14 @@ class PresetDependencyChecks(unittest.TestCase):
         self.assertTrue(sp["ToolBindings"]["A"]["code"] and sp["ToolBindings"]["A"]["form"])
         self.assertFalse(sp["OutputPreprocessing"]["consumeToolCalls"])
         self.assertEqual(len(data["extensions"]["regex_scripts"]), 3)
-        self.assertEqual(FIXTURES.count("@Test func "), 12)
-        for name in ["compressedNamesAreOptionalStaticEvidenceEvenForDisabledHelpers",
+        # Check the registered cases and the specific behaviours owned here.
+        # Adding a privacy regression should not break the dependency scan.
+        from task3_test_inventory import FILES
+        self.assertCountEqual(re.findall(r"@Test\s+func\s+(\w+)", FIXTURES),
+                              FILES["ReaderDomainTests/StoryPresetDependencyTests.swift"].split())
+        for name in ["configCopiesAreRemovedFromDormantAndActivePromptsButProseAndScriptsSurvive",
+                     "oldUploadMirrorIsCleanedOnDiskWithoutResettingOrderEditsOrOriginalFile",
+                     "compressedNamesAreOptionalStaticEvidenceEvenForDisabledHelpers",
                      "compressedInspectorRejectsNonUTF8TruncatedOrJoinedMembersAndDynamicSources",
                      "extensionMacroRegistrationsAreRecognizedAsHostReferences"]:
             self.assertIn("@Test func " + name, FIXTURES)

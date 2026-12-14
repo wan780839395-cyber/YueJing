@@ -40,6 +40,20 @@ private final class StoryWorldPanelState: ObservableObject {
     @Published var scene: StoryWorldSnapshot?
 }
 
+/// The gear opens the same queue as the world page, without fetching world
+/// history. Its settings owner only exists while this route is on the stack.
+@MainActor
+struct StoryWorldActivityPage: View {
+    let sessionID: UUID
+    let turn: Int
+    let appearance: LibraryAppearance
+    @StateObject private var state = StoryWorldPanelState()
+
+    var body: some View {
+        StoryWorldTaskList(sessionID: sessionID, turn: turn, settings: $state.settings, appearance: appearance)
+    }
+}
+
 @MainActor
 struct StoryWorldPanel: View {
     let sessionID: UUID
@@ -70,7 +84,8 @@ struct StoryWorldPanel: View {
                     events(service)
                     if let scene, settings.world { plans(scene, service:service) }
                 }
-                StoryWorldQueueSection(sessionID:sessionID, turn:max(scene?.turn ?? 0,currentSequence))
+                StoryWorldQueueSection(sessionID: sessionID, turn: max(scene?.turn ?? 0, currentSequence),
+                                       settings: $state.settings, appearance: appearance)
                 settingsLinks
             } else {
                 Section {
@@ -80,6 +95,7 @@ struct StoryWorldPanel: View {
                 }
             }
         }
+        .storyToolSurface(appearance)
         .navigationTitle("世界与场记")
         .navigationBarTitleDisplayMode(.inline)
         .tint(appearance.accent)
@@ -140,9 +156,10 @@ struct StoryWorldPanel: View {
     private func overview(_ value: StoryWorldSnapshot, service: LibraryService) -> some View {
         Section {
             VStack(alignment:.leading,spacing:8) {
-                Label(value.time.isEmpty ? value.elapsed : value.time,systemImage:"clock")
-                    .font(.headline)
-                    .accessibilityIdentifier("story.world.time")
+                StoryToolHeading(appearance: appearance, icon: "clock",
+                                 title: value.time.isEmpty ? value.elapsed : value.time,
+                                 detail: settings.enabled ? settings.activity.title + " · " + settings.strategy.title + "策略" : "世界与场记已关闭",
+                                 titleIdentifier: "story.world.time")
                 if !value.location.isEmpty { Label(value.location,systemImage:"mappin.and.ellipse") }
                 if !value.weather.isEmpty { Label(value.weather,systemImage:"cloud.sun") }
                 if !value.present.isEmpty { Label(value.present.joined(separator:"、"),systemImage:"person.2") }

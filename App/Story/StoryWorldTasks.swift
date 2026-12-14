@@ -381,12 +381,14 @@ private struct StoryWorldTaskFeed: ViewModifier {
 struct StoryWorldQueueSection: View {
     let sessionID: UUID
     let turn: Int
+    @Binding var settings: StoryWorldSettings
+    let appearance: LibraryAppearance
     @State private var report: StoryWorldTaskReport?
 
     var body: some View {
         Section {
             NavigationLink {
-                StoryWorldTaskList(sessionID:sessionID,turn:turn).id(sessionID)
+                StoryWorldTaskList(sessionID: sessionID, turn: turn, settings: $settings, appearance: appearance)
                     .id(sessionID)
             } label: {
                 summary
@@ -428,9 +430,11 @@ struct StoryWorldQueueSection: View {
     }
 }
 
-private struct StoryWorldTaskList: View {
+struct StoryWorldTaskList: View {
     let sessionID: UUID
     let turn: Int
+    @Binding var settings: StoryWorldSettings
+    let appearance: LibraryAppearance
     @Environment(\.storyWorldAccess) private var access
     @State private var report: StoryWorldTaskReport?
     @State private var retry: StoryPendingAssistance?
@@ -438,8 +442,11 @@ private struct StoryWorldTaskList: View {
     var body: some View {
         List {
             if access.service(for:sessionID) == nil {
-                Text("本局已切换，请返回当前故事查看。").foregroundStyle(.secondary)
+                Text(access.sessionID == sessionID && access.pure
+                     ? "本局使用纯酒馆模式。切换到阅境增强后，可在这里查看辅助任务、预算与模型。"
+                     : "本局已切换，请返回当前故事查看。").foregroundStyle(.secondary)
             } else if let report, report.sessionID == sessionID, report.turn == turn {
+                controls(report.status)
                 pendingSection(report.pending)
                 Section {
                     if report.status.entries.isEmpty {
@@ -453,12 +460,45 @@ private struct StoryWorldTaskList: View {
                 ProgressView("读取本局任务")
             }
         }
+        .storyToolSurface(appearance)
         .navigationTitle("任务与用量")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(StoryWorldTaskFeed(sessionID:sessionID, turn:turn, report:$report))
         .sheet(item:$retry) { item in
             StoryAssistanceRetrySheet(sessionID:sessionID, item:item)
         }
+    }
+
+    private func controls(_ status: StoryTaskScheduler.Snapshot) -> some View {
+        Section {
+            StoryToolHeading(appearance: appearance, icon: status.paused ? "pause.circle" : "chart.bar",
+                             title: status.paused ? "后台已暂停" : "进行中 \(status.running) · 排队 \(status.waiting)",
+                             detail: "本幕自动请求 · 文字 \(status.textAttempts) 次，图片 \(status.imageAttempts) 次")
+                .accessibilityIdentifier("story.activity.summary")
+            NavigationLink {
+                StoryWorldBudget(settings: $settings, appearance: appearance)
+            } label: {
+                HStack(spacing: 12) {
+                    StorySettingIcon(name: "slider.horizontal.3", appearance: appearance)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("请求策略与模型")
+                        Text("\(settings.strategy.title) · 自动辅助、每幕预算与重试")
+                            .font(.footnote).foregroundStyle(appearance.secondary)
+                    }
+                }
+                .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("story.activity.budget")
+            Button {
+                Task { await StoryTaskScheduler.shared.pause(!status.paused, sessionID: sessionID) }
+            } label: {
+                Label(status.paused ? "继续本局后台任务" : "暂停本局后台任务", systemImage: status.paused ? "play" : "pause")
+            }
+            .accessibilityIdentifier("story.activity.pause")
+        } footer: {
+            Text("暂停保留自动队列。已发请求会继续，正文与手动重试不受影响。")
+        }
+        .listRowBackground(appearance.surface)
     }
 
     @ViewBuilder

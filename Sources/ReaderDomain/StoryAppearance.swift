@@ -66,6 +66,45 @@ enum StoryAppearance {
             .trimmingCharacters(in: CharacterSet(charactersIn: ",，、;； ·").union(.whitespacesAndNewlines))
     }
 
+    // Older cards often stored wardrobe and props in their free-text face
+    // description. Strip those clauses only from the optional identity hint.
+    private static let wardrobeOrProp = try? NSRegularExpression(
+        pattern: #"身穿|身着|穿着|披着|衣着|佩戴|佩有|腰牌|肩章|随身携带|手持|\b(?:wears?|wearing|clad in|carrying|holding|badge|uniform)\b"#,
+        options: .caseInsensitive)
+
+    private static func faceTraits(_ sheet: StoryCharacterVisualSheet) -> String {
+        let parts = sheet.appearanceTokens.components(separatedBy: CharacterSet(charactersIn: ",，、。;；|·\n"))
+        let stable = parts.filter { clause in
+            let range = NSRange(clause.startIndex..., in: clause)
+            return wardrobeOrProp?.firstMatch(in: clause, range: range) == nil &&
+                   clothing?.firstMatch(in: clause, range: range) == nil
+        }
+        return identityTraits(stable.joined(separator: ", "), dossier: sheet.dossier, separateOutfit: true)
+    }
+
+    /// A direct shot keeps the prose verbatim. Drop conflicting traits from the
+    /// optional identity hint instead of replacing a word in dialogue or narration.
+    static func directIdentity(_ sheet: StoryCharacterVisualSheet, overriding local: Set<String>) -> String {
+        guard sheet.dossier.isKnown else { return "" }
+        var fields: [StoryPersonField] = [.gender, .species, .face, .body, .skin, .marks]
+        for field in [StoryPersonField.hairColor, .eyeColor, .apparentAge] where !local.contains(field.rawValue) {
+            fields.append(field)
+        }
+        var traits = [faceTraits(sheet)]
+        traits += fields.map { sheet.dossier[$0] }
+        var seen = Set<String>()
+        var result = [sheet.name]
+        for trait in traits {
+            var item = trait
+            for (field, regex) in rules where local.contains(field.rawValue) {
+                item = replace(regex, in: item, with: "")
+            }
+            item = item.trimmingCharacters(in: CharacterSet(charactersIn: ",，、;； ·").union(.whitespacesAndNewlines))
+            if !item.isEmpty, seen.insert(item).inserted { result.append(item) }
+        }
+        return result.joined(separator: " · ")
+    }
+
     static func description(of sheet: StoryCharacterVisualSheet, sceneCostume: Bool = false) -> String {
         let dossier = sheet.dossier
         guard dossier.isKnown else { return "" }
@@ -125,26 +164,69 @@ enum StoryAppearance {
         return try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }()
 
-    static func correct(_ text: String, matching sheets: [StoryCharacterVisualSheet]) -> String {
-        guard !sheets.isEmpty else { return text }
+    private struct Subject {
+        let id: UUID
+        let name: Range<String.Index>
+        let clause: Range<String.Index>
+    }
+
+    /// Resolve the boundaries once for every person in the shot. Both paths use
+    /// identical subject ownership, including adjectives preceding a name.
+    private static func subjects(in text: String, matching sheets: [StoryCharacterVisualSheet]) -> [Subject] {
+        guard !sheets.isEmpty else { return [] }
         let hits = StoryPeople.mentions(in: sheets, context: text)
-        let owners = Dictionary(sheets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let starts = hits.indices.map { index in
             let prior = index == 0 ? text.startIndex : hits[index - 1].range.upperBound
             return subjectStart(in: text, between: prior..<hits[index].range.lowerBound)
         }
-        var output = "", cursor = text.startIndex
-        for (index,hit) in hits.enumerated() {
-            guard let sheet = owners[hit.id], hit.range.lowerBound >= cursor else { continue }
+        var result = [Subject]()
+        var cursor = text.startIndex
+        for (index, hit) in hits.enumerated() {
+            guard hit.range.lowerBound >= cursor else { continue }
             let next = index+1 < hits.count ? starts[index+1] : text.endIndex
-            // Never rewrite a character's name, the next subject or the accompanying stranger.
             let tail = NSRange(hit.range.upperBound..<next, in: text)
             let boundary = subjectBoundary?.firstMatch(in: text, range: tail)
             let end = boundary.flatMap { Range($0.range, in: text)?.lowerBound } ?? next
-            output.append(contentsOf: text[cursor..<starts[index]])
-            output += describe(text[starts[index]..<hit.range.lowerBound], person: sheet)
-            output.append(contentsOf: text[hit.range])
-            output += describe(text[hit.range.upperBound..<end], person: sheet)
+            result.append(.init(id: hit.id, name: hit.range, clause: starts[index]..<end))
+            cursor = end
+        }
+        return result
+    }
+
+    static func directIdentities(in text: String, matching sheets: [StoryCharacterVisualSheet], viewpoint: UUID?) -> [String] {
+        guard !sheets.isEmpty else { return [] }
+        var changes = [UUID: Set<String>]()
+        if sheets.count == 1, let only = sheets.first {
+            changes[only.id] = Set(facets(in: text).keys)
+        } else {
+            var cast = sheets
+            if let viewpoint, let index = cast.firstIndex(where: { $0.id == viewpoint }) {
+                cast[index].aliases.append(contentsOf: ["你", "you"])
+            }
+            for subject in subjects(in: text, matching: cast) {
+                let left = text[subject.clause.lowerBound..<subject.name.lowerBound]
+                let right = text[subject.name.upperBound..<subject.clause.upperBound]
+                let local = facets(in: String(left) + " " + String(right))
+                changes[subject.id, default: []].formUnion(local.keys)
+            }
+        }
+        return sheets.map { sheet in
+            let role = sheet.id == viewpoint ? "叙述中的「你」 · " : ""
+            return role + directIdentity(sheet, overriding: changes[sheet.id] ?? [])
+        }
+    }
+
+    static func correct(_ text: String, matching sheets: [StoryCharacterVisualSheet]) -> String {
+        guard !sheets.isEmpty else { return text }
+        let owners = Dictionary(sheets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var output = "", cursor = text.startIndex
+        for subject in subjects(in: text, matching: sheets) {
+            guard let sheet = owners[subject.id] else { continue }
+            let start = subject.clause.lowerBound, end = subject.clause.upperBound
+            output.append(contentsOf: text[cursor..<start])
+            output += describe(text[start..<subject.name.lowerBound], person: sheet)
+            output.append(contentsOf: text[subject.name])
+            output += describe(text[subject.name.upperBound..<end], person: sheet)
             cursor = end
         }
         output.append(contentsOf: text[cursor...])

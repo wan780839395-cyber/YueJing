@@ -221,6 +221,18 @@ eq(ctx.ModuleWorkerWrapper,w.__stMutexModule.SimpleMutex,'legacy mutex name');
   const disabled={tool_choice:'none'};
   await T.registerFunctionToolsOpenAI(disabled);
   check(!disabled.tools,'explicit choice none');
+  const target={tools:[{type:'function',function:{name:'already'}}],tool_choice:{type:'function',function:{name:'already'}}};
+  await T.registerFunctionToolsOpenAI(target);
+  await T.registerFunctionToolsOpenAI(target);
+  eq(plain(target.tools).map(t=>t.function.name),['already','greet','legacy'],'keep pre-existing tools once');
+  eq(target.tool_choice.function.name,'already','keep explicit choices');
+  const old={functions:[{name:'already'}],function_call:{name:'legacy'}};
+  await T.registerFunctionToolsOpenAI(old);
+  eq(plain(old.functions).map(t=>t.name),['already','greet','legacy'],'add helpers in legacy shape');
+  check(!old.tools && !old.tool_choice && old.function_call.name==='legacy','legacy choice preserved');
+  const oldReply=await T.invokeFunctionTools({message:{function_call:{name:'legacy',arguments:'{}'}}});
+  eq(oldReply.invocations[0].result,'ok','legacy reply handled once');
+  await assert.rejects(T.registerFunctionToolsOpenAI({tools:[],function_call:'auto'}),/Mixed tool protocols/);total++;
   for(const kind of ['quiet','impersonate','continue'])check(!ctx.canPerformToolCalls(kind),kind+' disabled');
   check(ctx.canPerformToolCalls('normal') && !T.canPerformToolCalls('normal',{function_calling:false}),'tool settings');
   const chunks=[];
@@ -244,6 +256,70 @@ eq(ctx.ModuleWorkerWrapper,w.__stMutexModule.SimpleMutex,'legacy mutex name');
   T.parseToolCalls(other,{index:0,delta:{partial_json:'{"name":"B"}'}});
   eq((await T.invokeFunctionTools(other)).invocations[0].result,'{"hello":"B"}','structured provider deltas');
   eq(invoked,['Anne','B'],'malformed calls stay uninvoked');
+  const badBatch=await T.invokeFunctionTools({message:{tool_calls:[
+    {id:'x',function:{name:'greet',arguments:'{"name":"no"}'}},
+    {id:'y',function:{name:'notThere',arguments:'{}'}}]}});
+  check(badBatch.errors.length===2 && invoked.length===2,'one unknown handler prevents partial callbacks');
+  check(quiet.errors.length===1,'stealth does not grant access to a disabled handler');
+  for(const later of [{id:'y',function:{name:'hidden',arguments:'{}'}},{id:'y',function:{arguments:'{}'}},
+    {id:'x',function:{name:'legacy',arguments:'{}'}},{id:'y',function:{name:'greet',arguments:'{'}},null]) {
+    const checked=await T.invokeFunctionTools({message:{tool_calls:[
+      {id:'x',function:{name:'greet',arguments:'{"name":"no"}'}},later]}});
+    check(checked.errors.length>0 && invoked.length===2,'preflight all calls before invoking any handler');
+  }
+  // A valid earlier operation must not run if a later edit targets an invalid character.
+  const changes=[];
+  T.registerFunctionTool({name:'rename_card',parameters:{type:'object',required:['person'],properties:{
+    person:{$ref:'#/$defs/actor'},note:{type:['null','string'],minLength:1},mode:{enum:[true,'keep']}},
+    $defs:{actor:{type:'object',required:['ids'],additionalProperties:false,properties:{
+      ids:{type:'array',minItems:1,uniqueItems:true,items:{type:'integer',minimum:1,exclusiveMaximum:9}}}}},
+    'x-provider-note':'kept'},action:args=>{changes.push(args);return 'done';}});
+  const good={person:{ids:[1,8]},mode:true,note:null,custom:true};
+  const call=(id,params)=>({id,function:{name:'rename_card',arguments:JSON.stringify(params)}});
+  for(const later of [{person:{}},{person:{ids:[]}},{person:{ids:[1,1]}},{person:{ids:[1,9]}},{person:{ids:[0]}},
+    {person:{ids:[true]}},{person:{ids:[1,'2']}},{person:{ids:[2],other:true}},{...good,mode:1},{...good,note:''}]) {
+    const failed=await T.invokeFunctionTools({message:{tool_calls:[call('one',good),call('two',later)]}});
+    check(failed.errors.length===2 && !changes.length,'all nested arguments checked before the first action');
+  }
+  check((await T.invokeFunctionTool('rename_card',{person:{}})).message==='Invalid tool arguments' &&
+    !changes.length,'single call uses the registered schema');
+  const valid=await T.invokeFunctionTools({message:{tool_calls:[call('one',good),call('two',{person:{ids:[2]},mode:'keep'})]}});
+  check(!valid.errors.length && changes.length===2 && changes[0].custom && changes[0].note===null,'valid extensible batch and optional fields');
+  const formEdits=[];
+  T.registerFunctionTool('field_editor','local row',[{name:'cast',type:'array',required:true,
+    privateEditorValue:'local only',uniqueItems:true,items:{type:'object',properties:{id:{type:'integer'}}}}],
+    args=>{formEdits.push(args.cast.length);return 'ok';});
+  const formWire=T.tools.find(x=>x.name==='field_editor').toFunctionOpenAI();
+  check(!JSON.stringify(formWire).includes('local only') && formWire.function.parameters.required[0]==='cast',
+    'legacy editor metadata never joins the wire');
+  for(const cast of [[{id:1,title:'one'},{title:'one',id:1}],[{id:1},{id:'2'}]]) {
+    check((await T.invokeFunctionTool('field_editor',{cast})).message==='Invalid tool arguments' && !formEdits.length,
+      'the local form enforces nested constraints even with its compact wire shape');
+  }
+  const ensemble=Array.from({length:4096},(_,id)=>({id}));
+  check(await T.invokeFunctionTool('field_editor',{cast:ensemble})==='ok' && formEdits[0]===ensemble.length,
+    'a large valid distinct array is passed intact');
+  // A generated declaration can point through many shallow definitions.
+  // Keep constraints on the referring field and on the final target.
+  const defs={}, chainCalls=[];
+  for(let i=0;i<4096;i++)defs['v'+i]=i===4095?{type:'integer',maximum:5}:{$ref:'#/$defs/v'+(i+1)};
+  T.registerFunctionTool({name:'linked_value',parameters:{type:'object',required:['v'],
+    properties:{v:{$ref:'#/$defs/v0',minimum:2}},$defs:defs},
+    action:args=>{chainCalls.push(args.v);return 'accepted';}});
+  for(const v of [1,6,3.5]) {
+    check((await T.invokeFunctionTool('linked_value',{v})).message==='Invalid tool arguments' && !chainCalls.length,
+      'linked parameter checks both endpoints before dispatch');
+  }
+  check(await T.invokeFunctionTool('linked_value',{v:3})==='accepted' && chainCalls.join()==='3',
+    'a valid linked parameter reaches its handler once');
+  T.registerFunctionTool({name:'recursive_alias',parameters:{properties:{v:{$ref:'#/$defs/one'}},
+    $defs:{one:{$ref:'#/$defs/two'},two:{$ref:'#/$defs/one'}}},
+    action:()=>{chainCalls.push(0);return 'wrong';}});
+  check((await T.invokeFunctionTool('recursive_alias',{v:3})).message==='Invalid tool arguments' && chainCalls.join()==='3',
+    'a cycle at the same value cannot reach an action');
+  T.registerFunctionTool('greet','duplicate',[],()=>invoked.push('wrong'));
+  check((await T.invokeFunctionTool('greet','{}')).message==='Tool unavailable' && invoked.length===2,
+    'direct tool manager also refuses conflicting registrations');
   check(T.unregisterFunctionTool('greet') && !ctx.getFunctionTools().find(t=>t.name==='greet'),'unregister');
   const off=page({config:{toolMode:false}}).context;
   off.registerFunctionTool({name:'test',action:()=>{throw Error('should never run');}});

@@ -29,11 +29,15 @@ enum StoryPortraitWork {
 
     static func visuals(_ sessionID: UUID, name: String, profile: StoryCharacterProfile?) async -> (StoryWorldVisualProfile, [Sheet]) {
         let saved = Store.load(sessionID: sessionID)
+        return (StoryWorldVisualStore.load(sessionID: sessionID),
+                visibleVisuals(saved, sessionID: sessionID, name: name, profile: profile))
+    }
+
+    static func visibleVisuals(_ saved: [Sheet], sessionID: UUID, name: String, profile: StoryCharacterProfile?) -> [Sheet] {
         let persona = profile?.cast?.activePersona
         let owner = persona.flatMap { $0.usesCharacterProfile ? nil : $0.id }
             ?? StoryPeople.primaryOwnerID(sessionID: sessionID, name: name, profile: profile, sheets: saved)
-        return (StoryWorldVisualStore.load(sessionID: sessionID),
-                saved.filter { $0.dossier.isKnown && (!$0.isProtagonist || $0.id == owner) })
+        return StoryPeople.visible(saved).filter { !$0.isProtagonist || $0.id == owner }
     }
 
     static func saveEdit(_ edited: Sheet, replacing old: Sheet?, sessionID: UUID,

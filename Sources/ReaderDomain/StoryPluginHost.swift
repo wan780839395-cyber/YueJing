@@ -341,11 +341,13 @@ struct StoryPluginHost: Sendable {
               function["description"] == nil || function["description"] is String else { throw StoryGenerationError.unsupported }
         let schema = function["parameters"] ?? ["type": "object"]
         guard let object = schema as? [String: Any], object["type"] as? String == "object" else { throw StoryGenerationError.unsupported }
-        return StoryModelTool(name: name, description: function["description"] as? String ?? "",
-                              parameters: try JSONSerialization.data(withJSONObject: object)) { _ in
+        var tool = StoryModelTool(name: name, description: function["description"] as? String ?? "",
+                                  parameters: try JSONSerialization.data(withJSONObject: object)) { _ in
             guard acknowledge else { throw StoryToolExecutionError.missingHandler }
             return #"{"status":"acknowledged","executed":false}"#
         }
+        tool.hasHandler = acknowledge
+        return tool
     }
 
     func beforePromptBuild(sessionID: UUID, action: String, plugins: [any StoryNativePlugin],

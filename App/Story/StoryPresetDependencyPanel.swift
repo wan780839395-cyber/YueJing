@@ -132,7 +132,7 @@ struct StoryPresetDependencyPanel: View {
                 Text("循环任务\(status(master)) · 工具调用\(status(toolMode)) · 虚拟请求桥\(status(bridge && !bypass))")
                 Text("外部联网\(status(external)) · 块渲染\(status(render)) · 交互桥\(status(interactive))")
                 Text("在剧场的「扩展与循环任务 → 预设任务」调整开关、模型和自动调用授权。已选模型仍需在本机有效。")
-                Text("在酒馆工坊检查工具调用模式和网络桥。此处的请求与输出脚本依赖聊天补全的虚拟请求链。")
+                Text("在酒馆工坊检查网络桥和工具权限。脚本可通过聊天接口处理请求。文本补全不支持工具，其他参数以所选模型协议能表达的内容为准。")
                 Text("提示词可在下方的条目列表修正。剧场「本局剧情与推进 → 本局记忆」可预览单幕补记或一键批量整理待补记幕次。此操作不会重建第三方脚本的私有存档。")
             }
             .font(.caption).foregroundStyle(appearance.secondary).padding(.top, 6)

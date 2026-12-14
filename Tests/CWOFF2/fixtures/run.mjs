@@ -15,7 +15,8 @@ for (const id of cases) {
   let stage = 'generate';
   try {
     const { woff, otf, original } = fixture(id), input = `${id}.woff2`, output = `${id}.sfnt`;
-    const expected = verify(original, otf);
+    const wide = id === 'tt-glyf-wide';
+    const expected = verify(original, otf, wide);
     writeFileSync(join(dir, input), woff, { flag: 'wx' });
     stage = 'decode';
     const fd = openSync(join(dir, `${id}.log`), 'wx');
@@ -29,10 +30,10 @@ for (const id of cases) {
     stage = 'oracle';
     const file = join(dir, output);
     assert(statSync(file).size <= 65536, 'unexpected output size for this tiny fixture');
-    const actual = verify(readFileSync(file), otf);
+    const actual = verify(readFileSync(file), otf, wide);
     for (const tag of Object.keys(expected)) {
       // Reconstructed glyf encoding and offsets need not be byte-identical.
-      if ((id === 'tt-glyf' || id === 'tt-glyf-hmtx') && (tag === 'glyf' || tag === 'loca')) continue;
+      if (id.startsWith('tt-glyf') && (tag === 'glyf' || tag === 'loca')) continue;
       if (tag === 'head') {
         assert(actual.head.subarray(0,8).equals(expected.head.subarray(0,8)) &&
           actual.head.subarray(12).equals(expected.head.subarray(12)), 'head (except adjustment)');

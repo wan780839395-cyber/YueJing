@@ -331,6 +331,46 @@ await assert.rejects(runtime.processReply('',[{id:'other',name:'unknown',argumen
 }
 verify(calls.length===2,'no model round from tool completion or unsupported call');
 verify(await box.XBTasks.setProps('missing',{})===false,'unknown props target');
+{
+  let actions=0;
+  const old=settings.processors.FinalRequestProcessing.script;
+  const cfg=settings.processors.OutputPreprocessing;
+  const formatter=cfg.toolCallFormatter.script;
+  const ctx=box.getContext();
+  const one={name:'pulse',parameters:{type:'object'},action:()=>{actions++;return 'live';}};
+  ctx.registerFunctionTool(one);
+  ctx.registerFunctionTool({name:'sleepy',shouldRegister:async()=>false,action:()=>{actions++;}});
+  const active=runtime.newReply();
+  await runtime.prepareRequest({messages:[{role:'user',content:'go'}]},active);
+  verify(active.tools.has('pulse') && !active.tools.has('sleepy'),'only live registrations are frozen');
+  const good={id:'a',name:'pulse',arguments:'{}'};
+  await assert.rejects(runtime.processReply('',[good,{id:'b',name:'sleepy',arguments:'{}'}],[],active));
+  await assert.rejects(runtime.processReply('',[good,{...good,id:'b',arguments:'{'}],[],active));
+  await assert.rejects(runtime.processReply('',[good,good],[],active));
+  verify(actions===0,'bad later call or duplicate id prevents the first action');
+  await runtime.processReply('',[good],[],active);
+  await assert.rejects(runtime.processReply('',[good],[],active));
+  verify(actions===1,'a duplicate delivery cannot invoke the callback twice');
+  ctx.registerFunctionTool({...one,action:()=>actions+=10});
+  const conflict=runtime.newReply();
+  await runtime.prepareRequest({messages:[{role:'user',content:'go'}]},conflict);
+  await assert.rejects(runtime.processReply('',[good],[],conflict));
+  verify(conflict.conflicts.has('pulse') && !conflict.tools.has('pulse') && actions===1,
+    'two handlers with one name cannot silently replace one another');
+  ctx.unregisterFunctionTool('pulse');
+  ctx.unregisterFunctionTool('sleepy');
+  settings.processors.FinalRequestProcessing.script='request.tools.push({type:"function",function:{name:"caption",parameters:{type:"object",properties:{line:{type:"string"}},required:["line"]}}});return request;';
+  cfg.toolCallFormatter.script='return tool_calls[0].args.line;';
+  const pure=runtime.newReply();
+  await runtime.prepareRequest({messages:[{role:'user',content:'go'}]},pure);
+  const wrapper={id:'cover',name:'caption',arguments:'{"line":"Story"}'};
+  await assert.rejects(runtime.processReply('',[wrapper],[],pure));
+  const printed=await runtime.processReply('',[wrapper],[],pure,['caption']);
+  verify(printed.text==='Story#1' && printed.handled.join()==='cover' && actions===1,
+    'a local formatter can explicitly consume a text wrapper without registering a tool action');
+  settings.processors.FinalRequestProcessing.script=old;
+  cfg.toolCallFormatter.script=formatter;
+}
 settings.processors.FinalRequestProcessing.script='throw new Error("private text")';
 await assert.rejects(runtime.prepareRequest({messages:[{role:'user',content:'trigger'}]}), /Request processor failed/);
 verify(!JSON.stringify(posts).includes('private text') && posts.some(p=>p.kind==='request'),'error receipt never includes source error');
@@ -510,7 +550,8 @@ for(const manual of [false,true]){
   const greeting={turn_id:'session',sequence:0,role:'assistant',mes:'greeting',message:'greeting'};
   for(const program of pageProgram(manual?'StoryGameplayEnhancementSheets':'StoryPersistentWebHost',manual,{chatPayload:[greeting],metadataPayload:metadata,
     oaiSettingsPayload:{openai_max_context:8192,openai_max_tokens:512,model:'fixture',openai_model:'fixture',
-      chat_completion_source:'openai',temp_openai:0,top_p_openai:0.8}})){
+      chat_completion_source:'openai',temp_openai:0,top_p_openai:0.8,
+      min_p:0.06,top_a_openai:0,repetition_penalty_openai:1.03,seed:-1}})){
     await new vm.Script(program,{filename:manual?'manual-host.js':'resident-host.js'}).runInContext(page);
   }
   verify(typeof page.__yjRuntime?.runTask==='function' && !!page.XBTasks.find('track'),'shared runtime installed');
@@ -1363,7 +1404,7 @@ for(const manual of [false,true]){
       [agentRoute,{...agentOptions,headers:{'X-YueJing-Virtual-Turn':'turn-test'}}],
       [agentRoute,{...agentOptions,body:'{"stream":false,"n":1}'}],
       [agentRoute,{...agentOptions,method:'GET'}]])await assert.rejects(page.fetch(url,opts));
-    verify(!agentCalls().length,'only exact, unowned, non-streaming agent POST can request a separate confirmation');
+    verify(!agentCalls().length,'only the exact, unowned agent POST can request a separate confirmation');
     const agentResult=page.fetch(agentRoute,agentOptions);
     const agentID=agentCalls().at(-1)?.callId;
     verify(agentCalls().length===1 && agentID && agentCalls()[0].body===agentOptions.body &&
@@ -1394,6 +1435,74 @@ for(const manual of [false,true]){
       role:'assistant',content:'',tool_calls:[{id:'own',type:'function',function:{name:'list_books',arguments:'{}'}}]}}]}},null);
     verify((await (await ordinaryReply).json()).choices[0].message.tool_calls[0].id==='own',
       'tool response stays on caller-owned fetch');
+    const after=agentCalls().length;
+    const streaming={...JSON.parse(agentOptions.body),stream:true,tool_choice:'required'};
+    const streamAgent=page.fetch(agentRoute,{...agentOptions,body:JSON.stringify(streaming)});
+    const askAgent=agentCalls().at(-1);
+    verify(agentCalls().length===after+1 && JSON.parse(askAgent.body).stream,
+      'a separate tool stream still needs its own approval before its only request');
+    page.__stResolveHostCall(askAgent.callId,{status:200,body:{choices:[{finish_reason:'tool_calls',message:{
+      role:'assistant',content:'',tool_calls:[{id:'ink',type:'function',function:{name:'list_books',arguments:'{}'}}]}}]}},null);
+    const agentStream=await streamAgent;
+    const agentPackets=(await agentStream.text()).trim().split('\n\n');
+    const choice=JSON.parse(agentPackets[0].slice(6)).choices[0];
+    verify(agentStream.headers.get('content-type')==='text/event-stream' && agentPackets.length===2 &&
+      agentPackets[1]==='data: [DONE]' && choice.finish_reason==='tool_calls' &&
+      choice.delta.tool_calls[0].index===0 && choice.delta.tool_calls[0].id==='ink',
+      'one validated event, matching call index, terminator and no extra request');
+    for(const edit of [{n:2},{stream:'true'},{functions:[]},{tools:{}}]) {
+      await assert.rejects(page.fetch(agentRoute,{...agentOptions,body:JSON.stringify({...streaming,...edit})}));
+    }
+    verify(agentCalls().length===after+1,'invalid independent requests never enter a review or steal the main turn');
+    const simple=page.fetch(agentRoute,{...agentOptions,body:JSON.stringify({messages:ask,model:'fixture'})});
+    page.__stResolveHostCall(agentCalls().at(-1).callId,{status:200,body:{choices:[{finish_reason:'stop',message:{
+      role:'assistant',content:'clean'}}]}},null);
+    verify((await (await simple).json()).choices[0].message.content==='clean' && agentCalls().length===after+2,
+      'an explicitly targeted tool-free chat uses the same single reviewed path');
+    const sdk=activeContext.ChatCompletionService;
+    const initial=agentCalls().length;
+    const sdkBody=JSON.parse(agentOptions.body);
+    await assert.rejects(sdk.sendRequest(sdkBody,false),/active plugin panel/);
+    page.__yjRuntime.setPanelPresented(true);
+    await assert.rejects(sdk.sendRequest(sdkBody),/extract=false/);
+    await assert.rejects(sdk.sendRequest({...sdkBody,headers:{Authorization:'blocked'}},false));
+    const stale=await sdk.sendRequest(streaming,false);
+    page.__yjRuntime.setPanelPresented(false);
+    page.__yjRuntime.setPanelPresented(true);
+    await assert.rejects(stale().next(),{name:'AbortError'});
+    verify(agentCalls().length===initial,'hidden panel, extraction, secrets and stale readers never enter review');
+    const pendingTool=sdk.processRequest(sdkBody,{},false);
+    const ready=agentCalls().at(-1);
+    const payload=JSON.parse(ready.body);
+    verify(agentCalls().length===initial+1 && payload.tools[0].function.name==='list_books' &&
+      payload.model===sdkBody.model && !('use_sysprompt' in payload),'tool SDK shares the exact POST review and model');
+    await assert.rejects(page.fetch(agentRoute,agentOptions),/already active/);
+    const assistant={role:'assistant',content:'',tool_calls:[{id:'sdk',type:'function',function:{name:'list_books',arguments:'{}'}}]};
+    const full={status:200,body:{choices:[{message:assistant,finish_reason:'tool_calls'}]}};
+    page.__stResolveHostCall(ready.callId,full,null);
+    const message=(await pendingTool).choices[0].message;
+    verify(message.tool_calls[0].id==='sdk' && agentCalls().length===initial+1,
+      'one valid tool response is handed to the caller with no automatic continuation');
+    const reader=await openai.sendOpenAIRequest('quiet',[...ask,message,{role:'tool',tool_call_id:'sdk',content:'result'}],
+      undefined,{stream:true,tools:sdkBody.tools,tool_choice:'required'});
+    verify(agentCalls().length===initial+1,'creating the tool reader does not start a request');
+    const generator=reader(), packet=generator.next();
+    const second=agentCalls().at(-1);
+    const posted=JSON.parse(second.body);
+    verify(agentCalls().length===initial+2 && posted.messages.at(-1).tool_call_id==='sdk' &&
+      posted.stream && posted.tool_choice==='required','a continuation retains the tool linkage and needs its own review');
+    page.__stResolveHostCall(second.callId,{status:200,body:{choices:[{message:{...assistant,tool_calls:[
+      {...assistant.tool_calls[0],id:'new'}]},finish_reason:'tool_calls'}]}},null);
+    verify((await packet).value.toolCalls[0].id==='new' && (await generator.next()).done &&
+      agentCalls().length===initial+2,'validated tool stream is delivered once without exposing partial arguments');
+    await assert.rejects(reader().next(),/already read/);
+    const legacy=sdk.sendRequest({...independent,functions:[sdkBody.tools[0].function],function_call:'auto'},false);
+    const old=agentCalls().at(-1);
+    page.__stResolveHostCall(old.callId,{status:200,body:{choices:[{message:{role:'assistant',content:'',
+      function_call:assistant.tool_calls[0].function},finish_reason:'function_call'}]}},null);
+    verify((await legacy).choices[0].message.function_call.name==='list_books' &&
+      JSON.parse(old.body).functions.length===1 && agentCalls().length===initial+3,'legacy calls keep their wire format');
+    page.__yjRuntime.setPanelPresented(false);
     await assert.rejects(page.fetch('https://example.invalid/blocked'));
     verify(!messages.some(m=>m.type==='virtualExternalFetch'),'network switch blocks outbound requests');
   }
@@ -1410,6 +1519,13 @@ for(const manual of [false,true]){
   const streamed=[];
   for await(const row of progress())streamed.push(row.text);
   verify(streamed.join()==='confirmed','extract=false keeps stream factory behavior');
+  const priorRequests=messages.filter(message=>message.type==='generateRaw').length;
+  await openai.sendOpenAIRequest('quiet',ask);
+  await service.processRequest({messages:ask,top_a:0.19},{presetName:'Test'});
+  const inherited=messages.filter(message=>message.type==='generateRaw').slice(priorRequests);
+  verify(inherited.length===2 && inherited.every(({parameters:s},i)=>s.min_p===0.06 && s.top_a===(i?0.19:0) &&
+    s.repetition_penalty===1.03 && s.seed===-1 && s.temperature===0 && s.max_tokens===512),
+    'both host pages post inherited samplers once per explicit call, including zeros, aliases and overrides');
   const attempts=messages.filter(message=>message.type==='generateRaw').length;
   for(const args of [{proxy_password:'blocked'},{headers:{}},{custom_include_headers:'{}'},{custom_api:{secret:'x'}},
     {custom_url:'https://different.invalid'},{response_format:{type:'json_schema'}},{tools:[{}]},{reverse_proxy:'https://a@fixture.invalid'}])
@@ -1422,6 +1538,11 @@ for(const manual of [false,true]){
     verify(stable===openai.oai_settings && stable.model==='updated' && names.Test===undefined &&
       data[names.Next].model==='updated' && !('openai_max_tokens' in stable),
       'static imports see the new preset without retaining the previous sampler');
+    await openai.sendOpenAIRequest('quiet',ask);
+    const after=messages.filter(message=>message.type==='generateRaw');
+    verify(after.length===attempts+1 && after.at(-1).parameters.model==='updated' &&
+      ['min_p','top_a','repetition_penalty','seed','temperature','max_tokens'].every(k=>!(k in after.at(-1).parameters)),
+      'next preset never falls back to any previous sampler on the actual generation bridge');
   }
 }
 async function verifyHostSaveScopes(manual) {
@@ -1511,7 +1632,7 @@ async function verifyHostSaveScopes(manual) {
   const snapshot=JSON.stringify(future);
   const catalog={names:['Earlier'],chat:['Earlier'],regexRevision:'early',nativeRegexes:[
     {scope:'session',id:'prefix',native:true,enabled:true,find_regex:'before',replace_string:'past',stages:['display']}]};
-  async function bootProjection(rewinding=true,pending=null,processors={}){
+  async function bootProjection(rewinding=true,pending=null,processors={},extra={}){
     const stage=structuredClone(previous),messages=[];
     stage.pending=structuredClone(pending);
     stage.metadata={revision:'0',json:JSON.stringify({catgod_oracle:{value:'earlier'},note_prompt:'entry'})};
@@ -1551,7 +1672,7 @@ async function verifyHostSaveScopes(manual) {
       }}}}};
     page.window=page;
     vm.createContext(page);
-    const config={runtimeConfig:{session:'s',rewinding,presetVariables:{preset:'past'},processors},
+    const config={runtimeConfig:{session:'s',rewinding,presetVariables:{preset:'past'},processors,...extra},
       oaiSettingsPayload:{openai_max_context:4096,openai_max_tokens:128,prompts:[{identifier:'start',enabled:true}]},
       tasksPayload:[{...helper('historical',4),autoRuns:false,savedData:stage.script}],
       catalogPayload:{...catalog,personaDescription:'projected'},metadataPayload:stage.metadata,
@@ -1562,6 +1683,80 @@ async function verifyHostSaveScopes(manual) {
       await new vm.Script(script,{filename:'hook-projection.js'}).runInContext(page);
     await page.__stBootPluginsOnce('cold');
     return {page,stage,messages};
+  }
+  // Simulate an opening, the pending choice (or the same manually typed
+  // draft) and immediate turn 1. The native editor is covered separately.
+  async function firstTurn(path) {
+    const processors={
+      FinalRequestProcessing:{enabled:true,script:'request.tools.push({type:"function",function:{name:"side_decl",parameters:{type:"object"}}});return request;'},
+      OutputPreprocessing:{enabled:true,consumeToolCalls:true,
+        toolCallFormatter:{enabled:true,script:'return tool_calls[0].result;'},script:'return output.trim();'}
+    };
+    const bindings={card:{enabled:true,valid:true,
+      code:'await Promise.resolve();window.eventOn("world_info_activated",()=>context.registerFunctionTool({name:"from_world",parameters:{type:"object"},action:()=>{throw new Error("uncalled tool");}}));return {name:"whisper",parameters:{type:"object"},action:args=>{window.called=(window.called||0)+1;return args.body;}}'}};
+    const opening=[{turn_id:'opening',sequence:0,is_user:false,mes:'At the gate. A. Go east B. Wait'}];
+    const text='Go east';
+    const pending={turn_id:'first',is_user:true,sequence:1,name:'User',role:'user',data:{},message:text,mes:text};
+    const {page:p,stage:s,messages:log}=await bootProjection(false,pending,processors,{bindings});
+    const chatJSON=JSON.stringify(opening);
+    const sequence=[];
+    p.eventOn('generation_started',()=>sequence.push('start'));
+    p.eventOn('message_sent',()=>sequence.push('sent'));
+    p.eventOn('world_info_activated',()=>sequence.push('world'));
+    const choice=path==='choice'?opening[0].mes.split('A. ')[1].split(' B.')[0]:text;
+    await p.__stDispatchHostPhase(JSON.stringify({phase:'chat_changed',chatID:'s',chatJSON}),'opening');
+    await p.__stDispatchHostPhase(JSON.stringify({phase:'pre_generation',generationType:'normal',chatJSON,
+      pendingUserJSON:JSON.stringify([s.pending]),sendsUserEvent:true,generationID:path}),'prepare');
+    const grant=log.find(m=>m.type==='hookDone' && m.phaseID==='prepare');
+    verify(grant?.requestWork===true && grant.output && grant.tools.join()==='whisper',
+      path+' ready proof includes the loaded handler and filter');
+    await p.__yjActivateWorldInfo('[{"uid":1}]','scan');
+    const scan=log.find(m=>m.type==='hookDone' && m.phaseID==='scan');
+    verify(scan?.requestWork && !scan.failedPhase && scan.tools.includes('from_world') && scan.output,
+      path+' the world event refreshes the live set before handoff');
+    verify(!log.some(m=>m.type==='virtualBackendFetch') && sequence.join()==='start,sent,world',
+      path+' staging does not send or repeat generation or world events');
+    await p.__stExecuteTurnFetch(path,JSON.stringify({messages:[{role:'user',content:choice}]}));
+    const requests=log.filter(m=>m.type==='virtualBackendFetch');
+    const wire=requests[0], done=log.find(m=>m.type==='virtualTurnDone');
+    verify(requests.length===1 && done?.sourceRequest===wire.reqId && done.restored===false,
+      path+' one original packet is tied to its actual request');
+    const final=JSON.parse(wire.body);
+    verify(final.tools.map(t=>t.function.name).join()==='whisper,from_world,side_decl' && wire.registered.join()==='whisper,from_world',
+      path+' an unused extra declaration is not a registered callback');
+    const call={id:'one',name:'whisper',arguments:JSON.stringify({body:'  the reply  '})};
+    await p.__yjProcessReply({id:path,text:'',calls:[call],native:[],formatted:[]});
+    const result=log.filter(m=>m.type==='processedReply');
+    verify(p.called===1 && result.length===1 && result[0].handled.join()==='one' && result[0].text==='the reply',
+      path+' single authorized output action passes through the formatter and processor once');
+    return [final.messages,sequence,result[0].text];
+  }
+  assert.deepEqual(await firstTurn('choice'),await firstTurn('typed'));
+  {
+    const {page:p,messages:log}=await bootProjection(false);
+    await p.__stDispatchHostPhase('{','bad-event');
+    await p.__yjActivateWorldInfo('invalid','bad-world');
+    verify(['bad-event','bad-world'].every(id=>log.filter(m=>m.phaseID===id && m.type==='hookDone' && m.failedPhase).length===1)
+      && !log.some(m=>m.type==='virtualBackendFetch'),'a failed phase settles once with no implicit fetch');
+  }
+
+  {
+    const {page:p,messages:log}=await bootProjection(false);
+    const underlying=p.fetch;
+    p.fetch=async (input,init)=>{
+      const req=JSON.parse(init.body);
+      req.tools=[{type:'function',function:{name:'envelope_2',parameters:{type:'object'}}}];
+      req.tool_choice={type:'function',function:{name:'envelope_2'}};
+      const response=await underlying(input,{...init,body:JSON.stringify(req)});
+      const first=await response.json();
+      return new Response(JSON.stringify({choices:[{message:{role:'assistant',content:first.reply+' restored'},finish_reason:'stop'}]}),
+        {status:200,headers:{'content-type':'application/json'}});
+    };
+    await p.__stExecuteTurnFetch('self',JSON.stringify({messages:[{role:'user',content:'turn'}]}));
+    const packet=log.find(m=>m.type==='virtualTurnDone');
+    verify(log.filter(m=>m.type==='virtualBackendFetch').length===1 && packet?.restored===true &&
+      !packet.sourceRequest && JSON.parse(packet.fullText).choices[0].message.content==='ok restored',
+      'fetch plugin replaces the response once and exposes no call to execute again');
   }
   const {page,stage,messages}=await bootProjection();
   verify(page.SillyTavern.getContext().maxContext===4096, 'hook sees initial settings before a new phase');
@@ -1728,7 +1923,7 @@ async function verifyHostSaveScopes(manual) {
     'const pieces=buffer.split("|"),hold=final?"":pieces.pop();'+
     'return {output:pieces.join("").toUpperCase().replace("PRIVATE","***"),hold,state:{step:(state.step||0)+1}};}';
   const runtimeConfig={session:'s',bindings:{test:{...binding,
-    code:'return {name:"describe",action:async a=>{window.invoke("action");return a.value;}}'}},
+      code:'return {name:"describe",parameters:{type:"object",properties:{actor:{type:"object",required:["id"]}}},action:async a=>{window.invoke("action");return a.value;}}'}},
     processors:{OutputPreprocessing:{enabled:true,script:transform,consumeToolCalls:true,
       toolCallFormatter:{enabled:true,script:'({calls})=>{window.invoke("format");return "tool-"+calls[0].result;}'}}}};
   const page={TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
@@ -1786,6 +1981,16 @@ async function verifyHostSaveScopes(manual) {
     'script action and formatter execute once at final, leaving native calls for the parent');
   verify(inputs.at(-1)[4]===true&&inputs.at(-1)[2]===0&&inputs.at(-1)[6]===1&&events.at(-1)==='TOOL-MOON',
     'a formatter rewriting the prefix restarts the processor with clean state');
+  await start('wrongActor');
+  await final('wrongActor',0,'',[
+    {name:'describe',id:'a',arguments:'{"value":"earlier"}'},
+    {name:'describe',id:'b',arguments:'{"actor":{}}'}]);
+  verify(sent('wrongActor','virtualTurnError').length===1 && invocations.join()==='action,format',
+    'the live action schema rejects an invalid later actor before either action or formatting');
+  await start('nativeOnly');
+  await final('nativeOnly',0,'native line',[{name:'native',id:'native1',arguments:'{}'}]);
+  verify(sent('nativeOnly','processedReply')[0]?.text==='NATIVE LINE' && invocations.join()==='action,format',
+    'a native tool may have its displayed assistant text changed by the output processor');
   await start('redraw');
   await delta('redraw',1,'one|');
   await delta('redraw',2,'clear|');

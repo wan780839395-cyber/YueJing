@@ -8,6 +8,33 @@ struct StoryPluginPreferencesTests {
     )
     private typealias Store = StoryPluginWebStorageStore
 
+    // A settings review may inspect one enabled installation. Loading that
+    // subset must not migrate, truncate or activate any of the other scripts.
+    @Test func inspectingOneEnabledPluginLeavesDisabledAndLegacySourcesIntact() throws {
+        typealias Library = StoryDeclarativePluginStorage
+        let suite = "settings.review." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let items = ["first", "second", "dormant"].map { name in
+            StoryDeclarativePluginSpec(id: name, name: name, enabled: name != "dormant",
+                tools: [], rules: [], scriptSource: "console.log('\(name)')")
+        }
+        let old = try JSONEncoder().encode(items)
+        defaults.set(old, forKey: Library.defaultsKey)
+        let single = Library.loadEnabled(matching: "second", defaults: defaults, directory: directory)
+        #expect(single.map(\.id) == ["second"] && single.first?.scriptSource == items[1].scriptSource)
+        #expect(defaults.data(forKey: Library.defaultsKey) == old)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        let migrated = Library.loadAll(defaults: defaults, directory: directory)
+        #expect(migrated.map(\.scriptSource) == items.map(\.scriptSource))
+        #expect(Library.loadEnabled(defaults: defaults, directory: directory).map(\.id) == ["first","second"])
+        #expect(Library.loadEnabled(matching: "dormant", defaults: defaults, directory: directory).isEmpty)
+        #expect(Library.loadAll(defaults: defaults, directory: directory).map(\.scriptSource) == items.map(\.scriptSource))
+    }
+
     @Test func largeStorageValuesAndPreferencesSurviveACompleteReopen() throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = Store(directory: directory)
@@ -46,6 +73,26 @@ struct StoryPluginPreferencesTests {
         other.load(from: store)
         let retried = other.saveStorage(["shared": "reloaded"], to: store)
         #expect(retried && store.loadLocalStorage() == ["shared": "reloaded"])
+    }
+
+    @Test func warmPluginFormRejectsOldSessionEditsAndReopensThePersistedSelection() {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = Store(directory: directory)
+        var draft = Store.Page(), other = Store.Page()
+        draft.load(from: store)
+        other.load(from: store)
+        #expect(draft.isCurrent(in: store))
+        let saved = other.saveSettings(Data(#"{"rain":{"enabled":true,"mode":"light"}}"#.utf8), to: store)
+        #expect(saved && other.isCurrent(in: store) && !draft.isCurrent(in: store))
+        let conflict = draft.saveSettings(Data(#"{"rain":{"enabled":false}}"#.utf8), to: store)
+        #expect(!conflict && !draft.isCurrent(in: store))
+        let reopened = Store(directory: directory)
+        draft.load(from: reopened)
+        #expect(draft.settings == other.settings && draft.isCurrent(in: reopened))
+        let updated = other.saveStorage(["paper": "mist"], to: store)
+        #expect(updated && !draft.isCurrent(in: reopened))
+        draft.load(from: reopened)
+        #expect(draft.storage["paper"] == "mist" && draft.isCurrent(in: reopened))
     }
 
     @Test func nestedSettingsMergeWhileNullNumbersBooleansAndArraysRemainDistinct() throws {

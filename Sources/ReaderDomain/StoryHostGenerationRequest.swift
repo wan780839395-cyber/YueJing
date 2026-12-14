@@ -148,7 +148,7 @@ public struct StoryHostGenerationRequest: Sendable {
                       number.compare(NSNumber(value: count)) == .orderedSame,
                       key == "top_k" || key == "seed" || count > 0 else { throw Failure.parameters }
                 fields[key] = count
-            case "temperature", "top_p", "presence_penalty", "frequency_penalty", "repetition_penalty":
+            case let key where StoryPresetSampling.supports(key):
                 guard let number = Self.number(value) else { throw Failure.parameters }
                 fields[key] = number
             case "stop":
@@ -229,7 +229,7 @@ public struct StoryHostGenerationRequest: Sendable {
             literal.runtime.protocolSettings.responsePrefix = ""
             return try StoryModelWire.encode(configuration: literal, body: input)
         }
-        return try StoryModelWire.encode(configuration: configuration, body: input)
+        return try StoryTavernWireAdapter(configuration: configuration, chat: input).body
     }
 
     /// The review transport must receive the final bytes, including prompt
@@ -237,6 +237,16 @@ public struct StoryHostGenerationRequest: Sendable {
     public func perform(service: LibraryService, sessionID: UUID, transport: StoryModelTransport,
                         allowCustomEndpoint: Bool) async throws -> String {
         try Task.checkCancellation()
+        let config = transport.configuration
+        return try await StoryRequestMeasure.run(sessionID: sessionID, role: .script,
+                                                  kind: config.runtime.protocolSettings.kind) {
+            try await performReviewed(service: service, sessionID: sessionID, transport: transport,
+                                      allowCustomEndpoint: allowCustomEndpoint)
+        }
+    }
+
+    private func performReviewed(service: LibraryService, sessionID: UUID, transport: StoryModelTransport,
+                                 allowCustomEndpoint: Bool) async throws -> String {
         let config = transport.configuration
         let wire = try body(for: config, allowCustomEndpoint: allowCustomEndpoint)
         try Task.checkCancellation()

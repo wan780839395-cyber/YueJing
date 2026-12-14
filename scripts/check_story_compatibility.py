@@ -23,6 +23,8 @@ SUITES = (
     "tavern_helper_import", "character_card_pack", "extension_modules", "workshop_ui", "bundled_libraries",
 )
 RUNTIMES = {
+    "direct_cinema": r'(?m)^\{"checks":(\d+),"preselection":',
+    "film_language": r'(?m)^\{"checks":(\d+),"shots":.*"native":0,"network":0\}$',
     "scene_recorder": r"OFFLINE_SCENE_RECORDER checks=(\d+) native=0 network=0",
     "browser_features": r"OFFLINE_BROWSER_FEATURES checks=(\d+) native=0 network=0",
     "helper_replacement": r"OFFLINE_HELPER_REPLACEMENT checks=(\d+) native=0 network=0",

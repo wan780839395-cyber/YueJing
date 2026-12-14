@@ -1311,7 +1311,9 @@ extension StoryCharacterVisualStore {
         }
     }
 
-    public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet]) -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
+    public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet],
+                                                 preserveText: Bool = false)
+        -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
         let matched = matchedSheets(for: prompt, in: sheets)
         let ranked: [(index: Int, position: String.Index, path: String?)] = matched.enumerated().map { index, sheet in
             let hits: [String.Index] = sheet.matchTerms.compactMap { term in
@@ -1323,6 +1325,12 @@ extension StoryCharacterVisualStore {
         let sorted = ranked.sorted { $0.position == $1.position ? $0.index < $1.index : $0.position < $1.position }
         var seen = Set<String>()
         let paths = sorted.compactMap(\.path).filter { !$0.isEmpty && seen.insert($0).inserted }
+        // Direct cinema uses this text only to look up people. Never run the
+        // prompt rewriter over a potentially long passage containing dialogue.
+        if preserveText {
+            let ordered = sorted.map { matched[$0.index] }
+            return (.init(prompt: prompt, appliedNames: ordered.map(\.name), sceneAdaptedNames: []), paths, ordered)
+        }
         return (applyConsistencyDetailed(to: prompt, sheets: sheets), paths, matched)
     }
 

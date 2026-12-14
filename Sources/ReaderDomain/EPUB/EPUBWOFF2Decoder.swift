@@ -1,5 +1,5 @@
 import Foundation
-@_implementationOnly import CWOFF2
+internal import CWOFF2
 
 /// In-memory reconstruction only. EPUBFontPreparation validates the returned SFNT before use.
 internal enum EPUBWOFF2Decoder {

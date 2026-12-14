@@ -41,6 +41,11 @@ struct Output {
 
   size_t remaining() const { return capacity - used; }
   uint8_t* tail() const { return data + used; }
+  // reconstruct caps capacity at kMaxBytes and each write checks remaining().
+  uint32_t sfntOffset() const {
+    static_assert(kMaxBytes <= std::numeric_limits<uint32_t>::max());
+    return static_cast<uint32_t>(used);
+  }
   bool fits(size_t n) const { return n <= remaining() || ctx.limit(); }
   bool pad() {
     const size_t n = Round4(used) - used;
@@ -243,8 +248,8 @@ bool StorePoints(Context& ctx, unsigned int n_points, const Point* points,
     return ctx.limit();
   }
 
-  int x_offset = flag_offset;
-  int y_offset = flag_offset + x_bytes;
+  size_t x_offset = flag_offset;
+  size_t y_offset = x_offset + x_bytes;
   last_x = 0;
   last_y = 0;
   for (unsigned int i = 0; i < n_points; ++i) {
@@ -351,7 +356,7 @@ bool ReconstructGlyf(Context& ctx, const uint8_t* data, Table* glyf_table,
   Buffer file(data, glyf_table->transform_length);
   uint16_t version;
   std::pair<const uint8_t*, size_t> substreams[kNumSubStreams];
-  const size_t glyf_start = out.used;
+  const uint32_t glyf_start = out.sfntOffset();
 
   if (PREDICT_FALSE(!file.ReadU16(&version) || version != 0)) {
     return FONT_COMPRESSION_FAILURE();
@@ -561,7 +566,7 @@ bool ReconstructGlyf(Context& ctx, const uint8_t* data, Table* glyf_table,
       }
     }
 
-    loca_values[i] = out.used - glyf_start;
+    loca_values[i] = out.sfntOffset() - glyf_start;
     out.used += glyph_size;
     if (!out.pad()) return false;
     if (glyph_size) {
@@ -576,8 +581,8 @@ bool ReconstructGlyf(Context& ctx, const uint8_t* data, Table* glyf_table,
       composite_stream.offset() != composite_stream.length() ||
       bbox_stream.offset() != bbox_stream.length() ||
       instruction_stream.offset() != instruction_stream.length()) return false;
-  glyf_table->dst_length = out.used - glyf_start;
-  loca_table->dst_offset = out.used;
+  glyf_table->dst_length = out.sfntOffset() - glyf_start;
+  loca_table->dst_offset = out.sfntOffset();
   loca_values.back() = glyf_table->dst_length;
   if (!out.fits(expected_loca_dst_length)) return false;
   for (size_t i = 0; i < loca_values.size(); ++i) {
@@ -755,7 +760,7 @@ bool Rebuild(Context& ctx, Header& hdr, const uint8_t* src, Output& out) {
     if (t.flags && t.tag == kLocaTableTag) {
       // Already written (and its offset set) by the preceding glyf transform.
     } else {
-      t.dst_offset = static_cast<uint32_t>(out.used);
+      t.dst_offset = out.sfntOffset();
       if (!t.flags) {
         if (!out.fits(t.src_length)) return false;
         for (size_t pos = 0; pos < t.src_length; pos += chunk) {

@@ -544,6 +544,27 @@ struct StoryTavernHostPlanTests {
         #expect(FileManager.default.fileExists(atPath: orphan.path))
     }
 
+    @Test func settingsHintsProjectOnlyDeclaredMetadataAndDecodeOlderManifests() throws {
+        let legacy = #"{"name":"old","loadingOrder":0,"requires":[],"dependencies":[],"optional":[]}"#
+        let old = try JSONDecoder().decode(StoryTavernManifest.self, from: Data(legacy.utf8))
+        #expect(old.settingsFields == nil)
+        let manifest = StoryTavernManifest(json: #"""
+        {"name":"renamed","settings_schema":{"properties":{
+          "paper":{"title":"纸张","scope":"preset","default":"excluded","readOnly":true},
+          "privateField":{"title":"excluded","format":"password","description":"excluded","value":"excluded"}
+        }}}
+        """#)
+        let rows = try #require(manifest.settingsFields)
+        #expect(rows.count == 2 && rows[0].label == "纸张" && rows[0].readOnly && rows[0].scope == "preset")
+        #expect(rows[1].hidden && rows[1].description == nil)
+        let encoded = try JSONEncoder().encode(manifest)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("excluded"))
+        let listed = StoryTavernManifest(json: #"{"settings":{"fields":[{"id":"a","requires_reload":true}]}}"#)
+        #expect(listed.settingsFields?.first?.requiresReload == true)
+        let untyped = StoryTavernManifest(json: #"{"settings":{"cache":true}}"#)
+        #expect(untyped.settingsFields == nil)
+    }
+
     @Test func manifestSingleModuleUsesHostBindingsWithoutFetchingHostFiles() async throws {
         let oldJSON = #"{"name":"legacy","loadingOrder":0,"requires":[],"dependencies":[],"optional":[]}"#
         let legacy = try JSONDecoder().decode(StoryTavernManifest.self, from: Data(oldJSON.utf8))

@@ -10,16 +10,20 @@ public struct StoryAuxiliaryModelFailure: Identifiable, Equatable, Sendable {
     public let portraitRetry: StoryPortraitRetry?
 
     public init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error,
-                portraitRetry: StoryPortraitRetry? = nil) {
+                portraitRetry: StoryPortraitRetry? = nil, diagnostic: StoryRequestDiagnostic? = nil) {
         self.init(kind: kind, sessionID: sessionID, taskID: taskID, taskName: taskName, modelName: modelName, error: error,
-                  source: nil, portraitRetry: portraitRetry)
+                  source: nil, portraitRetry: portraitRetry, diagnostic: diagnostic)
     }
     init(kind: Kind, sessionID: UUID, taskID: String? = nil, taskName: String, modelName: String?, error: Error,
-         source: Source?, portraitRetry: StoryPortraitRetry? = nil) {
+         source: Source?, portraitRetry: StoryPortraitRetry? = nil, diagnostic: StoryRequestDiagnostic? = nil) {
         self.portraitRetry = portraitRetry
         self.kind = kind; self.sessionID = sessionID; self.taskID = taskID; self.taskName = taskName
         self.modelName = modelName; self.source = source
-        message = Self.safeMessage(for: error)
+        if let diagnostic, diagnostic.code != .other && diagnostic.code != .finished {
+            message = diagnostic.failureMessage
+        } else {
+            message = Self.safeMessage(for: error)
+        }
     }
 
     /// Never show an endpoint, response body, Keychain diagnostics or an arbitrary NSError description.

@@ -48,9 +48,9 @@ struct StoryHostAgentRequestTests {
         let wrong: [Object] = [
             ["reverse_proxy": "https://external.invalid"], ["custom_url": "https://fixture.invalid/v1?x=1"],
             ["proxy_password": "blocked"], ["custom_include_headers": "{}"], ["api_key": "blocked"],
-            ["model": "different"], ["enable_web_search": true], ["stream": 0], ["stream": true],
+            ["model": "different"], ["enable_web_search": true], ["stream": 0], ["stream": "true"],
             ["n": true], ["n": 2], ["temperature": false], ["max_tokens": "300"], ["extra": "test"],
-            ["router_unicode_input": ["user_floor": -1]], ["tool_choice": "required"], ["functions": []]
+            ["router_unicode_input": ["user_floor": -1]], ["tool_choice": "required", "tools": []], ["functions": []]
         ]
         for input in wrong {
             #expect(throws: (any Error).self) { try request(input, allow: true) }
@@ -58,6 +58,56 @@ struct StoryHostAgentRequestTests {
         var text = config
         text.runtime.protocolSettings.kind = .text
         #expect(throws: StoryModelWireError.unsupportedBridge) { try request(config: text) }
+    }
+
+    @Test func independentAgentUsesBoundGeminiOrToolFreeTextWithoutChangingReviewAuthority() throws {
+        var selected = config
+        selected.runtime.protocolSettings.kind = .gemini
+        let agent = try request(config: selected)
+        let native = try #require(try JSONSerialization.jsonObject(with: agent.body) as? Object)
+        #expect(native["contents"] != nil && native["tools"] != nil && native["messages"] == nil)
+        #expect(agent.matches(selected) && !agent.matches(config))
+        selected.runtime.protocolSettings.kind = .text
+        let text = try request(["tools": [Object]()], config: selected)
+        let payload = try #require(try JSONSerialization.jsonObject(with: text.body) as? Object)
+        #expect((payload["prompt"] as? String)?.contains("inventory") == true && payload["tools"] == nil)
+        #expect(payload["stream"] as? Bool == false)
+        let projected = try reply(#"{"choices":[{"message":{"role":"assistant","content":"result"},"finish_reason":"stop"}]}"#, to: text)
+        #expect(try message(projected)["content"] as? String == "result")
+        #expect(throws: StoryModelWireError.unsupportedBridge) { try request(config: selected) }
+    }
+
+    @Test func independentReviewChecksFinalChoiceForBufferedStreamingAndLegacyCalls() throws {
+        let stream = try request(["stream":true, "tool_choice":"required"])
+        let sent = try #require(try JSONSerialization.jsonObject(with: stream.body) as? Object)
+        #expect(sent["stream"] as? Bool == true && sent["tool_choice"] as? String == "required")
+        let validated = try reply(signedReply, to: stream)
+        #expect(!validated.json.contains("sealed") && !validated.json.contains("secret"))
+        let plain = #"{"choices":[{"message":{"role":"assistant","content":"plain"},"finish_reason":"stop"}]}"#
+        #expect(throws: StoryModelTransportError.unsupportedTools) { try reply(plain, to: stream) }
+        let disabled = try request(["tool_choice":"none"])
+        #expect(throws: StoryModelTransportError.unsupportedTools) { try reply(signedReply, to: disabled) }
+        #expect(try message(reply(plain, to: disabled))["content"] as? String == "plain")
+        let targeted = try request(["tool_choice":["type":"function","function":["name":"list_books"]] as Object])
+        #expect(try message(reply(signedReply, to: targeted))["tool_calls"] != nil)
+        let definition: Object = ["name":"browse","parameters":["type":"object"]]
+        let payload: Object = ["model":"bound","functions":[definition],"function_call":["name":"browse"],"messages":[first]]
+        let legacy = try Request(payload: JSONSerialization.data(withJSONObject: payload), configuration: config,
+                                 allowCustomEndpoint: false)
+        let called = #"{"choices":[{"message":{"role":"assistant","function_call":{"name":"browse","arguments":"{}"}},"finish_reason":"function_call"}]}"#
+        let clean = try message(reply(called, to: legacy))
+        #expect(clean["function_call"] != nil && clean["tool_calls"] == nil)
+        var continuation = payload
+        let answer: Object = ["role":"function","name":"browse","content":"result"]
+        continuation["messages"] = [first,clean,answer]
+        let follow = try Request(payload: JSONSerialization.data(withJSONObject: continuation), configuration: config,
+                                 allowCustomEndpoint: false)
+        #expect(!String(decoding: follow.body, as: UTF8.self).contains("legacy_function_call"))
+        continuation["messages"] = [first,clean]
+        #expect(throws: StoryHostGenerationRequest.Failure.messages) {
+            try Request(payload: JSONSerialization.data(withJSONObject: continuation), configuration: config,
+                        allowCustomEndpoint: false)
+        }
     }
 
     @Test func signedRepliesStayNativeAndOnlyReturnToTheSamePrefixAndCredential() throws {
@@ -120,6 +170,9 @@ struct StoryHostAgentRequestTests {
         let answer = try reply(#"{"choices":[{"message":{"role":"assistant","content":"done","reasoning_content":"other"},"finish_reason":"stop"}]}"#, to: call)
         #expect(try message(answer)["content"] as? String == "done")
         #expect(!answer.json.contains("other"))
+        #expect(throws: StoryModelTransportError.truncated) {
+            try call.response(status: 206, mime: "application/json", retryAfter: nil, data: Data())
+        }
         let error = try call.response(status: 429, mime: "application/json", retryAfter: "17", data: Data("private".utf8))
         #expect(!error.json.contains("private") && error.json.contains("429") && error.json.contains("17"))
         let unsafe = try call.response(status: 503, mime: "text/plain", retryAfter: "url=private", data: Data())

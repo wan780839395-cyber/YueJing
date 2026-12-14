@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import ReaderDomain
 
@@ -380,6 +381,277 @@ struct StoryIllustrationRecoveryTests {
         let explicit = try Archive.styleReferencePath(for: card, sessionID: session, root: root)
         let file = try Archive.imageURL(for: late, root: root)
         #expect(explicit == file.path)
+    }
+
+    // A swipe after submission must retain the paid original, even with
+    // identical image tags. A swipe before submission must send nothing.
+    @Test func lateRenderRemainsOnTheSubmittedSwipeAndStaleRetryNeverPosts() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let chat = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"访客","character_name":"守门人"}
+        {"name":"守门人","is_user":false,"mes":"雨停了。[img: gate]","swipe_id":0,"swipes":["雨停了。[img: gate]","雨还在下。[img: gate]"]}
+        """#.utf8))
+        let session = try await f.store.importStoryChat(chat, title: "两版山门")
+        let service = f.service, id = session.id
+        defer { try? Archive.clear(sessionID: id) }
+        let first = try #require(try await f.store.storyTurns(sessionID: id).first)
+        let frame = scene(first, "gate")
+        let ticket = Archive.RenderTicket(sessionID: id, scene: frame)
+        let endpoint = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let sends = OSAllocatedUnfairLock(initialState: 0)
+        let fetch: StoryImageGenerator.Fetch = { request in
+            #expect(request.httpMethod == "POST")
+            sends.withLock { $0 += 1 }
+            _ = try await service.selectStoryReply(1, sessionID: id, expected: first)
+            return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+        }
+        let scheduler = StoryTaskScheduler(policy: .init())
+        let limiter = StoryImageGenerationLimiter(maxConcurrent: 1)
+        @Sendable func draw(_ queue: (@Sendable (Bool) async -> Void)? = nil) async throws -> StoryCinemaRender {
+            try await StoryImageGenerator.$transportQueues.withValue((scheduler, limiter)) {
+                try await StoryCinemaShot.render(sessionID: id, scene: frame, base: "gate",
+                    style: .builtInPresets[0], genre: .general, retake: .init(),
+                    configuration: .init(endpoint: endpoint, model: "test"), automatic: false, store: service.store,
+                    onQueueStateChange: queue, fetch: fetch)
+            }
+        }
+        let late = try await draw()
+        let finished = await scheduler.snapshot(sessionID: id, turn: first.sequence)
+        #expect(finished.entries.count == 1 && finished.entries.first?.phase == .succeeded)
+        let rows = try Archive.append(sessionID: id, scene: frame, prompt: late.prompt,
+            basePrompt: late.basePrompt, styleID: "default", image: late.imageData, take: late.take, ticket: ticket)
+        let saved = try #require(rows.first)
+        let reopened = try LibraryStore(root: f.managed)
+        let other = try #require(try await reopened.storyTurns(sessionID: id).first)
+        let index = StoryImageGalleryIndex(try Archive.records(sessionID: id), sessionID: id)
+        #expect(other.narration.contains("还在下"))
+        #expect(index.match(scene(other, "gate")).versions.isEmpty)
+        #expect(saved.take == late.take && saved.scene == frame)
+        #expect(try Data(contentsOf: Archive.imageURL(for: saved)) == Data([0, 255, 1]))
+        await #expect(throws: StoryCinemaIssue.stale) { try await draw() }
+        let restored = try await service.selectStoryReply(0, sessionID: id, expected: other)
+        #expect(index.match(scene(restored, "gate")).selected == saved.id)
+        // Hold the only image slot, then change the swipe after admission.
+        // Releasing a slot must recheck that exact request before the POST.
+        let states = OSAllocatedUnfairLock(initialState: [Bool]())
+        await #expect(throws: StoryCinemaIssue.stale) {
+            try await limiter.run {
+                try await draw { waiting in
+                    states.withLock { $0.append(waiting) }
+                    guard waiting else { return }
+                    do { _ = try await service.selectStoryReply(1, sessionID: id, expected: restored) }
+                    catch { Issue.record("Could not change the swipe while the render was queued") }
+                    await limiter.setLimit(2)
+                }
+            }
+        }
+        let notifications = states.withLock { $0 }
+        #expect(notifications == [true, false])
+        #expect(await limiter.activeCount() == 0)
+        let count = sends.withLock { $0 }
+        #expect(count == 1)
+        try await f.store.deleteStorySession(id: id)
+        #expect(throws: Archive.Failure.deletedSession) {
+            try Archive.append(sessionID: id, scene: frame, prompt: late.prompt, basePrompt: late.basePrompt,
+                styleID: "default", image: late.imageData, take: late.take, ticket: ticket)
+        }
+        #expect(try Archive.records(sessionID: id).isEmpty)
+    }
+
+    @Test func committedEditsAndContinuationRecoverWithoutResending() async throws {
+        let fixture = try EPUBLibraryFixture()
+        defer { fixture.remove() }
+        let cast = StoryCast(playerName: "Lee", characterName: "Anne", isPureTavern: true)
+        let session = try await fixture.service.startStory(book: nil, roleKind: .original, roleName: "Lee", premise: "",
+            profile: cast.applying(to: .init()), title: "Harbor")
+        let id = session.id
+        defer { try? Archive.clear(sessionID: id) }
+        let original = try await fixture.service.writeStoryMessage("多余字样。夜航。[img: private-moon]",
+            kind: .assistant, session: session, after: nil)
+        let oldCard = scene(original, "private-moon")
+        let rows = try Archive.append(sessionID: id, scene: oldCard, prompt: "海上月",
+            basePrompt: "private-moon", styleID: "default", image: Data("synthetic".utf8))
+        let image = try #require(rows.first)
+        let file = try Archive.imageURL(for: image)
+        let indexURL = file.deletingLastPathComponent().appendingPathComponent("index.json")
+        let healthy = try Data(contentsOf: indexURL)
+        let broken = Data("unreadable fixture".utf8)
+        try broken.write(to: indexURL, options: .atomic)
+
+        let notices = OSAllocatedUnfairLock(initialState: [Source]())
+        let token = NotificationCenter.default.addObserver(forName: Archive.didDeferReconciliation, object: nil,
+                                                           queue: nil) { note in
+            guard let edit = note.object as? Archive.Edit, edit.sessionID == id else { return }
+            notices.withLock { $0.append(edit.current) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        let revised = try await fixture.service.editStoryTurn(sessionID: id, turnID: original.id, action: nil,
+            narration: "夜航。[img: private-moon]", expected: original)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id) == [1])
+        #expect(!Archive.allowsAutomaticRender(sessionID: id, sequence: 1))
+        #expect(Archive.allowsAutomaticRender(sessionID: id, sequence: 2))
+        let sends = OSAllocatedUnfairLock(initialState: 0)
+        let imageEndpoint = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let revisedCard = scene(revised, "private-moon")
+        await #expect(throws: CancellationError.self) {
+            try await StoryCinemaShot.render(sessionID: id, scene: revisedCard, base: "private-moon",
+                style: .builtInPresets[0], genre: .general, retake: .init(),
+                configuration: .init(endpoint: imageEndpoint, model: "test"), automatic: true, fetch: { _ in
+                    sends.withLock { $0 += 1 }
+                    throw StoryModelTransportError.http(422)
+                })
+        }
+        let sent = sends.withLock { $0 }
+        #expect(sent == 0)
+        #expect(throws: (any Error).self) { _ = try Archive.retryReconciliation(sessionID: id) }
+        #expect(try Data(contentsOf: indexURL) == broken)
+
+        let line: [String: Any] = ["name": "Anne", "text": "夜航归来。[img: private-moon]", "user": false,
+                                   "extra": "{}", "data": "{}"]
+        let input: [String: Any] = ["kind": "revise", "metadata": "{}", "lines": [line],
+            "turn": revised.id.uuidString, "previous": revised.narration, "user": false, "swipe": 0]
+        let data = try JSONSerialization.data(withJSONObject: input)
+        let metadata = try await fixture.store.storyTavernMetadata(sessionID: id)
+        let review = try await fixture.service.reviewPluginTranscript(body: data, session: session, expected: metadata,
+            editable: StoryTavernChatProjection.editableOriginals([revised], session: session),
+            hearingScope: StoryTavernChatProjection.scopeKey(session: session, turns: [revised]))
+        let receipt = try await fixture.service.commitPluginTranscript(review)
+        let clean = try #require(receipt.turns.last)
+        var options = StoryTavernConfiguration()
+        options.generationType = .continue
+        let endpoint = try #require(URL(string: "https://fixture.invalid/v1/chat/completions"))
+        let draft = try await fixture.service.prepareStoryGeneration(session: session, expectedCount: 1, action: "",
+            configuration: .init(endpoint: endpoint, model: "fixture"), tavern: options)
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let added = try await fixture.service.runConfirmedStoryGeneration(draft) { _, _ in
+            requests.withLock { $0 += 1 }
+            return "\n靠岸。[img: private-moon]"
+        }
+        let reopened = try LibraryStore(root: fixture.managed)
+        #expect(try await reopened.storyTurns(sessionID: id) == [added])
+        let observed = notices.withLock { $0 }
+        #expect(observed == [Source(turn: revised), Source(turn: clean), Source(turn: added)])
+        let recoveryURL = indexURL.deletingLastPathComponent().appendingPathComponent("pending-links.json")
+        let pending = try String(contentsOf: recoveryURL, encoding: .utf8)
+        #expect(!pending.contains("private-moon") && !pending.contains("夜航"))
+        try healthy.write(to: indexURL, options: .atomic)
+        #expect(try Archive.retryReconciliation(sessionID: id))
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id).isEmpty)
+        #expect(try Archive.retryReconciliation(sessionID: id) == false)
+        #expect(!FileManager.default.fileExists(atPath: recoveryURL.path))
+        let recovered = try Archive.records(sessionID: id)
+        #expect(recovered.count == 1 && recovered.first?.scene == oldCard)
+        #expect(try Data(contentsOf: file) == Data("synthetic".utf8))
+        let index = StoryImageGalleryIndex(recovered, sessionID: id)
+        let retained = scene(added, "private-moon", count: 2)
+        #expect(index.match(retained).selected == image.id)
+        #expect(index.match(scene(clean, "private-moon")).selected == image.id)
+        var automatic = StoryAutomaticIllustrations()
+        automatic.allow(Source(turn: added), awaitingPrefix: true)
+        let plan = try #require(StoryAutomaticIllustrations.Continuation(prefix: clean, saved: added))
+        automatic.resume(plan)
+        let redrawn = automatic.claim(retained, existing: index.match(retained), hasJob: false)
+        #expect(!redrawn)
+        let newShot = scene(added, "private-moon", index: 1, slot: "0-text-3", count: 2)
+        let allowed = automatic.claim(newShot, existing: index.match(newShot), hasJob: false)
+        #expect(allowed)
+        let count = requests.withLock { $0 }
+        #expect(count == 1)
+    }
+
+    @Test func deferredLinksStayScopedAndNeverReplaceNewChoices() throws {
+        let root = try rootDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID(), child = UUID(), actor = UUID()
+        let old = turn("旧文。[img: rain]", speaker: "甲", speakerID: actor)
+        let next = turn(old.narration + "续篇。", speaker: "甲", speakerID: actor, swipe: 1)
+        let alternate = turn(old.narration, speaker: "甲", speakerID: actor, swipe: 2)
+        let stranger = turn(old.narration, speaker: "甲", speakerID: UUID())
+        Archive.reconcileAfterCommit(from: old, prefix: old, to: next, sessionID: id, root: root)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root).isEmpty)
+        let original = try draw(scene(old, "rain"), "原图", id, root)
+        let other = try draw(scene(alternate, "rain"), "另一版", id, root)
+        let unrelated = try draw(scene(stranger, "rain"), "同名", id, root)
+        let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        let indexURL = folder.appendingPathComponent("index.json")
+        let healthy = try Data(contentsOf: indexURL)
+        try Data("invalid".utf8).write(to: indexURL, options: .atomic)
+        Archive.reconcileAfterCommit(from: old, to: old, sessionID: id, root: root)
+        Archive.reconcileAfterCommit(from: old, to: turn("[img: other]", id: old.id, speaker: "甲", speakerID: actor),
+                                     sessionID: id, root: root)
+        Archive.reconcileAfterCommit(from: old, prefix: old, to: stranger, sessionID: id, root: root)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root).isEmpty)
+        Archive.reconcileAfterCommit(from: old, prefix: old, to: next, sessionID: id, root: root)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root) == [6])
+        #expect(try Archive.retryReconciliation(sessionID: child, root: root) == false)
+        try healthy.write(to: indexURL, options: .atomic)
+        let chosen = try draw(scene(next, "rain"), "玩家新选", id, root)
+        try Archive.fork(from: id, to: child, through: 6, root: root)
+        let inherited = try Archive.records(sessionID: child, root: root)
+        let childIndex = StoryImageGalleryIndex(inherited, sessionID: child)
+        #expect(childIndex.match(scene(next, "rain")).records.compactMap(\.sourceImageID) == [chosen.id, original.id])
+        #expect(try Archive.pendingReconciliationSequences(sessionID: child, root: root).isEmpty)
+        #expect(try Archive.retryReconciliation(sessionID: id, root: root))
+        let restored = try Archive.records(sessionID: id, root: root)
+        let lookup = StoryImageGalleryIndex(restored, sessionID: id)
+        let match = lookup.match(scene(next, "rain"))
+        #expect(match.versions == [chosen.id, original.id] && match.selected == chosen.id)
+        #expect(match.records.filter(\.isSelected).map(\.id) == [chosen.id])
+        #expect(lookup.match(scene(alternate, "rain")).versions == [other.id])
+        #expect(lookup.match(scene(stranger, "rain")).versions == [unrelated.id])
+        #expect(lookup.match(scene(old, "rain")).selected == original.id)
+
+        // When the recovery path itself is inaccessible, retain the suffix
+        // in this process without overwriting the obstruction or the index.
+        let blocked = folder.appendingPathComponent("pending-links.json")
+        let latest = turn(next.narration + "再见。", id: next.id, speaker: "甲", speakerID: actor, swipe: 1)
+        let backup = try Data(contentsOf: indexURL)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)
+        try Data("unavailable".utf8).write(to: indexURL, options: .atomic)
+        Archive.reconcileAfterCommit(from: next, to: latest, sessionID: id, root: root)
+        #expect(throws: (any Error).self) { _ = try Archive.pendingReconciliationSequences(sessionID: id, root: root) }
+        #expect(!Archive.allowsAutomaticRender(sessionID: id, sequence: 7, root: root))
+        #expect(Archive.allowsAutomaticRender(sessionID: child, sequence: 7, root: root))
+        try backup.write(to: indexURL, options: .atomic)
+        #expect(throws: (any Error).self) { _ = try Archive.retryReconciliation(sessionID: id, root: root) }
+        #expect(try Archive.records(sessionID: id, root: root) == restored)
+        try FileManager.default.removeItem(at: blocked)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root) == [6])
+        #expect(Archive.allowsAutomaticRender(sessionID: id, sequence: 7, root: root))
+        #expect(try Archive.retryReconciliation(sessionID: id, root: root))
+        let updated = try Archive.records(sessionID: id, root: root)
+        #expect(updated.first(where: { $0.id == chosen.id })?.displayScene == scene(latest, "rain"))
+
+        // The gallery may come back before the journal. A second edit must
+        // follow the first even though its source has no indexed card yet.
+        let firstEdit = turn(latest.narration + "回城。", id: latest.id, speaker: "甲", speakerID: actor, swipe: 1)
+        let lastEdit = turn(firstEdit.narration + "天亮。", id: latest.id, speaker: "甲", speakerID: actor, swipe: 1)
+        let intactIndex = try Data(contentsOf: indexURL)
+        try Data("index unavailable".utf8).write(to: indexURL, options: .atomic)
+        Archive.reconcileAfterCommit(from: latest, to: firstEdit, sessionID: id, root: root)
+        let intactLinks = try Data(contentsOf: blocked)
+        try intactIndex.write(to: indexURL, options: .atomic)
+        let unavailable = Data("pending file unavailable".utf8)
+        try unavailable.write(to: blocked, options: .atomic)
+        Archive.reconcileAfterCommit(from: firstEdit, to: lastEdit, sessionID: id, root: root)
+        #expect(try Data(contentsOf: blocked) == unavailable)
+        #expect(!Archive.allowsAutomaticRender(sessionID: id, sequence: 6, root: root))
+        try intactLinks.write(to: blocked, options: .atomic)
+        #expect(try Archive.retryReconciliation(sessionID: id, root: root))
+        let recovered = try Archive.records(sessionID: id, root: root)
+        let finalMatch = StoryImageGalleryIndex(recovered, sessionID: id).match(scene(lastEdit, "rain"))
+        #expect(finalMatch.versions == [chosen.id, original.id] && finalMatch.selected == chosen.id)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root).isEmpty)
+
+        try Data("invalid".utf8).write(to: indexURL, options: .atomic)
+        Archive.reconcileAfterCommit(from: old, prefix: old, to: next, sessionID: id, root: root)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root) == [6])
+        try Archive.clear(sessionID: id, root: root)
+        Archive.reconcileAfterCommit(from: old, prefix: old, to: next, sessionID: id, root: root)
+        #expect(try Archive.pendingReconciliationSequences(sessionID: id, root: root).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(try Archive.records(sessionID: child, root: root) == inherited)
     }
 
     @Test func generatedContinuationFollowsPluginEditsAndSwipeRestore() async throws {

@@ -2,7 +2,13 @@
 
 `scripts/device_batches.json` 管理 028–030 和后续 **device-only** 批次；更早的专用发布和 native qualification 不在此合同内。`active: null` 表示当前没有批准的新设备包。工作树的四项开发计划不是 030 已冻结的两项计划，开发作业成功也不是打包凭据。
 
-**下一批次（不改 workflow 或 Python 路由）：**
+## Build 66 预登记
+
+2026-12-14　本地候选为 [story-device-094](BUILD66_DEVICE_PENDING.json)，版本 0.5.4，Build 66。预登记绑定工程版本与[开发计划](../scripts/development_scope.json)的原始字节。离线复核命令为 `python -B scripts/check_device_registry.py --pending docs/BUILD66_DEVICE_PENDING.json`。该文件只给预检使用，没有产品 SHA，不能派发。修改选测清单后重新计算摘要。补查插件传参和草稿后，预登记已更新为 52 组、1,289 次计划执行。画布仅纳入组合编译，未计入本次执行。摘要和候选清单见[本地记录](BUILD66_LOCAL.md)。
+
+最近冻结的是 Build 65 的 `story-device-093`。保留旧批次原文。得到本批真实产品提交后，先按 Git 对象复核计划与预登记，再单独追加新批次。开发验证、冻结和设备构建分别确认。
+
+## 冻结步骤
 
 1. 先审核产品提交 P。其 `project.yml` 必须已有正确版本/构建号；其 `plan_path` 必须已包含本次精确的 `cases`、分支和开发超时预算。计划只写在这一份文件里。对该文件的 Git blob **原始字节**计算 SHA256（不重排 JSON、不转换换行）。
 2. 冻结提交 F 以 P 为唯一父提交，只修改 `scripts/device_batches.json`。在 `batches` 追加新的永久批次键，填写 `version`、`build`（字符串）、`product`（P 的完整 SHA）、`plan_sha256`；按需覆盖 `defaults` 中的分支、计划路径、runner、作业和工具准备分钟数。`active` 指向新键，不设 `legacy_source`。修订已冻结的批次时追加新键，不改写旧合同。新批次的 receipt 使用该永久键，而非可移动的 `device-active`。

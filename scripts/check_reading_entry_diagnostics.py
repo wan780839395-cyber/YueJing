@@ -243,9 +243,11 @@ def source_contracts():
     check(runner.index('checkpoint: "app-cache"') < runner.index('let settings = app.buttons'), 'cache-evidence-before-state-queries')
     check('let deadline = Date().addingTimeInterval(20)' in flow, 'original-open-budget')
     check('let deadline = Date().addingTimeInterval(10)' in flow, 'original-exit-budget')
-    check('exists == true AND hittable == true' in flow, 'original-hittable-predicate')
-    check(flow.index('let result = XCTWaiter.wait(for: [ready], timeout: timeout)')
-          < flow.index('if result != .completed { onFailure?() }') < flow.index('XCTAssertEqual(result, .completed)'),
+    wait = flow.split('private func waitHittable(', 1)[1].split('\n    }', 1)[0]
+    check('let ready = XCTNSPredicateExpectation' in wait and 'element.exists && element.isHittable' in wait,
+          'original-hittable-predicate')
+    check(wait.index('let result = XCTWaiter.wait(for: [ready], timeout: timeout)')
+          < wait.index('if result != .completed { onFailure?() }') < wait.index('XCTAssertEqual(result, .completed,'),
           'functional-outcome-held-before-diagnostics-and-original-assertion')
     check('if entryDiagnostic { ReadingEntryEvidence.settingsFailed(app, key: key) }' in flow, 'first-open-only-failure-hook')
     check(flow.index('The expected synthetic book must have content geometrically visible')
@@ -254,8 +256,9 @@ def source_contracts():
                   'depth < 8', 'count <= 32', '0..<6', 'entry-sample-deadline'):
         check(token in controller, 'native-bound:' + token)
     import task3_test_inventory as inventory
-    inventory.validate_source()
-    check(inventory.TOTAL == 144, 'reviewed-144-unique-cases')
+    declared = inventory.validate_source()
+    check(inventory.TOTAL == declared['selected'] == 1335 and declared['selected_executions'] == 1343
+          and declared['all_declared'] == 1336, 'reviewed-1335-unique-cases')
     ui = (ROOT / 'scripts/run_reading_ui_tests.py').read_text(encoding='utf-8')
     check('export_ui_evidence(out, provenance, code)' in ui, 'existing-attachment-export-retained')
     check('"exported_files": list(files.values())' in ui, 'new-json-exported-without-gate-change')

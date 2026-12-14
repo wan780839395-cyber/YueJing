@@ -276,47 +276,112 @@ def self_check():
         with patch.object(diagnostics.subprocess, "Popen") as popen: expired._snapshot(folder, 1, UDID)
         check(not popen.called, "priority-deadline-no-command-start")
 
-        # Existing native stream lifecycle, tested with fake Popen/Timer only.
-        class Timer:
-            expire = False
-            values = []
-            def __init__(self, seconds, callback):
-                self.callback, self.cancelled = callback, False; self.values.append(seconds)
-            def start(self):
-                if self.expire: self.callback()
-            def cancel(self): self.cancelled = True
+        # Use the real observer adapter, deadline loop, binary log, and _LogTail.
+        # Both POSIX and Windows must stop at the same fake process-tree boundary.
+        import workflow_process
+
+        class OwnedTree:
+            def __init__(self, code=0, *, output=b"synthetic native output\n", cleanup_code=-9,
+                         start_error=None, poll_error=None, exit_at_deadline=False):
+                self.code, self.output, self.cleanup_code = code, output, cleanup_code
+                self.start_error, self.poll_error = start_error, poll_error
+                self.exit_at_deadline = exit_at_deadline
+                self.calls, self.sleeps, self.kills = [], [], 0
+                self.now = 100.0
+
+            def start(self, args, stream, cwd):
+                self.calls.append("start")
+                self.args, self.stream, self.cwd = args, stream, cwd
+                if self.start_error:
+                    raise self.start_error
+                self.pid = 101
+                stream.write(self.output)
+
+            def poll(self):
+                self.calls.append("poll")
+                if self.poll_error:
+                    error, self.poll_error = self.poll_error, None
+                    raise error
+                return self.code
+
+            def cleanup(self):
+                self.calls.append("cleanup")
+                if hasattr(self, "pid") and self.code is None:
+                    self.kills += 1
+                    self.code = self.cleanup_code
+
+            def close(self):
+                self.calls.append("close")
+
+            # Private clock for workflow_process only. A single scheduling delay
+            # crosses exactly the requested deadline without waiting in real time.
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                if self.sleeps or not 0 < seconds <= workflow_process._POLL_SECONDS:
+                    raise AssertionError("Unexpected synthetic deadline extension or polling interval")
+                self.sleeps.append(seconds)
+                self.now += 480
+                if self.exit_at_deadline:
+                    self.code = 0
+
+        def stream(fake, filename, launch=None, trace=None, *, journal=False):
+            command = ["synthetic-native-not-executed"]
+            path = out / filename
+            # The journal worker has its own deterministic cases below. Keep these
+            # stream fixtures independent of the host platform and other journals.
+            with patch.object(workflow_process, "_new_tree", return_value=fake) as factory, \
+                 patch.object(workflow_process, "time", fake), \
+                 patch.object(diagnostics.sys, "platform", "darwin" if journal else "synthetic"), \
+                 patch.object(runner.subprocess, "Popen", side_effect=AssertionError("No subprocess in self-check")) as spawn, \
+                 redirect_stdout(io.StringIO()):
+                try:
+                    return runner.stream_native(command, path, 480, launch, process_lifecycle=trace)
+                finally:
+                    factory.assert_called_once_with()
+                    spawn.assert_not_called()
+                    if (fake.args != command or fake.cwd != runner.ROOT or not fake.stream.closed
+                            or fake.calls.count("cleanup") != 1 or fake.calls.count("close") != 1
+                            or fake.calls[-1] != "close" or fake.calls[0] != "start"):
+                        raise AssertionError("Owned tree or exclusive log lifecycle mismatch: " + filename)
+
         class ThrowingObserver:
-            def start(self, *args): raise OSError("synthetic diagnostic start failure")
-            def observe_line(self, *args): raise RuntimeError("synthetic observation failure")
-            def stop(self): raise OSError("synthetic stop failure")
+            def __init__(self):
+                self.calls = []
+            def start(self, process, deadline):
+                self.calls.append(("start", process.pid, deadline))
+                raise OSError("synthetic diagnostic start failure")
+            def observe_line(self, line):
+                self.calls.append(("line", line))
+                raise RuntimeError("synthetic observation failure")
+            def stop(self):
+                self.calls.append(("stop",))
+                raise OSError("synthetic stop failure")
+
         for code in (0, 65):
-            fake = FakeNative(code=code)
-            with patch.object(runner.subprocess, "Popen", return_value=fake), \
-                 patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-                result = runner.stream_native(["synthetic-native-not-executed"], out / f"stream-{code}.log", 480, ThrowingObserver())
+            fake, launch = OwnedTree(code), ThrowingObserver()
+            result = stream(fake, f"stream-{code}.log", launch)
             check(result == (code, False), f"observer-exceptions-preserve-native-exit-{code}")
-            check((out / f"stream-{code}.log").read_text() == "synthetic native output\n", f"observer-does-not-change-raw-log-{code}")
-        Timer.expire = True
-        fake = FakeNative()
-        with patch.object(runner.subprocess, "Popen", return_value=fake), \
-             patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-timeout-not-executed"], out / "stream-timeout.log", 480, ThrowingObserver())
+            check(launch.calls == [("start", 101, 580.0), ("line", "synthetic native output\n"), ("stop",)],
+                  f"observer-deadline-final-line-stop-{code}")
+            check((out / f"stream-{code}.log").read_bytes() == fake.output, f"observer-does-not-change-raw-log-{code}")
+        fake, launch = OwnedTree(None), ThrowingObserver()
+        result = stream(fake, "stream-timeout.log", launch)
         check(result == (-9, True) and fake.kills == 1, "original-timeout-still-kills-native-once")
-        check(Timer.values == [480, 480, 480], "diagnostics-never-extend-native-timer")
-        Timer.expire = False
+        check(launch.calls[0] == ("start", 101, 580.0) and fake.now == 580 and len(fake.sleeps) == 1,
+              "diagnostics-never-extend-native-deadline")
         began, release, finished = threading.Event(), threading.Event(), threading.Event()
         blocked = observer(out)
         def slow_worker():
             began.set(); release.wait(2); finished.set()
         blocked._observe = slow_worker
-        with patch.object(runner.subprocess, "Popen", return_value=FakeNative()), \
-             patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-stream"], out / "stream-no-join.log", 480, blocked)
-        check(began.is_set() and not finished.is_set() and result == (0, False), "native-stream-never-joins-blocked-observer")
+        result = stream(OwnedTree(), "stream-no-join.log", blocked)
+        check(began.wait(1) and not finished.is_set() and result == (0, False), "native-stream-never-joins-blocked-observer")
         release.set(); blocked.thread.join(timeout=1)
         check(blocked.thread.daemon and finished.is_set(), "observation-worker-is-daemon")
 
-        # Fixed-slot process timeline; still only fake Popen/Timer and local temp files.
+        # Fixed-slot process timeline with synthetic trees and real temporary logs.
         provenance = dict(source_commit="synthetic-sha", run_id="synthetic-run", run_attempt="1",
                           target="YueJingHostTests", scheme="YueJingUI", configuration="Debug")
         def timeline(directory=out):
@@ -334,60 +399,58 @@ def self_check():
         check("private" not in json.dumps(snapshot) and "not-an-allowed" not in json.dumps(snapshot), "lifecycle-no-raw-output-or-error-messages")
         check("stdout_eof" in snapshot["unknown_events"] and snapshot["timer_thread_not_joined"], "missing-lifecycle-events-explicitly-unknown")
 
-        for code in (0, 65):
-            trace = timeline(); fake = FakeNative(code=code)
-            with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-                result = runner.stream_native(["synthetic-no-execution"], out / f"timeline-{code}.log", 480, process_lifecycle=trace)
-            events = event_map(trace)
-            check(result == (code, False) and events["wait_returned"]["value"] == code, f"lifecycle-preserves-exit-{code}")
-            check(events["popen_returned"]["monotonic"] < events["timer_started"]["monotonic"] < events["stdout_eof"]["monotonic"]
-                  < events["wait_started"]["monotonic"] < events["wait_returned"]["monotonic"], f"lifecycle-order-{code}")
-            check((out / f"timeline-{code}.log").read_text() == "synthetic native output\n", f"lifecycle-raw-log-identical-{code}")
-        Timer.expire = True
-        trace = timeline(); fake = FakeNative()
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-timeout"], out / "timeline-timeout.log", 480, process_lifecycle=trace)
-        events = event_map(trace)
-        check(result == (-9, True) and fake.kills == 1 and events["timer_poll"]["value"] is None, "lifecycle-timeout-original-poll-and-one-kill")
-        check(events["kill_requested"]["monotonic"] < events["kill_returned"]["monotonic"] < events["wait_returned"]["monotonic"], "kill-and-wait-recorded-separately")
-        trace = timeline(); fake = FakeNative(); fake.code = 0
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-exited"], out / "timeline-already-exited.log", 480, process_lifecycle=trace)
-        check(result == (0, False) and fake.kills == 0 and event_map(trace)["timer_poll"]["value"] == 0, "poll-exited-does-not-kill-or-mark-timeout")
-        class ExitsDuringKill(FakeNative):
-            def kill(self): self.kills += 1; self.code = 0
-        trace = timeline(); fake = ExitsDuringKill()
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-race"], out / "timeline-exit-race.log", 480, process_lifecycle=trace)
-        check(result == (0, True) and fake.kills == 1, "poll-kill-race-does-not-clear-original-timeout")
-        Timer.expire = False
+        def ordered(events, *names):
+            return all(events[a]["monotonic"] < events[b]["monotonic"] for a, b in zip(names, names[1:]))
 
-        class ControlledTimer(Timer):
-            callback = None
-            def __init__(self, seconds, callback):
-                super().__init__(seconds, callback); ControlledTimer.callback = callback
-        class SuccessThenDeadline(io.StringIO):
-            def __next__(self):
-                line = self.readline()
-                if line: return line
-                ControlledTimer.callback()
-                raise StopIteration
-        trace = timeline(); fake = FakeNative(); fake.stdout = SuccessThenDeadline("** TEST SUCCEEDED **\n")
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", ControlledTimer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-success-text"], out / "timeline-success-text-timeout.log", 480, process_lifecycle=trace)
+        for code in (0, 65):
+            trace, fake = timeline(), OwnedTree(code)
+            result = stream(fake, f"timeline-{code}.log", trace=trace)
+            events = event_map(trace)
+            check(result == (code, False) and events["wait_returned"]["value"] == code
+                  and events["stream_returned"]["value"] == code and events["returned_timed_out"]["value"] is False,
+                  f"lifecycle-preserves-exit-{code}")
+            check(ordered(events, "popen_requested", "popen_returned", "wait_started", "first_stdout",
+                          "wait_returned", "stdout_eof", "stream_returned", "returned_timed_out", "stdout_closed")
+                  and trace.closed.is_set() and trace.deadline == 580.0, f"lifecycle-order-{code}")
+            check(fake.calls == ["start", "poll", "cleanup", "close"] and not fake.sleeps and fake.kills == 0,
+                  f"exited-parent-still-cleans-owned-tree-{code}")
+            check((out / f"timeline-{code}.log").read_bytes() == fake.output, f"lifecycle-raw-log-identical-{code}")
+
+        trace, fake = timeline(), OwnedTree(None)
+        result = stream(fake, "timeline-timeout.log", trace=trace)
         events = event_map(trace)
-        check(result == (-9, True) and events["success_marker"]["monotonic"] < events["timer_callback"]["monotonic"] < events["stdout_eof"]["monotonic"], "success-text-never-bypasses-timeout")
-        class DeadlineInWait(FakeNative):
-            def wait(self): ControlledTimer.callback(); return super().wait()
-        trace = timeline(); fake = DeadlineInWait(output="")
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", ControlledTimer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-eof-first"], out / "timeline-eof-first.log", 480, process_lifecycle=trace)
+        check(result == (-9, True) and fake.kills == 1 and events["returned_timed_out"]["value"] is True
+              and events["wait_returned"]["value"] == -9, "lifecycle-timeout-preserves-cleanup-exit-code")
+        check(fake.calls == ["start", "poll", "poll", "cleanup", "poll", "close"]
+              and ordered(events, "wait_started", "first_stdout", "wait_returned", "stdout_eof", "stdout_closed"),
+              "timeout-cleanup-precedes-final-poll-and-close")
+        check({"timer_started", "timer_callback", "timer_poll", "kill_requested", "kill_returned"}.issubset(
+            trace.snapshot()["unknown_events"]), "owned-tree-adapter-never-invents-timer-or-kill-callbacks")
+
+        trace, fake = timeline(), OwnedTree(None, exit_at_deadline=True)
+        result = stream(fake, "timeline-already-exited.log", trace=trace)
+        check(result == (0, False) and fake.kills == 0 and fake.now == trace.deadline
+              and event_map(trace)["wait_returned"]["value"] == 0, "poll-exited-does-not-kill-or-mark-timeout")
+        trace, fake = timeline(), OwnedTree(None, cleanup_code=0)
+        result = stream(fake, "timeline-exit-race.log", trace=trace)
+        check(result == (0, True) and fake.kills == 1 and event_map(trace)["returned_timed_out"]["value"] is True,
+              "poll-kill-race-does-not-clear-original-timeout")
+
+        trace, fake = timeline(), OwnedTree(None, output=b"** TEST SUCCEEDED **\n")
+        result = stream(fake, "timeline-success-text-timeout.log", trace=trace)
         events = event_map(trace)
-        check(result == (-9, True) and events["stdout_eof"]["monotonic"] < events["wait_started"]["monotonic"] < events["timer_callback"]["monotonic"], "EOF-distinct-from-process-exit")
-        trace = timeline(); fake = FakeNative(); fake.code = 0; fake.stdout = SuccessThenDeadline("** TEST SUCCEEDED **\n")
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", ControlledTimer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-exit-before-eof"], out / "timeline-exit-before-eof.log", 480, process_lifecycle=trace)
-        check(result == (0, False) and fake.kills == 0 and event_map(trace)["timer_poll"]["value"] == 0, "exited-process-with-late-EOF-keeps-original-result")
+        check(result == (-9, True) and ordered(events, "success_marker", "wait_returned", "stdout_eof", "returned_timed_out"),
+              "success-text-never-bypasses-timeout")
+        trace, fake = timeline(), OwnedTree(None, output=b"")
+        result = stream(fake, "timeline-empty-while-running.log", trace=trace)
+        events = event_map(trace)
+        check(result == (-9, True) and "first_stdout" not in events and ordered(events, "wait_started", "wait_returned", "stdout_eof"),
+              "regular-file-empty-read-distinct-from-process-exit")
+        trace, fake = timeline(), OwnedTree(0, output=b"unmodified-\xff\r\n** TEST SUCCEEDED **")
+        result = stream(fake, "timeline-exit-before-tail.log", trace=trace)
+        check(result == (0, False) and fake.kills == 0 and "success_marker" in event_map(trace)
+              and (out / "timeline-exit-before-tail.log").read_bytes() == fake.output,
+              "exited-process-final-unterminated-line-keeps-original-result-and-bytes")
 
         class ThrowingLifecycle:
             def record(self, *args): raise OSError("synthetic-private-message")
@@ -396,11 +459,9 @@ def self_check():
             def finish(self, *args): raise OSError("synthetic-private-message")
             def snapshot(self): raise OSError("synthetic-private-message")
         for code, expire, expected in ((0, False, (0, False)), (65, False, (65, False)), (0, True, (-9, True))):
-            Timer.expire = expire
-            with patch.object(runner.subprocess, "Popen", return_value=FakeNative(code=code)), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-                result = runner.stream_native(["synthetic-hook-failure"], out / f"timeline-hook-{code}-{expire}.log", 480, process_lifecycle=ThrowingLifecycle())
+            fake = OwnedTree(None if expire else code)
+            result = stream(fake, f"timeline-hook-{code}-{expire}.log", trace=ThrowingLifecycle())
             check(result == expected, f"all-lifecycle-hook-errors-preserve-{code}-{expire}")
-        Timer.expire = False
         check(runner._lifecycle_snapshot(ThrowingLifecycle())["status"] == "unknown", "snapshot-exception-is-non-gate-unknown")
         class InvalidSnapshot:
             def __init__(self, value): self.value = value
@@ -410,20 +471,43 @@ def self_check():
                              ({"acceptance_role": "none", "clock": float("nan")}, "nonfinite"),
                              ({"acceptance_role": "none", "object": object()}, "unserializable")):
             check(runner._lifecycle_snapshot(InvalidSnapshot(value))["status"] == "unknown", "snapshot-reject-" + label)
-        trace = timeline()
-        with patch.object(runner.subprocess, "Popen", side_effect=OSError("synthetic private path")), redirect_stdout(io.StringIO()):
-            try: runner.stream_native(["synthetic-popen-error"], out / "timeline-popen-error.log", 480, process_lifecycle=trace)
-            except OSError: pass
-            else: raise AssertionError("Native Popen error was swallowed")
-        check(event_map(trace)["popen_failed"]["value"] == "OSError" and "private" not in json.dumps(trace.snapshot()), "native-popen-error-propagates-without-private-message")
-        class BrokenLines(io.StringIO):
-            def __next__(self): raise OSError("synthetic native stream error")
-        trace = timeline(); fake = FakeNative(); fake.stdout = BrokenLines()
-        with patch.object(runner.subprocess, "Popen", return_value=fake), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            try: runner.stream_native(["synthetic-read-error"], out / "timeline-read-error.log", 480, process_lifecycle=trace)
-            except OSError: pass
-            else: raise AssertionError("Native read error was swallowed")
-        check("stdout_eof" not in event_map(trace) and "wait_returned" not in event_map(trace) and "stream_unwound" in event_map(trace), "stream-error-does-not-invent-EOF-or-exit")
+        for label, error, fake in (
+            ("start", OSError, OwnedTree(start_error=OSError("synthetic private path"))),
+            ("poll", OSError, OwnedTree(None, poll_error=OSError("synthetic private poll error"))),
+            ("cancel", KeyboardInterrupt, OwnedTree(None, poll_error=KeyboardInterrupt("synthetic private cancellation"))),
+        ):
+            trace, launch = timeline(), ThrowingObserver()
+            try:
+                stream(fake, f"timeline-{label}-error.log", launch, trace)
+            except error:
+                pass
+            else:
+                raise AssertionError("Native stream control flow swallowed: " + label)
+            events = event_map(trace)
+            check(ordered(events, "popen_requested", "stream_unwound", "stdout_closed") and trace.closed.is_set()
+                  and launch.calls[-1] == ("stop",) and "private" not in json.dumps(trace.snapshot())
+                  and not {"stdout_eof", "wait_returned", "stream_returned", "returned_timed_out"}.intersection(events),
+                  "stream-error-propagates-without-invented-success-or-private-message-" + label)
+            if label == "start":
+                check("popen_returned" not in events and "wait_started" not in events
+                      and fake.calls == ["start", "cleanup", "close"], "failed-start-does-not-invent-pid-or-exit")
+            else:
+                check(fake.kills == 1 and fake.calls == ["start", "poll", "cleanup", "poll", "close"]
+                      and ordered(events, "popen_returned", "wait_started", "stream_unwound"),
+                      "active-tree-cleaned-before-propagating-" + label)
+
+        trace, fake = timeline(), OwnedTree(None)
+        with patch.object(workflow_process._LogTail, "read", side_effect=OSError("synthetic native log error")):
+            try:
+                stream(fake, "timeline-read-error.log", trace=trace)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("Native log read error was swallowed")
+        events = event_map(trace)
+        check(fake.kills == 1 and "stdout_eof" not in events and "wait_returned" not in events
+              and ordered(events, "wait_started", "stream_unwound", "stdout_closed"),
+              "stream-error-does-not-invent-EOF-or-exit")
 
         # Real local daemon/file IO only; all subprocesses still fake. No main-thread writer join.
         folder = out / "lifecycle-journal"; folder.mkdir(); trace = timeline(folder)
@@ -450,9 +534,8 @@ def self_check():
         trace = timeline()
         def blocked_writer(): began.set(); release.wait(2); finished.set()
         trace._write_journal = blocked_writer
-        with patch.object(diagnostics.sys, "platform", "darwin"), patch.object(runner.subprocess, "Popen", return_value=FakeNative()), patch.object(runner.threading, "Timer", Timer), redirect_stdout(io.StringIO()):
-            result = runner.stream_native(["synthetic-blocked-writer"], out / "timeline-no-join.log", 480, process_lifecycle=trace)
-        check(began.is_set() and not finished.is_set() and result == (0, False) and event_map(trace)["wait_returned"]["value"] == 0, "blocked-lifecycle-writer-cannot-hold-native-return")
+        result = stream(OwnedTree(), "timeline-no-join.log", trace=trace, journal=True)
+        check(began.wait(1) and not finished.is_set() and result == (0, False) and event_map(trace)["wait_returned"]["value"] == 0, "blocked-lifecycle-writer-cannot-hold-native-return")
         release.set(); trace.thread.join(timeout=1)
         check(trace.thread.daemon and finished.is_set(), "lifecycle-writer-is-daemon")
         trace = timeline(); trace.provenance["target"] = "YueJingUITests"

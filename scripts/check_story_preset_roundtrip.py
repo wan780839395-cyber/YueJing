@@ -14,7 +14,8 @@ from check_story_preset_storage import A, B, DOMAIN, GET, LIST, SAVE, SOURCE, V1
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / 'App' / 'Story'
 TESTS = ROOT / 'Tests' / 'ReaderDomainTests'
-UPDATE = re.search(r'db\.execute\(sql: "(UPDATE storyPresetVersions [^"]+)"', SOURCE)[1]
+UPDATE = re.search(r'db\.execute\(sql: "(UPDATE storyPresetVersions SET name=[^"]+)"', SOURCE)[1]
+REPAIR = re.search(r'db\.execute\(sql: "(UPDATE storyPresetVersions SET snapshot=[^"]+)"', SOURCE)[1]
 FIXTURES = re.findall(r'#"""(.*?)"""#', (TESTS / 'StoryPresetRoundTripTests.swift').read_text(encoding='utf8'), re.S)
 TEMPLATES = re.findall(r'#"""(.*?)"""#', (TESTS / 'StoryPresetTemplateTests.swift').read_text(encoding='utf8'), re.S)
 
@@ -44,6 +45,18 @@ class PresetRoundTripOffline(unittest.TestCase):
         self.assertEqual(reopened.execute(GET, (A,)).fetchone(), (changed,))
         self.assertEqual(reopened.execute(GET, (B,)).fetchone(), (b'other',))
         self.assertEqual(reopened.execute(LIST).fetchall(), [(B, 'other', 1), (A, 'edited', 1)])
+
+    def test_mirror_repair_only_replaces_the_snapshot_that_was_inspected(self):
+        with self.db:
+            self.db.execute(SAVE, (A, 'original', 1, b'old copy', 1))
+            self.db.execute(SAVE, (B, 'other', 1, b'old copy', 2))
+            self.assertEqual(self.db.execute(REPAIR, (b'clean', A, b'old copy')).rowcount, 1)
+            self.assertEqual(self.fetch(A), b'clean')
+            self.assertEqual(self.fetch(B), b'old copy')
+            self.assertEqual(self.db.execute(UPDATE, ('edited', 0, b'new edit', A)).rowcount, 1)
+            self.assertEqual(self.db.execute(REPAIR, (b'late copy', A, b'clean')).rowcount, 0)
+            self.assertEqual(self.fetch(A), b'new edit')
+            self.assertEqual(self.db.execute(LIST).fetchall(), [(B, 'other', 1), (A, 'edited', 0)])
 
     def test_v12_rollback_and_missing_record(self):
         with self.db:

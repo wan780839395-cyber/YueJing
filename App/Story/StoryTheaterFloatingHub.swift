@@ -577,7 +577,27 @@ struct StoryHandFanCharacterDeckOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Environment(\.accessibilityReduceTransparency) private var solidBackdrop
-    @State private var loadedCards: [DeckCard]?
+    private struct DeckInventory: Sendable {
+        let sessionID: UUID
+        let common: [DeckCard]
+        let collection: [DeckCard]
+        let initialScope: StoryPeople.HandScope
+        let positions: [UUID: Int]
+
+        func index(of card: DeckCard, scope: StoryPeople.HandScope) -> Int? {
+            switch card {
+            case .protagonist: return 0
+            case .supporting(let person):
+                guard let index = positions[person.sheet.id], scope == .collection || index < common.count else { return nil }
+                return index
+            }
+        }
+    }
+
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var deckTypeSize
+    @State private var inventory: DeckInventory?
+    @State private var choice: StoryPeople.HandScope?
     @State private var portraitRevision = 0
     @State private var focusedIndex: Int = 0
     @State private var latestMention: [String: Int] = [:]
@@ -590,16 +610,22 @@ struct StoryHandFanCharacterDeckOverlay: View {
     @State private var pendingJump: Int?
     @Environment(\.storyWorldGenre) private var genre
 
+    // The deck controls always sit on a dim scrim, even over a light reading theme.
+    private var controlAccent: Color { Color(red: 0.96, green: 0.83, blue: 0.59) }
+
     private var goldAccent: Color {
         appearance.isDarkSurface
             ? Color(red: 0.85, green: 0.69, blue: 0.42)
             : appearance.accent
     }
 
-    // The player can browse immediately while the visual archive is being read.
     // Dragging the fan only consults the prepared array and its visible window.
+    // The placeholder carries no sheet and never starts a portrait operation.
     private var deckCards: [DeckCard] {
-        loadedCards ?? [.protagonist(session.id, session.playerName, nil)]
+        guard let inventory, inventory.sessionID == session.id else {
+            return [.protagonist(session.id, session.playerName, nil)]
+        }
+        return (choice ?? inventory.initialScope) == .collection ? inventory.collection : inventory.common
     }
 
     private var safeFocusedIndex: Int {
@@ -634,9 +660,18 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
 
+                    if drawnCard == nil, let inventory, inventory.sessionID == session.id,
+                       inventory.collection.count > inventory.common.count {
+                        handScopeBar(inventory)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 6)
+                    }
+
                     GeometryReader { space in
                         ZStack {
-                            if let activeDrawn = drawnCard {
+                            if inventory?.sessionID != session.id {
+                                ProgressView("整理手牌").tint(controlAccent).foregroundStyle(Color.white)
+                            } else if let activeDrawn = drawnCard {
                                 drawnCardStage(activeDrawn, availableSize: space.size)
                                     .transition(.opacity)
                             } else {
@@ -661,21 +696,34 @@ struct StoryHandFanCharacterDeckOverlay: View {
             }
         }
         .task(id: request) {
-            let cards = await Self.loadCards(request, session: session)
+            let loaded = await Self.loadCards(request, session: session)
             guard !Task.isCancelled else { return }
-            let selected = deckCards[safeFocusedIndex].id
-            loadedCards = cards
-            if let index = cards.firstIndex(where: { $0.id == selected }) {
-                focusedIndex = index
-            } else {
-                focusedIndex = min(focusedIndex, cards.count - 1)
+            if inventory?.sessionID != loaded.sessionID {
+                choice = nil
+                focusedIndex = 0
                 drawnCardID = nil
                 isDrawnCardFlipped = false
+                latestMention.removeAll()
+            } else {
+                let selected = deckCards[safeFocusedIndex]
+                let scope = choice ?? loaded.initialScope
+                if let index = loaded.index(of: selected, scope: scope) {
+                    focusedIndex = index
+                } else {
+                    focusedIndex = 0
+                    drawnCardID = nil
+                    isDrawnCardFlipped = false
+                }
             }
+            // Pinning a person from the directory can grow Common. Do not
+            // collapse the collection under the player's finger on return.
+            // Only a tap on the switch below persists across presentations.
+            if choice == nil, loaded.initialScope == .collection { choice = .collection }
+            inventory = loaded
         }
-        .task(id: MentionRequest(id: loadedCards?[safeFocusedIndex].id, turn: request.turn,
-                                 names: loadedCards?[safeFocusedIndex].subject?.names ?? [])) {
-            guard loadedCards != nil else { return }
+        .task(id: MentionRequest(id: inventory == nil ? nil : deckCards[safeFocusedIndex].id, turn: request.turn,
+                                 names: deckCards[safeFocusedIndex].subject?.names ?? [])) {
+            guard inventory?.sessionID == session.id else { return }
             let card = deckCards[safeFocusedIndex]
             guard let person = card.subject else { return }
             let sequence = await Self.findLastMention(names: person.names, turns: turns)
@@ -742,6 +790,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 Spacer(minLength: 0)
                 deckTopActions.labelStyle(.iconOnly)
             }
+            VStack(spacing: 0) {
+                deckHeading
+                deckTopActions.labelStyle(.iconOnly)
+            }
         }
     }
 
@@ -776,12 +828,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
             HStack(spacing: 6) {
                 Image(systemName: StorySafeSymbol.resolved("person.crop.rectangle.stack", fallback: "person"))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(goldAccent)
+                    .foregroundStyle(controlAccent)
                     .accessibilityHidden(true)
                 Text("角色手牌")
                     .font(.system(.subheadline, design: .serif).weight(.bold))
                     .foregroundStyle(Color.white)
-                Text("\(deckCards.count) 张")
+                Text(inventory?.sessionID == session.id ? "\(deckCards.count) 张" : "整理中")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Color.white.opacity(0.88))
                     .padding(.horizontal, 7)
@@ -792,6 +844,45 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 .font(.caption2)
                 .foregroundStyle(Color.white.opacity(0.75))
         }
+    }
+
+    private func handScopeBar(_ cards: DeckInventory) -> some View {
+        let scope = choice ?? cards.initialScope
+        return HStack(spacing: 4) {
+            scopeButton(.common, title: "常用", count: cards.common.count, selected: scope == .common)
+            scopeButton(.collection, title: "全部手牌", count: cards.collection.count, selected: scope == .collection)
+        }
+        .padding(3)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(maxWidth: 430)
+    }
+
+    private func scopeButton(_ scope: StoryPeople.HandScope, title: String, count: Int, selected: Bool) -> some View {
+        Button {
+            // Tapping the already visible default also makes it an explicit choice.
+            let key = StoryPeople.HandScope.preferenceKey(sessionID: session.id)
+            UserDefaults.standard.set(scope.rawValue, forKey: key)
+            choice = scope
+            guard !selected else { return }
+            // Common is a prefix, so switching scope needs no linear search.
+            if scope == .common, let inventory, focusedIndex >= inventory.common.count { focusedIndex = 0 }
+            fanDragOffset = 0
+            StoryHaptics.selection()
+        } label: {
+            StoryFittingRow(spacing: 6, stackedSpacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text("\(count)").font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(selected ? Color.black : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(selected ? controlAccent : Color.clear, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(StoryDeckButtonStyle())
+        .accessibilityLabel("\(title)，\(count) 张")
+        .accessibilityHint(scope == .common ? "主角、置顶、在场和同行的人物" : "包括暂未分类的人物。故人和已收纳的人物保留在人物册")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("story.handDeck.scope.\(scope.rawValue)")
     }
 
     private var deckGestureHint: String {
@@ -808,10 +899,10 @@ struct StoryHandFanCharacterDeckOverlay: View {
             } label: {
                 Label("人物册", systemImage: "person.2")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(goldAccent)
+                    .foregroundStyle(controlAccent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(goldAccent.opacity(0.16), in: Capsule())
+                    .background(controlAccent.opacity(0.16), in: Capsule())
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -869,13 +960,17 @@ struct StoryHandFanCharacterDeckOverlay: View {
         let cards = deckCards
         let activeIdx = safeFocusedIndex
         let window = max(0, activeIdx - 2)..<min(cards.count, activeIdx + 3)
-        let maxFanWidthByHeight = max(60, min((availableSize.height - 190) * 0.75, availableSize.height * 0.42))
+        let horizontal = verticalSizeClass == .compact
+        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 14))
+        let reserved: CGFloat = horizontal ? 90 : 190
+        let maxFanWidthByHeight = max(60, min((availableSize.height - reserved) * 0.75, availableSize.height * 0.42))
         let miniWidth = min(maxFanWidthByHeight, min(250, max(168, availableSize.width * 0.56)))
         let miniHeight = miniWidth * (4.0 / 3.0)
-        let spreadStep = min(84, max(54, (availableSize.width - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
+        let fanWidth = horizontal ? availableSize.width * 0.5 : availableSize.width
+        let spreadStep = min(84, max(54, (fanWidth - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
         let dragDelta = fanDragOffset / max(spreadStep, 52)
 
-        return VStack(spacing: 14) {
+        return layout {
             if cards.indices.contains(activeIdx) {
                 let focusedCard = cards[activeIdx]
                 HStack(spacing: 10) {
@@ -883,25 +978,42 @@ struct StoryHandFanCharacterDeckOverlay: View {
                         Text(focusedCard.displayName)
                             .font(.system(.headline, design: .serif).weight(.bold))
                             .foregroundStyle(Color.white)
-                            .lineLimit(1)
+                            .lineLimit(deckTypeSize.isAccessibilitySize ? 2 : 1)
                         let last = latestMention[focusedCard.id] ?? 0
                         Text(last > 0 ? "\(cardBadgeTitle(for: focusedCard)) · 第 \(last) 幕提及" : cardSubtitle(for: focusedCard))
                             .font(.caption2)
                             .foregroundStyle(Color.white.opacity(0.8))
                             .lineLimit(1)
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityValue("第 \(activeIdx + 1) 张，共 \(cards.count) 张")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: selectFocusedIndex(activeIdx + 1)
+                        case .decrement: selectFocusedIndex(activeIdx - 1)
+                        @unknown default: break
+                        }
+                    }
                     Spacer(minLength: 6)
                     Button {
                         drawCard(focusedCard)
                     } label: {
-                        Label("抽牌细看", systemImage: StorySafeSymbol.resolved("rectangle.portrait.and.arrow.right", fallback: "arrow.up"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.black.opacity(0.92))
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 7)
-                            .background(goldAccent, in: Capsule())
+                        let label = Label("抽牌细看", systemImage: StorySafeSymbol.resolved("rectangle.portrait.and.arrow.right", fallback: "arrow.up"))
+                        ViewThatFits(in: .horizontal) {
+                            label
+                            label.labelStyle(.iconOnly)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.black.opacity(0.92))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(controlAccent, in: Capsule())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(StoryDeckButtonStyle())
+                    .accessibilityLabel("抽牌细看")
+                    .accessibilityValue("\(focusedCard.displayName)，第 \(activeIdx + 1) 张，共 \(cards.count) 张")
                     .accessibilityIdentifier("story.handDeck.drawFocused")
                 }
                 .padding(.horizontal, 16)
@@ -909,7 +1021,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
                 .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(goldAccent.opacity(0.45), lineWidth: 0.8)
+                        .strokeBorder(controlAccent.opacity(0.45), lineWidth: 0.8)
                         .allowsHitTesting(false)
                 }
                 .padding(.horizontal, 20)
@@ -1336,7 +1448,12 @@ struct StoryHandFanCharacterDeckOverlay: View {
     private func cardBadgeTitle(for card: DeckCard) -> String {
         switch card {
         case .protagonist: return "主角"
-        case .supporting(let person): return person.sheet.favorabilityTier.displayTitle
+        case .supporting(let person):
+            let dossier = person.sheet.dossier
+            if dossier.life == .missing || dossier.life == .rumoredDead { return dossier.life.title }
+            if dossier.companionship == .departed { return dossier.companionship.title }
+            if dossier.presence == .away || dossier.presence == .longAbsent { return dossier.presence.title }
+            return person.sheet.favorabilityTier.displayTitle
         }
     }
 
@@ -1350,7 +1467,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
         case .supporting(let person):
             let sheet = person.sheet
             let tag = sheet.roleTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            return tag.isEmpty ? sheet.favorabilityTier.displayTitle : "\(sheet.favorabilityTier.displayTitle) · \(tag)"
+            return tag.isEmpty ? cardBadgeTitle(for: card) : "\(cardBadgeTitle(for: card)) · \(tag)"
         }
     }
 
@@ -1386,7 +1503,8 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
     private func drawCard(_ card: DeckCard) {
         let index = safeFocusedIndex
-        let target = deckCards[index].id == card.id ? index : deckCards.firstIndex { $0.id == card.id }
+        guard let inventory, inventory.sessionID == session.id else { return }
+        let target = deckCards[index].id == card.id ? index : inventory.index(of: card, scope: choice ?? inventory.initialScope)
         guard let target else { return }
         StoryHaptics.selection()
         let action = {
@@ -1435,17 +1553,30 @@ struct StoryHandFanCharacterDeckOverlay: View {
         }
     }
 
-    nonisolated private static func loadCards(_ request: DeckRequest, session: StorySession) async -> [DeckCard] {
+    nonisolated private static func loadCards(_ request: DeckRequest, session: StorySession) async -> DeckInventory {
         let saved = StoryCharacterVisualStore.load(sessionID: request.sessionID)
         let sheets = StoryPeople.project(session: session, sheets: saved)
         let names = StoryPeople.unambiguousNames(in: sheets)
+        let hand = StoryPeople.handSelection(sheets)
+        let preference = UserDefaults.standard.string(forKey: StoryPeople.HandScope.preferenceKey(sessionID: request.sessionID))
         var cards: [DeckCard] = [.protagonist(request.sessionID, request.roleName, nil)]
-        for sheet in StoryPeople.hand(sheets) {
+        var positions: [UUID: Int] = [:]
+        for sheet in hand.common {
             if Task.isCancelled { break }
             let subject = Subject(sheet: sheet, names: names[sheet.id] ?? [])
             if sheet.isProtagonist { cards[0] = .protagonist(request.sessionID, request.roleName, subject) }
-            else { cards.append(.supporting(subject)) }
+            else {
+                positions[sheet.id] = cards.count
+                cards.append(.supporting(subject))
+            }
         }
-        return cards
+        var collection = cards
+        for sheet in hand.others {
+            if Task.isCancelled { break }
+            positions[sheet.id] = collection.count
+            collection.append(.supporting(Subject(sheet: sheet, names: names[sheet.id] ?? [])))
+        }
+        return DeckInventory(sessionID: request.sessionID, common: cards, collection: collection,
+                             initialScope: hand.scope(preference: preference), positions: positions)
     }
 }

@@ -64,20 +64,16 @@ struct StoryCinemaReceiptLine: View {
     let accent: Color
 
     var body: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(take.receipt.summary)
-                if let notes = take.notes { Text(notes.joined(separator: "\n")) }
-                ForEach(Array(take.labels.enumerated()), id: \.offset) { index, label in
-                    Text("\(index + 1) · \(label)")
-                }
-                Text("请求画幅 \(take.size) · 实际尺寸由服务决定")
+        VStack(alignment: .leading, spacing: 6) {
+            if let notes = take.notes { Text(notes.joined(separator: "\n")) }
+            Label(take.receipt.summary, systemImage: take.receipt.sent > 0 ? "photo.on.rectangle" : "text.alignleft")
+            ForEach(Array(take.labels.enumerated()), id: \.offset) { index, label in
+                Text("\(index + 1) · \(label)")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled)
-        } label: {
-            Text("\(take.action == .redraw ? "本镜头" : take.action.title) · \(take.receipt.sent == 0 ? "纯文字绘制" : "发送了 \(take.receipt.sent) 张参考图")")
+            Text("请求画幅 \(take.size) · 实际尺寸由服务决定")
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
         .font(.caption)
         .foregroundStyle(accent)
         .accessibilityIdentifier("story.illustration.receipt")
@@ -138,6 +134,7 @@ struct StoryCinemaRetakeSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.storyCinemaDisplay) private var cinemaDisplay
     @ObservedObject private var styles = StoryImageStyleObservableStore.shared
     @ObservedObject private var gallery = StoryGeneratedImageGalleryStore.shared
     @State private var action: StoryCinemaAction
@@ -251,7 +248,8 @@ struct StoryCinemaRetakeSheet: View {
         }
         .task(id: action == .moment) {
             guard action == .moment, !checkedMoments else { return }
-            let choices = await StoryCinemaFrame.moments(sessionID: sessionID, scene: scene)
+            let choices = await StoryCinemaFrame.moments(sessionID: sessionID, scene: scene,
+                                                         store: gallery.library, display: cinemaDisplay?.snapshot())
             guard !Task.isCancelled else { return }
             moments = choices
             if let adjacent = choices?.adjacent(to: originalOffset) { offset = adjacent }
@@ -275,7 +273,7 @@ struct StoryCinemaRetakeSheet: View {
                 }
             }
             if action != .moment {
-                DisclosureGroup("本镜头描述") { Text(prompt).textSelection(.enabled) }
+                DisclosureGroup("本镜头描述") { StoryCinemaSourceText(title: "本镜头描述", value: prompt) }
             }
         } footer: {
             if action == .edit {

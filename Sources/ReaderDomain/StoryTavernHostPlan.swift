@@ -78,8 +78,59 @@ public struct StoryTavernManifest: Codable, Equatable, Sendable {
     /// Only in-package translation documents. Omitted on older installations.
     public let locales: [String: String]?
 
+    /// Optional hints for matching *real* controls. Never expose defaults, credentials,
+    /// example payloads or expressions from a third-party schema to the document.
+    public struct SettingField: Codable, Equatable, Sendable {
+        public let id: String
+        public let label: String?
+        public let description: String?
+        public let group: String?
+        public let scope: String?
+        public let readOnly: Bool
+        public let disabled: Bool
+        public let hidden: Bool
+        public let requiresReload: Bool
+
+        fileprivate init?(_ entry: [String: Any], key: String?) {
+            let name = (entry["id"] as? String) ?? key ?? (entry["key"] as? String) ?? ""
+            id = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+            let type = (entry["format"] as? String ?? entry["type"] as? String ?? "").lowercased()
+            let blocked = ["private", "sensitive", "hidden", "writeOnly", "secret"].contains { entry[$0] as? Bool == true }
+                || ["password", "secret", "hidden", "credential", "permission"].contains(type)
+            hidden = blocked
+            label = blocked ? nil : (entry["label"] as? String ?? entry["title"] as? String)
+            description = blocked ? nil : entry["description"] as? String
+            group = blocked ? nil : entry["group"] as? String
+            scope = blocked ? nil : entry["scope"] as? String
+            readOnly = entry["readOnly"] as? Bool == true || entry["readonly"] as? Bool == true
+            disabled = entry["disabled"] as? Bool == true
+            requiresReload = entry["requiresReload"] as? Bool == true || entry["requires_reload"] as? Bool == true
+        }
+    }
+
+    public let settingsFields: [SettingField]?
+
+    private static func formHints(_ fields: [String: Any]) -> [SettingField]? {
+        guard let schema = (fields["settings_schema"] ?? fields["settingsSchema"] ?? fields["settings"]) as? [String: Any]
+        else { return nil }
+        if let list = schema["fields"] as? [[String: Any]] {
+            let mapped = list.compactMap { SettingField($0, key: nil) }
+            return mapped.isEmpty ? nil : mapped
+        }
+        if let properties = schema["properties"] as? [String: Any] {
+            let mapped = properties.keys.sorted().compactMap { key -> SettingField? in
+                guard let entry = properties[key] as? [String: Any] else { return nil }
+                return SettingField(entry, key: key)
+            }
+            return mapped.isEmpty ? nil : mapped
+        }
+        return nil
+    }
+
     public init(json: String) {
         let fields = StoryTavernHostData.object(json)
+        settingsFields = Self.formHints(fields)
         func names(_ key: String) -> [String] {
             if let object = fields[key] as? [String: Any] { return object.keys.sorted() }
             let array = fields[key] as? [Any] ?? [fields[key] ?? ""]

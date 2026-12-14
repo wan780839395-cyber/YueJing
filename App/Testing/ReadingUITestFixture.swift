@@ -28,7 +28,7 @@ enum ReadingUITestFixture {
     #if targetEnvironment(simulator)
     static let requestsHandDeck: Bool = {
         let env = ProcessInfo.processInfo.environment
-        guard env["YUEJING_UI_TEST_V1"] == "handDeck", let raw = env["YUEJING_UI_TEST_SESSION"] else { return false }
+        guard let mode = env["YUEJING_UI_TEST_V1"], ["handDeck", "legacyHand"].contains(mode), let raw = env["YUEJING_UI_TEST_SESSION"] else { return false }
         return UUID(uuidString: raw) != nil
     }()
 
@@ -87,6 +87,16 @@ enum ReadingUITestFixture {
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
         #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "pluginSettings" {
+            try seedSettingsPlugin(session)
+            if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
+                guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
+                    throw FixtureError.missingBook
+                }
+                _ = try await service.startStory(book: book, roleKind: .original, roleName: "合成旅人",
+                    premise: "", profile: nil, customOpening: "小舟停在岸边。")
+            }
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "savedBookmark",
            ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
             // Exercise deletion without relying on the add/rename UI or any prior test.
@@ -110,6 +120,9 @@ enum ReadingUITestFixture {
             try await StoryTurnUITestFixture.seed(in: service, book: book)
         }
         #endif
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "imageEvidence" {
+            try await seedCinemaEvidence(in: service)
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "imagePreview" {
             guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else { throw FixtureError.missingBook }
             let scene = try await service.startStory(book: book, roleKind: .original, roleName: "合成画师", premise: "", profile: nil, customOpening: "窗边。\n[img: fixture-window]")
@@ -144,16 +157,24 @@ enum ReadingUITestFixture {
             try png.write(to: portrait, options: .atomic)
             let player = StoryCharacterVisualSheet(name: scene.roleName, isProtagonist: true,
                                                    referenceImagePath: portrait.path)
-            var companion = StoryCharacterVisualSheet(name: "留白访客")
-            companion.dossier.presence = .present
-            companion.dossier.companionship = .travelling
+            let visitors: [StoryCharacterVisualSheet]
+            if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "legacyHand" {
+                // Two unclassified people keep the scope choice meaningful even after pinning one.
+                visitors = try JSONDecoder().decode([StoryCharacterVisualSheet].self,
+                    from: Data(#"[{"name":"桥边旧识"},{"name":"驿站掌柜"}]"#.utf8))
+            } else {
+                var companion = StoryCharacterVisualSheet(name: "留白访客")
+                companion.dossier.presence = .present
+                companion.dossier.companionship = .travelling
+                visitors = [companion]
+            }
             var departed = StoryCharacterVisualSheet(name: "灯前旧友", aliases: ["Lantern"])
             departed.dossier.life = .deceased
             departed.dossier.isPinned = true
             var secret = StoryCharacterVisualSheet(name: "未曾登场", aliases: ["LanternSecret"])
             secret.dossier.isKnown = false
             secret.dossier.isPinned = true
-            StoryCharacterVisualStore.save([player, companion, departed, secret], sessionID: scene.id)
+            StoryCharacterVisualStore.save([player] + visitors + [departed, secret], sessionID: scene.id)
         }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "inlineChoice" {
             guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
@@ -212,6 +233,99 @@ enum ReadingUITestFixture {
         #endif
         return service
     }
+
+    #if targetEnvironment(simulator)
+    /// Supply only an installation. The actual form, events, save callbacks
+    /// and reload of the next document all belong to the production host.
+    private static func seedSettingsPlugin(_ session: UUID) throws {
+        let suite = "dev.yuejing.panel.\(session.uuidString)"
+        guard let isolated = UserDefaults(suiteName: suite) else { throw FixtureError.invalidSession }
+        defer { isolated.removePersistentDomain(forName: suite) }
+        let plugin = StoryDeclarativePluginSpec(id: "yj-settings-wren", name: "苇岸", enabled: true,
+            tools: [], rules: [], scriptSource: #"""
+            const root=document.createElement('section');
+            root.dataset.pluginId='yj-settings-wren';
+            root.innerHTML='<label>显示岸灯<input type="checkbox"></label><label>本页波纹<input type="checkbox"></label>';
+            const [lamp,wave]=root.querySelectorAll('input');
+            const ctx=window.SillyTavern.getContext();
+            lamp.checked=ctx.extensionSettings.wrenLamp===true;
+            lamp.onchange=()=>{ctx.extensionSettings.wrenLamp=lamp.checked;ctx.saveSettingsDebounced();};
+            wave.onchange=()=>window.localStorage.setItem('panelVisits','1');
+            let attempts=0;
+            ctx.registerExtensionSettings('yj-settings-wren',{fields:[{
+              id:'shoreNote',type:'text',label:'沿岸留言',value:ctx.extensionSettings.shoreNote ?? '',
+              async onChange(value) {
+                wave.title='留言提交 '+(++attempts)+' 次';
+                if(attempts===1)return false;
+                await new Promise(resolve=>setTimeout(resolve,0));
+                if(attempts===2)throw new Error('synthetic rejection');
+                this.value=value;
+                ctx.extensionSettings.shoreNote=value;
+                ctx.saveSettingsDebounced();
+              }
+            }]});
+            document.getElementById('extensions_settings2').appendChild(root);
+            """#)
+        guard StoryDeclarativePluginStorage.saveAll([plugin], defaults: isolated) else { throw FixtureError.invalidSession }
+        let defaults = UserDefaults.standard
+        var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        for key in [StoryDeclarativePluginStorage.defaultsKey, StoryDeclarativePluginStorage.hasScriptMapKey] {
+            arguments[key] = isolated.object(forKey: key)
+        }
+        arguments[StoryPluginBridgeSettings.allowExternalNetworkKey] = false
+        arguments["story.globalPresetDisabled"] = true
+        // XCTest may already have supplied a volatile argument domain. Keep
+        // its language and launch flags when installing this process's copy.
+        defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+    }
+
+    /// Exercise the actual selector and submission builder with a local response.
+    /// This branch is never used by the legacy, receipt-free image fixture.
+    private static func seedCinemaEvidence(in service: LibraryService) async throws {
+        guard StoryInlineImageGuidance.mode() == .directImage, StoryCinemaScope.load() == .scene,
+              !StoryImageRuntimeSettings.autoGenerateEnabled(),
+              let url = URL(string: "https://fixture.invalid/v1/images/generations"),
+              let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
+            throw FixtureError.invalidSession
+        }
+        let instant = "“且慢！”"
+        let opening = "山门外，旅人穿着青衫。\n\(instant)"
+        let session = try await service.startStory(book: book, roleKind: .original, roleName: "合成场记", premise: "",
+                                                   customOpening: opening)
+        let display = StoryCinemaDisplay(sessionID: session.id, pipeline: .init(), turns: [])
+        let result = try await StoryIllustrationDirector.runForProse(opening, session: session, service: service, display: display)
+        guard result.prompts == [instant] else { throw FixtureError.invalidSession }
+        let saved = try await service.updateStoryOpening(sessionID: session.id, customOpening: result.text)
+        guard let text = saved.customOpening?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw FixtureError.invalidSession
+        }
+        let scene = StoryIllustrationScene(source: .init(opening: text), slot: "0-text-1",
+                                           originalPrompt: instant, imageIndex: 0, promptCount: 1)
+        let style = StoryImageStylePreset.builtInPresets[0]
+        let render = try await StoryCinemaShot.render(sessionID: session.id, scene: scene, base: instant, style: style,
+            genre: .general, retake: .init(textOnly: true), configuration: .init(endpoint: url, model: "fixture"),
+            automatic: false, store: service.store, display: .init(sessionID: session.id, pipeline: .init(), turns: []),
+            fetch: { request in
+                guard request.url == url, request.value(forHTTPHeaderField: "Authorization") == nil,
+                      let bytes = request.httpBody, let json = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                      let prompt = json["prompt"] as? String, prompt.contains("旅人穿着青衫") && prompt.contains(instant)
+                else { throw FixtureError.invalidSession }
+                return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+            })
+        guard render.take.evidence?.excerpt(in: render.prompt)?.contains("青衫") == true else {
+            throw FixtureError.invalidSession
+        }
+        await MainActor.run {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 94)).image { ctx in
+                UIColor.systemTeal.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 94))
+            }
+            StoryGeneratedImageGalleryStore.shared.seedPreviewFixture(sessionID: session.id, prompt: render.prompt,
+                image: image, scene: scene, take: render.take, styleID: style.id)
+        }
+    }
+    #endif
 
     private enum FixtureError: Error { case invalidSession, unexpectedEncodingChoice, missingBook }
 }

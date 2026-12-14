@@ -38,7 +38,7 @@ struct StoryRequestLogSheet: View {
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "M月d日 HH:mm:ss"
         return f
     }()
 
@@ -202,7 +202,7 @@ struct StoryRequestLogSheet: View {
                         StoryHaptics.selection()
                         onRetryFailure(failure)
                     } label: {
-                        Label("重试此项", systemImage: "arrow.clockwise")
+                        Label(failure.kind == .chat ? "重新预览" : "重试此项", systemImage: "arrow.clockwise")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(appearance.accent)
                             .padding(.horizontal, 10)
@@ -322,6 +322,34 @@ struct StoryRequestLogSheet: View {
         .buttonStyle(.plain)
     }
 
+    private func logHeading(_ entry: StoryRequestLogEntry) -> some View {
+        let statusMeta = statusBadge(for: entry.status)
+        return HStack(spacing: 6) {
+            Text(entry.taskName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.foreground)
+            Text(statusMeta.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(statusMeta.color)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(statusMeta.softColor, in: Capsule())
+        }
+    }
+
+    private func logTiming(_ entry: StoryRequestLogEntry) -> some View {
+        HStack(spacing: 6) {
+            if let durationMs = entry.durationMs {
+                Text(formatDuration(durationMs))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(appearance.secondary)
+            }
+            Text(Self.timeFormatter.string(from: entry.timestamp))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(appearance.secondary)
+        }
+    }
+
     private func logRow(_ entry: StoryRequestLogEntry) -> some View {
         let statusMeta = statusBadge(for: entry.status)
         return HStack(alignment: .top, spacing: 10) {
@@ -332,31 +360,38 @@ struct StoryRequestLogSheet: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(entry.taskName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(appearance.foreground)
-                    Text(statusMeta.label)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(statusMeta.color)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(statusMeta.softColor, in: Capsule())
-                    Spacer(minLength: 4)
-                    if let durationMs = entry.durationMs {
-                        Text(formatDuration(durationMs))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(appearance.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        logHeading(entry)
+                        Spacer(minLength: 4)
+                        logTiming(entry)
                     }
-                    Text(Self.timeFormatter.string(from: entry.timestamp))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(appearance.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        logHeading(entry)
+                        logTiming(entry)
+                    }
                 }
 
                 Text(entry.safeMessage)
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let diagnostic = entry.diagnostic {
+                    Text(diagnostic.summary)
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if entry.status == .failed || diagnostic.code == .savedTextOnly {
+                        Text([diagnostic.code.rawValue, diagnostic.advice].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(appearance.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if entry.status == .failed {
+                    Text("这条记录没有保存详细阶段或送达状态。")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -389,7 +424,7 @@ struct StoryRequestLogSheet: View {
     }
 
     private var privacyFootnote: some View {
-        Text("隐私说明：日志仅保存本地脱敏摘要（角色、状态、耗时与错误类别，最多 100 条），绝不记录书名、正文、网址、模型别名或密钥。")
+        Text("本机保留最近 100 条请求摘要。除任务、时间、状态和耗时外，还可记录处理阶段、原因码、协议、工具归属、送达情况和 HTTP 状态。请求摘要不含书名、正文、地址、模型名、密钥或工具参数。")
             .font(.caption2)
             .foregroundStyle(appearance.secondary)
             .fixedSize(horizontal: false, vertical: true)

@@ -235,7 +235,14 @@ class Integration(unittest.TestCase):
         check = self.store_method('isCurrentIllustrationSource')
         self.assertIn('Self.illustrationSource(sessionID, source.sequence, in: db)', check)
         self.assertIn('source.identifies(current) && source.contentDigest == current.contentDigest', check)
-        prose = self.store_query('illustrationSource', 'SELECT narration')
+        # Queued checks and the pre-send cinema projection must read the
+        # same saved reply, including its current speaker and swipe.
+        self.assertIn('illustrationTurn(sessionID, sequence, in: db).map { StoryIllustrationSource(turn: $0) }',
+                      self.store_method('illustrationSource'))
+        projection = self.store_method('directCinemaPage')
+        self.assertIn('Self.illustrationTurn(sessionID, source.sequence, in: db)', projection)
+        self.assertIn('source.identifies(current), source.contentDigest == current.contentDigest', projection)
+        prose = self.store_query('illustrationTurn', 'SELECT narration')
         revision = self.store_query('worldTip', 'SELECT historyRevision')
         tip = self.store_query('worldTip', 'SELECT id FROM storyTurns')
         self.sql(history.INSERT, ('q', None, None, '分支', 'original', '小满', '', '', 3))

@@ -117,23 +117,31 @@ enum StoryPresetRows {
     }
 
     static func read(_ id: String, in db: Database) throws -> StoryPresetVersion {
+        try inspected(id, in: db).value
+    }
+
+    static func inspected(_ id: String, in db: Database) throws -> (value: StoryPresetVersion, prior: Data?) {
         guard let data = try Data.fetchOne(db, sql: "SELECT snapshot FROM storyPresetVersions WHERE id=?", arguments: [id]) else {
             throw StoryPresetStorageError.unavailable
         }
-        let value = try JSONDecoder().decode(StoryPresetVersion.self, from: data)
+        var value = try JSONDecoder().decode(StoryPresetVersion.self, from: data)
         guard value.summary.id == id, value.summary.canSelect == value.issues.isEmpty else { throw StoryPresetStorageError.storage }
-        return value
+        let changed = try value.removeUploadCopies(checkDocument: true)
+        return (value, changed ? data : nil)
     }
 
-    static func insert(_ value: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
+    static func insert(_ incoming: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
         try Task.checkCancellation()
+        var value = incoming
+        try value.removeUploadCopies(checkDocument: true)
         let s = value.summary
         let encoded = try JSONEncoder().encode(value)
         try db.execute(sql: """
             INSERT INTO storyPresetVersions(id,name,canSelect,snapshot,importedAt) VALUES(?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING
             """, arguments: [s.id, s.name, s.canSelect, encoded, Date().timeIntervalSinceReferenceDate])
-        let stored = try read(s.id, in: db)
+        let inspected = try Self.inspected(s.id, in: db)
+        let stored = inspected.value
         if stored.snapshotRevision == 5, value.snapshotRevision == 6 {
             // V5 already owns the user's selected order, dormant entries,
             // regex source and task grants. The new field is independent of
@@ -185,11 +193,22 @@ enum StoryPresetRows {
             return try update(refreshed, in: db)
         }
         try Task.checkCancellation()
+        if inspected.prior != nil { try rewriteCleanSnapshot(stored, replacing: inspected.prior, in: db) }
         return stored
     }
 
-    static func update(_ version: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
+    static func rewriteCleanSnapshot(_ version: StoryPresetVersion, replacing prior: Data?, in db: Database) throws {
+        guard let prior else { return }
         try Task.checkCancellation()
+        try db.execute(sql: "UPDATE storyPresetVersions SET snapshot=? WHERE id=? AND snapshot=?",
+                       arguments: [try JSONEncoder().encode(version), version.summary.id, prior])
+        guard db.changesCount == 1 else { throw StoryPresetStorageError.changed }
+    }
+
+    static func update(_ supplied: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
+        try Task.checkCancellation()
+        var version = supplied
+        try version.removeUploadCopies(checkDocument: true)
         // Preserve import diagnostics, but recompute edit-time checks (including re-enabling history).
         let missingHistory = "chatHistory 缺失或未启用。"
         let invalidEntry = "启用条目的角色、正文或注入设置无效。"

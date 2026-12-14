@@ -344,16 +344,33 @@ public struct StoryModelTransport: Sendable {
         var round = completedRounds
         var next = body
         var accumulatedText = ""
+        var consumed = Set<String>()
         while true {
             try Task.checkCancellation()
             let reply = try await send(next)
             try Task.checkCancellation()
             accumulatedText += reply.text
             if reply.calls.isEmpty {
-                if reply.geminiParts != nil, try StoryGeminiTools.requiresCall(next) {
-                    throw StoryModelTransportError.toolCallingUnsupported
+                if reply.geminiParts != nil {
+                    if try StoryGeminiTools.requiresCall(next) {
+                        StoryRequestTrace.current?.fail(.tools, .selection)
+                        throw StoryModelTransportError.toolCallingUnsupported
+                    }
+                } else if !tools.isEmpty, let fields = try JSONSerialization.jsonObject(with: next) as? [String: Any] {
+                    let choice = try StoryChatToolWire(fields).choice
+                    if choice is [String: Any] || choice as? String == "required" {
+                        StoryRequestTrace.current?.fail(.tools, .selection)
+                        throw StoryModelTransportError.toolCallingUnsupported
+                    }
                 }
                 return accumulatedText
+            }
+            StoryRequestTrace.current?.step(.tools)
+            for call in reply.calls where !call.legacy && !call.id.isEmpty {
+                guard consumed.insert(call.id).inserted else {
+                    StoryRequestTrace.current?.fail(.tools, .invalidArguments)
+                    throw StoryModelTransportError.unsupportedTools
+                }
             }
             onRoundComplete(reply.text)
             if let maxToolRounds, round >= maxToolRounds { throw StoryModelTransportError.toolRoundLimit }
@@ -371,7 +388,8 @@ public struct StoryModelTransport: Sendable {
         body: Data,
         replyText: String,
         calls: [StoryToolCall],
-        tools: [StoryBoundTool]
+        tools: [StoryBoundTool],
+        sealedGemini: StoryModelConfiguration? = nil
     ) async throws -> Data {
         guard var payload = try JSONSerialization.jsonObject(with: body) as? [String: Any],
               var messages = payload["messages"] as? [[String: Any]]
@@ -379,12 +397,19 @@ public struct StoryModelTransport: Sendable {
         let wire = try StoryChatToolWire(payload)
         try wire.check(calls, requireDeclarations: false)
         let work = try calls.map { call -> (StoryBoundTool, Data) in
-            guard let tool = tools.first(where: { $0.name == call.name })
-            else { throw StoryModelTransportError.unsupportedTools }
+            let tool = try StoryBoundTool.resolve(call.name, in: tools)
             return (tool, Data(call.arguments.utf8))
         }
-        let split = StoryThinkingExtractor.extract(from: replyText, allowUnclosed: true)
-        let prose = split.thinking != nil || split.isStreamingThinking ? split.prose : replyText
+        StoryRequestTrace.current?.tools(.native)
+        let prose: String
+        if sealedGemini != nil {
+            // The adapter already excluded thought parts. Even whitespace is
+            // significant for the hash of the original assistant message.
+            prose = replyText
+        } else {
+            let split = StoryThinkingExtractor.extract(from: replyText, allowUnclosed: true)
+            prose = split.thinking != nil || split.isStreamingThinking ? split.prose : replyText
+        }
         if let call = calls.first, call.legacy {
             // Some gateways answer modern declarations with the single-call
             // legacy protocol. Continue that protocol without replaying the request.
@@ -407,6 +432,9 @@ public struct StoryModelTransport: Sendable {
             }
             messages.append(["role": "assistant", "content": prose, "tool_calls": invocations])
             payload["tool_choice"] = "auto"
+        }
+        if let sealedGemini {
+            try StoryTavernWireAdapter.verifyToolPrefix(messages, for: sealedGemini)
         }
         for (call, (tool, args)) in zip(calls, work) {
             try Task.checkCancellation()
@@ -440,6 +468,36 @@ public struct StoryModelTransport: Sendable {
         return value
     }
 
+    /// A plugin sees only the chat frame contract. The reviewed wire and
+    /// credentials are always sent by the existing native transport.
+    public static func streamTavernExchange(
+        _ adapter: StoryTavernWireAdapter,
+        requireDirectApproval: Bool = false,
+        terminalGraceSeconds: Double = 4.0,
+        onHTTPHeaders: @escaping @Sendable (Int, String, String?) async -> Void,
+        onChunk: @escaping @Sendable (Data) async -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        if adapter.configuration.runtime.protocolSettings.kind == .chat {
+            let relay = StoryTavernChatFraming(stream: adapter.stream, headers: onHTTPHeaders, chunk: onChunk)
+            try await streamRawExchange(configuration: adapter.configuration, body: adapter.body,
+                requireDirectApproval: requireDirectApproval, terminalGraceSeconds: terminalGraceSeconds,
+                onHTTPHeaders: { status, mime, retry in await relay.begin(status, mime, retry) },
+                onChunk: { data in await relay.append(data) })
+            try Task.checkCancellation()
+            return try await relay.finish()
+        }
+        let writer = StoryTavernReplyWriter(adapter, send: onChunk)
+        let mime = adapter.stream ? "text/event-stream" : "application/json"
+        let reply = try await exchange(configuration: adapter.configuration, body: adapter.body,
+            requireDirectApproval: requireDirectApproval, allowsTools: adapter.supportsCalls, includeReasoning: false,
+            terminalGraceSeconds: terminalGraceSeconds, onHeaders: { status, retry in
+                await onHTTPHeaders(status, mime, retry)
+            }, onPartial: { text in await writer.partial(text) })
+        try Task.checkCancellation()
+        try await writer.finish(reply)
+    }
+
     /// Streams raw upstream HTTP status + SSE/JSON byte chunks for the ST-Host virtual `/api/backends/...` bridge.
     /// Vault credentials are attached strictly inside this native call and are never exposed to WebKit JS.
     public static func streamRawExchange(
@@ -464,7 +522,11 @@ public struct StoryModelTransport: Sendable {
         onChunk: @escaping @Sendable (Data) async -> Void
     ) async throws {
         try Task.checkCancellation()
-        guard configuration.runtime.protocolSettings.kind == .chat else { throw StoryModelWireError.unsupportedBridge }
+        if configuration.runtime.protocolSettings.kind != .chat {
+            let adapter = try StoryTavernWireAdapter(configuration: configuration, chat: body, history: StoryTavernWireHistory.current)
+            return try await streamTavernExchange(adapter, requireDirectApproval: requireDirectApproval,
+                terminalGraceSeconds: terminalGraceSeconds, onHTTPHeaders: onHTTPHeaders, onChunk: onChunk)
+        }
         struct VirtualTerminalGraceDone: Error {}
         let request = try Self.exchangeRequest(
             configuration: configuration,
@@ -493,14 +555,18 @@ public struct StoryModelTransport: Sendable {
                         return false
                     }
                     group.addTask {
+                        StoryRequestTrace.current?.step(.network, kind: configuration.runtime.protocolSettings.kind)
+                        StoryRequestTrace.current?.dispatched()
                         let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                        if let http = response as? HTTPURLResponse { StoryRequestTrace.current?.received(http.statusCode) }
                         let task = bytes.task
                         defer { task.cancel() }
                         try await withTaskCancellationHandler {
                             guard let http = response as? HTTPURLResponse else {
                                 throw StoryModelTransportError.unsupportedResponse
                             }
-                            let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? (http.mimeType ?? "application/json")
+                            guard http.statusCode != 206 else { throw StoryModelTransportError.truncated }
+                    let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? (http.mimeType ?? "application/json")
                             let limit = (200..<300).contains(http.statusCode) ? StoryModelSSEParser.maxBytes : (128 * 1024)
                             let retry = Self.safeRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
                             await onHTTPHeaders(http.statusCode, contentType, retry)
@@ -567,6 +633,7 @@ public struct StoryModelTransport: Sendable {
 
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,
                                  allowsTools: Bool, includeReasoning: Bool = true, terminalGraceSeconds: Double = 4.0,
+                                 onHeaders: (@Sendable (Int, String?) async -> Void)? = nil,
                                  onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryModelReply {
         try Task.checkCancellation()
         let request = try Self.exchangeRequest(configuration: configuration, body: body, record: StoryModelVault.readRecord(matching: configuration), requireDirectApproval: requireDirectApproval)
@@ -593,11 +660,17 @@ public struct StoryModelTransport: Sendable {
                         return nil
                     }
                     group.addTask {
+                        StoryRequestTrace.current?.step(.network, kind: configuration.runtime.protocolSettings.kind)
+                        StoryRequestTrace.current?.dispatched()
                         let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
+                        if let http = response as? HTTPURLResponse { StoryRequestTrace.current?.received(http.statusCode) }
                         let task = bytes.task
                         defer { task.cancel() }
                         return try await withTaskCancellationHandler {
-                            try await receiveReply(bytes, response: response, allowsTools: allowsTools,
+                            if let http = response as? HTTPURLResponse, let onHeaders {
+                                await onHeaders(http.statusCode, Self.safeRetryAfter(http.value(forHTTPHeaderField: "Retry-After")))
+                            }
+                            return try await receiveReply(bytes, response: response, allowsTools: allowsTools,
                                                    includeReasoning: includeReasoning,
                                                    protocolKind: kind, stopSequences: stops,
                                                    onFirstOutput: { firstOutput.mark() },
@@ -631,7 +704,7 @@ public struct StoryModelTransport: Sendable {
             if StoryModelTransportError.rejectsTools(diagnostic) { throw StoryModelTransportError.toolCallingUnsupported }
             throw StoryModelTransportError.http(http.statusCode)
         }
-        return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools,
+        return try await parse(bytes, format: responseFormat(response), allowsTools: allowsTools, detectFraming: true,
                                includeReasoning: includeReasoning,
                                protocolKind: protocolKind, stopSequences: stopSequences,
                                onFirstOutput: onFirstOutput, onTerminalSignal: onTerminalSignal, onPartial: onPartial)
@@ -658,7 +731,7 @@ public struct StoryModelTransport: Sendable {
     }
 
     private static func parse<Bytes: AsyncSequence>(_ bytes: Bytes, format: StoryModelSSEParser.Format, allowsTools: Bool,
-                                                   includeReasoning: Bool = true,
+                                                   detectFraming: Bool = false, includeReasoning: Bool = true,
                                                    protocolKind: StoryModelProtocol = .chat, stopSequences: [String] = [],
                                                    onFirstOutput: @Sendable () -> Void = {},
                                                    onTerminalSignal: @Sendable (StoryModelReply) -> Void = { _ in },
@@ -669,13 +742,15 @@ public struct StoryModelTransport: Sendable {
         var nextPreview = ContinuousClock.now
         var pending = false
         var awaitingOutput = true
+        var recognized = !detectFraming
         for try await byte in bytes {
             try Task.checkCancellation()
+            if !recognized { recognized = parser.recognizeHTTPBody(startingWith: byte) }
             let wasTerminal = parser.hasTerminalStop
             let appended = try parser.feed(byte)
             // JSON has no delta framing; count its first body byte. SSE heartbeats do not
             // satisfy the first-token deadline, but reasoning and tool deltas do.
-            if awaitingOutput && (format == .json || appended || parser.receivedBody || parser.hasToolOutput) {
+            if awaitingOutput && ((recognized && parser.format == .json) || appended || parser.receivedBody || parser.hasToolOutput) {
                 awaitingOutput = false
                 onFirstOutput()
             }
@@ -695,7 +770,7 @@ public struct StoryModelTransport: Sendable {
         }
         try Task.checkCancellation()
         let result = try parser.finishReply()
-        if (pending || format == .json) && result.calls.isEmpty { await onPartial(result.text) }
+        if (pending || parser.format == .json) && result.calls.isEmpty { await onPartial(result.text) }
         try Task.checkCancellation()
         return result
     }

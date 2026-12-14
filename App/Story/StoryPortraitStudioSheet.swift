@@ -251,10 +251,7 @@ struct StoryPortraitStudioSheet: View {
     private var header: some View {
         let identity = person.portraitIdentityDescription(profile: studio.profile)
         return VStack(alignment: .leading, spacing: 10) {
-            Text(person.name).font(.title2.bold())
-            if !identity.isEmpty {
-                Text(identity).font(.subheadline).foregroundStyle(appearance.secondary)
-            }
+            StoryToolHeading(appearance: appearance, icon: "person.crop.rectangle", title: person.name, detail: identity)
             StoryPortraitStatusLine(sessionID: studio.sessionID, sheet: person, appearance: appearance)
             if let path = person.portraitDisplayPath {
                 StoryPortraitPhoto(path: path, title: "当前身份照")

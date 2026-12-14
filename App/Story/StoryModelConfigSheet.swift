@@ -47,7 +47,23 @@ struct StoryModelConfigSheet: View {
         var id: String { rawValue }
     }
 
-    @State private var selectedTab: RoleTab = .chat
+    private let startingRole: StoryDirectorRouting.Role?
+    @State private var selectedTab: RoleTab
+
+    init(appearance: LibraryAppearance, startingAt role: StoryDirectorRouting.Role? = nil,
+         onSaved: @escaping (StoryModelConfiguration?) -> Void) {
+        self.appearance = appearance
+        self.onSaved = onSaved
+        startingRole = role
+        let tab: RoleTab
+        switch role {
+        case .image: tab = .image
+        case .director, .summary: tab = .summary
+        case .chat, nil: tab = .chat
+        }
+        _selectedTab = State(initialValue: tab)
+    }
+
     @StateObject private var roleDrafts = StoryModelRoleDraftStore()
     @State private var hasSavedChatKey = false
     @State private var preserveKeyAcrossOriginChange = false
@@ -397,6 +413,9 @@ struct StoryModelConfigSheet: View {
                     case .chat:
                         chatRoleTabContent
                     case .summary:
+                        if startingRole == .director || startingRole == .summary {
+                            StoryFeatureModelRoutingCard(appearance: appearance, directorOnly: true)
+                        }
                         StorySummaryModelConfigTab(
                             appearance: appearance,
                             draftStore: roleDrafts,
@@ -3603,10 +3622,15 @@ struct StoryImageModelConfigCard: View {
 @MainActor
 private struct StoryFeatureModelRoutingCard: View {
     let appearance: LibraryAppearance
+    var directorOnly = false
+    @AppStorage(StoryInlineImageGuidance.directorFollowChatKey) private var followChat = false
     @State private var profiles: [StoryModelProfile] = []
     @State private var selectedProfileIDs: [StoryFeatureModelSlot: UUID?] = [:]
     @State private var directSendBySlot: [StoryFeatureModelSlot: Bool] = [:]
     @State private var routingErrorMessage: String?
+    @State private var routingRevision = UUID()
+    @State private var routingLoaded = false
+    @State private var invalidDirectorBinding = false
 
     private var textProfiles: [StoryModelProfile] {
         profiles.filter { $0.role != .image }
@@ -3621,32 +3645,57 @@ private struct StoryFeatureModelRoutingCard: View {
         }
     }
 
-    private func reloadRoutingState() {
-        profiles = (try? StoryModelVault.listProfiles()) ?? []
-        var idMap: [StoryFeatureModelSlot: UUID?] = [:]
-        var directMap: [StoryFeatureModelSlot: Bool] = [:]
-        for slot in StoryFeatureModelSlot.allCases {
-            let pid = StoryFeatureModelRouting.profileID(for: slot)
-            idMap[slot] = pid
-            if pid != nil {
-                directMap[slot] = StoryModelVault.resolveFeatureConfiguration(for: slot, fallback: nil)?.directStorySend ?? false
+    private struct Routes: Sendable {
+        let profiles: [StoryModelProfile]
+        var ids: [StoryFeatureModelSlot: UUID?] = [:]
+        var permissions: [StoryFeatureModelSlot: Bool] = [:]
+        var invalidDirector = false
+    }
+
+    // Reading a saved text profile may touch the keychain. A shortcut from
+    // the prologue needs just the director selection, never every module.
+    private nonisolated static func loadRoutes(directorOnly: Bool) async throws -> Routes {
+        var result = Routes(profiles: try StoryModelVault.listProfiles())
+        let slots = directorOnly ? [StoryFeatureModelSlot.illustrationDirector] : StoryFeatureModelSlot.allCases
+        for slot in slots {
+            try Task.checkCancellation()
+            let id = StoryFeatureModelRouting.profileID(for: slot)
+            result.ids[slot] = id
+            if let id {
+                result.permissions[slot] = (try? StoryModelVault.loadConfiguration(forProfileID: id))?.directStorySend
+            } else if slot == .illustrationDirector {
+                result.invalidDirector = StoryDirectorRouting.dedicated
             }
         }
-        selectedProfileIDs = idMap
-        directSendBySlot = directMap
+        return result
+    }
+
+    private func reloadRoutingState() {
+        routingLoaded = false
+        routingRevision = UUID()
+    }
+
+    private func choose(_ id: UUID?, for slot: StoryFeatureModelSlot) {
+        selectedProfileIDs[slot] = id
+        StoryFeatureModelRouting.setProfileID(id, for: slot)
+        routingErrorMessage = nil
+        NotificationCenter.default.post(name: .storyModelConfigurationDidChange, object: nil)
+        StoryHaptics.selection()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("功能模型分流")
+            Text(directorOnly ? "序幕与正文导演" : "功能模型分流")
+                .accessibilityIdentifier(directorOnly ? "story.model.directorDestination" : "story.model.featureRoutes")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(appearance.foreground)
-            Text("为特定功能指定已保存的文本配置档；选择「跟随默认」时将沿用上方默认配置。")
+            Text(directorOnly ? "选择已保存的文字档案，或用下方摘要模型。返回故事后点「补画序幕」才会发送。"
+                              : "可为每项功能指定文字档案。导演跟随默认时优先用摘要模型，只有未设置摘要且允许跟随时才用主对话。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            ForEach(StoryFeatureModelSlot.allCases, id: \.self) { slot in
+            ForEach(directorOnly ? [StoryFeatureModelSlot.illustrationDirector] : StoryFeatureModelSlot.allCases, id: \.self) { slot in
                 let boundID = selectedProfileIDs[slot] ?? nil
                 let boundProfile = boundID.flatMap { id in textProfiles.first(where: { $0.id == id }) }
                 VStack(alignment: .leading, spacing: 6) {
@@ -3659,16 +3708,13 @@ private struct StoryFeatureModelRoutingCard: View {
                             slotTitle(slot),
                             selection: Binding<UUID?>(
                                 get: { selectedProfileIDs[slot] ?? nil },
-                                set: { newID in
-                                    selectedProfileIDs[slot] = newID
-                                    StoryFeatureModelRouting.setProfileID(newID, for: slot)
-                                    routingErrorMessage = nil
-                                    reloadRoutingState()
-                                    StoryHaptics.selection()
-                                }
+                                set: { newID in choose(newID, for: slot) }
                             )
                         ) {
                             Text("跟随默认").tag(UUID?.none)
+                            if let boundID, boundProfile == nil {
+                                Text("原档案不可用").tag(Optional(boundID))
+                            }
                             ForEach(textProfiles) { profile in
                                 Text("\(profile.name) · \(profile.model)").tag(Optional(profile.id))
                             }
@@ -3679,8 +3725,15 @@ private struct StoryFeatureModelRoutingCard: View {
                         .accessibilityIdentifier("story.model.featureRouting.\(slot.rawValue)")
                     }
 
-                    if let boundProfile {
-                        let isApproved = directSendBySlot[slot] ?? false
+                    if slot == .illustrationDirector, invalidDirectorBinding {
+                        Text("原导演档案标识无法读取，请重新选择。").font(.footnote)
+                        Button("清除失效选择，跟随默认") { choose(nil, for: slot) }
+                    }
+                    if directorOnly && boundID == nil && !invalidDirectorBinding {
+                        Toggle("未配置摘要时允许跟随主对话", isOn: $followChat)
+                            .font(.footnote)
+                    }
+                    if let boundProfile, let isApproved = directSendBySlot[slot] {
                         HStack(alignment: .center, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(boundProfile.model) · \(StoryModelVault.displayEndpoint(boundProfile.endpoint))")
@@ -3713,8 +3766,12 @@ private struct StoryFeatureModelRoutingCard: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(appearance.subtleSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if routingLoaded && boundID != nil {
+                        Text("档案不可用，请重新选择可读取的文字档案。")
+                            .font(.caption).foregroundStyle(appearance.sealAccent)
                     }
                 }
+                .disabled(!routingLoaded)
             }
 
             if let routingErrorMessage {
@@ -3732,8 +3789,21 @@ private struct StoryFeatureModelRoutingCard: View {
                 .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .onAppear {
-            reloadRoutingState()
+        .task(id: routingRevision) {
+            let revision = routingRevision
+            do {
+                let fresh = try await Self.loadRoutes(directorOnly: directorOnly)
+                guard !Task.isCancelled, revision == routingRevision else { return }
+                profiles = fresh.profiles
+                selectedProfileIDs = fresh.ids
+                invalidDirectorBinding = fresh.invalidDirector
+                directSendBySlot = fresh.permissions
+                routingLoaded = true
+                routingErrorMessage = nil
+            } catch {
+                guard !Task.isCancelled, revision == routingRevision else { return }
+                routingErrorMessage = "暂时读不到已保存的档案。请稍后重新打开模型配置。"
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)) { _ in
             reloadRoutingState()

@@ -9,7 +9,7 @@ extension StoryPresetLogUploadNotice {
         case nil: state = "未识别出原预设的 SPreset 日志上传开关"
         }
         let detail = hasAddress ? "含 HTTP(S) 地址" : "未发现 HTTP(S) 地址"
-        return state + "，" + detail + "。阅境不启用此上传配置，也不保留该地址。"
+        return state + "，" + detail + "。阅境不启用此上传配置。已移除识别出的上传设置和条目内的配置副本，原文件不变。"
     }
 }
 

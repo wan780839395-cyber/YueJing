@@ -52,6 +52,7 @@ private struct StoryPersonProfile: View {
     let page: StoryPersonPage
     @ObservedObject var model: StoryPeopleModel
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var panel: Panel = .profile
     @State private var route: Route?
     @State private var error: String?
@@ -61,6 +62,7 @@ private struct StoryPersonProfile: View {
     var body: some View {
         List {
             header
+                .listRowBackground(model.appearance.surface)
             Section {
                 switch panel {
                 case .profile: StoryPersonFacts(page: page)
@@ -70,19 +72,18 @@ private struct StoryPersonProfile: View {
                 case .history: StoryPersonHistory(page: page, model: model, latest: latestMention)
                 }
             } header: {
-                Picker("人物详情", selection: $panel) {
-                    ForEach(Panel.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+                if typeSize >= .xxLarge {
+                    panelPicker.pickerStyle(.menu).textCase(nil)
+                } else {
+                    panelPicker.pickerStyle(.segmented).textCase(nil)
                 }
-                .pickerStyle(.segmented)
-                .textCase(nil)
             }
             if panel == .profile && !page.sheet.dossier.isArchived && page.sheet.dossier.life != .deceased {
                 Section { StoryWorldAssistButton(sessionID: model.session.id, characterID: page.id) }
             }
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
         }
-        .scrollContentBackground(.hidden)
-        .background(model.appearance.page.ignoresSafeArea())
+        .storyToolSurface(model.appearance)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("编辑") { route = Route(content: .edit, page: page) }
@@ -107,9 +108,18 @@ private struct StoryPersonProfile: View {
         }
     }
 
+    private var panelPicker: some View {
+        Picker("人物详情", selection: $panel) {
+            ForEach(Panel.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+        }
+    }
+
     private var header: some View {
-        Section {
-            HStack(alignment: .top, spacing: 16) {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+        return Section {
+            layout {
                 Button { route = Route(content: .portrait, page: page) } label: {
                     StoryCachedLocalImageView(path: page.sheet.portraitDisplayPath, maxPixelSize: Int(144 * displayScale),
                                               alignment: .top) {
@@ -127,12 +137,16 @@ private struct StoryPersonProfile: View {
                 StoryPersonSummary(page: page)
             }
             StoryPortraitStatusLine(sessionID: model.session.id, sheet: page.sheet, appearance: model.appearance)
-            Button("形象演变与定妆") { route = Route(content: .portrait, page: page) }
+            Button { route = Route(content: .portrait, page: page) } label: {
+                Label("形象演变与定妆", systemImage: "person.crop.rectangle")
+                    .frame(minHeight: 44)
+            }
                 .accessibilityIdentifier("story.people.portraits")
             if !page.sheet.isProtagonist {
-                HStack(spacing: 16) {
+                StoryFittingRow(spacing: 16) {
                     Button { change(\.isPinned) } label: {
-                        Label(page.sheet.dossier.isPinned ? "取消置顶" : "置顶", systemImage: "pin")
+                        Label(page.sheet.dossier.isPinned ? "取消置顶" : (StoryPeople.handScope(for: page.sheet) == nil ? "置顶" : "置顶到常用"),
+                              systemImage: page.sheet.dossier.isPinned ? "pin.fill" : "pin")
                             .frame(minHeight: 44)
                     }
                     .accessibilityIdentifier("story.people.pin")
@@ -148,7 +162,16 @@ private struct StoryPersonProfile: View {
             }
         } footer: {
             if page.sheet.dossier.life == .deceased { Text("故人册保留此人的形象、关系和经历。") }
-            else if page.sheet.dossier.isArchived { Text("已收纳。移出收纳后，置顶、在场与同行人物会回到手牌。") }
+            else if page.sheet.dossier.isArchived { Text("已收纳。移出收纳后，可以在「全部手牌」里找到。") }
+            else if !page.sheet.isProtagonist {
+                if page.sheet.dossier.isPinned {
+                    Text("已置顶到常用手牌。置顶只影响展示，不改变人物状态。")
+                } else if StoryPeople.handScope(for: page.sheet) == .common {
+                    Text("当前在场或同行，已列入常用手牌。置顶后，离队时也能在这里找到。")
+                } else {
+                    Text("可在「全部手牌」里查看。置顶后也会出现在常用手牌，不改变剧情中的位置和关系。")
+                }
+            }
         }
     }
 

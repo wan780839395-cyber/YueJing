@@ -332,7 +332,7 @@ struct StoryConfigCenterView: View {
                         appearance: appearance,
                         icon: "puzzlepiece.extension",
                         title: "扩展与循环任务",
-                        subtitle: "管理兼容扩展与后台循环任务总开关",
+                        subtitle: "插件设置、原版面板与后台循环任务",
                         badgeText: extensionSummaryText,
                         isHighlighted: pluginSummary.enabled > 0 || scheduledTasksEnabled
                     )

@@ -463,7 +463,7 @@ public struct StoryPresetEntry: Codable, Equatable, Sendable {
     public let name: String
     public let role: String
     public var enabled: Bool
-    public let content: String
+    public internal(set) var content: String
     public let isHistory: Bool
     public let injectionPosition: Int
     public let injectionDepth: Int
@@ -533,9 +533,13 @@ enum StoryPresetParser {
         guard let root = try reader.read().object,
               root["spec"]?.string?.hasPrefix("chara_card") != true,
               root["first_mes"] == nil, root["entries"] == nil,
-              let prompts = root["prompts"]?.array, let groups = root["prompt_order"]?.array else {
+              let groups = root["prompt_order"]?.array else {
             throw StoryPresetParseError.format
         }
+        var archive = root
+        var uploadNotice: StoryPresetLogUploadNotice?
+        let removedUpload = try StoryPresetUploadPrivacy.document(&archive, notice: &uploadNotice)
+        guard let prompts = archive["prompts"]?.array else { throw StoryPresetParseError.format }
         // ST identifier lookup is exact; Swift String equality folds canonically equivalent spellings.
         var definitions = [Data: Object]()
         for prompt in prompts {
@@ -663,8 +667,9 @@ enum StoryPresetParser {
             guard let def = prompt.object, let id = identifier(def), !seen.contains(Data(id.utf8)) else { return nil }
             return entry(id: id, definition: def, enabled: false)
         }
-        let safe = StoryPresetJSON.object(root).withoutConnectionSettings()
-        result.removedConnectionSettings = safe != .object(root)
+        result.logUploadNotice = result.logUploadNotice ?? uploadNotice
+        let safe = StoryPresetJSON.object(archive).withoutConnectionSettings()
+        result.removedConnectionSettings = removedUpload || safe != .object(archive)
         if result.removedConnectionSettings { result.sourceDocument = try safe.encodedData() }
         else { result.sourceDocument = data }
         return result

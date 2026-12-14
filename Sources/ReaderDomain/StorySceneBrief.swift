@@ -98,7 +98,8 @@ public enum StoryInlineImageGuidance {
         let limit = cinema.imageLimit(count(defaults: defaults))
         let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。即使正文包在 <game> 等容器内，也要在对应段落后另起一行写 [img: 英文画面描述]，不要集中放在末尾。"
         let preferences = cinema.direction(forStory: true, excluding: [.art, .identity, .scene, .continuity, .references])
-        return [format, preferences].filter { !$0.isEmpty }.joined(separator: "\n")
+        let rhythm = limit > 1 && cinema[.storyboard].enabled ? "相邻镜头各自表现行动、反应或余韵，按当时的站位、视线和持物衔接。" : ""
+        return [format, rhythm, preferences].filter { !$0.isEmpty }.joined(separator: "\n")
     }
     // Direct selection can choose a whole paragraph. Authenticate the copy by exact
     // content digest and adjacency before eliding it from the next text request.

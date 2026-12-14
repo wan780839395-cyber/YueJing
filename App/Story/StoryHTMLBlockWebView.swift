@@ -2033,30 +2033,38 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                     !key.interactiveBridgeEnabled || self.permitsChatDelivery else { return }
 
                 self.preparation = nil
-                if let document = source.document {
-                    let view = StoryLiveWKWebViewPool.shared.materialize(entry)
-                    self.bind(view, to: host, measuredHeight: 0)
-                    let controller = view.configuration.userContentController
-                    controller.removeAllUserScripts()
-                    entry.builtinsInstalled = StoryTavernBuiltins.install(into: controller, inline: true)
-                    if key.interactiveBridgeEnabled {
-                        controller.addUserScript(WKUserScript(source: self.mountScript + StorySandboxedWKWebView.clickObserver,
-                            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
-                    }
-                    let bootstrap = (key.interactiveBridgeEnabled ? self.mountScript : "") + source.script
-                    controller.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart,
-                                                          forMainFrameOnly: true))
-                    controller.addUserScript(WKUserScript(source: StoryHTMLDocumentBuilder.heightObserverUserScript,
-                                                          injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-                    entry.navigation = view.loadHTMLString(document, baseURL: nil)
-                } else if let view = entry.webView {
-                    // A synchronous native host event may already have supplied
-                    // newer messages while this update was being encoded.
-                    let script = entry.nativeChatID == nativeChatID ? source.script : source.variablesOnly
-                    view.evaluateJavaScript(script, completionHandler: nil)
-                }
-                entry.revision = self.revision
+                self.apply(source, to: entry, in: host, nativeChatID: nativeChatID)
             }
+        }
+
+        // Installation and revision must be committed in one main-actor turn.
+        // The page owns script execution and may be reused as soon as this returns.
+        private func apply(_ source: Source, to entry: StoryLiveWKWebViewPool.Entry,
+                           in host: StoryWKHostContainerView, nativeChatID: UUID) {
+            let key = entry.key
+            if let document = source.document {
+                let view = StoryLiveWKWebViewPool.shared.materialize(entry)
+                bind(view, to: host, measuredHeight: 0)
+                let controller = view.configuration.userContentController
+                controller.removeAllUserScripts()
+                entry.builtinsInstalled = StoryTavernBuiltins.install(into: controller, inline: true)
+                if key.interactiveBridgeEnabled {
+                    controller.addUserScript(WKUserScript(source: mountScript + StorySandboxedWKWebView.clickObserver,
+                        injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+                }
+                let bootstrap = (key.interactiveBridgeEnabled ? mountScript : "") + source.script
+                controller.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart,
+                                                      forMainFrameOnly: true))
+                controller.addUserScript(WKUserScript(source: StoryHTMLDocumentBuilder.heightObserverUserScript,
+                                                      injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+                entry.navigation = view.loadHTMLString(document, baseURL: nil)
+            } else if let view = entry.webView {
+                // A synchronous native host event may already have supplied
+                // newer messages while this update was being encoded.
+                let script = entry.nativeChatID == nativeChatID ? source.script : source.variablesOnly
+                view.evaluateJavaScript(script, completionHandler: nil)
+            }
+            entry.revision = revision
         }
 
         private struct Source: Sendable {
@@ -3687,6 +3695,9 @@ struct StoryInlineImageCard: View {
     @Environment(\.storyIllustrationOrdinal) private var priorImages
     @Environment(\.storyIllustrationCounts) private var promptCounts
     @Environment(\.storyIllustrationSource) private var source
+    @Environment(\.storyCinemaDisplay) private var cinemaDisplay
+    @State private var pendingLinks: StoryGalleryLinkIssue?
+    @State private var galleryReadError: String?
     @Environment(\.storyIllustrationSegment) private var segmentIndex
 
     @Environment(\.storyCurrentSessionID) private var sessionID
@@ -3706,6 +3717,7 @@ struct StoryInlineImageCard: View {
     @State private var generatedImage: UIImage?
     @State private var galleryItemID: UUID?
     @State private var lastGeneratedComposedPrompt: String?
+    @State private var recordedStyleID: String?
     @State private var isGenerating = false
     @State private var isQueued = false
     @State private var errorMessage: String?
@@ -3776,7 +3788,10 @@ struct StoryInlineImageCard: View {
     }
 
     private var consistencyResult: StoryVisualConsistencyResult {
-        preview?.consistency ?? .init(prompt: effectivePrompt, appliedNames: [], sceneAdaptedNames: [])
+        if let evidence = lastTake?.evidence, !isEditingPrompt {
+            return .init(prompt: effectivePrompt, appliedNames: evidence.people, sceneAdaptedNames: [])
+        }
+        return preview?.consistency ?? .init(prompt: effectivePrompt, appliedNames: [], sceneAdaptedNames: [])
     }
 
     private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
@@ -3789,6 +3804,7 @@ struct StoryInlineImageCard: View {
 
     private var hasPendingStyleChange: Bool {
         guard generatedImage != nil, let previous = lastGeneratedComposedPrompt, preview?.key == previewKey else { return false }
+        if lastTake?.evidence != nil { return recordedStyleID != nil && activeStyle.id != recordedStyleID }
         let current = composedPrompt
         return previous != current && !previous.hasPrefix(current + "\n")
     }
@@ -3905,8 +3921,10 @@ struct StoryInlineImageCard: View {
             } else if imageLoadTask != nil {
                 ProgressView("正在读取已保存的画面…").font(.caption)
             }
-            if let lastTake {
-                StoryCinemaReceiptLine(take: lastTake, accent: style.secondary)
+            if let lastTake, let submitted = lastGeneratedComposedPrompt {
+                StoryCinemaEvidenceView(take: lastTake, submitted: submitted, appearance: modalAppearance,
+                                        disabled: isGenerating || isEditingPrompt) { retakeTarget = .custom }
+                    .id(galleryItemID)
             }
             StoryImageBatchProgressLine(sessionID: sessionID, scene: scene, appearance: modalAppearance)
             StoryImageVariantStrip(sessionID: sessionID, scene: scene, appearance: modalAppearance,
@@ -3962,6 +3980,19 @@ struct StoryInlineImageCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let sessionID, let pendingLinks, pendingLinks.includes(source?.sequence) {
+                StoryGalleryLinkNotice(sessionID: sessionID, issue: pendingLinks, appearance: modalAppearance)
+                    .id(sessionID)
+            } else if let sessionID, let galleryReadError {
+                Text(galleryReadError)
+                    .font(.footnote).foregroundStyle(style.sealAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("重新读取画廊") {
+                    Task { await StoryGeneratedImageGalleryStore.shared.prepareGallery(sessionID: sessionID) }
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("story.inlineImage.retryGallery")
+            }
             actionBarSection
                 .disabled(imageLoadTask != nil && generatedImage == nil)
         }
@@ -4013,6 +4044,9 @@ struct StoryInlineImageCard: View {
             syncFromGalleryStore(for: composedPrompt)
             attemptAutoGenerateIfReady()
         }
+        .onChange(of: cinemaDisplay?.waiting) { waiting in
+            if waiting == false { attemptAutoGenerateIfReady() }
+        }
         .onChange(of: cardKey) { _ in
             if let galleryItemID,
                StoryGeneratedImageGalleryStore.shared.cachedItem(for: sessionID, scene: scene, prompt: composedPrompt)?.id == galleryItemID {
@@ -4028,6 +4062,7 @@ struct StoryInlineImageCard: View {
             requestedAspect = nil
             savedAspect = nil
             lastGeneratedComposedPrompt = nil
+            recordedStyleID = nil
             lastTake = nil
             retakeTarget = nil
             preview = nil
@@ -4038,9 +4073,16 @@ struct StoryInlineImageCard: View {
             syncFromGalleryStore(for: composedPrompt)
             attemptAutoGenerateIfReady()
         }
-        .onReceive(StoryGeneratedImageGalleryStore.shared.$errors.dropFirst()) { errors in
-            if let sid = sessionID, let reason = errors[sid] { errorMessage = reason }
-        }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$linkIssues
+            .map { [sessionID] issues in sessionID.flatMap { issues[$0] } }
+            .removeDuplicates()) { issue in
+                if pendingLinks != issue { pendingLinks = issue }
+            }
+        .onReceive(StoryGeneratedImageGalleryStore.shared.$errors
+            .map { [sessionID] errors in sessionID.flatMap { errors[$0] } }
+            .removeDuplicates()) { reason in
+                if galleryReadError != reason { galleryReadError = reason }
+            }
         .onReceive(StoryGeneratedImageGalleryStore.shared.automaticChanges) { id in
             guard id == sessionID, cardVisible else { return }
             syncFromGalleryStore(for: composedPrompt)
@@ -4292,6 +4334,7 @@ struct StoryInlineImageCard: View {
             if changed || (generatedImage == nil && imageLoadTask == nil) {
                 galleryItemID = cached.id
                 lastGeneratedComposedPrompt = cached.prompt
+                recordedStyleID = cached.record.styleID
                 lastTake = cached.record.take
                 if changed {
                     if cached.scene?.source != nil {
@@ -4342,18 +4385,19 @@ struct StoryInlineImageCard: View {
             isGenerating = false
             isQueued = false
             requestedAspect = nil
-            if let sid = sessionID, let reason = store.errors[sid] { errorMessage = reason }
+            galleryReadError = sessionID.flatMap { store.errors[$0] }
         }
     }
 
     private func attemptAutoGenerateIfReady() {
         guard cardVisible, let sid = sessionID, source != nil,
+              cinemaDisplay?.isReady != false || StoryInlineImageGuidance.mode() == .off,
               StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid),
               StoryImageRuntimeSettings.autoGenerateEnabled(),
               generatedImage == nil, galleryItemID == nil, imageLoadTask == nil,
               !isGenerating,
               !hasAutoTriggered,
-              errorMessage == nil, preview?.key == previewKey else {
+              errorMessage == nil, galleryReadError == nil, preview?.key == previewKey else {
             return
         }
         triggerGenerate(forceRestart: false)
@@ -4368,11 +4412,7 @@ struct StoryInlineImageCard: View {
     private func triggerGenerate(forceRestart: Bool = false, count: Int = 1, request: StoryCinemaRetakeRequest? = nil) {
         if !forceRestart, isGenerating { return }
         if let sid = sessionID, !StoryGeneratedImageGalleryStore.shared.loadedSessionIDs.contains(sid) {
-            if let issue = StoryGeneratedImageGalleryStore.shared.errors[sid] {
-                errorMessage = issue
-            } else {
-                errorMessage = "画廊正在读取，请稍后再试。"
-            }
+            galleryReadError = StoryGeneratedImageGalleryStore.shared.errors[sid] ?? "画廊正在读取，请稍后再试。"
             return
         }
         errorMessage = nil
@@ -4383,7 +4423,7 @@ struct StoryInlineImageCard: View {
         let started = store.enqueueManagedGeneration(
             sessionID: sessionID, scene: scene, style: chosenStyle, genre: sessionWorldGenre,
             promptToUse: composedPrompt, effectivePrompt: base, existingGalleryItemID: galleryItemID,
-            retake: retake, automatic: !forceRestart, forceRestart: forceRestart, count: count
+            retake: retake, automatic: !forceRestart, display: cinemaDisplay?.snapshot(), forceRestart: forceRestart, count: count
         )
         if started { hasAutoTriggered = true }
         syncGenerationStatus(store.generationStatus(for: sessionID, scene: scene), from: store)
@@ -4418,10 +4458,18 @@ struct StoryImageGallerySheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
+                if let links = gallery.linkIssues[sessionID] {
+                    StoryGalleryLinkNotice(sessionID: sessionID, issue: links, appearance: appearance)
+                        .id(sessionID)
+                        .padding(.horizontal, LibraryAppearance.horizontalInset)
+                        .padding(.top, 12)
+                }
                 if let issue = gallery.errors[sessionID] {
                     VStack(spacing: 12) {
                         Text(issue)
-                        Button("重新读取") { Task { await gallery.prepareGallery(sessionID: sessionID) } }
+                        if gallery.linkIssues[sessionID] == nil {
+                            Button("重新读取") { Task { await gallery.prepareGallery(sessionID: sessionID) } }
+                        }
                     }
                     .padding()
                 } else if sessionItems.isEmpty && !gallery.loadedSessionIDs.contains(sessionID) {
@@ -4548,7 +4596,7 @@ private struct StoryGalleryGridCard: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(2)
-                Text(item.prompt)
+                Text(verbatim: StoryLongTextDisclosure.excerpt(item.record.basePrompt ?? item.prompt))
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary)
                     .lineLimit(2)
@@ -4569,6 +4617,7 @@ private struct StoryGalleryGridCard: View {
 
 @MainActor
 private struct StoryGalleryDetailSheet: View {
+    @Environment(\.storyCinemaDisplay) private var cinemaDisplay
     let item: StoryGeneratedImageGalleryStore.Item
     let appearance: LibraryAppearance
     let defaultWorldGenre: StoryWorldGenre
@@ -4595,12 +4644,18 @@ private struct StoryGalleryDetailSheet: View {
         self.item = item
         self.appearance = appearance
         self.defaultWorldGenre = defaultWorldGenre
-        let parsed = StoryImageStyleObservableStore.splitExistingPrompt(
-            item.prompt,
-            presets: StoryImageStyleStore.allPresets()
-        )
-        _selectedStyleID = State(initialValue: item.record.styleID ?? parsed.styleID)
-        _draftPrompt = State(initialValue: item.record.basePrompt ?? parsed.basePrompt)
+        // A director receipt can contain a long passage. Only legacy images need
+        // to recover the original editable prompt and style from that text.
+        if let basePrompt = item.record.basePrompt, let styleID = item.record.styleID {
+            _selectedStyleID = State(initialValue: styleID)
+            _draftPrompt = State(initialValue: basePrompt)
+        } else {
+            let parsed = StoryImageStyleObservableStore.splitExistingPrompt(
+                item.prompt, presets: StoryImageStyleStore.allPresets()
+            )
+            _selectedStyleID = State(initialValue: item.record.styleID ?? parsed.styleID)
+            _draftPrompt = State(initialValue: item.record.basePrompt ?? parsed.basePrompt)
+        }
     }
 
     private var scene: StoryIllustrationScene {
@@ -4627,7 +4682,10 @@ private struct StoryGalleryDetailSheet: View {
     }
 
     private var consistencyResult: StoryVisualConsistencyResult {
-        preview?.consistency ?? .init(prompt: draftPrompt, appliedNames: [], sceneAdaptedNames: [])
+        if let evidence = item.record.take?.evidence, item.record.basePrompt == draftPrompt {
+            return .init(prompt: draftPrompt, appliedNames: evidence.people, sceneAdaptedNames: [])
+        }
+        return preview?.consistency ?? .init(prompt: draftPrompt, appliedNames: [], sceneAdaptedNames: [])
     }
 
     private var worldAnchoredResult: (prompt: String, appliedLabel: String?) {
@@ -4850,7 +4908,7 @@ private struct StoryGalleryDetailSheet: View {
         gallery.enqueueManagedGeneration(
             sessionID: item.sessionID, scene: scene, style: request?.style ?? activeStyle, genre: defaultWorldGenre,
             promptToUse: trimmed, effectivePrompt: trimmed, existingGalleryItemID: item.id,
-            retake: request?.retake ?? .init(offset: item.record.take?.offset ?? 0), forceRestart: true
+            retake: request?.retake ?? .init(offset: item.record.take?.offset ?? 0), display: cinemaDisplay?.snapshot(), forceRestart: true
         ) { newID in
             if detailVisible { onBrowse(newID) }
         }
@@ -4884,7 +4942,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
         switch selectedMode {
         case .off: return "关闭自动插图引导，不改变预设自带的生图规则。"
         case .inline: return "正文模型同步写入镜头描述，每幕无需额外文字请求。"
-        case .directImage: return "先保存正文，再在本地选段。生图模型直接读选中段落、当时的形象与场记，不另请文字模型。"
+        case .directImage: return "保存正文后，在本地选定画面。只给生图模型发送取景范围内的可见原文与允许使用的资料，不增加文字请求。"
         case .directorAPI: return "先保存正文，另请文字模型选择镜头。受辅助请求开关和预算约束，可单独配置导演模型。"
         }
     }
@@ -4922,6 +4980,9 @@ struct StoryInlineImageGuidanceSettingsCard: View {
             Text(modeExplanation)
                 .font(.caption).foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if selectedMode == .directImage {
+                StoryCinemaScopeControl(appearance: appearance)
+            }
             StoryCinemaSettingsButton(appearance: appearance)
 
             if selectedMode != .off {
@@ -5016,7 +5077,7 @@ struct StoryInlineImageGuidanceSettingsCard: View {
                             Text("附带最近剧情画面事实")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(appearance.foreground)
-                            Text("绘图时附上当时的场记。使用专业导演时，还会参考前两幕可见的收尾段落。")
+                            Text("绘图时附上当时的场记。直绘的可见原文由「取景范围」控制。专业导演还会参考前两幕可见的收尾段落。")
                                 .font(.caption2)
                                 .foregroundStyle(appearance.secondary)
                         }

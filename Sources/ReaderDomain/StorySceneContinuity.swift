@@ -264,19 +264,32 @@ public enum StorySceneContinuity {
 
     public static func shot(sessionID: UUID, source: StoryIllustrationSource, imageIndex: Int?, prompt: String,
                             slot: String? = nil, original: String? = nil,
-                            offset: Int = 0, defaults: UserDefaults = .standard, root: URL? = nil)
+                            offset: Int = 0, directShot: Bool = false, defaults: UserDefaults = .standard, root: URL? = nil)
         -> (sheets: [StoryCharacterVisualSheet], context: String) {
         var sheets = StoryCharacterVisualStore.snapshot(sessionID: sessionID, through: source.sequence, defaults: defaults)
             .filter { $0.dossier.isKnown }
+        // End-of-turn automation may have seen a transformation after this image.
+        // Without a matching beat, keep the preceding appearance and never borrow
+        // a face from the wrong body. Player-authored profiles remain available.
+        func beforeAutomaticChanges(_ items: [StoryCharacterVisualSheet]) -> [StoryCharacterVisualSheet] {
+            guard directShot, source.sequence > 0, items.contains(where: { $0.automaticTurn == source.sequence }) else { return items }
+            let earlier = StoryCharacterVisualStore.snapshot(sessionID: sessionID, through: source.sequence - 1, defaults: defaults)
+            let previous = Dictionary(earlier.filter { $0.dossier.isKnown }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return items.compactMap { person in
+                guard person.automaticTurn == source.sequence else { return person }
+                guard let old = previous[person.id], old.bodyIdentity == person.bodyIdentity else { return nil }
+                return old
+            }
+        }
         let settings = StoryWorldSettings.load(defaults: defaults)
-        guard settings.enabled, settings.visualContinuity else { return (sheets, "") }
+        guard settings.enabled, settings.visualContinuity else { return (beforeAutomaticChanges(sheets), "") }
         guard let shot = resolve(sessionID: sessionID, source: source, imageIndex: imageIndex, offset: offset,
                                  slot: slot, original: original, defaults: defaults, root: root) else {
             if let frame = StoryWorldJournal.latest(sessionID, through: source.sequence, defaults: defaults, root: root),
                frame.cursor.turn == source.sequence, frame.source != nil {
                 return ([], "")
             }
-            return (sheets, "")
+            return (beforeAutomaticChanges(sheets), "")
         }
         let frame = shot.frame
         if let playerID = frame.playerID { sheets.removeAll { $0.isProtagonist && $0.id != playerID } }
@@ -284,6 +297,7 @@ public enum StorySceneContinuity {
         let current = Dictionary(sheets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let changes = Dictionary(grouping: frame.looks, by: \.id)
         sheets.removeAll { changes[$0.id] != nil }
+        if !final { sheets = beforeAutomaticChanges(sheets) }
         for (id, versions) in changes {
             guard current[id] != nil, let look = versions.last(where: { $0.paragraph <= shot.paragraph }), var actor = look.sheet else { continue }
             // Allow a photo accepted after the prose was saved, only on the matching body.
@@ -296,12 +310,15 @@ public enum StorySceneContinuity {
         }
         for i in sheets.indices where sheets[i].outfitConfirmedTurn != source.sequence { sheets[i].outfitConfirmedTurn = nil }
         let afterJump = frame.stage.jumps.first.map { shot.paragraph >= $0 } ?? false
+        // A jump is not proof that a later summary already applied at this beat.
+        if directShot, afterJump, !final { return (sheets, "") }
         let established = final || afterJump
         let time = established ? frame.state.time : frame.priorTime
         let location = established ? frame.state.location : frame.priorLocation
         let weather = established ? frame.state.weather : frame.priorWeather
         let items = established ? frame.state.props : frame.priorProps
         var cues = [time, location, weather, items.joined(separator: "、")].filter { !$0.isEmpty }
+        if directShot { return (sheets, cues.joined(separator: "\n")) }
         if final, !frame.stage.closing.isEmpty { cues.append(frame.stage.closing) }
         let matched = StoryCharacterVisualStore.matchedSheets(for: prompt, in: sheets)
         let cinema = StoryCinemaSettings.load(defaults: defaults)

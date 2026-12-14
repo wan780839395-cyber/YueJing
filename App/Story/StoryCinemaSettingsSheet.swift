@@ -58,16 +58,16 @@ private extension StoryCinemaModule {
         case .art: "只决定画面质感。镜头、光源和人物姿态由其他设置决定。选择参考图片画风时，可在本局画廊指定样例或为单次重拍附图。"
         case .lighting: "光源和色调跟着天候、环境和心境改变。可以为整部故事定下一种灯光语言。"
         case .identity: "插图按当时的身份取定妆照。换装、变老、白发和伤势通过文字描述，不因此重新定妆。此项仅控制插图中的人物档案。"
-        case .performance: "用重心、目光和细小动作表达情绪。人物通常意识不到镜头，允许动作未完成、被遮挡或失态。"
+        case .performance: "按已知性格、习惯、经历、关系和现场情绪，在本地选择姿态、目光和距离。只把可见的表演建议交给模型。"
         case .scene: "为本局常去的地点记下建筑、布局、地域特色和关键道具。只在本镜头提到地点或别名时使用对应档案。"
-        case .continuity: "根据分支、幕次和镜头位置取状态。回到旧幕时沿用当时的衣着、伤势、天气和道具位置。"
+        case .continuity: "根据分支、候选和镜头位置取状态。启用场记后，智能同场和本幕至此还可延续上一幕相同人物的站位、持物和伤势。明确转场时停止沿用。"
         case .references: "长按插图选「再拍一条」，每张附图都能指定用途。关闭后不附图。发送权限仍由外层的参考图开关控制。"
         }
     }
 }
 
 @MainActor
-private struct StoryCinemaSettingsSheet: View {
+struct StoryCinemaSettingsSheet: View {
     let appearance: LibraryAppearance
     let sessionID: UUID?
     @Environment(\.dismiss) private var dismiss
@@ -89,6 +89,22 @@ private struct StoryCinemaSettingsSheet: View {
         })
     }
 
+    private func moduleRow(_ module: StoryCinemaModule) -> some View {
+        NavigationLink {
+            StoryCinemaRuleEditor(module: module, settings: editorSettings, appearance: appearance, sessionID: sessionID)
+        } label: {
+            HStack(spacing: 12) {
+                StorySettingIcon(name: module.symbol, appearance: appearance)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(module.title).font(.body.weight(.medium))
+                    Text(value(module)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .accessibilityIdentifier("story.cinema.module.\(module.rawValue)")
+    }
+
     private func value(_ module: StoryCinemaModule) -> String {
         guard settings[module].enabled else { return "已关闭" }
         switch module {
@@ -103,29 +119,29 @@ private struct StoryCinemaSettingsSheet: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(StoryCinemaModule.allCases) { module in
-                        NavigationLink {
-                            StoryCinemaRuleEditor(module: module, settings: editorSettings, appearance: appearance, sessionID: sessionID)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: module.symbol)
-                                    .frame(width: 32, height: 32)
-                                    .foregroundStyle(appearance.accent)
-                                    .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 10))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(module.title).font(.body.weight(.medium))
-                                    Text(value(module)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.vertical, 3)
+                    StoryToolHeading(appearance: appearance, icon: "film",
+                                     title: value(.storyboard),
+                                     detail: "画风 · \(value(.art))\n摄影 · \(value(.camera))")
+                        .accessibilityIdentifier("story.cinema.summary")
+                }
+                .listRowBackground(appearance.surface)
+                StoryCinemaStudio(settings: editorSettings, appearance: appearance)
+                StoryCinemaScopeSection(appearance: appearance)
+                Section {
+                    moduleRow(.storyboard)
+                    moduleRow(.art)
+                    DisclosureGroup("高级设置") {
+                        ForEach(StoryCinemaModule.allCases.filter { $0 != .storyboard && $0 != .art }) { module in
+                            moduleRow(module)
                         }
-                        .accessibilityIdentifier("story.cinema.module.\(module.rawValue)")
                     }
+                    .accessibilityIdentifier("story.cinema.advanced")
                 } header: {
-                    Text("每个镜头都是一个瞬间")
+                    Text("分镜与画面")
                 } footer: {
                     Text("这些设置用于之后的配图，现有插画和人物定妆照保持原样。")
                 }
+                .listRowBackground(appearance.surface)
 
                 Section {
                     NavigationLink {
@@ -138,12 +154,16 @@ private struct StoryCinemaSettingsSheet: View {
                     }
                     .accessibilityIdentifier("story.cinema.transfer")
                 }
+                .listRowBackground(appearance.surface)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             }
+            .storyToolSurface(appearance)
             .navigationTitle("AI 电影导演")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.accessibilityIdentifier("story.cinema.done")
+                }
             }
         }
         .tint(appearance.accent)
@@ -196,6 +216,7 @@ private struct StoryCinemaRuleEditor: View {
                 }
             }
         }
+        .storyToolSurface(appearance)
         .navigationTitle(module.title)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { note = settings[module].note }

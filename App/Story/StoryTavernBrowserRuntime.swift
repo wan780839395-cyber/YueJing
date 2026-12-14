@@ -678,7 +678,7 @@ enum StoryTavernBrowserRuntime {
     }
 
     static let javascript = #"""
-    window.__yjInstall = function(config, tasks, items, post, call) {
+    window.__yjInstall = function(config, tasks, items, post, call, independentChat) {
       'use strict';
       const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
       const helper = window.TavernHelper;
@@ -700,9 +700,10 @@ enum StoryTavernBrowserRuntime {
       const getContext = window.SillyTavern.getContext.bind(window.SillyTavern);
       // Present rich dialogs in the visible WebView. When only the background
       // page exists, ordinary prompts still use the session's native queue.
-      let panelPresented=!!config.manual;
+      let panelPresented=!!config.manual, panelEpoch=0;
       const onPanelDismiss=new Set();
       function setPanelPresented(value) {
+        if(panelPresented!==!!value)panelEpoch++;
         panelPresented=!!value;
         if(!panelPresented)for(const close of [...onPanelDismiss])close();
       }
@@ -1772,6 +1773,9 @@ enum StoryTavernBrowserRuntime {
       Object.assign(helper,eventAPI);
       Object.assign(window,eventAPI,{tavern_events:types,iframe_events:types,eventSource:events,event_types:types});
       const refs = tasks.map(task=>({task,scope:task.scope || 'preset'}));
+      const settingsPanel=extensionForms(items,aliases,post);
+      contextExtras.registerExtensionSettings=settingsPanel.register;
+      window.addEventListener?.('pagehide',settingsPanel.stop);
       // Caller-supplied generation IDs are lookup aliases only. Native model
       // approvals always use the actual owner ID and scope on the task.
       const taskOutputs=new Map();
@@ -3053,12 +3057,17 @@ enum StoryTavernBrowserRuntime {
         }
       }
 
+      const ambiguousTools=new Set();
       function registerFunctionTool(def,description,parameters,action) {
         if(typeof def==='string')def={name:def,description,parameters,action};
         if (!def || !def.name || typeof def.action !== 'function') throw new Error('Missing tool handler');
-        tools.set(String(def.name),def);
+        const name=String(def.name), prior=tools.get(name);
+        if(prior && prior.action!==def.action) {ambiguousTools.add(name);return;}
+        tools.set(name,def);
       }
-      function unregisterFunctionTool(name) {return tools.delete(String(name));}
+      function unregisterFunctionTool(name) {
+        ambiguousTools.delete(String(name));return tools.delete(String(name));
+      }
       const toolAPI={registerFunctionTool,unregisterFunctionTool,
                      isToolCallingSupported:settings=>config.toolMode!==false && settings?.function_calling!==false,
                      getFunctionTools:()=>Array.from(tools.values())};
@@ -6125,8 +6134,11 @@ enum StoryTavernBrowserRuntime {
         getVariables:unscoped.getVariables,replaceVariables:unscoped.replaceVariables};
       // Independent requests are always reviewed by the native model
       // approval path. No plugin URL, header, or key can select credentials.
-      const parameterKeys=['model','max_tokens','max_completion_tokens','temperature','top_p','top_k',
-        'presence_penalty','frequency_penalty','reasoning_effort','stop','repetition_penalty','seed'];
+      const samplerAliases={max_tokens:'openai_max_tokens',temperature:'temp_openai',
+        top_p:'top_p_openai',top_k:'top_k_openai',min_p:'min_p_openai',top_a:'top_a_openai',
+        repetition_penalty:'repetition_penalty_openai',seed:'seed',
+        presence_penalty:'pres_pen_openai',frequency_penalty:'freq_pen_openai'};
+      const parameterKeys=['model','max_completion_tokens','reasoning_effort','stop',...Object.keys(samplerAliases)];
       const abortError=()=>new DOMException('Aborted','AbortError');
       function createGenerationParameters(settings,model,type,messages,options={}) {
         const state=settings || chatSettings();
@@ -6134,17 +6146,25 @@ enum StoryTavernBrowserRuntime {
         const data={messages:copy(messages),model:model || getChatCompletionModel(state),
           chat_completion_source:state.chat_completion_source || 'openai',stream:!!state.stream_openai && type!=='quiet'};
         if(state.n>1 && !['quiet','impersonate','continue'].includes(type))data.n=state.n;
-        for(const [key,alias] of Object.entries({max_tokens:'openai_max_tokens',temperature:'temp_openai',
-          top_p:'top_p_openai',top_k:'top_k_openai',presence_penalty:'pres_pen_openai',frequency_penalty:'freq_pen_openai'})){
+        for(const [key,alias] of Object.entries(samplerAliases)){
           const value=state[alias] ?? state[key];
           if(typeof value==='number' && Number.isFinite(value))data[key]=value;
         }
         const stops=getCustomStoppingStrings();
         if(stops.length)data.stop=stops;
         if(options.jsonSchema)data.json_schema=copy(options.jsonSchema);
-        if(options.tools?.length)data.tools=copy(options.tools);
-        if(options.tool_choice)data.tool_choice=copy(options.tool_choice);
+        for(const key of ['tools','tool_choice','functions','function_call'])
+          if(options[key]!==undefined)data[key]=copy(options[key]);
         return {generate_data:data,stream:data.stream,canMultiSwipe:false};
+      }
+      // Only callers asking for the active preset inherit defaults. Keep explicit
+      // protocol aliases authoritative without changing the live page or the caller.
+      function withPreset(input={}) {
+        const {generate_data:data}=createGenerationParameters(chatSettings(),null,'quiet',[]);
+        const defaults=Object.fromEntries(parameterKeys.filter(k=>k!=='model' && data[k]!=null).map(k=>[k,data[k]]));
+        if(input.max_completion_tokens!=null || input.max_new_tokens!=null)delete defaults.max_tokens;
+        if(input.stopping_strings!=null)delete defaults.stop;
+        return {...defaults,...input};
       }
       // StoryHostGenerationRequest admits text, with no remote attachment
       // loader. Building a multipart preview does not authorise sending it.
@@ -6174,8 +6194,9 @@ enum StoryTavernBrowserRuntime {
             data[requestRoute]={binding};
           }
           if(signal?.aborted)throw abortError();
-          if(!Array.isArray(data.messages) || data.messages.some(row=>!row || !independentInputs.text(row.content) ||
-             Object.keys(row).some(key=>key!=='role' && key!=='content')))
+          if((binding || !needsToolEnvelope(data)) && (!Array.isArray(data.messages) ||
+             data.messages.some(row=>!row || !independentInputs.text(row.content) ||
+             Object.keys(row).some(key=>key!=='role' && key!=='content'))))
             throw new TypeError('Independent requests only accept a role and plain text per message');
           const reply=await service.sendRequest(data,false,signal);
           if(typeof reply!=='function')return reply;
@@ -6258,6 +6279,48 @@ enum StoryTavernBrowserRuntime {
         return result;
       }
       const scriptGenerate=opts=>Array.isArray(opts?.prompt)?structuredGeneration(opts,null):original.generateRaw(opts);
+      function needsToolEnvelope(input) {
+        return ['tools','functions'].some(k=>input[k]!=null && (!Array.isArray(input[k]) || input[k].length)) ||
+          input.tool_choice!=null || input.function_call!=null;
+      }
+      // A tool result cannot be projected to the text-only generateRaw
+      // contract. Keep the same per-request review and single-flight gate
+      // as the panel's POST, without walking a plugin's fetch hooks again.
+      function reviewedChat(input,owner,extract,signal) {
+        if(extract!==false || owner?.commands || owner?.frameActive || input[requestRoute] ||
+           config.manual || !config.session || readOnlyHistory || !panelPresented || typeof independentChat!=='function')
+          throw new Error('Tool replies require the active plugin panel and extract=false');
+        requestedEndpoint(input);
+        if(input.custom_api!=null || input.json_schema!=null || input.response_format!=null ||
+           (input.use_sysprompt!==undefined && input.use_sysprompt!==true))
+          throw new Error('Unsupported independent tool request settings');
+        const epoch=panelEpoch;
+        const data={...input};
+        delete data.use_sysprompt; // Local createRequestData default.
+        const body=JSON.stringify(data);
+        const check=()=>{
+          if(signal?.aborted || !panelPresented || epoch!==panelEpoch)throw abortError();
+        };
+        async function once() {
+          check();
+          const reply=await independentChat(body,signal);
+          check();
+          if(reply.status<200 || reply.status>=300)throw new Error('HTTP '+reply.status);
+          return reply.body;
+        }
+        if(!data.stream)return once();
+        let started=false;
+        return async function* readTools() {
+          if(started)throw new Error('Stream already read');
+          started=true;
+          const response=await once();
+          check();
+          const message=response.choices[0].message;
+          const update={text:message.content??'',toolCalls:message.tool_calls??[],swipes:[],state:{}};
+          if(message.function_call)update.function_call=message.function_call;
+          yield update;
+        };
+      }
       function chatServiceFor(owner) {
         const active=()=>!owner?.frameActive || owner.frameActive();
         return class ChatCompletionService {
@@ -6268,10 +6331,11 @@ enum StoryTavernBrowserRuntime {
           }
           static async processRequest(data,options={},extract=true,signal=null) {
             if(options?.presetName && options.presetName!==getLoadedPresetName())throw new Error('Preset not active');
-            return this.sendRequest(this.createRequestData(data),extract,signal);
+            return this.sendRequest(this.createRequestData(options?.presetName?withPreset(data):data),extract,signal);
           }
           static async sendRequest(input,extract=true,signal=null) {
             if(signal?.aborted || !active())throw abortError();
+            if(needsToolEnvelope(input))return reviewedChat(input,owner,extract,signal);
             const payload=makeGeneration(input,owner);
             if(!input.stream) {
               const lifetime=owner?.frameSignal, linked=lifetime?new AbortController():null;
@@ -6462,11 +6526,6 @@ enum StoryTavernBrowserRuntime {
           }
           return output;
         }
-        function presetValues() {
-          const state=chatSettings();
-          const {generate_data:data}=createGenerationParameters(state,null,'quiet',[]);
-          return Object.fromEntries(parameterKeys.filter(k=>k!=='model' && data[k]!=null).map(k=>[k,data[k]]));
-        }
         async function sendText(input,extract,signal,binding) {
           if(signal?.aborted)throw abortError();
           if(binding.kind!=='text' || input.api_type && input.api_type!=='generic' || input.api_server)
@@ -6498,7 +6557,7 @@ enum StoryTavernBrowserRuntime {
           }
           static async processRequest(data,options={},extract=true,signal=null) {
             if(options.presetName && options.presetName!==getLoadedPresetName())throw new Error('Preset not active');
-            const prepared=this.createRequestData({...options.presetName?presetValues():{},...data});
+            const prepared=this.createRequestData(options.presetName?withPreset(data):data);
             prepared.prompt=this.constructPrompt(prepared.prompt,options.instructName,options.instructSettings);
             return this.sendRequest(prepared,extract,signal);
           }
@@ -6625,9 +6684,9 @@ enum StoryTavernBrowserRuntime {
             const profile=profileFor(binding,id);
             const extra=parameters(overrides,[]);
             if(extra.model!=null && extra.model!==profile.model)throw new Error('Cannot override the bound model');
-            const values={...(options.includePreset?presetValues():{}),model:profile.model,stream:!!options.stream,
-              ...(maxTokens==null?{}:{max_tokens:maxTokens}),...extra};
-            if(extra.max_completion_tokens!=null && extra.max_tokens==null)delete values.max_tokens;
+            const fields={model:profile.model,stream:!!options.stream,
+              ...(maxTokens==null || extra.max_completion_tokens!=null?{}:{max_tokens:maxTokens}),...extra};
+            const values=options.includePreset?withPreset(fields):fields;
             if(binding.kind==='text') {
               const text=textPrompt(prompt,null,options.includeInstruct?options.instructSettings:null);
               return sendText({...values,prompt:text},options.extractData,options.signal,binding);
@@ -6707,7 +6766,7 @@ enum StoryTavernBrowserRuntime {
               }
               const combined={prompt:value,dryRun:false};
               if(types.GENERATE_AFTER_COMBINE_PROMPTS)await events.emit(types.GENERATE_AFTER_COMBINE_PROMPTS,combined);
-              return await sendText({...presetValues(),...controls,prompt:combined.prompt},false,controller.signal,binding);
+              return await sendText(withPreset({...controls,prompt:combined.prompt}),false,controller.signal,binding);
             }
             if(system)messages.unshift({role:'system',content:system});
             if(bias)messages.push({role:'assistant',content:bias});
@@ -6765,7 +6824,8 @@ enum StoryTavernBrowserRuntime {
       window.doExtrasFetch ??= doExtrasFetch;
       window.__stExtensionsModule={...templateAPI,getContext:baseContext,extension_settings:settings,modules:extrasModules,
         getApiUrl,doExtrasFetch,
-        saveMetadataDebounced,saveSettingsDebounced:window.SillyTavern.saveSettingsDebounced};
+        saveMetadataDebounced,saveSettingsDebounced:window.SillyTavern.saveSettingsDebounced,
+          registerExtensionSettings:settingsPanel.register};
       window.__stSlashModule=slashAPI;
       window.__stToolsModule=toolAPI;
       window.__stPopupModule={callGenericPopup:helper.callGenericPopup,POPUP_TYPE:popupTypes,POPUP_RESULT:popupResults};
@@ -8640,20 +8700,35 @@ enum StoryTavernBrowserRuntime {
         const allowed=(type,settings)=>supported(settings) && !['impersonate','quiet','continue'].includes(type);
         const toFunction=(name,tool)=>({type:'function',function:{name,description:String(tool.description || name),
           parameters:copy(schema(tool.parameters))}});
-        function callsIn(data) {
+        const currentTool=(name,tool)=>!!tool && supported() && !ambiguousTools.has(name) && tools.get(name)===tool;
+        async function callable(name,tool) {
+          if(!currentTool(name,tool))return false;
+          if(typeof tool.shouldRegister==='function' && !await tool.shouldRegister())return false;
+          return currentTool(name,tool);
+        }
+        function callsIn(data,check) {
           const message=data?.choices?.find(item=>(item?.index ?? 0)===0)?.message ?? data?.message;
           let rows=Array.isArray(data)?(Array.isArray(data[0])?data[0]:data):message?.tool_calls ?? data?.tool_calls;
+          const old=message?.function_call ?? data?.function_call;
+          const explicit=!!rows || old!=null;
+          if(old!=null) {
+            if(rows!=null && check)check.invalid=true;
+            else rows=[{function:old}];
+          }
           if(!rows)rows=data?.responseContent?.parts ?? data?.content;
           if(!rows)return [];
           const result=[];
           for(let row of Array.isArray(rows)?rows:[rows]) {
-            if(!row)continue;
-            if(row.tool_calls) {result.push(...callsIn(row.tool_calls));continue;}
+            if(!row){if(check && explicit)check.invalid=true;continue;}
+            if(row.tool_calls) {result.push(...callsIn(row.tool_calls,check));continue;}
             const call=row.functionCall ?? row;
             if(call.name && (call.type==='tool_use' || own(call,'args') || own(call,'input')))
               row={id:call.id || freshUUID(),function:{name:call.name,arguments:call.input ?? call.args},
                 signature:row.thoughtSignature || row.signature};
-            if(!row.function?.name)continue;
+            if(!row.function?.name) {
+              if(check && (explicit || row.functionCall || row.type==='tool_use'))check.invalid=true;
+              continue;
+            }
             const reason=message?.reasoning_details?.find(r=>r.id===row.id && r.type==='reasoning.encrypted');
             result.push(reason?{...row,signature:reason.data}:row);
           }
@@ -8665,8 +8740,8 @@ enum StoryTavernBrowserRuntime {
             return Array.from(tools,([name,tool])=>({name,displayName:tool.displayName || name,
               stealth:!!tool.stealth,toFunctionOpenAI:()=>toFunction(name,tool),
               shouldRegister:async()=>typeof tool.shouldRegister!=='function' || !!await tool.shouldRegister(),
-              invoke:async args=>{if(!supported() || tools.get(name)!==tool)throw new Error('Tool disabled');
-                return tool.action(args);},
+              invoke:async args=>{if(!await callable(name,tool))throw new Error('Tool disabled');
+                return tool.action(checkedToolArgs(tool,argsOf(args)));},
               formatMessage:args=>ToolManager.formatToolCallMessage(name,args)}));
           }
           static registerFunctionTool(...args){return registerFunctionTool(...args);}
@@ -8684,18 +8759,26 @@ enum StoryTavernBrowserRuntime {
           }
           static async registerFunctionToolsOpenAI(data) {
             if(!supported() || data.tool_choice==='none' || data.function_call==='none')return;
-            const list=[];
+            const legacy=data.functions!=null || data.function_call!=null;
+            if(legacy && (data.tools!=null || data.tool_choice!=null))throw new Error('Mixed tool protocols');
+            const key=legacy?'functions':'tools', choice=legacy?'function_call':'tool_choice';
+            if(data[key]!=null && !Array.isArray(data[key]))throw new Error('Invalid tool declarations');
+            const list=[...(data[key] || [])];
+            const offered=new Set(list.map(item=>item?.function?.name ?? item?.name));
             for(const [name,tool] of tools) {
-              if(typeof tool.shouldRegister==='function' && !await tool.shouldRegister())continue;
-              if(tools.get(name)===tool)list.push(toFunction(name,tool));
+              if(offered.has(name) || !await callable(name,tool))continue;
+              const entry=toFunction(name,tool);
+              list.push(legacy?entry.function:entry);
+              offered.add(name);
             }
-            if(list.length){data.tools=list;data.tool_choice='auto';}
+            if(list.length){data[key]=list;data[choice]??='auto';}
           }
           static async invokeFunctionTool(name,parameters) {
             try {
               const tool=tools.get(name);
-              if(!supported() || !tool)throw new Error('Tool unavailable');
-              return serialized(await tool.action(argsOf(parameters)));
+              if(!await callable(name,tool))throw new Error('Tool unavailable');
+              const args=checkedToolArgs(tool,argsOf(parameters));
+              return serialized(await tool.action(args));
             } catch(error) {
               return new Error(error?.message || 'Tool failed',{cause:name});
             }
@@ -8703,9 +8786,31 @@ enum StoryTavernBrowserRuntime {
           static hasToolCalls(data){return callsIn(data).length>0;}
           static async invokeFunctionTools(data,{reasoningText=null}={}) {
             const invocations=[],stealthCalls=[],errors=[];
-            for(const call of callsIn(data)) {
+            const check={invalid:false}, batch=callsIn(data,check), ids=new Set(), live=new Map(), prepared=new Map();
+            if(check.invalid)errors.push(new Error('Malformed tool call'));
+            let rejected=check.invalid;
+            for(const call of batch) {
+              const name=call.function.name, tool=tools.get(name);
+              if(!currentTool(name,tool) || (call.id && ids.has(call.id))) {rejected=true;break;}
+              if(call.id)ids.add(call.id);
+              try {
+                prepared.set(call,checkedToolArgs(tool,copy(argsOf(call.function.arguments))));
+                if(!live.has(name) && !await callable(name,tool)){rejected=true;break;}
+                live.set(name,tool);
+              } catch {rejected=true;break;}
+            }
+            if([...live].some(([name,tool])=>!currentTool(name,tool)))rejected=true;
+            for(const call of batch) {
               const {name,arguments:args}=call.function;
-              const result=await ToolManager.invokeFunctionTool(name,args);
+              const tool=live.get(name);
+              let result;
+              try {
+                if(rejected || !currentTool(name,tool))throw new Error('Tool batch unavailable');
+                result=serialized(await tool.action(prepared.get(call)));
+              } catch(error) {
+                rejected=true;
+                result=new Error(error?.message || 'Tool failed',{cause:name});
+              }
               const error=result instanceof Error;
               if(error)errors.push(result);
               if(ToolManager.isStealthTool(name)){stealthCalls.push(name);continue;}
@@ -9130,14 +9235,101 @@ enum StoryTavernBrowserRuntime {
         if (own(hosts,path)) return hosts[path];
         return import(address);
       };
-      function schema(fields) {
+      const formParameters=new WeakMap();
+      function schema(fields,local=false) {
         if (!Array.isArray(fields)) return fields || {type:'object',properties:{}};
         const properties=Object.create(null),required=[];
         for (const row of fields) if(row && row.name) {
-          properties[row.name]={type:row.type || 'string',description:row.description || ''};
-          if (row.required) required.push(row.name);
+          // A form row can contain local editor data. Keep its existing wire
+          // representation and check the richer row only at the handler.
+          properties[row.name]={...(local?row:{}),type:row.type || 'string',description:row.description || ''};
+          if (row.required && !Array.isArray(row.required)) required.push(row.name);
         }
         return {type:'object',properties,required};
+      }
+      // The wire can be edited independently of the registered handler.
+      // ToolManager also accepts direct calls that never passed through fetch.
+      function checkedToolArgs(tool,args) {
+        const root=schema(formParameters.get(tool.parameters) ?? tool.parameters,true);
+        const object=x=>x!==null && typeof x==='object' && !Array.isArray(x);
+        const equal=(a,b)=>a===b || (!!a && !!b && typeof a==='object' && typeof b==='object' &&
+          Array.isArray(a)===Array.isArray(b) && Object.keys(a).length===Object.keys(b).length &&
+          Object.keys(a).every(k=>own(b,k) && equal(a[k],b[k])));
+        const type=(v,t)=>t==='null'?v===null:t==='object'?object(v):t==='array'?Array.isArray(v):
+          t==='integer'?Number.isInteger(v):t==='number'?Number.isFinite(v):
+          t==='string' || t==='boolean'?typeof v===t:true;
+        function matches(v,r,refs) {
+          let visited;
+          while(object(r)) {
+            if(v===null && r.nullable===true)return true;
+            const ref=r.$ref;
+            if(typeof ref!=='string')return constraints(v,r,visited || refs);
+            if(Object.keys(r).length>1 && !constraints(v,r,visited || refs))return false;
+            visited ??= new Set(refs);
+            if(visited.has(ref) || (ref!=='#' && !ref.startsWith('#/')))return false;
+            visited.add(ref);
+            let node=root;
+            if(ref!=='#')for(const part of decodeURIComponent(ref.slice(2)).split('/')) {
+              const k=part.replace(/~1/g,'/').replace(/~0/g,'~');
+              if(node==null || !own(node,k))return false;
+              node=node[k];
+            }
+            r=node;
+          }
+          return r!==false;
+        }
+        function constraints(v,r,refs) {
+          const same=rule=>matches(v,rule,refs);
+          if(r.type && ![].concat(r.type).some(t=>type(v,t)))return false;
+          if(Array.isArray(r.enum) && !r.enum.some(x=>equal(v,x)) || own(r,'const') && !equal(v,r.const))return false;
+          if(Array.isArray(r.allOf) && !r.allOf.every(same) || Array.isArray(r.anyOf) && !r.anyOf.some(same) ||
+            Array.isArray(r.oneOf) && r.oneOf.filter(same).length!==1 || own(r,'not') && same(r.not))return false;
+          if(own(r,'if') && !same(same(r.if)?r.then:r.else))return false;
+          const count=(n,key)=>!(n<r['min'+key] || n>r['max'+key]);
+          if(object(v)) {
+            if(!count(Object.keys(v).length,'Properties') || Array.isArray(r.required) && r.required.some(k=>!own(v,k)))return false;
+            for(const [k,item] of Object.entries(v)) {
+              let declared=own(r.properties || {},k);
+              if(declared && !matches(item,r.properties[k]))return false;
+              for(const [p,node] of Object.entries(r.patternProperties || {}))if(new RegExp(p,'u').test(k)) {
+                if(!matches(item,node))return false;
+                declared=true;
+              }
+              if(!declared && !matches(item,r.additionalProperties))return false;
+            }
+          } else if(Array.isArray(v)) {
+            if(!count(v.length,'Items'))return false;
+            const tuple=Array.isArray(r.items), prefix=r.prefixItems || (tuple?r.items:[]);
+            if(!v.every((item,i)=>matches(item,i<prefix.length?prefix[i]:tuple?r.additionalItems:r.items)))return false;
+            if(r.uniqueItems===true) {
+              const canonical=(_,x)=>object(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x;
+              const seen=new Set();
+              for(const item of v) {
+                const key=JSON.stringify(item,canonical);
+                if(seen.has(key))return false;
+                seen.add(key);
+              }
+            }
+          } else if(typeof v==='number') {
+            if(!Number.isFinite(v) || v<r.minimum || v>r.maximum ||
+               (typeof r.exclusiveMinimum==='number'?v<=r.exclusiveMinimum:r.exclusiveMinimum===true && v===r.minimum) ||
+               (typeof r.exclusiveMaximum==='number'?v>=r.exclusiveMaximum:r.exclusiveMaximum===true && v===r.maximum))return false;
+            if(r.multipleOf>0) {
+              const q=v/r.multipleOf;
+              if(!Number.isFinite(q) || Math.abs(q-Math.round(q))>Number.EPSILON*Math.abs(q))return false;
+            }
+          } else if(typeof v==='string') {
+            if(r.minLength!=null || r.maxLength!=null) {
+              let length=0;
+              for(const scalar of v)length++;
+              if(!count(length,'Length'))return false;
+            }
+            if(typeof r.pattern==='string' && !new RegExp(r.pattern,'u').test(v))return false;
+          }
+          return true;
+        }
+        if(!object(args) || !matches(args,root))throw new Error('Invalid tool arguments');
+        return args;
       }
       async function bootTool(id,binding) {
         if (!binding || binding.enabled !== true || binding.valid===false) return;
@@ -9150,6 +9342,7 @@ enum StoryTavernBrowserRuntime {
             const f=binding.form;
             definition={...f,parameters:schema(f.parameters),action:new AsyncFunction('args',f.actionBody || ''),
                         formatMessage:f.formatMessageBody ? new AsyncFunction('args',f.formatMessageBody) : null};
+            if(Array.isArray(f.parameters))formParameters.set(definition.parameters,f.parameters);
           }
           if (definition) registerFunctionTool(definition);
           else if (!tools.has(binding.resolvedName)) throw new Error('Missing tool');
@@ -9165,7 +9358,7 @@ enum StoryTavernBrowserRuntime {
         return !!(macroDefs.size || (config.toolMode!==false && tools.size) || interceptors.size || liveRequestHooks() ||
           processors.FinalRequestProcessing?.enabled || processors.OutputPreprocessing?.enabled);
       }
-      const newReply=()=>({request:null,tools:new Map(),raw:'',visible:'',hold:'',state:{},incremental:false,active:true});
+      const newReply=()=>({request:null,tools:new Map(),conflicts:new Set(),wrappers:new Set(),handled:new Set(),raw:'',visible:'',hold:'',state:{},incremental:false,active:true});
       let standalone=newReply();
       function checkReply(reply) {
         if (!reply.active) throw new DOMException('Aborted','AbortError');
@@ -9190,7 +9383,7 @@ enum StoryTavernBrowserRuntime {
         return typeof result==='string'?result:typeof result?.output==='string'?result.output:
           typeof result?.content==='string'?result.content:fallback;
       }
-      async function prepareRequest(request,reply=standalone=newReply()) {
+      async function prepareRequest(request,reply=standalone=newReply(),boundNativeNames) {
         let req=copy(request);
         applyPluginMacros(req.messages);
         const context=baseContext(), nominal=Number(context.maxContext ?? context.chatCompletionSettings?.openai_max_context);
@@ -9249,19 +9442,21 @@ enum StoryTavernBrowserRuntime {
           if (legacy(body) && (body.tools!=null || body.tool_choice!=null)) throw new Error('Mixed tool protocols');
         };
         checkFormat(req);
-        const nativeNames=new Set((request.tools || request.functions || []).map(t=>t.function?.name || t.name));
+        const nativeNames=new Set(boundNativeNames ?? (request.tools || request.functions || []).map(t=>t.function?.name || t.name));
         for (const [name,tool] of tools) {
           if (config.toolMode===false || disabled(request) || disabled(req)) break;
-          if (nativeNames.has(name)) continue;
           if (typeof tool.shouldRegister==='function' && !(await tool.shouldRegister())) continue;
+          if (nativeNames.has(name) || ambiguousTools.has(name)) {reply.conflicts.add(name);continue;}
           const old=legacy(req);
           const declarations=old ? (req.functions ||= []) : (req.tools ||= []);
           if (!declarations.some(t=>(t.function?.name || t.name)===name)) {
-            const fn={name,description:String(tool.description || name),parameters:schema(tool.parameters)};
+            const fn={name,description:String(tool.description || name),parameters:copy(schema(tool.parameters))};
             declarations.push(old ? fn : {type:'function',function:fn});
           }
           reply.tools.set(name,tool);
         }
+        const declared=body=>new Set((body.tools || body.functions || []).map(t=>t.function?.name || t.name));
+        const beforeFinal=declared(req);
         const final=processors.FinalRequestProcessing;
         if (final?.enabled && final.script?.trim()) {
           try {
@@ -9281,6 +9476,20 @@ enum StoryTavernBrowserRuntime {
             if (!req[key].length) delete req[key];
           }
           reply.tools.clear();
+          reply.conflicts.clear();
+        } else {
+          const offered=declared(req), output=processors.OutputPreprocessing;
+          for(const [name,tool] of reply.tools) {
+            if(!offered.has(name) || tools.get(name)!==tool) reply.tools.delete(name);
+            if(ambiguousTools.has(name))reply.conflicts.add(name);
+          }
+          // A formatter-only declaration must come from the preset's own
+          // request processor. Never treat an arbitrary fetch edit as a tool.
+          if(config.toolMode!==false && output?.enabled && output.consumeToolCalls &&
+             output.toolCallFormatter?.enabled && output.toolCallFormatter.script?.trim()) {
+            for(const name of offered) if(!beforeFinal.has(name) && !tools.has(name) &&
+                !nativeNames.has(name)) reply.wrappers.add(name);
+          }
         }
         reply.request=req;
         return req;
@@ -9323,18 +9532,40 @@ enum StoryTavernBrowserRuntime {
       async function processPartial(reply,delta,redraw) {
         return renderOutput(reply,redraw?delta:reply.raw+delta,[],false,redraw);
       }
-      async function processReply(text,calls,nativeNames,reply={...newReply(),request:standalone.request,tools:standalone.tools}) {
+      async function processReply(text,calls,nativeNames,reply={...newReply(),request:standalone.request,tools:standalone.tools,conflicts:standalone.conflicts},formatOnly=[]) {
         const cfg=processors.OutputPreprocessing || {};
         const handled=[], results=[];
         let output=String(text || '');
         checkReply(reply);
+        // Validate every callback before invoking the first one. The frozen
+        // registration must still be the one mounted in the current page.
+        const seen=new Set(), plan=[];
         for (const call of calls) {
+          if (!call.id || seen.has(call.id) || reply.handled.has(call.id)) throw new Error('Duplicate call');
+          seen.add(call.id);
+          if (reply.conflicts.has(call.name) || ambiguousTools.has(call.name)) throw new Error('Ambiguous tool');
           if (nativeNames.includes(call.name)) continue;
           const tool=reply.tools.get(call.name);
-          if (!tool) throw new Error('No handler for tool');
-          let args;
+          const wrapper=formatOnly.includes(call.name) && reply.wrappers.has(call.name) && !tools.has(call.name);
+          if (config.toolMode===false || (!wrapper && (!tool || tools.get(call.name)!==tool))) throw new Error('No handler for tool');
+          const args=JSON.parse(call.arguments);
+          if(!args || typeof args!=='object' || Array.isArray(args)) throw new Error('Invalid tool arguments');
+            if(!wrapper)checkedToolArgs(tool,args);
+          plan.push({call,tool,args,wrapper});
+        }
+        for (const {call,tool,args,wrapper} of plan) {
+          checkReply(reply);
+          reply.handled.add(call.id);
+          if(wrapper) {
+            // Pass only to the explicitly enabled formatter. No tool action,
+            // no implicit conversion of arguments into visible story text.
+            results.push({id:call.id,name:call.name,arguments:call.arguments,args,stealth:true,
+                          type:'function',function:{name:call.name,arguments:call.arguments}});
+            handled.push(call.id);
+            continue;
+          }
           try {
-            args=JSON.parse(call.arguments || '{}');
+            if(tools.get(call.name)!==tool || ambiguousTools.has(call.name))throw new Error('Registration changed');
             const result=await tool.action(args);
             checkReply(reply);
             const formatted=typeof tool.formatMessage==='function' ? await tool.formatMessage(args) : null;
@@ -9366,6 +9597,378 @@ enum StoryTavernBrowserRuntime {
       function extensionName(name) {
         return String(name || '').trim().toLowerCase().replace(/^third-party\//,'').replace(/\.git$/,'');
       }
+      // BEGIN live extension settings
+      // References, option values, validators and callbacks stay inside the running document.
+      // Swift receives only presentation data, indices and a revocable per-control ticket.
+      function extensionForms(items, aliases, post) {
+        const loaded=new Set(), owners=new WeakMap(), declarations=new Map(), tickets=new WeakMap();
+        const choiceIDs=new WeakMap();
+        const containers='#extensions_settings,#extensions_settings2';
+        const selector='input,select,textarea,[role="switch"][aria-checked],[role="checkbox"][aria-checked]';
+        const sensitive='[hidden],[inert],[aria-hidden="true"],[data-private],[data-sensitive],[data-native-settings="off"],[contenteditable="true"],.monaco-editor,.CodeMirror';
+        const scope=value=>['global','preset','card','character','session','chat'].includes(value)?value:null;
+        const booleanControl=node=>!node.matches('input,select,textarea') && node.matches('[role="switch"],[role="checkbox"]') &&
+          ['true','false'].includes(node.getAttribute('aria-checked')) && !node.querySelector('input,select,textarea') &&
+          !node.closest('a[href],[data-command]') && !(node.type==='submit' && node.form);
+        const secret=/(?:password|passphrase|passwd|api.?key|access.?key|(?:^|\s)key(?:$|\s)|secret|private.?key|credential|enable.?(?:scripts?|plugins?)|启用脚本|启用插件|允许脚本|token(?!s?\s*(?:count|limit|length))|bearer|auth(?:orization)?\b|oauth|session.?id|cookie|webhook|endpoint|(?:allow|enable).*(?:network|upload|remote|fetch)|permission|consent|trust|api.?url|server.?url|密钥|密碼|密码|口令|令牌|访问凭证|私钥|登录|认证|授权|权限|外部联网|允许联网|信任|上传|回调地址|接口地址)/i;
+        const privateText=/(?:[a-z]+:\/\/\S+|(?:^|\s)(?:sk-|ghp_|eyJ)[a-zA-Z0-9_-]{8,}|[a-zA-Z0-9_=-]{36,})/i;
+        const clean=s=>String(s??'').replace(/\s+/g,' ').trim();
+        const canonical=s=>clean(s).normalize('NFKC').toLowerCase().replace(/[\s_.-]/g,'');
+        const roots=()=>Array.from(window.document?.querySelectorAll?.(containers) || []).flatMap(node=>Array.from(node.children || []));
+        const names=item=>[...new Set(aliases(item).map(canonical).filter(Boolean))];
+        // An alias shared by distinct packages never identifies either of them.
+        const possible=name=>items.filter(item=>!item.disabled && !item.library && names(item).includes(canonical(name)));
+        const text=node=>{
+          if(!node)return '';
+          if(node.closest(sensitive))return '';
+          if(!node.childElementCount)return clean(node.textContent);
+          const copy=node.cloneNode(true);
+          for(const part of copy.querySelectorAll('script,style,template,input,textarea,select,button,'+sensitive))part.remove();
+          return clean(copy.textContent);
+        };
+        function belongs(root,item) {
+          const explicit=[root.dataset?.extension,root.dataset?.pluginId,root.dataset?.extensionId].filter(Boolean);
+          if(explicit.length)return explicit.every(name=>{
+            const match=possible(name);
+            return match.length===1 && match[0]===item;
+          });
+          const header=root.querySelector('.inline-drawer-header b,.inline-drawer-header strong');
+          const plain=Array.from(header?.childNodes || []).filter(n=>n.nodeType===3).map(n=>n.textContent).join('');
+          const candidates=new Set();
+          for(const value of [root.id,root.id.replace(/[-_](?:settings|panel|extension)$/i,''),plain,text(header)])
+            if(value)for(const entry of possible(value))candidates.add(entry);
+          for(const [key,schema] of declarations) {
+            if(schema.root===root || (typeof schema.root==='string' && schema.root && schema.root===root.id))
+              for(const entry of possible(key))candidates.add(entry);
+          }
+          if(candidates.size)return candidates.size===1 && candidates.has(item);
+          return owners.get(root)===item;
+        }
+        const schemasFor=item=>[...declarations].filter(([key])=>names(item).includes(key) &&
+          possible(key).length===1).map(([,schema])=>schema);
+        const rootsFor=item=>roots().filter(root=>belongs(root,item));
+        let serial=0, watch=null, observer=null, scheduled=null, busy=false, watchedRoots=[];
+        const inScope=node=>watchedRoots.some(root=>root.contains(node));
+        function inputChanged(event) { if(inScope(event.target))changed(); }
+        function changed() {
+          if(!watch || scheduled!=null)return;
+          scheduled=setTimeout(()=>{
+            scheduled=null;
+            if(watch)post({type:'pluginSettingsChanged'});
+          },60);
+        }
+        function stop() {
+          watch=null;
+          watchedRoots=[];
+          observer?.disconnect();
+          observer=null;
+          if(scheduled!=null)clearTimeout(scheduled);
+          scheduled=null;
+          window.document?.removeEventListener?.('input',inputChanged,true);
+          window.document?.removeEventListener?.('change',inputChanged,true);
+        }
+        function observe(id) {
+          if(watch===id)return;
+          stop();watch=id;
+          if(typeof MutationObserver==='function') {
+            observer=new MutationObserver(mutations=>{
+              // Ignore animation or log activity in other extensions.
+              if(mutations.some(m=>inScope(m.target) || m.target.matches?.(containers) ||
+                 (!watchedRoots.length && m.type==='childList')))changed();
+            });
+            for(const parent of document.querySelectorAll(containers))observer.observe(parent,{
+              childList:true,subtree:true,characterData:true,attributes:true,
+              attributeFilter:['style','class','hidden','disabled','readonly','required','checked','selected',
+              'value','min','max','step','title','aria-label','aria-hidden','aria-disabled','aria-readonly','aria-checked',
+              'id','name','data-setting','data-extension','data-plugin-id','data-extension-id']
+            });
+          }
+          document.addEventListener('input',inputChanged,true);
+          document.addEventListener('change',inputChanged,true);
+        }
+        // Extensions may attach metadata to real fields or publish explicitly typed live controls.
+        // Nothing in extension_settings or a helper's private variable store is enumerated.
+        function register(name, declaration) {
+          const key=canonical(name);
+          if(!key || !declaration || !Array.isArray(declaration.fields))return;
+          declarations.set(key,declaration);
+          changed();
+          return {refresh:changed,remove:()=>{if(declarations.get(key)===declaration){declarations.delete(key);changed();}}};
+        }
+        function visible(node,root) {
+          if(!node.isConnected || node.closest(sensitive))return false;
+          for(let cur=node;cur;cur=cur.parentElement) {
+            const style=getComputedStyle(cur);
+            if(style.visibility==='hidden' || style.visibility==='collapse' ||
+               (style.display==='none' && !cur.matches('.inline-drawer-content')))return false;
+            if(cur===root)break;
+          }
+          return true;
+        }
+        const disabled=node=>node.matches(':disabled') || !!node.closest('[aria-disabled="true"]');
+        function description(node,root,field) {
+          const aria=key=>(node.getAttribute(key) || '').split(/\s+/).map(id=>{
+            const ref=document.getElementById(id);
+            return ref && root.contains(ref) && !ref.closest('[data-private],[data-sensitive]') ? text(ref) : '';
+          }).filter(Boolean).join(' ');
+          let title=clean(field?.label || node.dataset.settingLabel || node.getAttribute('aria-label') ||
+            aria('aria-labelledby') || Array.from(node.labels || [],text).find(Boolean));
+          let note=clean(field?.description || node.dataset.description || aria('aria-describedby'));
+          // A custom switch commonly uses an empty <label> to paint its track.
+          // Use its neighbouring title only when it describes exactly one input.
+          for(let box=node.parentElement;box && root.contains(box) && !title;box=box.parentElement) {
+            if(box.querySelectorAll(selector).length!==1)break;
+            const part=box.querySelector('[class$="--title"],[class*="--title "],.setting-title,.setting-label,[data-setting-title],.label');
+            if(part && !part.closest('[hidden],[data-private],[data-sensitive]')) {
+              title=text(part);
+              if(!note)note=text(box.querySelector('small,.description,.setting-description,[data-description]') || part.nextElementSibling);
+            }
+            if(box===root)break;
+          }
+          if(!title && booleanControl(node))title=text(node);
+          if(!title)title=clean(node.title);
+          if(!note && node.title && node.title!==title)note=clean(node.title);
+          const parent=node.closest('fieldset,[role="group"],[role="radiogroup"],[data-setting-group]');
+          const group=clean(field?.group || parent?.dataset.settingGroup || parent?.getAttribute('aria-label') ||
+            text(parent?.querySelector(':scope > legend')));
+          return {title,note,group};
+        }
+        function numeric(value) {
+          if(value==null || value==='')return null;
+          const n=Number(value);
+          return Number.isFinite(n)?n:null;
+        }
+        function scan(id) {
+          const matches=[...loaded].filter(item=>item.id===id);
+          const rows=[], records=new Map();
+          const reply={rows,state:'unavailable'};
+          if(matches.length!==1)return {reply,records};
+          const item=matches[0];
+          const schemas=schemasFor(item);
+          const fields=schemas.flatMap(schema=>schema.fields).filter(field=>field && typeof field.id==='string');
+          const hints=Array.isArray(item.manifest?.settingsFields)?item.manifest.settingsFields:[];
+          const bound=new Set();
+          function control(node,root) {
+            const identifies=f=>f.element===node || (node.id && node.id===f.id) ||
+              (node.dataset.setting && node.dataset.setting===f.id) || (node.name && node.name===f.id);
+            const live=fields.filter(identifies);
+            for(const field of live)bound.add(field);
+            const metadata=live.concat(hints.filter(identifies));
+            const field=metadata.find(f=>f.element===node || f.id===node.id || f.id===node.dataset.setting) || metadata[0];
+            const key=[node.id,node.name,node.dataset.setting,node.getAttribute('autocomplete'),node.placeholder,field?.id].join(' ');
+            if(!visible(node,root) || metadata.some(f=>f.hidden || f.private || f.sensitive) || secret.test(key) ||
+               node.matches('[autocomplete*="password" i],[autocomplete*="cc-" i],[autocomplete="one-time-code"]'))return null;
+            return {field,key,group:metadata.find(f=>f.id===node.name),
+              disabled:disabled(node) || metadata.some(f=>f.disabled),
+              readOnly:!!node.readOnly || !!node.closest('[aria-readonly="true"]') || metadata.some(f=>f.readOnly),
+              reload:node.dataset.requiresReload==='true' || metadata.some(f=>f.requiresReload)};
+          }
+          function append(ref,row,options,apply,signature) {
+            if(!row.title || secret.test([row.title,row.note,row.group,row.key].join(' ')) ||
+               privateText.test([row.title,row.note,row.group,...row.values].join(' ')) ||
+               options.some(opt=>!opt.title || privateText.test(opt.title) || secret.test(opt.title)))return;
+            delete row.key;
+            row.options=options;
+            const digest=JSON.stringify([row,signature]);
+            let ticket=tickets.get(ref);
+            if(!ticket || ticket.digest!==digest || ticket.item!==item) {
+              ticket={item,digest,id:ticket?.id || String(++serial),revision:String(++serial)};
+              tickets.set(ref,ticket);
+            }
+            row.id=ticket.id;row.revision=ticket.revision;
+            rows.push(row);
+            records.set(row.id,{row,apply});
+          }
+          const formRoots=rootsFor(item);
+          if(watch===id)watchedRoots=formRoots;
+          const radioSeen=new Set();
+          for(const root of formRoots) {
+            const inputs=Array.from(root.querySelectorAll(selector));
+            if(root.matches(selector))inputs.unshift(root);
+            for(const node of inputs) {
+              if(radioSeen.has(node))continue;
+              const info=control(node,root);
+              if(!info)continue;
+              const {field,key}=info;
+              const ariaSwitch=booleanControl(node);
+              const kind=ariaSwitch?'toggle':({checkbox:'toggle',radio:'radio','select-one':'select','select-multiple':'multi',
+                number:'number',range:'range',text:'text',textarea:'textarea'})[node.type];
+              if(!kind || node.indeterminate)continue;
+              const desc=description(node,root,field);
+              const row={...desc,kind,key,values:[],disabled:info.disabled,
+                scope:scope(field?.scope || node.dataset.settingScope || node.closest('[data-setting-scope]')?.dataset.settingScope),
+                readOnly:info.readOnly,reload:info.reload};
+              let choices=[],options=[];
+              if(kind==='radio') {
+                if(!node.name)continue;
+                const members=inputs.filter(n=>n.type==='radio' && n.name===node.name && n.form===node.form);
+                members.forEach(n=>radioSeen.add(n));
+                if(Array.from(document.getElementsByName(node.name)).some(n=>n.type==='radio' && n.form===node.form && !members.includes(n)))continue;
+                const visibleMembers=members.map(n=>({n,meta:n===node?info:control(n,root)})).filter(m=>m.meta);
+                // A hidden selection cannot safely be cleared by choosing another option.
+                if(members.some(n=>n.checked && !visibleMembers.some(m=>m.n===n)))continue;
+                choices=visibleMembers.map(m=>m.n);
+                options=visibleMembers.map(({n,meta})=>({
+                  title:description(n,root,meta.field===meta.group?null:meta.field).title,
+                  disabled:meta.disabled || meta.readOnly
+                }));
+                row.title=clean(info.group?.label || node.dataset.groupLabel || desc.group);
+                if(row.title===row.group)row.group='';
+                row.disabled=options.every(o=>o.disabled);
+                row.readOnly=visibleMembers.some(({n,meta})=>n.checked && meta.readOnly);
+                row.reload=visibleMembers.some(({meta})=>meta.reload);
+                row.values=choices.flatMap((n,i)=>n.checked?[String(i)]:[]);
+              } else if(kind==='multi' || kind==='select') {
+                choices=Array.from(node.options);
+                if(!choices.length || choices.some(opt=>opt.hidden || opt.parentElement?.hidden))continue;
+                options=choices.map(opt=>({title:clean(opt.label),disabled:disabled(opt)}));
+                row.values=choices.flatMap((n,i)=>n.selected?[String(i)]:[]);
+              } else {
+                const checked=ariaSwitch?node.getAttribute('aria-checked')==='true':node.checked;
+                row.values=[kind==='toggle'?(checked?'1':'0'):node.value];
+                if(kind==='range' || kind==='number') {
+                  row.min=numeric(node.min)??(kind==='range'?0:null);
+                  row.max=numeric(node.max)??(kind==='range'?100:null);
+                  row.step=node.step==='any'?null:numeric(node.step)??1;
+                }
+              }
+              append(node,row,options,values=>{
+                if(kind==='toggle' || kind==='radio') {
+                  (kind==='toggle'?node:choices[Number(values[0])]).click();
+                } else {
+                  const set=target=>{
+                    if(choices.length)Array.from(target.options).forEach((opt,i)=>{opt.selected=values.includes(String(i));});
+                    else target.value=values[0];
+                  };
+                  // Browser constraint validation skips minLength/maxLength on programmatic edits.
+                  if((kind==='text' || kind==='textarea') && ((node.maxLength>=0 && values[0].length>node.maxLength) ||
+                     (node.minLength>0 && values[0].length && values[0].length<node.minLength)))return false;
+                  const probe=node.cloneNode(true);set(probe);
+                  if(kind==='range' && probe.value!==values[0]) {
+                    const wanted=Number(values[0]), actual=Number(probe.value);
+                    const epsilon=Number.EPSILON*Math.max(1,Math.abs(actual),Math.abs(wanted));
+                    if(!Number.isFinite(wanted) || Math.abs(actual-wanted)>epsilon)return false;
+                    values[0]=probe.value;
+                  }
+                  if(!probe.validity.valid || (!choices.length && probe.value!==values[0]))return false;
+                  set(node);
+                  node.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+                  node.dispatchEvent(new Event('change',{bubbles:true}));
+                }
+                return true;
+              },[key,node.pattern,node.minLength,node.maxLength,node.required,choices.map(c=>{
+                if(!choiceIDs.has(c))choiceIDs.set(c,++serial);
+                return [choiceIDs.get(c),c.value];
+              })]);
+            }
+          }
+          for(const field of fields) {
+            if(bound.has(field) || field.element || field.hidden || field.private || field.sensitive ||
+               hints.some(h=>h.id===field.id && (h.hidden || h.readOnly || h.disabled)) ||
+               typeof field.onChange!=='function' || !Object.hasOwn(field,'value') ||
+               !['toggle','radio','select','multi','range','number','text','textarea'].includes(field.type))continue;
+            const kind=field.type, value=field.value;
+            const list=['radio','select','multi'].includes(kind)?field.options:[];
+            if(!Array.isArray(list) || (kind==='multi' && !Array.isArray(value)) ||
+              (['multi','select','radio'].includes(kind) && (!list.length || list.some(o=>!o || !Object.hasOwn(o,'value')))) ||
+              (kind==='toggle' && typeof value!=='boolean') ||
+              (['text','textarea'].includes(kind) && typeof value!=='string') ||
+              (['range','number'].includes(kind) && !Number.isFinite(value)))continue;
+            if(list.some(opt=>opt.hidden || opt.private || opt.sensitive))continue;
+            const options=list.map(opt=>({title:clean(opt.label),disabled:!!opt.disabled || !!opt.readOnly}));
+            const values=list.length?list.flatMap((opt,i)=>(kind==='multi'?value.includes(opt.value):opt.value===value)?[String(i)]:[]):
+              [kind==='toggle'?(value?'1':'0'):String(value??'')];
+            const row={kind,values,title:clean(field.label),key:field.id,note:clean(field.description),group:clean(field.group),scope:scope(field.scope),
+              disabled:!!field.disabled,readOnly:!!field.readOnly || (kind!=='multi' && list.some(o=>o.readOnly && o.value===value)),
+              reload:!!field.requiresReload,
+              min:numeric(field.min),max:numeric(field.max),step:numeric(field.step)};
+            append(field,row,options,async next=>{
+              const v=next[0];
+              if(kind==='range' || kind==='number') {
+                const n=numeric(v);
+                if(n===null || (row.min!==null && n<row.min) || (row.max!==null && n>row.max))return false;
+                if(row.step>0) {
+                  const q=(n-(row.min??0))/row.step;
+                  if(Math.abs(q-Math.round(q))>1e-8)return false;
+                }
+              }
+              const val=kind==='multi'?next.map(i=>list[Number(i)].value):list.length?list[Number(v)].value:
+                kind==='toggle'?v==='1':kind==='range'||kind==='number'?Number(v):v;
+              return (await field.onChange(val))!==false;
+            },list.map(o=>o.value));
+          }
+          reply.state=rows.length?'ready':formRoots.length || schemas.length?'custom':'missing';
+          return {reply,records};
+        }
+        const equal=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
+        async function exchange(request) {
+          if(!request || !request.plugin || busy)return {state:'busy',rows:[]};
+          const id=request.plugin;
+          observe(id);
+          // A read already incorporates every mutation observed up to this turn.
+          if(scheduled!=null){clearTimeout(scheduled);scheduled=null;}
+          const {reply,records}=scan(id);
+          if(!request.edit)return reply;
+          const {id:key,revision,values}=request.edit;
+          const record=records.get(key),row=record?.row;
+          if(!row || row.revision!==revision || row.disabled || row.readOnly)return {...reply,result:'stale'};
+          const refuse=()=>({...scan(id).reply,result:'refused'});
+          if(!Array.isArray(values) || !values.every(v=>typeof v==='string') ||
+              (row.kind!=='multi' && values.length!==1) || (row.kind==='toggle' && !['0','1'].includes(values[0])))return refuse();
+          if(['multi','radio','select'].includes(row.kind)) {
+            if(values.some(v=>!/^(0|[1-9]\d*)$/.test(v) || !row.options[Number(v)]) ||
+               new Set(values).size!==values.length || row.options.some((opt,i)=>opt.disabled &&
+               values.includes(String(i))!==row.values.includes(String(i)) && (row.kind==='multi'||values.includes(String(i)))))return refuse();
+            values.sort((a,b)=>Number(a)-Number(b));
+          }
+          if(row.kind==='range' && numeric(values[0])!==null)values[0]=String(Number(values[0]));
+          if(equal(values,row.values))return {...reply,result:'unchanged'};
+          busy=true;
+          try {
+            if(!await record.apply(values))return refuse();
+            // Let Vue/React reconcile the real element and the host's own debounce finish.
+            await new Promise(resolve=>setTimeout(resolve,0));
+            if(scheduled!=null){clearTimeout(scheduled);scheduled=null;}
+            const next=scan(id);
+            const current=next.records.get(key)?.row;
+            const matched=current && (equal(current.values,values) ||
+              (['number','range'].includes(row.kind) && numeric(values[0])!==null && numeric(current.values[0])===numeric(values[0])));
+            return {...next.reply,result:!current?'changed':matched?'applied':'refused'};
+          } catch (_) {return refuse();}
+          finally {busy=false;}
+        }
+        function reveal(id) {
+          const matches=[...loaded].filter(item=>item.id===id);
+          if(matches.length!==1)return;
+          const root=rootsFor(matches[0]).find(node=>node.matches('.inline-drawer') ||
+            node.querySelector('.inline-drawer,'+selector));
+          if(!root || root.closest('[hidden],[inert],[aria-hidden="true"]'))return;
+          const drawer=root.matches('.inline-drawer')?root:root.querySelector('.inline-drawer');
+          const header=drawer?.querySelector('.inline-drawer-toggle');
+          const content=drawer?.querySelector('.inline-drawer-content');
+          // Open the host's collapsed drawer without simulating a tab, a popup or a plugin action.
+          if(header && content && !content.hidden && getComputedStyle(content).display==='none' &&
+             (!content.style.display || header.getAttribute('aria-expanded')==='false')) {
+            content.style.display='block';
+            header.setAttribute('aria-expanded','true');
+            const icon=header.querySelector('.inline-drawer-icon');
+            icon?.classList.remove('down','fa-circle-chevron-down');
+            icon?.classList.add('up','fa-circle-chevron-up');
+          }
+          root.scrollIntoView?.({block:'start',behavior:'auto'});
+        }
+        // Claim only the synchronous part of a known invocation. Never span
+        // an import, a promise or a timer: another plugin may mount meanwhile.
+        function during(item,invoke) {
+          const before=new Set(roots());
+          const result=invoke();
+          for(const root of roots())if(!before.has(root) && !owners.has(root))owners.set(root,item);
+          return result;
+        }
+        return {register,stop,exchange,reveal,during,
+          after(item) { if(item && !item.library && !item.disabled)loaded.add(item); }};
+      }
+      // END live extension settings
       const deferredSetup=[];
       async function lifecycle(item,exports,phase) {
         const name=item.manifest?.hooks?.[phase];
@@ -9376,7 +9979,7 @@ enum StoryTavernBrowserRuntime {
         let timer;
         try {
           if (!item.moduleURL || !own(exports,name) || typeof exports[name]!=='function') throw new Error();
-          const result=exports[name]();
+          const result=settingsPanel.during(item,()=>exports[name]());
           if (result && typeof result.then==='function') {
             const expired=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000);});
             const completed=Promise.resolve(result).then(()=>true);
@@ -9457,7 +10060,8 @@ enum StoryTavernBrowserRuntime {
           if (item.missingAssets) report('asset',item.id);
           if (item.workerPaths?.length) workerPackages.add(item);
           if (item.manifest?.locales) await loadLocale(item);
-          const exports=item.moduleURL ? await import(item.moduleURL) : await execute(item,item.source);
+          const exports=item.moduleURL ? await import(item.moduleURL) :
+            await settingsPanel.during(item,()=>execute(item,item.source));
           if (!item.helper && item.scope!=='card') {
             if (item.lifecycleID && !config.rewinding) {
               if (config.deferSetup) deferredSetup.push([item,exports]);
@@ -9486,6 +10090,7 @@ enum StoryTavernBrowserRuntime {
         }
         finally {
           registrationBatch=null;
+          if (completed)settingsPanel.after(item);
           if (!completed) discardWorkerURLs(item);
           // A partially evaluated extension must not displace the command
           // that was available before loading it.
@@ -9554,6 +10159,7 @@ enum StoryTavernBrowserRuntime {
       }
       if (config.manual || !items.length) installPanelAPI();
       const runtime={boot,runTask,runDue,execute,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
+        pluginSettings:settingsPanel.exchange,stopSettings:settingsPanel.stop,revealSettings:settingsPanel.reveal,
         drainWrites,stagePending,lockPending,resumeSetup,announceExtras,refreshHostBindings,
         beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,receiveCharacterEpoch,
         beginHostTransfer,endHostTransfer,recordHostStatus,
@@ -9572,6 +10178,21 @@ enum StoryTavernBrowserRuntime {
             revision=catalogSnapshot.regexRevision;
           }
         }};
+      // The resident shell supplies its own pending localStorage flush. Capture this
+      // document's functions before third-party modules run. Reads must not save anything.
+      if(typeof config.flushSettingsStorage==='function') {
+        const encode=JSON.stringify, parse=JSON.parse, flush=config.flushSettingsStorage;
+        const exchange=settingsPanel.exchange;
+        Object.defineProperty(window,'__yjPluginForm',{value:async raw=>{
+          const request=parse(raw);
+          const result=await exchange(request);
+          if(request.edit) {
+            await drainWrites();
+            flush();
+          }
+          return encode(result);
+        }});
+      }
       window.__yjRuntime=runtime;
       return runtime;
     };

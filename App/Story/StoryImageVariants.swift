@@ -210,7 +210,11 @@ struct StoryGalleryVersionImage: View {
                 ProgressView().frame(maxWidth: .infinity)
             }
             Text(item.record.sceneLabel).font(.subheadline.weight(.medium))
-            if let take = item.record.take { StoryCinemaReceiptLine(take: take, accent: appearance.secondary) }
+            if let take = item.record.take, !item.record.isPluginImageCopy {
+                StoryCinemaEvidenceView(take: take, submitted: item.prompt, appearance: appearance,
+                                        disabled: disabled || saving) { onRetake(.custom) }
+                    .id(item.id)
+            }
             if let scene = item.scene {
                 StoryImageVariantStrip(sessionID: item.sessionID, scene: scene, appearance: appearance,
                                        disabled: disabled || saving, onBrowse: onBrowse)
@@ -243,10 +247,12 @@ struct StoryGalleryVersionImage: View {
                     } else {
                         if let scene = item.scene, !scene.originalPrompt.isEmpty {
                             Text("原始提示词").bold()
-                            Text(scene.originalPrompt)
+                            StoryCinemaSourceText(title: "原始提示词", value: scene.originalPrompt)
                         }
-                        Text("本图生成提示词").bold()
-                        Text(item.prompt)
+                        if item.record.take == nil {
+                            Text("本图生成提示词").bold()
+                            StoryCinemaSourceText(title: "本图生成提示词", value: item.prompt)
+                        }
                     }
                     Text(item.updatedAt.formatted(date: .abbreviated, time: .standard))
                     if let sid = item.record.sourceSessionID { Text("来源会话 \(sid.uuidString)") }

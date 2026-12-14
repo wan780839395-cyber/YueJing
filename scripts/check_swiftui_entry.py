@@ -20,6 +20,13 @@ import task3_test_inventory as inventory
 CASES = (
     'testStoryColdLaunchFromExploreAndReentry',
     'testStoryHandDeckDoubleTapOpensPortraitWithoutChangingTheaterTheme',
+    'testStoryLegacyHandShowsUnclassifiedCardsAndRemembersCommonChoice',
+    'testStorySettingsDirectoryPinsALegacyPersonToTheHand',
+    'testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch',
+    'testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry',
+    'testStorySettingsDirectorTasksAndPortraitsAreReachable',
+    'testStoryNewOpeningExplainsMissingDirectorAndLinksToItsProfile',
+    'testStoryCinemaArtAndTasteCanBeExploredWithoutSaving',
     'testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending',
     'testStoryOrbDragAcrossLeadingEdgeDoesNotNavigate',
     'testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading',
@@ -27,6 +34,7 @@ CASES = (
     'testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem',
     'testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth',
     'testStoryCachedIllustrationOpensFromProseAndGallery',
+    'testStoryDirectCinemaEvidenceAndCorrectionStayWithTheSelectedShot',
     'testV1TheaterStyleEntryIsolatesTwoSessionsAndRestoresExplicitFollow',
     'testFrameReportTracksShelfAndClearsWithDeveloperMode',
 )

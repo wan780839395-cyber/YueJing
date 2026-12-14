@@ -14,6 +14,8 @@ enum StoryBridgedToolConversation {
             var prefix = ""
             var round = 0
             let declared = StoryToolCoordinationGuard.nativeToolNames(fromBody: body)
+                .intersection(tools.filter(\.hasHandler).map(\.name))
+            var consumed = Set<String>()
             while true {
                 try Task.checkCancellation()
                 let completed = prefix
@@ -43,15 +45,23 @@ enum StoryBridgedToolConversation {
                 }
                 try StoryToolCoordinationGuard.validateCalls(reply.rawCalls, in: next)
                 let calls = reply.rawCalls.map(\.wireCall)
-                next = try await StoryModelTransport.appendToolRoundMessages(body: request, replyText: reply.text,
-                    calls: calls, tools: tools)
+                for call in calls where !call.legacy {
+                    guard consumed.insert(call.id).inserted else { throw StoryModelTransportError.unsupportedTools }
+                }
+                let gemini = configuration.runtime.protocolSettings.kind == .gemini
+                next = try await StoryModelTransport.appendToolRoundMessages(
+                    body: request, replyText: reply.nativeContinuationText ?? reply.text,
+                    calls: calls, tools: tools, sealedGemini: gemini ? configuration : nil)
                 round += 1
             }
         }
-        if !tools.isEmpty, limit == nil {
-            return try await StoryModelSessionPolicy.withDeadline(seconds: configuration.runtime.totalTimeoutSeconds, operation: run)
+        let history = configuration.runtime.protocolSettings.kind == .gemini ? StoryTavernWireHistory() : nil
+        return try await StoryTavernWireHistory.$current.withValue(history) {
+            if !tools.isEmpty, limit == nil {
+                return try await StoryModelSessionPolicy.withDeadline(seconds: configuration.runtime.totalTimeoutSeconds, operation: run)
+            }
+            return try await run()
         }
-        return try await run()
     }
 
     private static func log(_ sessionID: UUID, phase: StoryPluginExecutionEntry.Phase, failed: Bool, detail: String) {

@@ -157,6 +157,7 @@ struct StoryWorldBudget: View {
               footer: { Text("默认不重发。开启后仅自动文字辅助在连接未建立或服务临时不可用时重试。不会重播中断的正文、已出图请求或被拒绝的内容。") }
         }
         .scrollDismissesKeyboard(.interactively)
+        .storyToolSurface(appearance)
         .navigationTitle("请求策略与模型")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of:policy) { value in

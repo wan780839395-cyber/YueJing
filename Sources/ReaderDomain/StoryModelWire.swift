@@ -79,7 +79,7 @@ enum StoryModelWireError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unsupportedTools: return "所选协议无法使用当前工具声明。请检查工具配置，或选择支持函数调用的 OpenAI 聊天补全或 Gemini 原生。"
-        case .unsupportedBridge: return "这条插件网络请求要求 OpenAI 聊天补全。当前协议未向插件转发数据。"
+        case .unsupportedBridge: return "当前协议无法完整表达插件要求的参数、工具或对话历史。请核对协议和插件设置，本次未转发。"
         case .messages: return "当前协议只能发送纯文本的系统、玩家与助手消息。请检查预设中的消息和模型设置。"
         case .format: return "自定义模板缺少 {{content}}，请修改后重试。"
         case .stops: return "停词需要填写文本或文本列表。"

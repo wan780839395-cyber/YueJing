@@ -63,6 +63,7 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
 public struct StoryModelTool: Sendable {
     public let name: String, description: String, parameters: Data
     var supportsLocalPreview = false
+    var hasHandler = true
     fileprivate let invoke: @Sendable (Data, StoryToolExecution) async throws -> String
 
     public init(name: String, description: String, parameters: Data,
@@ -79,7 +80,24 @@ public struct StoryModelTool: Sendable {
 
 struct StoryBoundTool: Sendable {
     let name: String
+    var hasHandler = true
     let handle: @Sendable (Data) async throws -> String
+
+    static func resolve(_ name: String, in tools: [Self]) throws -> Self {
+        let matches = tools.filter { $0.name == name }
+        guard matches.count == 1, let tool = matches.first else {
+            let trace = StoryRequestTrace.current
+            trace?.tools(matches.isEmpty ? .unknown : .conflict)
+            trace?.fail(.tools, matches.isEmpty ? .unregistered : .ambiguous)
+            throw StoryModelTransportError.unsupportedTools
+        }
+        guard tool.hasHandler else {
+            StoryRequestTrace.current?.tools(.unknown)
+            StoryRequestTrace.current?.fail(.tools, .unregistered)
+            throw StoryToolExecutionError.missingHandler
+        }
+        return tool
+    }
 }
 
 public enum StoryToolChoice: Sendable {
@@ -207,11 +225,14 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     var priorGlobalVariables: [String: String]
     let worldBookActivations: Set<String>
     let body: Data
+    // Keep the same frozen, budgeted messages for request hooks. Never
+    // reconstruct chat by parsing a rendered text prompt or a Gemini body.
+    var virtualChatBody: Data? = nil
     let toolDefinitions: [StoryModelTool]
     let initialToolState: StoryBranchToolState
     func boundTools(for execution: StoryToolExecution) -> [StoryBoundTool] {
         toolDefinitions.map { tool in
-            StoryBoundTool(name: tool.name) { args in try await tool.invoke(args, execution) }
+            StoryBoundTool(name: tool.name, hasHandler: tool.hasHandler) { args in try await tool.invoke(args, execution) }
         }
     }
     public let regex: StoryRegexPipeline
@@ -234,6 +255,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     var continuationPostfix = ""
     var disabledSceneTags: Set<String> = []
     var illustrationMode: StoryInlineImageGuidance.Mode? = nil
+    public internal(set) var usesInlineCinema = false
     var automaticEnvironment: StoryAutomaticEnvironment = .live
     var automaticWorldSettings: StoryWorldSettings? = nil
     public var projectedPlayerMessage: Bool { hookWrite?.browserEvents == true && hookWrite?.pendingUser != nil }
@@ -842,7 +864,7 @@ enum StoryGenerationBuilder {
         var pinned = Set(brief.entries.compactMap { $0.layer == .unresolved ? $0.sequence : nil })
         if action.isEmpty, let lastVisible { pinned.insert(lastVisible.sequence) }
         func assemble(_ messages: inout [StoryModelMessage], protected: Set<Int>,
-                      requiresFit: Bool = false) throws -> (report: StoryContextReport, body: Data) {
+                      requiresFit: Bool = false) throws -> (report: StoryContextReport, body: Data, chat: Data?) {
             // Optional cues never displace a turn or an unresolved part of the player's story.
             if let stageCues, StoryContextBudget.report(messages, limit: maximum, reserved: reserved, tools: toolCost, omissions: []).exceedsEstimate {
                 messages.removeAll { $0.content == stageCues && $0.sources.contains(.continuity) }
@@ -872,13 +894,14 @@ enum StoryGenerationBuilder {
                payload["tools"] == nil || payload["tool_choice"] == nil {
                 throw StoryModelWireError.unsupportedTools
             }
-            let body = try StoryModelWire.encode(configuration: config,
-                                                 body: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
+            let chat = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let body = try StoryModelWire.encode(configuration: config, body: chat)
             guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-            return (report, body)
+            let virtual = runtime.protocolSettings.kind != .chat && tavern.webHookRequestID != nil
+            return (report, body, virtual ? chat : nil)
         }
 
-        let request: (report: StoryContextReport, body: Data)
+        let request: (report: StoryContextReport, body: Data, chat: Data?)
         if runtime.protocolSettings.kind == .chat, raw.isEmpty, action.isEmpty,
            let text = format?.sendIfEmpty, !text.isEmpty, text.utf8.count <= StoryBuffer.maxBytes,
            historyEnd > historyStart, messages[historyEnd - 1].role == "assistant",
@@ -936,13 +959,14 @@ enum StoryGenerationBuilder {
                      globalVariableUpdates: globalVariables.filter { originalGlobals[$0.key] != $0.value },
                      priorGlobalVariables: originalGlobals.filter { globalVariables[$0.key] != $0.value },
                      worldBookActivations: hits.newActivations,
-                     body: body, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: macroVariables,
+                     body: body, virtualChatBody: request.chat, toolDefinitions: tools, initialToolState: .init(sessionID: session.id, variables: macroVariables,
                          inherited: tavern.worldBook, records: tavern.storedWorldBookEntries), regex: brief.regex, pluginAttempt: attempt,
                      generationType: tavern.generationType, webHookRequestID: tavern.webHookRequestID,
                      requiresBrowserProcessing: tavern.requiresBrowserProcessing,
                      hookWorkspace: tavern.hookWorkspace, hookWrite: tavern.hookWrite,
                      disabledSceneTags: StorySceneRecorder.disabledTags(in: triggered, settings: worldSettings),
                      illustrationMode: tavern.illustrationMode,
+                     usesInlineCinema: !guidance.isEmpty && mayUseScene && !tavern.requiresBrowserProcessing,
                      automaticEnvironment: tavern.automaticEnvironment,
                      automaticWorldSettings: mayUseScene && worldSettings.strategy != .lean ? worldSettings : nil)
     }
@@ -1089,6 +1113,7 @@ extension LibraryService {
                 try await store.checkStoryWorldInfoDelivery(hooks, access: effective.worldBookAccess)
             }
             let received = try await workspace.notifyWorldInfo(event)
+            if await workspace.requiresBrowserProcessing { effective.requiresBrowserProcessing = true }
             var updated = received
             if !received.quickReplies.isEmpty, !frozen.automationIDs.isEmpty {
                 let chat = turns + [received.pendingUser].compactMap { $0 }
@@ -1119,8 +1144,6 @@ extension LibraryService {
         if preset?.hasBrowserProcessors == true {
             if draft.requiresBrowserProcessing {
                 draft.browserNotice = "本轮已选用预设网页处理器。它可在预览之后调整请求、工具或回复，页面断开时将暂停发送。"
-            } else if configuration.runtime.protocolSettings.kind != .chat {
-                draft.browserNotice = "当前模型协议不经过酒馆网页处理器。需要预设网页工具或请求、回复处理时，请改用聊天补全协议。"
             } else {
                 draft.browserNotice = "本轮没有启用预设网页处理器，发送时将跳过对应的网页工具与处理脚本。"
             }
@@ -1171,8 +1194,9 @@ extension LibraryService {
 
     public func generateStoryTurn(_ draft: StoryGenerationDraft, requireDirectApproval: Bool = false,
                                   virtualExecutor: StoryVirtualGenerationBridge.Executor? = nil,
+                                  trace: StoryRequestTrace? = nil,
                                   onPartial: @escaping @Sendable (String) async -> Void) async throws -> StoryTurn {
-        try await runConfirmedStoryGeneration(draft, analysisCompletion: { config, bytes in
+        try await runConfirmedStoryGeneration(draft, trace: trace, analysisCompletion: { config, bytes in
             // This request was not in the turn preview; recheck direct-send consent in the vault.
             try await StoryModelTransport.complete(configuration: config, body: bytes, requireDirectApproval: true) { _ in }
         }, automaticCompletion: { config, bytes in
@@ -1183,11 +1207,11 @@ extension LibraryService {
                 await onPartial(draft.regex.displayText(visible, depth: 0))
             }
             if draft.requiresBrowserProcessing, virtualExecutor == nil,
-               !StoryCustomScheduledTaskStore.isMasterEnabled() || !StoryPluginBridgeSettings.isVirtualFetchBridgeActive() {
+               !StoryPluginBridgeSettings.isVirtualFetchBridgeActive() {
+                trace?.fail(.handoff, .settingsChanged)
                 throw StoryGenerationError.browserUnavailable
             }
             let executorToUse: StoryVirtualGenerationBridge.Executor? = {
-                guard config.runtime.protocolSettings.kind == .chat else { return nil }
                 if let virtualExecutor { return virtualExecutor }
                 guard draft.hookWrite?.browserEvents != false, let requestID = draft.webHookRequestID,
                       StoryPluginBridgeSettings.isVirtualFetchBridgeActive() else { return nil }
@@ -1206,10 +1230,13 @@ extension LibraryService {
             }()
             if let executorToUse,
                let output = try await StoryBridgedToolConversation.complete(
-                   sessionID: draft.session.id, configuration: config, body: bytes, tools: tools,
+                   sessionID: draft.session.id, configuration: config, body: draft.virtualChatBody ?? bytes, tools: tools,
                    requireDirectApproval: requireDirectApproval, executor: executorToUse, partial: forwardPartial
                ) { return output }
-            if draft.requiresBrowserProcessing { throw StoryGenerationError.browserUnavailable }
+            if draft.requiresBrowserProcessing {
+                trace?.fail(.handoff, .hostMissing)
+                throw StoryGenerationError.browserUnavailable
+            }
             return try await StoryModelTransport.complete(
                 configuration: config,
                 body: bytes,
@@ -1228,7 +1255,7 @@ extension LibraryService {
         }
     }
 
-    func runConfirmedStoryGeneration(_ draft: StoryGenerationDraft, analysisCompletion: @escaping StoryCompletion,
+    func runConfirmedStoryGeneration(_ draft: StoryGenerationDraft, trace: StoryRequestTrace? = nil, analysisCompletion: @escaping StoryCompletion,
         automaticCompletion: StoryCompletion? = nil,
         completion: @escaping @Sendable (StoryModelConfiguration, Data, [StoryBoundTool]) async throws -> String) async throws -> StoryTurn {
         let key = draft.session.id
@@ -1247,7 +1274,11 @@ extension LibraryService {
         }
         let execution = StoryToolExecution(draft.initialToolState)
         let raw = try await StoryTaskScheduler.shared.run(.story, sessionID: key, turn: draft.expectedCount + 1, automatic: false) {
-            try await completion(config, draft.body, draft.boundTools(for: execution))
+            // Scope the trace to this model call. A later summary, image or plugin
+            // task must not become evidence that the main request was sent.
+            try await StoryRequestTrace.$current.withValue(trace) {
+                try await completion(config, draft.body, draft.boundTools(for: execution))
+            }
         }
         try Task.checkCancellation()
         // A malformed, oversized sidecar must not discard otherwise complete bounded prose.
@@ -1311,6 +1342,7 @@ extension LibraryService {
         attempt.afterModelReply(prose)
         if !attempt.plugins.isEmpty { completed.pluginValues = attempt.context.values }
         try Task.checkCancellation()
+        trace?.step(.commit)
         let turn = try await store.commitStoryGeneration(completed, text: prose, variableUpdates: attempt.context.pendingVariables,
             toolState: state, removedVariables: attempt.context.removedVariables.subtracting(attempt.context.pendingVariables.keys),
             worldBookActivations: completed.worldBookActivations, rawSceneText: response.narration)

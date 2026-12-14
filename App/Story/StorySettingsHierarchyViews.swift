@@ -51,6 +51,50 @@ struct StorySettingIcon: View {
     }
 }
 
+/// Use one color source for the navigation bar, parchment and system controls.
+/// Keep the view local to this destination, never override the theater's scheme.
+extension View {
+    @MainActor func storyToolSurface(_ appearance: LibraryAppearance) -> some View {
+        scrollContentBackground(.hidden)
+            .background(appearance.page.ignoresSafeArea())
+            .tint(appearance.accent)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+    }
+}
+
+@MainActor
+struct StoryToolHeading: View {
+    let appearance: LibraryAppearance
+    let icon: String
+    let title: String
+    let detail: String
+    var titleIdentifier: String? = nil
+
+    @ViewBuilder private var heading: some View {
+        if let titleIdentifier { Text(title).accessibilityIdentifier(titleIdentifier) }
+        else { Text(title) }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            StorySettingIcon(name: icon, appearance: appearance)
+            VStack(alignment: .leading, spacing: 5) {
+                heading.font(.system(.headline, design: .serif))
+                    .foregroundStyle(appearance.foreground)
+                if !detail.isEmpty {
+                    Text(detail).font(.subheadline).foregroundStyle(appearance.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: titleIdentifier == nil ? .combine : .contain)
+    }
+}
+
 @MainActor
 struct StoryConfigActionRow: View {
     let appearance: LibraryAppearance
@@ -220,35 +264,56 @@ struct StoryConfigCardQuickStartBar: View {
 /// Only display names cross back to the settings UI. Changing the follow-chat
 /// switch can then update the label without another trip through the keychain.
 struct StoryIllustrationRouteSummary: Equatable, Sendable {
-    enum Role: Equatable, Sendable { case chat, summary, director, image }
-
-    let inlineModel: String?
-    let imageModel: String?
+    typealias Role = StoryDirectorRouting.Role
+    private typealias Reading = Result<String?, StoryDirectorRouting.Issue>
+    private let chat: Reading
+    private let image: Reading
     private let dedicated: Bool
-    private let director: String?
+    private let text: Reading
+
+    var inlineModel: String? { try? chat.get() }
+    var imageModel: String? { try? image.get() }
+    var imageProblem: String? {
+        if case .failure(let issue) = image { return issue.message }
+        return nil
+    }
+
+    private func choice(_ follow: Bool) throws -> (role: Role, value: String) {
+        try StoryDirectorRouting.choose(dedicated: dedicated, followChat: follow) { role in
+            try (role == .chat ? chat : text).get()
+        }
+    }
 
     func directorLabel(followChat: Bool) -> String? {
-        if dedicated { return director.map { "专用 · \($0)" } }
-        if let director { return "摘要 · \(director)" }
-        return followChat ? inlineModel.map { "主对话 · \($0)" } : nil
+        guard let (role, value) = try? choice(followChat) else { return nil }
+        switch role {
+        case .director: return "专用 · \(value)"
+        case .summary: return "摘要 · \(value)"
+        case .chat: return "主对话 · \(value)"
+        case .image: return nil
+        }
+    }
+
+    func directorProblem(followChat: Bool) -> String? {
+        do { _ = try choice(followChat); return nil }
+        catch let issue as StoryDirectorRouting.Issue { return issue.message }
+        catch { return StoryDirectorRouting.Issue.unavailable(.director).message }
     }
 
     static func load(
-        hasDedicated: @Sendable () -> Bool = {
-            StoryFeatureModelRouting.profileID(for: .illustrationDirector) != nil
-        },
-        model: @Sendable (Role) -> String? = { role in
-            switch role {
-            case .chat: return (try? StoryModelVault.load())?.model
-            case .summary: return (try? StoryModelVault.loadSummaryConfiguration())?.model
-            case .director: return StoryModelVault.resolveFeatureConfiguration(for: .illustrationDirector)?.model
-            case .image: return (try? StoryImageModelVault.load())?.model
-            }
+        hasDedicated: @Sendable () -> Bool = { StoryDirectorRouting.dedicated },
+        model: @Sendable (Role) throws -> String? = { role in
+            if role == .image { return try StoryImageModelVault.load()?.model }
+            return try StoryDirectorRouting.textModel(role)?.model
         }
     ) async -> Self {
+        func read(_ role: Role) -> Reading {
+            do { return .success(try model(role)) }
+            catch { return .failure(.unavailable(role)) }
+        }
         let dedicated = hasDedicated()
-        return Self(inlineModel: model(.chat), imageModel: model(.image),
-                    dedicated: dedicated, director: model(dedicated ? .director : .summary))
+        return Self(chat: read(.chat), image: read(.image), dedicated: dedicated,
+                    text: read(dedicated ? .director : .summary))
     }
 }
 
@@ -270,7 +335,7 @@ struct StoryIllustrationSettingsSubpage: View {
 
     private var imageRoute: String {
         guard let routes else { return "正在读取生图配置…" }
-        return routes.imageModel.map { "生图 · \($0)" } ?? "未配置生图模型"
+        return routes.imageModel.map { "生图 · \($0)" } ?? routes.imageProblem ?? "未配置生图模型"
     }
 
     private var directorRoute: String {
@@ -278,7 +343,7 @@ struct StoryIllustrationSettingsSubpage: View {
         case .directImage: return "本地选段，直接交给生图模型构图。无需额外文字请求。"
         case .directorAPI:
             guard let routes else { return "正在读取导演配置…" }
-            return routes.directorLabel(followChat: followChat) ?? "未配置导演模型"
+            return routes.directorLabel(followChat: followChat) ?? routes.directorProblem(followChat: followChat) ?? "未配置导演模型"
         case .inline:
             guard let routes else { return "正在读取主对话配置…" }
             return routes.inlineModel.map { "主对话直出 · \($0)" } ?? "未配置主对话模型"

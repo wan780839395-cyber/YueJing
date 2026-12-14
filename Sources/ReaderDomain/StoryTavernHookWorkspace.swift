@@ -152,6 +152,8 @@ struct StoryTavernHookWrite: Sendable {
 
 @MainActor
 public final class StoryTavernHookWorkspace {
+    public var requestTrace: StoryRequestTrace?
+    public var requiresBrowserProcessing = false
     private var write: StoryTavernHookWrite
     private let initialPlayer: StoryTurn?
     public let tokenLimits: StoryTavernTokenLimits?
@@ -236,7 +238,10 @@ public final class StoryTavernHookWorkspace {
     func notifyWorldInfo(_ json: String?) async throws -> StoryTavernHookWrite {
         let callback = worldInfoHandler
         worldInfoHandler = nil
-        guard !isSealed else { throw StoryGenerationError.browserUnavailable }
+        guard !isSealed else {
+            requestTrace?.fail(.worldInfo, .workspaceChanged)
+            throw StoryGenerationError.browserUnavailable
+        }
         if let json, let callback {
             try Task.checkCancellation()
             try await callback(json)
@@ -326,7 +331,15 @@ public final class StoryTavernHookWorkspace {
     }
 
     func snapshot(sealing: Bool = false) throws -> StoryTavernHookWrite {
-        if cancelled { throw CancellationError() }
+        if cancelled {
+            // A retired page can invalidate an otherwise live preview.
+            // User cancellation still propagates as cancellation.
+            if !Task.isCancelled, let requestTrace {
+                requestTrace.fail(sealing ? .commit : .handoff, .workspaceChanged)
+                throw StoryGenerationError.browserUnavailable
+            }
+            throw CancellationError()
+        }
         guard !isSealed else { throw StoryTurnError.staleCount }
         if sealing { isSealed = true }
         return write

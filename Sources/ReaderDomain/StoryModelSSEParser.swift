@@ -61,7 +61,7 @@ public struct StoryModelSSEParser: Sendable {
     public enum Format: Sendable { case stream, json }
     public static let maxBytes = StoryBuffer.maxBytes
 
-    public let format: Format
+    public private(set) var format: Format
     private var total = 0
     private var line = Data()
     private var payload = Data() // One SSE event, or one bounded JSON response.
@@ -92,6 +92,39 @@ public struct StoryModelSSEParser: Sendable {
         self.protocolKind = protocolKind
         self.allowsTools = allowsTools && protocolKind != .text
         self.matcher = StoryStopMatcher(stopSequences)
+    }
+
+    // Some gateways buffer an SSE request and label the resulting JSON
+    // as a stream (or the reverse). Decide only at the start of an HTTP
+    // reply. Never reinterpret an invalid packet halfway through a turn.
+    enum OpeningByte { case prefix, json, event, other }
+
+    static func openingByte(_ byte: UInt8) -> OpeningByte {
+        switch byte {
+        case 9, 10, 13, 32, 0xef, 0xbb, 0xbf: return .prefix
+        case UInt8(ascii: "{"): return .json
+        // A comment, data:, id:, event: or retry:.
+        default: return ":dier".utf8.contains(byte) ? .event : .other
+        }
+    }
+
+    mutating func recognizeHTTPBody(startingWith byte: UInt8) -> Bool {
+        let actual: Format
+        switch Self.openingByte(byte) {
+        case .prefix: return false
+        case .other: return true
+        case .json: actual = .json
+        case .event: actual = .stream
+        }
+        if format != actual {
+            // Only whitespace / BOM has been read. Keep its byte cost.
+            line.removeAll()
+            payload.removeAll()
+            firstLine = true
+            skipLF = false
+            format = actual
+        }
+        return true
     }
 
     /// True only when a complete event appended visible text.
