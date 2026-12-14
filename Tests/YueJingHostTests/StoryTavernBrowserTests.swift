@@ -823,13 +823,14 @@ struct StoryTavernBrowserTests {
         // A parked page must not appear in the theater's reading order.
         // Presenting the original panel must retain that page and expose its controls.
         let page = shared.webView
-        #expect(theater.accessibilityElementsHidden && !page.isUserInteractionEnabled)
+        #expect(theater.isHidden && theater.accessibilityElementsHidden && !page.isUserInteractionEnabled)
         shared.isInteractivePresented = true
         shared.attach(to: otherSheet, interactive: true)
         #expect(shared.webView === page && page.superview === otherSheet)
+        #expect(!otherSheet.isHidden && !page.isHidden)
         #expect(!otherSheet.accessibilityElementsHidden && !page.accessibilityElementsHidden && page.isUserInteractionEnabled)
         _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
-        #expect(page.superview === theater && theater.accessibilityElementsHidden)
+        #expect(page.superview === theater && theater.isHidden && theater.accessibilityElementsHidden)
     }
 
     @Test func webKitMountsPanelToolsOnProjectedMessagesOnly() async throws {

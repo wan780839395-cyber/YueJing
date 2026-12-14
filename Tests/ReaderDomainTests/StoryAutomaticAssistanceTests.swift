@@ -134,10 +134,6 @@ struct StoryAutomaticAssistanceTests {
         rules.peoplePrompt = template
         let fixed = rules
         return .init(scheduler:StoryTaskScheduler(policy:policy), settings:{ fixed }) { kind, _, _ in
-            let started = ProcessInfo.processInfo.systemUptime
-            defer {
-                print("AUX_RESOLVE start=\(started) duration=\(ProcessInfo.processInfo.systemUptime - started) qos=\(Task.currentPriority.rawValue)")
-            }
             var model = try Self.configuration(separate && kind == .memory ? "other" : "helper")
             model.credentialScope = kind == .memory ? .directorSummary : .summary
             return model

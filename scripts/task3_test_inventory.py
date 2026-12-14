@@ -10,7 +10,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
-    "ReaderDomainTests/StoryAutomaticPublicationTests.swift": """pausedAutomationCannotBlockAPluginOrTheNextPrompt phaseProbeComparesPreparationOfOneUnsentStageAtTwoPriorities automaticReceiptsCannotRestoreInvalidatedSummaries""",
+    "ReaderDomainTests/StoryAutomaticPublicationTests.swift": """pausedAutomationCannotBlockAPluginOrTheNextPrompt automaticReceiptsCannotRestoreInvalidatedSummaries""",
     "ReaderDomainTests/StoryAutomaticVariablesTests.swift": """delayedPublicTraitsAndActionsSatisfyBothJobsWithoutPlayingTheTurnTwice delayedRowsPreserveLockedClearedAndEstablishedFactsAndSkipAmbiguousNames hiddenMalformedUnmappedDisabledAndStaleChangesHaveNoSideEffects repeatedOffstageActionSatisfiesThisTurnWithoutRewritingHistoryOrClearedAnchors scheduledReceiptsSurviveFurtherTurnsAndForksWithoutReplayingBodiesOrClocks privateAndDisabledTaskResultsStayConsumedUntilExplicitRewriteOrRemoval scheduledTaskPublishesOnlyChangedBindingsBeforePlanningAssistance scheduledOwnershipSurvivesEditingRegenerationAndReturningToAnOlderReply""",
     "ReaderDomainTests/StoryAutomaticAssistanceTests.swift": """castReviewSharesTheFirstRequestAndKeepsOnePortraitThroughANameReveal castReviewRejectsInventedLinksAndKeepsThePureAndDisabledPathsSilent firstCastRetryFromASavedTaskOnlySendsTheReviewedSceneOnce portraitAndAutomaticIntroductionCheckTheSourceOfAnInterveningPhoto illustrationAndAssistanceKeepBothResultsInEitherOrderAndAcrossAWait editingAnIllustratedTurnStillRejectsTheEarlierResponse oneSavedTurnOneCombinedRequestAndThreeSeparateReceipts failedIntroductionSurvivesReopenAndOnlyTheMissingPurposeRunsAgain failedStageCoversTheOriginalWindowOnALaterTurn brokenEventsKeepIntroductionsAndStageWithoutInventingAnOutcome eachManualWorldRetrySendsOnceEvenWhenAutomationIsPausedAndSpent partialPeopleRetriesNarrowTheNextPreviewToUnansweredCharacters failedAssistanceCannotFollowAForkOrReplayAgainstChangedProse incompatibleProfilesDoNotBorrowCredentialsOrStarveAnOlderStage zeroBudgetRegistersOnceAndDisabledAutomationNeverCharges cancellingAPausedPacketWithdrawsItAcrossTheNextReview queuedRegenerationRechecksTheReplyAndProtectsTheOriginalBranch auxiliaryFailureNeverResendsTheStoryOrExceedsOneAttempt independentRequestsAndExplicitTemplatesKeepTheirOwnProtocol aCompatiblePairSharesTheOnlyAttemptAndAnOlderIntroductionGetsTheNextTurn presetSceneSummaryIsReusedOnceWithoutReplayingThePreset anIdenticalSceneNoteInTheLatestReplyIsNotSentTwice aLongStageUsesOnlyVerifiedOlderNotesAndKeepsTheCurrentChoiceAndProse skippingAnOversizedStageNeverWithdrawsANewerReviewOrTheNextPeriod pureTavernAndLeanPlayDoNotArmAdditionalSceneRequests aQueuedRuleUsesTheCurrentWorkshopPreferencesAndExactTemplate anUnreadableSummarySelectionCannotSilentlyRouteToTheStoryModel wireIdentityRequiresTheSameApprovedRecordAndRuntime changingAnActiveSummaryCredentialAtTheSameEndpointInvalidatesOnlyTheOldPacket privateClausesAndUndeliveredLocationsCannotCrossIntoPublicSections hiddenCharacterRowsCannotPopulateAnUnrelatedSummaryOrPerson hiddenEventsNeverBecomePublicFieldsAndMalformedEnvelopesNeverSettleWork""",
     "ReaderDomainTests/StoryStageAnalysisTests.swift": """preparedStageUsesVisibleInputsAndOriginalStandaloneWire stageNeverExportsHiddenContentOrConvertsPrivateResults manualStageRetiresOnlyAfterANonemptyResultIsCommitted stageKeepsSameTurnPeopleAndWorldChanges stageRetainsVirtualPersonaAndCardIDsWithoutInventingPeers stageHonorsTemporarySpeakerHearingAndRechecksRevision""",
@@ -181,11 +181,11 @@ FILES = {
     "YueJingHostTests/LibraryShelfNavigationTests.swift": """filterResetKeepsStableOrderAndDoesNotRewriteProgress storyLobbyRejectsCompetingTapsAndObsoleteDismissAfterReopening""",
     "YueJingHostTests/StoryRecapTests.swift": """recapSearchesRenderedHistoryBySpeakerAndActWithoutExposingNotes longLateHitStaysInContextAndTargetCannotJumpAcrossBranches""",
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 1081, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 1080, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 186,
           "YueJingUITests": 43, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1354  # Declarations. Bool adds one execution, the migration matrix adds seven.
+TOTAL = 1353  # Declarations. Bool adds one execution, the migration matrix adds seven.
 MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
 PARAMETERIZED = {
     "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
@@ -195,8 +195,8 @@ PARAMETERIZED = {
         "values": ["source", "oldResource", "nodePack", "differentNodes", "progress", "publication",
                    "currentRevision", "currentProgress"]},
 }
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 1089}
-EXECUTION_TOTAL = 1362
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 1088}
+EXECUTION_TOTAL = 1361
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

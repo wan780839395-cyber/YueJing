@@ -377,7 +377,10 @@ struct StoryPluginHost: Sendable {
         // Serialize each kind separately. A paused model request must not
         // hold a plugin behind it, even when both belong to the same branch.
         let previous = analyses[sessionID]?.last(where: { $0.automatic == automatic })?.task
-        let task = Task<Analysis.Receipt?, Never>(priority: .background) {
+        // Both kinds publish receipts for the current play session. The
+        // next prompt may already be waiting on a plugin, and the player
+        // must be able to see and cancel a paused analysis promptly.
+        let task = Task<Analysis.Receipt?, Never>(priority: .utility) {
             _ = await previous?.value
             guard !Task.isCancelled, let draft = await worker(), draft.sessionID == sessionID else { return nil }
             return automatic ? .saved(.init(draft)) : .plugin(draft)

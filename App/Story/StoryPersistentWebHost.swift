@@ -1645,9 +1645,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     func attach(to container: UIView, interactive: Bool) {
         if !interactive {
             backgroundContainer = container
-            // This 1x1 keeper has no controls. SwiftUI's accessibilityHidden
-            // on the overlay alone can still expose WebKit's remote subtree.
-            // The original panel hosts this same page in a separate view.
+            // WebKit exports its remote controls even through a transparent
+            // accessibility-hidden view. Keep the parking view in the window
+            // but hide that view itself. The page moves to a separate, visible
+            // container for the original panel and keeps its live document.
+            container.isHidden = true
             container.accessibilityElementsHidden = true
         } else {
             presentationID = UUID()

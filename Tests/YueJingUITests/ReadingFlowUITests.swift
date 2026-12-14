@@ -704,16 +704,16 @@ final class ReadingFlowUITests: XCTestCase {
                 let scroll = app.scrollViews["story.preset.detail"].firstMatch
                 let target = app.switches["story.preset.entry.toggle.14"].firstMatch
                 let edit = app.buttons["story.preset.entry.edit.14"]
-                // Travel at normal speed until the lazy row mounts. Stop with both
-                // controls in reach before measuring. Never scroll after the edit.
+                // Flick to the middle, then use the card gutter so a drag
+                // cannot press a disclosure. Never scroll after the edit.
                 let deadline = Date().addingTimeInterval(30)
                 XCTAssertTrue(scroll.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)))
                 let viewport = scroll.frame
                 while true {
                     if target.exists {
-                        let y = target.frame.midY
-                        let delta = y - (viewport.minY + viewport.height * 0.4)
-                        if abs(delta) < viewport.height * 0.2 {
+                        let frame = target.frame
+                        let delta = frame.midY - (viewport.minY + viewport.height * 0.4)
+                        if viewport.contains(frame), edit.exists, viewport.contains(edit.frame) {
                             XCTAssertTrue(target.isHittable, "预设条目开关未就绪")
                             XCTAssertTrue(edit.isHittable, "同一条目的编辑入口未就绪")
                             break
@@ -722,12 +722,12 @@ final class ReadingFlowUITests: XCTestCase {
                             XCTFail("预设条目已加载，仍无法同时操作开关与编辑按钮")
                             break
                         }
-                        let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: delta > 0 ? 0.85 : 0.25))
+                        let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.055, dy: delta > 0 ? 0.85 : 0.25))
                         let travel = min(abs(delta), viewport.height * 0.6)
                         let end = start.withOffset(CGVector(dx: 0, dy: delta > 0 ? -travel : travel))
                         start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.15)
                     } else if Date() < deadline {
-                        scroll.swipeUp()
+                        scroll.swipeUp(velocity: .fast)
                     } else {
                         XCTFail("未滚动到预设中段")
                         break
@@ -738,7 +738,9 @@ final class ReadingFlowUITests: XCTestCase {
             let toggle = openMiddle()
             let start = toggle.frame.midY
             XCTAssertEqual(toggle.value as? String, "1")
-            toggle.tap()
+            let control = toggle.switches.firstMatch
+            self.waitHittable(control)
+            control.tap()
             let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '0' AND enabled == 1"), object: toggle)
             XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
             self.waitHittable(toggle)
@@ -766,7 +768,9 @@ final class ReadingFlowUITests: XCTestCase {
             let restored = openMiddle()
             XCTAssertEqual(restored.value as? String, "0")
             XCTAssertTrue(restored.label.contains("R"))
-            restored.tap()
+            let reopened = restored.switches.firstMatch
+            self.waitHittable(reopened)
+            reopened.tap()
             let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1' AND enabled == 1"), object: restored)
             XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
             self.waitHittable(restored)
