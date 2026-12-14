@@ -36,9 +36,17 @@ enum StoryTavernBuiltins {
         return assets
     }
 
+    // These are fixed, nonlocalized files copied to the root of the app's
+    // resources. Read the exact packaged bytes off the main actor, without
+    // localized name resolution or file-based text decoding.
+    nonisolated private static func bundledBytes(_ filename: String, in bundle: Bundle) -> Data? {
+        guard let file = bundle.resourceURL?.appendingPathComponent(filename, isDirectory: false),
+              let bytes = try? Data(contentsOf: file, options: .mappedIfSafe), !bytes.isEmpty else { return nil }
+        return bytes
+    }
+
     nonisolated private static func readFrameSources() async -> [String: Data]? {
-        guard let url = Bundle.main.url(forResource: "YueJingTavernFrames", withExtension: "json"),
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+        guard let data = bundledBytes("YueJingTavernFrames.json", in: .main),
               let files = try? JSONDecoder().decode([String: String].self, from: data),
               Set(files.keys) == StoryTavernFrameLibrary.names, files.values.allSatisfy({ !$0.isEmpty })
         else { return nil }
@@ -119,8 +127,8 @@ enum StoryTavernBuiltins {
                 result.append(header(name) + source)
                 continue
             }
-            guard let url = bundle.url(forResource: name, withExtension: "js"),
-                  let source = try? String(contentsOf: url, encoding: .utf8), !source.isEmpty else { return nil }
+            guard let bytes = bundledBytes(name + ".js", in: bundle),
+                  let source = String(data: bytes, encoding: .utf8), !source.isEmpty else { return nil }
             result.append(header(name) + source)
         }
         return result

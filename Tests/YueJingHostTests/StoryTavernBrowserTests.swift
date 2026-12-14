@@ -1163,6 +1163,21 @@ struct StoryTavernBrowserTests {
         #expect(retry.scripts.isEmpty)
         await retry.prepare()
         #expect(retry.scripts.count == StoryTavernBuiltins.resources.count)
+        // A failed group must recover with every *complete* packaged script,
+        // even if a different bundle was inspected on the first opening.
+        let root = try #require(Bundle.main.resourceURL)
+        for (index, name) in StoryTavernBuiltins.resources.enumerated() {
+            let file = root.appendingPathComponent(name + ".js", isDirectory: false)
+            let bytes = try Data(contentsOf: file)
+            let decoded = try #require(String(data: bytes, encoding: .utf8), "脚本编码异常 \(name)")
+            let expected = "// YueJing built-in \(name)\n" + decoded
+            let identical = retry.scripts.indices.contains(index) && retry.scripts[index].source.utf8.elementsEqual(expected.utf8)
+            #expect(identical, "重试后脚本缺失、顺序或内容异常 \(name)")
+            // Diagnostic comparison only. Never log a path or script body.
+            let named = Bundle.main.url(forResource: name, withExtension: "js")
+            let legacy = named.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            print("BundledScript \(name) named=\(named != nil) fileString=\(legacy == decoded) bytes=\(bytes.count) installed=\(identical)")
+        }
         let incomplete = StoryTavernBuiltins.Group(names: ["YueJingTavernCore", "missing-fixture"])
         await incomplete.prepare()
         #expect(incomplete.scripts.isEmpty)

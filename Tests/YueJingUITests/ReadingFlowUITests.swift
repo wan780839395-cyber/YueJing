@@ -2077,17 +2077,20 @@ final class ReadingFlowUITests: XCTestCase {
                                          timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(timeout)
         if element.exists && element.isHittable { return }
-        if scroll.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)) {
-            while Date() < deadline {
-                if element.exists && element.isHittable { return }
-                if element.exists && element.frame.midY < scroll.frame.midY {
-                    scroll.swipeDown(velocity: .slow)
-                } else {
-                    scroll.swipeUp(velocity: .slow)
-                }
+        let canScroll = scroll.exists || scroll.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow))
+        // A swipe waits for the app to settle and may finish after the
+        // deadline. Always inspect its result before deciding to stop.
+        while true {
+            let present = element.exists
+            if present && element.isHittable { return }
+            guard canScroll && Date() < deadline else { break }
+            if present && element.frame.midY < scroll.frame.midY {
+                scroll.swipeDown(velocity: .slow)
+            } else {
+                scroll.swipeUp(velocity: .slow)
             }
         }
-        waitHittable(element, timeout: max(0, deadline.timeIntervalSinceNow), file: file, line: line)
+        XCTFail("滚动后目标控件未出现或无法点击", file: file, line: line)
     }
 
     @MainActor private func renameBookmark(_ identifier: String, to name: String, _ app: XCUIApplication) {

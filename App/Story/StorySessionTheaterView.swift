@@ -803,9 +803,6 @@ struct StorySessionTheaterView: View {
         let bottomSpacerHeight = theaterBottomInset
         return ScrollViewReader { proxy in
             ScrollView {
-                // A single scroll-aware stack owns the header, turns and end.
-                // An estimated inner stack can otherwise leave the footer on
-                // top of the penultimate turn and cut off the actual last one.
                 StoryTheaterRenderPreferences { prefs in
                     AnyView(theaterTimeline(prefs, style: style, bottomInset: bottomSpacerHeight))
                 }
@@ -857,8 +854,7 @@ struct StorySessionTheaterView: View {
                 jumpToRecap(target, proxy: proxy)
             }
             .onChange(of: turns.last?.id) { replyID in
-                // One semantic alignment after replacing a reply. A lazy stack's
-                // estimated contentSize can report 100% with the footer unmounted.
+                // Align the measured footer once when a new reply takes its place.
                 // Never reclaim the end from a reader who has already scrolled up.
                 guard replyID != nil, hasRestoredInitialAnchor, locatedTurnID == nil,
                       scrollAnchorHolder.tail.canAlignCommittedReply else { return }
@@ -4272,12 +4268,7 @@ struct StorySessionTheaterView: View {
         let tail = scrollAnchorHolder.tail
         guard isRouteActive, !tail.follow.dragging else { return }
         tail.jumpToEnd()
-        // Align the item that measures the last reply and footer together.
-        // A separate lazy footer can retain the height of the previous answer.
-        guard tail.follow.pinned else { return }
-        if let latest = turns.last {
-            proxy.scrollTo(latest.theaterRowID, anchor: .bottom)
-        } else {
+        if tail.follow.pinned {
             proxy.scrollTo("story.theater.bottom", anchor: .bottom)
         }
     }
@@ -9109,41 +9100,47 @@ struct StoryIndexedTurns: RandomAccessCollection {
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private func act(_ turn: StoryTurn, folded: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // New reply IDs reset the answer's web views and work. Its place
+            // in the timeline stays stable through a candidate change.
+            if folded { foldedRow(turn).id(turn.id) }
+            else { row(turn).id(turn.id) }
+        }
+        .padding(.top, topInset)
+        .id(turn.theaterRowID)
+        .padding(.top, -topInset)
+    }
+
     var body: some View {
         let limit = StoryTurnFoldPolicy.normalizedLimit(foldRecentLimit)
         let oldCount = limit == 0 ? 0 : max(0, turns.count - limit)
-        LazyVStack(alignment: .leading, spacing: 20) {
-            header()
-            if oldCount > 0 {
-                let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
-                    HStack {
-                        Button("全部展开") { manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id)) }.disabled(expanded == oldCount)
-                        Button("恢复折叠") { manuallyExpandedTurnIDs.removeAll() }.disabled(expanded == 0)
-                    }.buttonStyle(.bordered)
-                }.font(.footnote).foregroundStyle(appearance.secondary)
-            }
-            ForEach(StoryIndexedTurns(turns: turns), id: \.element.theaterRowID) { index, turn in
-                // Keep the last answer and its footer in one measured item. When a
-                // long answer shrinks, the lazy stack cannot recycle the answer
-                // while leaving an independently positioned footer at the old end.
-                // The inner identity still resets per-answer web views and tasks.
-                VStack(alignment: .leading, spacing: 20) {
-                    if StoryTurnFoldPolicy.shouldFold(turnPosition: index, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)) {
-                        foldedRow(turn).id(turn.id)
-                    } else {
-                        row(turn).id(turn.id)
-                    }
-                    if index == turns.count - 1 { footer() }
+        VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                header()
+                if oldCount > 0 {
+                    let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
+                        HStack {
+                            Button("全部展开") { manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id)) }.disabled(expanded == oldCount)
+                            Button("恢复折叠") { manuallyExpandedTurnIDs.removeAll() }.disabled(expanded == 0)
+                        }.buttonStyle(.bordered)
+                    }.font(.footnote).foregroundStyle(appearance.secondary)
                 }
-                // Keep the act heading below the floating controls when jumping.
-                .padding(.top, topInset)
-                .id(turn.theaterRowID)
-                .padding(.top, -topInset)
-                .onAppear { onRowAppear(turn) }
+                ForEach(StoryIndexedTurns(turns: turns).dropLast(), id: \.element.theaterRowID) { index, turn in
+                    act(turn, folded: StoryTurnFoldPolicy.shouldFold(
+                        turnPosition: index, totalCount: turns.count, keepRecentCount: limit,
+                        isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)))
+                        .onAppear { onRowAppear(turn) }
+                }
             }
-            if turns.isEmpty { footer().id("story.theater.bottom") }
+
+            // A lazy estimate can grow with a long candidate and leave every
+            // child outside the viewport when the shorter answer returns.
+            // Keep just the live act and its footer in the measured stack.
+            if let latest = turns.last { act(latest, folded: false) }
+            footer().id("story.theater.bottom")
         }
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: manuallyExpandedTurnIDs)
         .onChange(of: foldRecentLimit) { _ in manuallyExpandedTurnIDs.removeAll() }
