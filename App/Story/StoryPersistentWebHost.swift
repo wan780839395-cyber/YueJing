@@ -1013,11 +1013,7 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         host.isInteractivePresented = true
         host.interactiveNoticeHandler = onStatus
         host.interactiveDocumentHandler = nil
-        host.attach(to: container, interactive: true)
-        // WebKit exports its own accessibility subtree even under a SwiftUI
-        // overlay. Expose only the form that is currently on screen.
-        container.accessibilityElementsHidden = native
-        host.webView.isHidden = native
+        host.attach(to: container, interactive: true, covered: native)
         coordinator.loading = Task { @MainActor [weak container, weak coordinator] in
             guard let container, !Task.isCancelled, host.interactiveFiles === files,
                   host.webView.superview === container else { return }
@@ -1586,9 +1582,12 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         webView.removeFromSuperview()
         webView.loadHTMLString("<!doctype html><title></title>", baseURL: nil)
         webView = Self.makeWebView(handler: schemeHandler, ephemeral: ephemeral)
-        webView.isHidden = covered
         connectWebView()
-        if let container { attach(to: container, interactive: isInteractivePresented) }
+        if let container {
+            attach(to: container, interactive: isInteractivePresented, covered: covered)
+        } else {
+            webView.isHidden = covered
+        }
     }
 
     private func finishPageWaiters(error: Error) {
@@ -1642,18 +1641,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         webView.removeFromSuperview()
     }
 
-    func attach(to container: UIView, interactive: Bool) {
+    func attach(to container: UIView, interactive: Bool, covered: Bool = false) {
         if !interactive {
             backgroundContainer = container
-            // WebKit exports its remote controls even through a transparent
-            // accessibility-hidden view. Keep the parking view in the window
-            // but hide that view itself. The page moves to a separate, visible
-            // container for the original panel and keeps its live document.
             container.isHidden = true
-            container.accessibilityElementsHidden = true
         } else {
             presentationID = UUID()
         }
+        // The hosting layer manages the wrapper view. WebKit can expose its
+        // own remote accessibility tree through it. Set the page's visibility
+        // at every transfer, including a replacement document behind a form.
+        container.accessibilityElementsHidden = !interactive || covered
+        webView.isHidden = !interactive || covered
         if webView.superview !== container {
             webView.removeFromSuperview()
             webView.frame = container.bounds

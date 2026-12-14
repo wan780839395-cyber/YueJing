@@ -824,6 +824,7 @@ struct StoryTavernBrowserTests {
         // Presenting the original panel must retain that page and expose its controls.
         let page = shared.webView
         #expect(theater.isHidden && theater.accessibilityElementsHidden && !page.isUserInteractionEnabled)
+        #expect(page.isHidden)
         shared.isInteractivePresented = true
         shared.attach(to: otherSheet, interactive: true)
         #expect(shared.webView === page && page.superview === otherSheet)
@@ -831,6 +832,14 @@ struct StoryTavernBrowserTests {
         #expect(!otherSheet.accessibilityElementsHidden && !page.accessibilityElementsHidden && page.isUserInteractionEnabled)
         _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
         #expect(page.superview === theater && theater.isHidden && theater.accessibilityElementsHidden)
+        #expect(page.isHidden)
+        shared.isInteractivePresented = true
+        shared.attach(to: otherSheet, interactive: true, covered: true)
+        #expect(page.superview === otherSheet && page.isHidden && otherSheet.accessibilityElementsHidden)
+        _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
+        shared.isInteractivePresented = true
+        shared.attach(to: otherSheet, interactive: true)
+        #expect(page.superview === otherSheet && !page.isHidden && !otherSheet.accessibilityElementsHidden)
     }
 
     @Test func webKitMountsPanelToolsOnProjectedMessagesOnly() async throws {
