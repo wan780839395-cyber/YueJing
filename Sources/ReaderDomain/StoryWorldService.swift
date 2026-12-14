@@ -17,9 +17,13 @@ public final class StoryWorldTarget: Identifiable, Equatable, Sendable {
         turn = tip?.sequence ?? 0
         self.revision = revision
     }
-    fileprivate func matches(_ session: StorySession, _ tip: StoryTurn?, _ revision: Int) -> Bool {
-        self.revision == revision && replyID == tip?.id && turn == (tip?.sequence ?? 0) &&
-            owner.isSameCast(as: session)
+    func matches(_ session: StorySession, _ tip: StoryTurn?, _ revision: Int,
+                 scene: StoryWorldFrame? = nil) -> Bool {
+        guard replyID == tip?.id, turn == (tip?.sequence ?? 0), owner.isSameCast(as: session) else { return false }
+        if self.revision == revision { return true }
+        guard let scene, let tip else { return false }
+        return StoryWorldJournal.isDirectorAnnotation(tip, in: scene, sessionID: session.id,
+                                                      from: self.revision, to: revision)
     }
     public static func == (lhs: StoryWorldTarget, rhs: StoryWorldTarget) -> Bool {
         lhs.revision == rhs.revision && lhs.replyID == rhs.replyID && lhs.turn == rhs.turn && lhs.owner == rhs.owner
@@ -165,7 +169,7 @@ extension LibraryStore {
                              expected: UUID? = nil,
                              retry: StoryPendingAssistance.Retry? = nil) throws -> StoryWorldRequest {
         let (session, tip, revision, frame) = try currentWorld(id)
-        if let target = work.origin, !target.matches(session, tip, revision) { throw StoryTaskProblem.changed }
+        if let target = work.origin, !target.matches(session, tip, revision, scene: frame) { throw StoryTaskProblem.changed }
         if let expected {
             guard tip?.id == expected, frame?.cursor.turn == tip?.sequence else { throw StoryTaskProblem.changed }
         }
@@ -194,7 +198,8 @@ extension LibraryStore {
         try Task.checkCancellation()
         let id = request.sessionID
         let (session, tip, revision, frame) = try currentWorld(id)
-        guard request.origin?.matches(session, tip, revision) == true, frame?.cursor == request.cursor,
+        guard request.origin?.matches(session, tip, revision, scene: request.kind == .worldBook ? nil : frame) == true,
+              frame?.cursor == request.cursor,
               request.source?.turnID == tip?.id, request.turn == (tip?.sequence ?? 0),
               request.settings == readSettings() else { throw StoryTaskProblem.changed }
         if let retry = request.retry { try validateAssistanceTickets(retry) }

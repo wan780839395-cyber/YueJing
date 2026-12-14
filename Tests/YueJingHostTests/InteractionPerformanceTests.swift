@@ -118,6 +118,10 @@ struct InteractionPerformanceTests {
         #expect(alternative.theaterRowID == trimmed[1].element.theaterRowID)
         #expect(alternative.theaterRowID != turns[1].theaterRowID)
         #expect(StoryIndexedTurns(turns: []).isEmpty)
+        #expect(rows.history.map(\.offset) == [0])
+        #expect(rows.tail.map(\.offset) == [1, 2])
+        #expect(trimmed.history.isEmpty && trimmed.tail.count == 2)
+        #expect(trimmed.tail.last?.element.theaterRowID == rows.tail.last?.element.theaterRowID)
     }
 
     @Test func streamProjectionSeparatesThoughtAndConcealsSplitTagsWithoutLosingProse() async throws {

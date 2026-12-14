@@ -25,7 +25,9 @@ extension LibraryStore {
         let owner = try storyCastSnapshot(request.sessionID)
         let tip = try worldTip(sessionID:request.sessionID, asReader:owner)
         guard let turn = tip.turn, turn.id == request.source?.turnID,
-              turn.sequence == request.turn, tip.revision == request.revision else { throw StoryTaskProblem.changed }
+              turn.sequence == request.turn,
+              request.origin?.matches(owner, turn, tip.revision, scene: StoryWorldJournal.latest(request.sessionID)) == true
+        else { throw StoryTaskProblem.changed }
         return StoryAutomaticBatch(owner:owner, turn:turn, revision:tip.revision, review:retry.review,
             settings:request.settings, rules:[], work:[], tickets:retry.tickets)
     }

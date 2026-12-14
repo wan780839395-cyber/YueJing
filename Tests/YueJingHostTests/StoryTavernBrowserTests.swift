@@ -294,7 +294,13 @@ struct StoryTavernBrowserTests {
         try await exerciseFirstTurn(failInitialNavigation: false, gemini: true)
     }
 
-    private func exerciseFirstTurn(failInitialNavigation: Bool, gemini: Bool = false) async throws {
+    // Retrying a failed first turn recreates a document but must not resend
+    // until confirmation, lose the opening or commit rejected script writes.
+    @Test func webKitExplicitRetryRestoresTheChatAfterGatewayAndConnectionFailures() async throws {
+        try await exerciseFirstTurn(failInitialNavigation: false, retry: true)
+    }
+
+    private func exerciseFirstTurn(failInitialNavigation: Bool, gemini: Bool = false, retry: Bool = false) async throws {
         let defaults = UserDefaults.standard
         let settings = [StoryTavernToolModeSettings.enabledKey, StoryCustomScheduledTaskStore.masterEnabledKey,
                         StoryPluginBridgeSettings.virtualFetchBridgeEnabledKey, StoryPluginBridgeSettings.bypassVirtualBridgeKey,
@@ -313,7 +319,7 @@ struct StoryTavernBrowserTests {
         {"name":"North","prompts":[{"identifier":"chatHistory","marker":true}],
         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
         "extensions":{"SPreset":{
-          "ToolBindings":{"line":{"enabled":true,"valid":true,"code":"await Promise.resolve(); window.starts=0; window.worldEvents=0; window.eventOn('generation_started',()=>window.starts++); window.eventOn('world_info_activated',()=>{window.worldEvents++; context.registerFunctionTool({name:'from_world',parameters:{type:'object'},action:()=>{throw new Error('unexpected');}});}); return {name:'echo_line',parameters:{type:'object'}, action:a=>{window.calls=(window.calls||0)+1;return a.line;}}"}},
+          "ToolBindings":{"line":{"enabled":true,"valid":true,"code":"await Promise.resolve(); window.starts=0; window.worldEvents=0; window.chatOpens=0; window.eventOn('chat_changed',()=>window.chatOpens++); window.eventOn('generation_started',async()=>{window.starts++; if(window.chatOpens!==1) throw new Error('missing chat'); await window.STscript('/setvar key=door ready');}); window.eventOn('world_info_activated',()=>{window.worldEvents++; context.registerFunctionTool({name:'from_world',parameters:{type:'object'},action:()=>{throw new Error('unexpected');}});}); return {name:'echo_line',parameters:{type:'object'}, action:a=>{window.calls=(window.calls||0)+1;return a.line;}}"}},
           "FinalRequestProcessing":{"enabled":true,"script":"request.tools.push({type:'function',function:{name:'context_only',parameters:{type:'object'}}});return request;"},
           "OutputPreprocessing":{"enabled":true,"script":"return output.trim();","consumeToolCalls":true,
             "toolCallFormatter":{"enabled":true,"script":"return tool_calls[0].result;"}}
@@ -338,7 +344,7 @@ struct StoryTavernBrowserTests {
         }
         #expect(!StoryPersistentWebHost.acceptsCallback("scriptError", fields: ["phaseID":"old"], phase: "new", turn: nil))
         #expect(StoryPersistentWebHost.acceptsCallback("setChatMessages", fields: [:], phase: nil, turn: nil))
-        for fromCard in (failInitialNavigation || gemini) ? [true] : [true, false] {
+        for fromCard in (failInitialNavigation || gemini || retry) ? [true] : [true, false] {
             let seed = try await service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "北门初遇",
                                                     presetID: preset.summary.id)
             let backend = FirstTurnBackend()
@@ -347,7 +353,11 @@ struct StoryTavernBrowserTests {
             let prologue = try await StoryImmersiveOpeningGenerator.generateOpening(openingDraft, completion: { _, _ in
                 await backend.opening()
             })
-            let room = try await service.updateStoryOpening(sessionID: seed.id, customOpening: prologue, profile: seed.profile)
+            let parent = try await service.updateStoryOpening(sessionID: seed.id, customOpening: prologue, profile: seed.profile)
+            let reopened = retry ? try LibraryStore(root: root) : store
+            let current = retry ? LibraryService(store: reopened) : service
+            let room = retry ? try await current.forkStory(sessionID: parent.id, after: 0, expectedCount: 0) : parent
+            #expect(room.customOpening == parent.customOpening)
             let savedOpening = try #require(room.customOpening)
             let visible = StoryThinkingExtractor.extract(from: savedOpening).prose
             let options = StoryActionSuggestions.extractSmallBlock(from: visible).choices
@@ -361,6 +371,18 @@ struct StoryTavernBrowserTests {
                 return view.loadHTMLString(html, baseURL: url)
             }) { adapter, _, headers, chunks in
                 await backend.accept(adapter.body)
+                if retry {
+                    StoryRequestTrace.current?.dispatched()
+                    let index = await backend.requests.count
+                    if index == 2 { throw URLError(.networkConnectionLost) }
+                    let status = index == 1 ? 503 : index == 3 ? 502 : 200
+                    StoryRequestTrace.current?.received(status)
+                    if status != 200 {
+                        await headers(status, "application/json", nil)
+                        await chunks(Data(#"{"error":"gateway unavailable"}"#.utf8))
+                        return
+                    }
+                }
                 await headers(200, "application/json", nil)
                 if gemini {
                     let first = await backend.requests.count == 1
@@ -401,6 +423,14 @@ struct StoryTavernBrowserTests {
             if !failInitialNavigation {
                 _ = await host.runHooks(session: room, preset: preset, turns: [], modelName: "fixture",
                                         service: service, phase: .chatChanged)
+            }
+            if retry {
+                try await exerciseGatewayFailures(room: room, preset: preset, service: current, host: host, editor: editor,
+                                                  configuration: configuration, backend: backend)
+                #expect(try await store.storyTurns(sessionID: parent.id).isEmpty)
+                #expect(try await service.storyTavernVariables(sessionID: parent.id)["door"] == nil)
+                editor.close(room.id)
+                continue
             }
             host.prepareGeneration(session: room, requestID: requestID, usesHooks: true)
             let frame = try await store.storyTavernHookWorkspace(for: room, requestID: requestID, turns: [],
@@ -480,6 +510,68 @@ struct StoryTavernBrowserTests {
             #expect(counts as? String == "1,1,1")
             editor.close(room.id)
         }
+    }
+
+    private func exerciseGatewayFailures(room: StorySession, preset: StoryPresetVersion, service: LibraryService,
+                                         host: StoryPersistentWebHost, editor: StoryActionDraftStore,
+                                         configuration: StoryModelConfiguration, backend: FirstTurnBackend) async throws {
+        for (index, expected) in [503, nil, 502, 200].enumerated() {
+            let request = UUID(), trace = StoryRequestTrace(kind: .chat)
+            host.prepareGeneration(session: room, requestID: request, usesHooks: true)
+            defer { host.finishGeneration(requestID: request) }
+            let frame = try await service.store.storyTavernHookWorkspace(for: room, requestID: request, turns: [],
+                rewindingLast: nil, action: editor.text, preset: preset, runtime: configuration.runtime)
+            frame.requestTrace = trace
+            frame.requiresBrowserProcessing = true
+            let ready = await host.runHooks(session: room, preset: preset, turns: [], modelName: "fixture",
+                service: service, phase: .preGeneration(.normal, requestID: request), workspace: frame)
+            try #require(!frame.isSealed)
+            #expect(frame.variables["door"] == "ready")
+            var tavern = StoryTavernConfiguration()
+            tavern.webHookRequestID = request
+            tavern.hookWorkspace = frame
+            tavern.requiresBrowserProcessing = true
+            tavern.toolModeEnabled = true
+            tavern.worldBook.entries = [.init("铜铃挂在门边", keywords: ["门铃"])]
+            let draft = try await service.prepareStoryGeneration(session: room, expectedCount: 0, action: editor.text,
+                configuration: configuration, preset: ready.preset, tavern: tavern)
+            #expect(await backend.requests.count == index)
+            #expect(try await service.storyTavernVariables(sessionID: room.id)["door"] == nil)
+            editor.sending(editor.text, as: draft.id)
+            do {
+                let turn = try await service.runConfirmedStoryGeneration(draft, trace: trace, analysisCompletion: { _, _ in
+                    Issue.record("Unexpected secondary request")
+                    throw CancellationError()
+                }) { config, bytes, tools in
+                    let reply = try await StoryBridgedToolConversation.complete(sessionID: room.id, configuration: config,
+                        body: bytes, tools: tools, requireDirectApproval: false, executor: { _, model, body, names, approval, partial in
+                            try await host.performVirtualGeneration(requestID: request, configuration: model, body: body,
+                                generationType: .normal, nativeToolNames: names, requireDirectApproval: approval, onPartial: partial)
+                        }, partial: { _ in })
+                    return try #require(reply)
+                }
+                #expect(expected == 200 && turn.id == draft.id && turn.narration == "雾散了。")
+            } catch {
+                if expected == 200 { throw error }
+                let details = trace.evidence(for: error)
+                #expect(details.code == (expected == nil ? .network : .http))
+                #expect(details.httpStatus == expected)
+                #expect(details.delivery == (expected == nil ? .unknown : .responded))
+            }
+            let sent = await backend.requests
+            try #require(sent.count == index + 1)
+            let wire = String(decoding: sent[index], as: UTF8.self)
+            #expect(wire.components(separatedBy: "门外有雾。").count == 2)
+            #expect(wire.contains("靠近门铃") && wire.contains("from_world") && wire.contains("context_only"))
+            let counts = try await host.webView.evaluateJavaScript("[window.chatOpens,window.starts,window.worldEvents,window.calls||0].join(',')")
+            #expect(counts as? String == (expected == 200 ? "1,1,1,1" : "1,1,1,0"))
+            let rows = try await service.store.storyTurns(sessionID: room.id)
+            _ = editor.reconcileAfterInterruption { id in rows.contains { $0.id == id } }
+            #expect(rows.map(\.id) == (expected == 200 ? [draft.id] : []))
+            #expect(editor.text == (expected == 200 ? "" : "靠近门铃"))
+            #expect(try await service.storyTavernVariables(sessionID: room.id)["door"] == (expected == 200 ? "ready" : nil))
+        }
+        #expect(await backend.openings == 1)
     }
 
     // An optional Swift protocol method with a mismatched actor annotation can

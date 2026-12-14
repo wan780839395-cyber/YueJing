@@ -2555,7 +2555,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 })()
                 """
                 self.webView.evaluateJavaScript(js) { [weak self] value, error in
-                    guard let self else { return }
+                    guard let self, self.activeVirtualRequestContext?.turnReqID == turnReqID,
+                          self.pageID == document else { return }
                     if error != nil {
                         self.activeVirtualRequestContext?.trace?.fail(.handoff, .scriptFailure)
                         self.abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
@@ -5818,7 +5819,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               } finally {await runtime.drainWrites();flushPendingStorage();postBridge({type:'hookDone',phaseID,boot:true,failedPhase});}
             };
 
-            let announcedUser=null,projecting=false;
+            let announcedUser=null,announcedChat=null,projecting=false;
+            async function announceChat(chatID) {
+              announcedUser=null;
+              await stEventSource.emit(stEventTypes.CHAT_CHANGED, chatID);
+              await stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName);
+              await stEventSource.emit(stEventTypes.SETTINGS_UPDATED);
+              announcedChat=chatID;
+            }
             window.__yjActivateWorldInfo=async function(rowsJSON,phaseID) {
               let failedPhase=false;
               try {
@@ -5853,6 +5861,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 if (s.phase==='post_reply' && s.groupReply===true) replyGroupID='reply:'+phaseID;
                 runtime.beginGroupGeneration(projecting?s.groupGenerationID:replyGroupID);
                 runtime.refresh(s.catalogJSON ? JSON.parse(s.catalogJSON) : undefined,s.metadata,s.personaDescription);
+                // An unsuccessful proposal discards its page. Initialize listeners
+                // on the replacement with the committed chat before exposing the
+                // pending line. Never replay the previous generation or setup.
+                if (projecting && s.chatID && announcedChat!==s.chatID) await announceChat(s.chatID);
                 const pending=s.pendingUserJSON ? JSON.parse(s.pendingUserJSON)[0] : null;
                 runtime.stagePending(!s.sendsUserEvent && pending,true);
                 if (s.phase==='post_reply' || s.phase==='chat_changed') await runtime.resumeSetup();
@@ -5874,10 +5886,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   await runtime.runDue(s.due,s.turnID);
                   announcedUser=null;
                 } else if (s.phase === 'chat_changed') {
-                  announcedUser=null;
-                  await stEventSource.emit(stEventTypes.CHAT_CHANGED, s.chatID);
-                  await stEventSource.emit(stEventTypes.OAI_PRESET_CHANGED_AFTER, presetName);
-                  await stEventSource.emit(stEventTypes.SETTINGS_UPDATED);
+                  await announceChat(s.chatID);
                 } else {
                   announcedUser=null;
                   const options=runtime.beginHostGeneration(s.generationID || phaseID);

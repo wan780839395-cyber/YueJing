@@ -220,10 +220,10 @@ enum StoryAutomaticRows {
         }
     }
 
-    /// Director tags and message-local variables change a stored row without
-    /// changing the story. Keep the need, never the authority of its old review.
-    /// The surrounding writer transaction also rolls back this restoration.
-    static func updatingMetadata(sessionID: UUID, from sequence: Int, in db: Database,
+    /// Restore scene reviews only for director insertions on their own source row.
+    /// Stage analysis reads raw history. Variables and transcript edits can change
+    /// the input, so they continue to invalidate all affected reviews.
+    static func updatingMetadata(sessionID: UUID, from sequence: Int, directorTurn: UUID? = nil, in db: Database,
                                  update: () throws -> Void) throws -> Bool {
         let held = try load(sessionID, in:db).filter { $0.since >= sequence }
         try update()
@@ -231,11 +231,13 @@ enum StoryAutomaticRows {
         guard !held.isEmpty else { return true }
         let fresh = UUID().uuidString
         for item in held {
+            let sameScene = item.kind != .memory && directorTurn?.uuidString == item.origin
             try db.execute(sql: """
                 INSERT OR IGNORE INTO storyAutomaticWork(sessionID,slot,turnID,status,lastAttempt,review)
                 VALUES(?,?,?,?,?,?)
-                """, arguments:[sessionID.uuidString, item.slot, item.origin, StoryAutomaticStatus.changed.rawValue,
-                                item.lastAttempt, fresh])
+                """, arguments:[sessionID.uuidString, item.slot, item.origin,
+                                (sameScene ? item.status : .changed).rawValue,
+                                item.lastAttempt, sameScene ? item.review : fresh])
         }
         return true
     }

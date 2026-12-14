@@ -1686,7 +1686,7 @@ async function verifyHostSaveScopes(manual) {
   }
   // Simulate an opening, the pending choice (or the same manually typed
   // draft) and immediate turn 1. The native editor is covered separately.
-  async function firstTurn(path) {
+  async function firstTurn(path,cold=false) {
     const processors={
       FinalRequestProcessing:{enabled:true,script:'request.tools.push({type:"function",function:{name:"side_decl",parameters:{type:"object"}}});return request;'},
       OutputPreprocessing:{enabled:true,consumeToolCalls:true,
@@ -1700,12 +1700,15 @@ async function verifyHostSaveScopes(manual) {
     const {page:p,stage:s,messages:log}=await bootProjection(false,pending,processors,{bindings});
     const chatJSON=JSON.stringify(opening);
     const sequence=[];
+    p.eventOn('chat_changed',id=>sequence.push('chat:'+id));
+    p.eventOn('oai_preset_changed_after',()=>sequence.push('preset'));
+    p.eventOn('settings_updated',()=>sequence.push('settings'));
     p.eventOn('generation_started',()=>sequence.push('start'));
     p.eventOn('message_sent',()=>sequence.push('sent'));
     p.eventOn('world_info_activated',()=>sequence.push('world'));
     const choice=path==='choice'?opening[0].mes.split('A. ')[1].split(' B.')[0]:text;
-    await p.__stDispatchHostPhase(JSON.stringify({phase:'chat_changed',chatID:'s',chatJSON}),'opening');
-    await p.__stDispatchHostPhase(JSON.stringify({phase:'pre_generation',generationType:'normal',chatJSON,
+    if (!cold) await p.__stDispatchHostPhase(JSON.stringify({phase:'chat_changed',chatID:'s',chatJSON}),'opening');
+    await p.__stDispatchHostPhase(JSON.stringify({phase:'pre_generation',chatID:'s',generationType:'normal',chatJSON,
       pendingUserJSON:JSON.stringify([s.pending]),sendsUserEvent:true,generationID:path}),'prepare');
     const grant=log.find(m=>m.type==='hookDone' && m.phaseID==='prepare');
     verify(grant?.requestWork===true && grant.output && grant.tools.join()==='whisper',
@@ -1714,7 +1717,7 @@ async function verifyHostSaveScopes(manual) {
     const scan=log.find(m=>m.type==='hookDone' && m.phaseID==='scan');
     verify(scan?.requestWork && !scan.failedPhase && scan.tools.includes('from_world') && scan.output,
       path+' the world event refreshes the live set before handoff');
-    verify(!log.some(m=>m.type==='virtualBackendFetch') && sequence.join()==='start,sent,world',
+    verify(!log.some(m=>m.type==='virtualBackendFetch') && sequence.join()==='chat:s,preset,settings,start,sent,world',
       path+' staging does not send or repeat generation or world events');
     await p.__stExecuteTurnFetch(path,JSON.stringify({messages:[{role:'user',content:choice}]}));
     const requests=log.filter(m=>m.type==='virtualBackendFetch');
@@ -1732,6 +1735,9 @@ async function verifyHostSaveScopes(manual) {
     return [final.messages,sequence,result[0].text];
   }
   assert.deepEqual(await firstTurn('choice'),await firstTurn('typed'));
+  // After a failed send the retired document cannot pass its initialized state
+  // to the explicit retry. Staging the same choice must restore it once.
+  assert.deepEqual(await firstTurn('typed'),await firstTurn('typed',true));
   {
     const {page:p,messages:log}=await bootProjection(false);
     await p.__stDispatchHostPhase('{','bad-event');

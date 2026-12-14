@@ -304,9 +304,16 @@ public struct StoryWorldSnapshot: Sendable {
 /// One immutable node per published scene. Swipe frames store just a cursor. A fork copies only its
 /// prefix, including alternate choices through that point. Deleted sessions cannot revive via a late job.
 enum StoryWorldJournal {
+    struct Annotation: Codable, Sendable {
+        let sessionID: UUID
+        let turnID: UUID
+        let previousRevision: Int
+    }
+
     struct ImageIndex: Codable, Sendable {
         let positions: [Int]
         let order: StoryShotOrder?
+        var annotation: Annotation?
     }
     static let changed = Notification.Name("YueJing.StoryWorld.changed")
     private static let lock = NSLock()
@@ -418,14 +425,25 @@ enum StoryWorldJournal {
     /// Adding text-only director tags cannot change the facts of a saved turn. Store the corresponding
     /// paragraph anchors alongside the immutable scene, including for illustrations of an older turn.
     static func associate(_ updated: StoryTurn, with original: StoryTurn, sessionID id: UUID,
-                          defaults: UserDefaults = .standard, root: URL? = nil) {
+                          previousRevision: Int? = nil, defaults: UserDefaults = .standard, root: URL? = nil) {
         guard let frame = latest(id, through: original.sequence, defaults: defaults, root: root),
               frame.source?.contentDigest == StoryIllustrationSource(turn: original).contentDigest,
               let parsed = try? StorySceneRecorder.parse(text: updated.narration, sheets: [], settings: .load(defaults: defaults)),
               parsed.paragraphs == frame.stage.paragraphs,
-              let data = try? JSONEncoder().encode(ImageIndex(positions: parsed.images, order: parsed.imageOrder)) else { return }
+              let data = try? JSONEncoder().encode(ImageIndex(positions: parsed.images, order: parsed.imageOrder,
+                  annotation: previousRevision.map { Annotation(sessionID: id, turnID: original.id, previousRevision: $0) }))
+        else { return }
         let url = imageIndex(for: StoryIllustrationSource(turn: updated), sessionID: id, root: root)
         try? data.write(to: url, options: .atomic)
+    }
+
+    // Only the insertion-only writer records this edge. Identical text after a
+    // later edit or an index copied into another branch cannot authorize a reply.
+    static func isDirectorAnnotation(_ tip: StoryTurn, in frame: StoryWorldFrame, sessionID: UUID,
+                                     from previous: Int, to current: Int) -> Bool {
+        guard current > previous, current - 1 == previous, frame.source?.turnID == tip.id,
+              let note = index(.init(turn: tip), frame: frame, sessionID: sessionID)?.annotation else { return false }
+        return note.previousRevision == previous && note.sessionID == sessionID && note.turnID == tip.id
     }
 
     private static func imageIndex(for source: StoryIllustrationSource, sessionID id: UUID, root: URL?) -> URL {

@@ -137,6 +137,7 @@ struct StorySessionTheaterView: View {
     @State private var failedIntents: [UUID: GenerationIntent] = [:]
     @State private var isCheckingCommit = false
     @State private var isShowingProgressDetails = false
+    @State private var afterFailureSheet: (() -> Void)?
     @State private var composerScrollRequest = false
     @State private var pendingDraftPreparedConfig: StoryModelConfiguration?
     @State private var isPreparingDraft = false
@@ -877,7 +878,7 @@ struct StorySessionTheaterView: View {
                 let position = saved.flatMap(UUID.init(uuidString:)).flatMap { id in turns.firstIndex { $0.id == id } }
                 let limit = UserDefaults.standard.object(forKey: StoryTurnFoldPolicy.storageKey) as? Int ?? StoryTurnFoldPolicy.defaultLimit
                 let target = position.flatMap { idx -> UUID? in
-                    guard idx < turns.count - 2, !StoryTurnFoldPolicy.shouldFold(turnPosition: idx, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: false) else { return nil }
+                    guard StoryIndexedTurns(turns: turns).history.indices.contains(idx), !StoryTurnFoldPolicy.shouldFold(turnPosition: idx, totalCount: turns.count, keepRecentCount: limit, isManuallyExpanded: false) else { return nil }
                     return turns[idx].id
                 }
                 anchorSettleTask?.cancel()
@@ -1557,13 +1558,13 @@ struct StorySessionTheaterView: View {
                 }
             )
         }
-        .sheet(isPresented: $isPresentingRequestLog) {
+        .sheet(isPresented: $isPresentingRequestLog, onDismiss: finishFailureSheet) {
             StoryRequestLogSheet(
                 appearance: appearance,
                 sessionID: session.id,
                 onRetryFailure: { failure in
+                    afterFailureSheet = { retryFailureFromQueue(failure) }
                     isPresentingRequestLog = false
-                    retryFailureFromQueue(failure)
                 }
             )
             .preferredColorScheme(appearance.controlColorScheme)
@@ -1994,9 +1995,6 @@ struct StorySessionTheaterView: View {
                 submitBannerRetryTitle = nil
                 submitBannerRetryAction = nil
             }
-        }
-        .onChange(of: isPresentingRequestLog) { presented in
-            if presented { isShowingProgressDetails = false }
         }
         .onReceive(StoryAuxiliaryModelNoticeCenter.shared.$queuedFailuresBySession) { failuresBySession in
             let list = failuresBySession[session.id] ?? []
@@ -3663,9 +3661,10 @@ struct StorySessionTheaterView: View {
                     if let retryTitle = submitBannerRetryTitle, let retryAction = submitBannerRetryAction {
                         Button {
                             StoryHaptics.selection()
-                            isShowingProgressDetails = false
-                            clearSubmitBanner()
-                            retryAction()
+                            leaveProgressDetails {
+                                clearSubmitBanner()
+                                retryAction()
+                            }
                         } label: {
                             Label(retryTitle, systemImage: "arrow.clockwise")
                                 .font(.caption2.weight(.semibold))
@@ -3681,7 +3680,7 @@ struct StorySessionTheaterView: View {
                     if queuedFailureCount > 0 {
                         Button {
                             StoryHaptics.selection()
-                            isPresentingRequestLog = true
+                            leaveProgressDetails { isPresentingRequestLog = true }
                         } label: {
                             Text("队列 \(queuedFailureCount)")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
@@ -3743,7 +3742,7 @@ struct StorySessionTheaterView: View {
                     Spacer(minLength: 4)
                     Button {
                         StoryHaptics.selection()
-                        isPresentingRequestLog = true
+                        leaveProgressDetails { isPresentingRequestLog = true }
                     } label: {
                         Text("查看队列")
                             .font(.caption2.weight(.semibold))
@@ -3836,6 +3835,20 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    // A fast re-preview may be ready while the previous sheet is still
+    // dismissing. Present the next sheet from the theater after that transition.
+    private func leaveProgressDetails(_ action: @escaping () -> Void) {
+        if !isShowingProgressDetails { action(); return }
+        afterFailureSheet = action
+        isShowingProgressDetails = false
+    }
+
+    private func finishFailureSheet() {
+        let action = afterFailureSheet
+        afterFailureSheet = nil
+        if isViewActive && isRouteActive { action?() }
+    }
+
     private func progressStrip(style: StoryResolvedStyle) -> some View {
         StoryTurnProgressStrip(
             store: streamingHolder.store, style: style, sessionID: session.id,
@@ -3853,7 +3866,7 @@ struct StorySessionTheaterView: View {
             onDetails: { isShowingProgressDetails = true },
             onCancel: { cancelRemoteGeneration(showBanner: true) }
         )
-        .sheet(isPresented: $isShowingProgressDetails) {
+        .sheet(isPresented: $isShowingProgressDetails, onDismiss: finishFailureSheet) {
             NavigationStack {
                 ScrollView {
                     statusBanners(style: style).padding()
@@ -4460,6 +4473,7 @@ struct StorySessionTheaterView: View {
         directorTask = nil
         directorQueue.removeAll()
         activeDirectorTarget = nil
+        afterFailureSheet = nil
         isShowingProgressDetails = false
         autoIllustratedOpeningSignatures.removeAll()
         openingAdvice = nil
@@ -9037,6 +9051,10 @@ extension StoryTurn {
 /// actual index and stable ID without copying every message on each update.
 struct StoryIndexedTurns: RandomAccessCollection {
     let turns: [StoryTurn]
+    // The last two acts share the existing bottom restoration anchor.
+    // Earlier acts stay lazy, including when the reader expands all history.
+    var history: Slice<Self> { dropLast(2) }
+    var tail: Slice<Self> { suffix(2) }
     var startIndex: Int { turns.startIndex }
     var endIndex: Int { turns.endIndex }
     subscript(index: Int) -> (offset: Int, element: StoryTurn) { (index, turns[index]) }
@@ -9116,30 +9134,36 @@ struct StoryIndexedTurns: RandomAccessCollection {
         let limit = StoryTurnFoldPolicy.normalizedLimit(foldRecentLimit)
         let oldCount = limit == 0 ? 0 : max(0, turns.count - limit)
         VStack(alignment: .leading, spacing: 20) {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            let rows = StoryIndexedTurns(turns: turns)
+            if rows.history.isEmpty {
                 header()
-                if oldCount > 0 {
-                    let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
-                        HStack {
-                            Button("全部展开") { manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id)) }.disabled(expanded == oldCount)
-                            Button("恢复折叠") { manuallyExpandedTurnIDs.removeAll() }.disabled(expanded == 0)
-                        }.buttonStyle(.bordered)
-                    }.font(.footnote).foregroundStyle(appearance.secondary)
-                }
-                ForEach(StoryIndexedTurns(turns: turns).dropLast(), id: \.element.theaterRowID) { index, turn in
-                    act(turn, folded: StoryTurnFoldPolicy.shouldFold(
-                        turnPosition: index, totalCount: turns.count, keepRecentCount: limit,
-                        isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)))
-                        .onAppear { onRowAppear(turn) }
+            } else {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    header()
+                    if oldCount > 0 {
+                        let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
+                            HStack {
+                                Button("全部展开") { manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id)) }.disabled(expanded == oldCount)
+                                Button("恢复折叠") { manuallyExpandedTurnIDs.removeAll() }.disabled(expanded == 0)
+                            }.buttonStyle(.bordered)
+                        }.font(.footnote).foregroundStyle(appearance.secondary)
+                    }
+                    ForEach(rows.history, id: \.element.theaterRowID) { index, turn in
+                        act(turn, folded: StoryTurnFoldPolicy.shouldFold(
+                            turnPosition: index, totalCount: turns.count, keepRecentCount: limit,
+                            isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)))
+                            .onAppear { onRowAppear(turn) }
+                    }
                 }
             }
-
-            // A lazy estimate can grow with a long candidate and leave every
-            // child outside the viewport when the shorter answer returns.
-            // Keep just the live act and its footer in the measured stack.
-            if let latest = turns.last { act(latest, folded: false) }
+            // Keep the transition from the previous act into the live reply
+            // measured. Losing the old row to a lazy estimate when it scrolls
+            // out of view can move the viewport by the height of an entire act.
+            ForEach(rows.tail, id: \.element.theaterRowID) { _, turn in
+                act(turn, folded: false)
+            }
             footer().id("story.theater.bottom")
         }
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9), value: manuallyExpandedTurnIDs)

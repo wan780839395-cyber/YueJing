@@ -1593,12 +1593,15 @@ extension LibraryStore {
     func attachStoryIllustration(_ result: StoryIllustrationDirector.Result, sessionID: UUID,
                                  expected: StoryTurn) throws -> StoryTurn {
         guard expected.canContinueReply, result.belongs(to: expected.narration) else { throw StoryTurnError.staleCount }
-        let updated: StoryTurn? = try StoryTurnError.protect {
-            try queue.write { db -> StoryTurn? in
+        let saved: (StoryTurn, Int)? = try StoryTurnError.protect {
+            try queue.write { db -> (StoryTurn, Int)? in
                 try Task.checkCancellation()
                 let turn = try Self.savedTurn(sessionID: sessionID, turnID: expected.id, in: db)
-                guard turn == expected, result.belongs(to: turn.narration) else { throw StoryTurnError.staleCount }
-                let changed = try StoryAutomaticRows.updatingMetadata(sessionID:sessionID, from:turn.sequence, in:db) {
+                guard turn == expected, result.belongs(to: turn.narration),
+                      let before = try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                                    arguments: [sessionID.uuidString]) else { throw StoryTurnError.staleCount }
+                let changed = try StoryAutomaticRows.updatingMetadata(sessionID: sessionID, from: turn.sequence,
+                                                                       directorTurn: turn.id, in: db) {
                     try db.execute(sql: """
                         UPDATE storyTurns SET narration=? WHERE sessionID=? AND id=?
                             AND NOT EXISTS (SELECT 1 FROM storyRecallClips WHERE turnID=storyTurns.id)
@@ -1608,11 +1611,11 @@ extension LibraryStore {
                 }
                 guard changed else { return nil }
                 try Task.checkCancellation()
-                return try Self.savedTurn(sessionID: sessionID, turnID: turn.id, in: db)
+                return (try Self.savedTurn(sessionID: sessionID, turnID: turn.id, in: db), before)
             }
         }
-        guard let updated else { throw StoryIllustrationDirector.Failure.locked }
-        StoryWorldJournal.associate(updated, with: expected, sessionID: sessionID)
+        guard let (updated, before) = saved else { throw StoryIllustrationDirector.Failure.locked }
+        StoryWorldJournal.associate(updated, with: expected, sessionID: sessionID, previousRevision: before)
         return updated
     }
 
@@ -2127,13 +2130,18 @@ extension LibraryStore {
 
     // A persona change can leave the turn ID and history revision untouched.
     // Check the same source both before spending a request and in the write transaction.
-    private static func validateStoryAnalysis(owner: StorySession, revision: Int, count: Int, in db: Database) throws {
+    private static func analysisRevision(owner: StorySession, count: Int, in db: Database) throws -> Int {
         guard owner.isSameCast(as: try StoryWorldBookOwnership.session(owner.id, in: db)),
-              try Int.fetchOne(db, sql: """
+              let revision = try Int.fetchOne(db, sql: """
                 SELECT historyRevision FROM storySessions s
                 WHERE id=? AND COALESCE((SELECT MAX(sequence) FROM storyTurns WHERE sessionID=s.id),0)=?
-                """, arguments: [owner.id.uuidString, count]) == revision
+                """, arguments: [owner.id.uuidString, count])
         else { throw StoryTurnError.staleCount }
+        return revision
+    }
+
+    private static func validateStoryAnalysis(owner: StorySession, revision: Int, count: Int, in db: Database) throws {
+        guard try analysisRevision(owner: owner, count: count, in: db) == revision else { throw StoryTurnError.staleCount }
     }
 
     func validateStoryAnalysis(owner: StorySession, revision: Int, count: Int) throws {
@@ -2836,8 +2844,15 @@ extension LibraryStore {
 
     func currentAutomaticWork(_ batch: StoryAutomaticBatch) throws -> Set<String> {
         try queue.read { db in
-            try Self.validateStoryAnalysis(owner:batch.owner, revision:batch.revision, count:batch.turn.sequence, in:db)
-            return try StoryAutomaticRows.current(batch, in:db)
+            let revision = try Self.analysisRevision(owner: batch.owner, count: batch.turn.sequence, in: db)
+            let slots = try StoryAutomaticRows.current(batch, in: db)
+            if revision == batch.revision { return slots }
+            let tip = try Self.savedTurn(sessionID: batch.sessionID, turnID: batch.turn.id, in: db)
+            guard let frame = StoryWorldJournal.latest(batch.sessionID),
+                  StoryWorldJournal.isDirectorAnnotation(tip, in: frame, sessionID: batch.sessionID,
+                                                         from: batch.revision, to: revision)
+            else { throw StoryTurnError.staleCount }
+            return slots.subtracting(batch.rules.map(\.slot))
         }
     }
 

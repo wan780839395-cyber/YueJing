@@ -210,6 +210,7 @@ struct StoryRequestLogSheet: View {
                             .background(appearance.accentSoft, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.requestLog.retry.\(failure.kind.rawValue)")
                 }
             }
         }

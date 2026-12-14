@@ -273,6 +273,49 @@ final class ReadingFlowUITests: XCTestCase {
         waitHittable(element, timeout: 1, file: file, line: line)
     }
 
+    // Crossing from the first long reply into the second should keep advancing
+    // without the jump shortcut. Returning to the menu must settle on one session.
+    @MainActor func testStoryTwoLongActsReadForwardAndReopenFromStableHub() {
+        withFixture(v1Fixture: "turnRecovery", readingPair: true) { app in
+            let scroll = self.openTurnHistory(app)
+            let first = self.turnText("前一幕的余响", in: scroll)
+            let end = scroll.buttons["story.session.backToHub"]
+            let second = self.turnText("第二幕的远帆", in: scroll)
+            for _ in 0..<2 {
+                self.earlierAct(first, in: scroll)
+                XCTAssertFalse(end.isHittable)
+                let deadline = Date().addingTimeInterval(32)
+                while !end.isHittable && Date() < deadline {
+                    let before = end.frame
+                    let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.055, dy: 0.72))
+                    let finish = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.055, dy: 0.30))
+                    start.press(forDuration: 0.05, thenDragTo: finish, withVelocity: .default, thenHoldForDuration: 0.15)
+                    let after = end.frame
+                    if !before.isEmpty && !after.isEmpty {
+                        XCTAssertLessThanOrEqual(after.minY, before.minY + 1, "向下读时被拉回旧幕")
+                    }
+                }
+                self.waitHittable(second)
+                self.waitHittable(end)
+                XCTAssertFalse(first.isHittable)
+            }
+            end.tap()
+            let sessions = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                "story.session.item.", "合成归舟人"))
+            let entry = sessions.firstMatch
+            self.waitHittable(entry)
+            self.requireGone(scroll)
+            self.requireGone(app.descendants(matching: .any)["story.sessions.loading"].firstMatch)
+            let id = entry.identifier
+            XCTAssertEqual(sessions.count, 1)
+            self.waitHittable(app.buttons[id])
+            app.buttons[id].tap()
+            self.waitHittable(second)
+            self.waitHittable(end)
+            XCTAssertFalse(first.isHittable)
+        }
+    }
+
     @MainActor func testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading() {
         withFixture(v1Fixture: "turnRecovery") { app in
             let scroll = self.openTurnHistory(app)
@@ -382,6 +425,51 @@ final class ReadingFlowUITests: XCTestCase {
                     XCTAssertFalse(scroll.buttons["story.turn.previousCandidate"].exists)
                 }
             }
+        }
+    }
+
+    // A re-preview launched from the progress sheet or the failure queue
+    // should never be hidden behind a dismissing sheet or send on its own.
+    @MainActor func testStoryFailureSheetsReopenOnePreviewBeforeSending() {
+        withFixture(v1Fixture: "turnRecovery") { app in
+            let scroll = self.openTurnHistory(app)
+            let again = scroll.buttons["story.turn.regenerate.7"]
+            self.revealForTap(again, in: scroll)
+            again.tap()
+            let interrupt = app.buttons["ui.turn.fail"]
+            for viaQueue in [false, true] {
+                self.waitHittable(interrupt)
+                interrupt.tap()
+                self.requireGone(interrupt)
+                let old = self.turnText("旧幕7的灯仍然亮着", in: scroll)
+                self.waitHittable(old)
+                let details = app.buttons["story.theater.progressStrip"]
+                self.waitHittable(details)
+                details.tap()
+                if viaQueue {
+                    let queue = app.buttons["story.session.banner.queue"]
+                    self.waitHittable(queue)
+                    queue.tap()
+                    let retry = app.buttons["story.requestLog.retry.chat"].firstMatch
+                    self.waitHittable(retry)
+                    retry.tap()
+                } else {
+                    let retry = app.buttons["story.session.banner.retry"]
+                    self.waitHittable(retry)
+                    retry.tap()
+                }
+                let send = app.buttons["story.genConfirm.send"]
+                self.waitHittable(send)
+                XCTAssertFalse(interrupt.exists)
+                send.tap()
+                self.requireGone(send)
+            }
+            let finish = app.buttons["ui.turn.finish"]
+            self.waitHittable(finish)
+            finish.tap()
+            self.waitHittable(self.turnText("归舟抵岸，灯火落定", in: scroll))
+            XCTAssertTrue(scroll.buttons["story.turn.previousCandidate"].waitForExistence(timeout: 10))
+            XCTAssertFalse(scroll.buttons["story.turn.regenerate.8"].exists)
         }
     }
 
@@ -2245,7 +2333,7 @@ final class ReadingFlowUITests: XCTestCase {
         waitHittable(element)
     }
 
-    @MainActor private func withFixture(largeText: Bool = false, v1Fixture: String? = nil, testName: String = #function,
+    @MainActor private func withFixture(largeText: Bool = false, v1Fixture: String? = nil, readingPair: Bool = false, testName: String = #function,
                                       _ run: (XCUIApplication) -> Void) {
         let orientation = XCUIDevice.shared.orientation
         XCUIDevice.shared.orientation = .portrait
@@ -2253,6 +2341,11 @@ final class ReadingFlowUITests: XCTestCase {
         let session = UUID().uuidString
         app.launchEnvironment["YUEJING_UI_TEST_SESSION"] = session
         if let v1Fixture { app.launchEnvironment["YUEJING_UI_TEST_V1"] = v1Fixture }
+        if readingPair {
+            app.launchEnvironment["YUEJING_UI_TEST_TURN_PAIR"] = "1"
+            app.launchArguments += ["-story.showThinkingChain", "YES", "-story.xiaobaix.blockRender.enabled", "YES",
+                                    "-story.image.autoGenerateEnabled", "NO", "-story.image.autoFirstPortraitEnabled", "NO"]
+        }
         if v1Fixture == "openingDirector" {
             // The temporary session UUID cannot be an existing profile. A failed
             // lookup must stop before the scheduler, even with follow-chat enabled.

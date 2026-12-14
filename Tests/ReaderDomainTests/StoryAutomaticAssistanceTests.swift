@@ -113,7 +113,7 @@ struct StoryAutomaticAssistanceTests {
     private func play(_ service: LibraryService, _ session: StorySession, count: Int,
                       text: String, probe: Probe, environment: StoryAutomaticEnvironment,
                       every interval: Int? = 1, reply: Probe.Reply = .valid, replacing: UUID? = nil,
-                      wait: Bool = true) async throws -> StoryTurn {
+                      wait: Bool = true, beforeAutomaticReply: (@Sendable () async throws -> Void)? = nil) async throws -> StoryTurn {
         var tavern = StoryTavernConfiguration()
         tavern.illustrationMode = .off
         if let interval { tavern.plugins = [StoryRecurringTaskPlugin(every:interval, enabled:true)] }
@@ -129,7 +129,9 @@ struct StoryAutomaticAssistanceTests {
             Issue.record("The automatic packet was sent through a preset worker.")
             throw CancellationError()
         }, automaticCompletion:{ config, body in
-            try await probe.respond(reply, config:config, body:body)
+            let response = try await probe.respond(reply, config:config, body:body)
+            try await beforeAutomaticReply?()
+            return response
         }) { config, body, _ in
             #expect(config.model == "author")
             await probe.story(body)
@@ -137,6 +139,78 @@ struct StoryAutomaticAssistanceTests {
         }
         if wait { _ = await service.storySummaryDrafts(sessionID:session.id) }
         return turn
+    }
+
+    private static func annotate(_ store: LibraryStore, sessionID: UUID) async throws -> StoryTurn {
+        let rows = try await store.storyTurns(sessionID: sessionID)
+        let turn = try #require(rows.last)
+        let plan = try #require(try StoryIllustrationDirector.plan(turn.narration, limit: 1))
+        let result = try plan.applying(#"[{"paragraph":1,"prompt":"a rainy ferry"}]"#)
+        return try await store.attachStoryIllustration(result, sessionID: sessionID, expected: turn)
+    }
+
+    // A finished director must not turn a successful character response into a paid retry.
+    @Test(.timeLimit(.minutes(1))) func illustrationAndAssistanceKeepBothResultsInEitherOrderAndAcrossAWait() async throws {
+        enum Timing: Sendable { case queued, inFlight, finished }
+        for timing in [Timing.queued, .inFlight, .finished] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = try await room(f)
+            let id = session.id, store = f.store
+            defer { clearFixtures(id) }
+            let probe = Probe(), env = environment(policy(1))
+            if timing == .queued { await env.scheduler.pause(true, sessionID: id) }
+            let row = try await play(f.service, session, count: 0, text: Self.arrival, probe: probe,
+                                     environment: env, every: nil, wait: timing != .queued) {
+                if timing == .inFlight { _ = try await Self.annotate(store, sessionID: id) }
+            }
+            if timing == .queued {
+                _ = try await awaitPausedStoryJob(f.service, scheduler: env.scheduler, sessionID: id, timeout: .seconds(5))
+                #expect(await probe.requests.isEmpty)
+                _ = try await Self.annotate(store, sessionID: id)
+                await env.scheduler.pause(false, sessionID: id)
+                _ = await f.service.storySummaryDrafts(sessionID: id)
+            } else if timing == .finished {
+                _ = try await Self.annotate(store, sessionID: id)
+            }
+            let reopened = try LibraryStore(root: f.managed)
+            let rows = try await reopened.storyTurns(sessionID: id)
+            #expect(rows.map(\.id) == [row.id])
+            #expect(rows.first?.narration.contains(StoryImageTagParser.tag(for: "a rainy ferry")) == true)
+            #expect(await probe.main.count == 1)
+            let calls = await probe.requests
+            #expect(calls.count == 1 && calls.first?.purposes == [.people, .world])
+            let log = await env.scheduler.snapshot(sessionID: id, turn: 1)
+            #expect(log.textAttempts == 1 && log.entries.first?.phase == .succeeded)
+            let reader = LibraryService(store: reopened)
+            #expect(try await reader.pendingStoryAssistance(sessionID: id).isEmpty)
+            let cast = StoryCharacterVisualStore.load(sessionID: id)
+            #expect(cast.first { $0.name == "林月" }?.dossier.likes == "桃花酥")
+            let frame = try #require(StoryWorldJournal.latest(id))
+            #expect(frame.state.lastInferredTurn == 1 && Set(frame.assists) == [.world, .people])
+        }
+    }
+
+    // A second edit, even one that retains the image tag, invalidates the original packet.
+    @Test func editingAnIllustratedTurnStillRejectsTheEarlierResponse() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await room(f)
+        let id = session.id, store = f.store
+        defer { clearFixtures(id) }
+        let probe = Probe(), env = environment(policy(1))
+        try await play(f.service, session, count: 0, text: Self.arrival, probe: probe, environment: env, every: nil) {
+            let saved = try await Self.annotate(store, sessionID: id)
+            _ = try await store.editStoryTurn(sessionID: id, turnID: saved.id, action: nil,
+                                               narration: saved.narration + "\n潮水退去。", expected: saved)
+        }
+        let rows = try await store.storyTurns(sessionID: id)
+        #expect(rows.count == 1 && rows.first?.narration.hasSuffix("潮水退去。") == true)
+        #expect(await probe.requests.count == 1)
+        #expect(await probe.main.count == 1)
+        let cast = StoryCharacterVisualStore.load(sessionID: id)
+        #expect(!cast.contains { $0.dossier.likes == "桃花酥" })
+        #expect(StoryWorldJournal.latest(id)?.state.lastInferredTurn != 1)
     }
 
     @Test func oneSavedTurnOneCombinedRequestAndThreeSeparateReceipts() async throws {

@@ -78,7 +78,7 @@ struct StoryAutomaticPlanner: Sendable {
     }
 
     func next(_ primary: StoryAutomaticTicket, open: Set<String>) async throws -> StoryAutomaticRequest {
-        try await store.validateStoryAnalysis(owner:batch.owner, revision:batch.revision, count:batch.turn.sequence)
+        guard try await store.currentAutomaticWork(batch).contains(primary.slot) else { throw StoryTaskProblem.changed }
         try Task.checkCancellation()
         let mainIsStage = primary.kind == .memory
         let stageTicket = batch.tickets.first { open.contains($0.slot) && $0.kind == .memory }
