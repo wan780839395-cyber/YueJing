@@ -1338,6 +1338,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let reply: CheckedContinuation<String, Error>
     }
     private var commandCall: CommandCall?
+    private var presentedOriginalDocument: String?
+    private weak var settingsObserver: StoryPluginFormModel?
+    private var observedDocument: String?
+    private var settingsCall: CommandCall?
+    private var settingsRejected = false
     // A history-only or scriptless request also locks the command sheet,
     // even though it has no virtual-generation eligibility or workspace.
     private var commandGenerationID: UUID?
@@ -6805,8 +6810,6 @@ extension StoryPersistentWebHost {
 
     // MARK: - Native projection of the active extension form
 
-    private var presentedOriginalDocument: String?
-
     fileprivate func updateOriginalPanelVisibility() {
         guard isPageLoaded, isInteractivePresented, workspace == nil else { return }
         if webView.isHidden {
@@ -6827,11 +6830,6 @@ extension StoryPersistentWebHost {
         let name = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(id)
         runScriptIgnoringResult("window.__yjRuntime?.revealSettings?.(" + name + ");")
     }
-
-    private weak var settingsObserver: StoryPluginFormModel?
-    private var observedDocument: String?
-    private var settingsCall: CommandCall?
-    private var settingsRejected = false
 
     func observePluginSettings(_ model: StoryPluginFormModel, owner: StoryPluginFileExport) -> String? {
         guard interactiveFiles === owner else { return nil }
