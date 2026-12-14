@@ -23,7 +23,7 @@ struct StoryAutomaticAssistanceTests {
             let fillIDs: [String]
         }
 
-        enum Reply: Sendable { case valid, badStage, badPeople, firstPersonOnly, badWorld, refusal, interrupted }
+        enum Reply: Sendable { case valid, firstCast, revealCast, fakeCast, badStage, badPeople, firstPersonOnly, badWorld, refusal, interrupted }
         private(set) var requests: [Request] = []
         private(set) var main: [String] = []
         func story(_ body: Data) { main.append(String(decoding:body, as:UTF8.self)) }
@@ -42,7 +42,7 @@ struct StoryAutomaticAssistanceTests {
             let hasWorld = scene["activity"] != nil
             var purposes = Set<StoryTaskKind>()
             if hasStage { purposes.insert(.memory) }
-            if !people.isEmpty { purposes.insert(.people) }
+            if !people.isEmpty || scene["knownCast"] != nil { purposes.insert(.people) }
             if hasWorld { purposes.insert(.world) }
             requests.append(.init(model:config.model, input:input, instruction:instruction, purposes:purposes, fillIDs:people))
             if choice == .refusal { throw StoryModelTransportError.http(429) }
@@ -58,6 +58,29 @@ struct StoryAutomaticAssistanceTests {
                 else {
                     let answered = choice == .firstPersonOnly ? Array(people.prefix(1)) : people
                     reply["people"] = answered.map { ["id":$0, "fields":["likes":"桃花酥"]] as [String:Any] }
+                }
+            }
+            if scene["knownCast"] != nil {
+                let visitors: [String:Any] = ["kind":"group", "present":true, "name":"旅客", "evidence":"桥下等船的旅客"]
+                switch choice {
+                case .firstCast:
+                    let person: [String:Any] = ["kind":"person", "name":"撑篙客", "present":true, "named":false,
+                        "evidence":"撑篙客是二十六岁的女子，左颊有梨涡",
+                        "fields":["face":"梨涡", "likes":"赏花", "age":"二十六岁", "gender":"女", "species":"虚构种族"]]
+                    reply["cast"] = [person, visitors]
+                case .revealCast:
+                    let roster = try #require(scene["knownCast"] as? [[String:Any]])
+                    let owner = try #require(roster.first { ($0["mentions"] as? [String])?.contains("撑篙客") == true })
+                    let id = try #require(owner["id"] as? String)
+                    let person: [String:Any] = ["id": id, "kind":"person", "name":"程雪", "aliases":["撑篙客"], "named":true,
+                        "present":true, "evidence":"程雪（撑篙客）", "fields":["likes":"改写旧喜好"]]
+                    reply["cast"] = [person]
+                case .fakeCast:
+                    let bogus: [String:Any] = ["id": UUID().uuidString, "kind":"person", "name":"撑篙客",
+                        "present":true, "evidence":"撑篙客是二十六岁的女子"]
+                    let absent: [String:Any] = ["kind":"person", "name":"江甫", "present":true, "evidence":"江甫归来"]
+                    reply["cast"] = [bogus, absent]
+                default: reply["cast"] = [String]()
                 }
             }
             if hasWorld {
@@ -77,6 +100,11 @@ struct StoryAutomaticAssistanceTests {
         StoryWorldJournal.clear(id)
         StoryCharacterVisualStore.clear(sessionID:id)
         StoryContinuityLedgerStore.clear(sessionID:id)
+    }
+
+    private func emptyFerry(_ fixture: EPUBLibraryFixture) async throws -> StorySession {
+        try await fixture.service.startStory(book:nil, roleKind:.original, roleName:"访客", premise:"",
+                                             profile:.init(), title:"渡口")
     }
 
     private func room(_ fixture: EPUBLibraryFixture, pure: Bool = false) async throws -> StorySession {
@@ -139,6 +167,125 @@ struct StoryAutomaticAssistanceTests {
         }
         if wait { _ = await service.storySummaryDrafts(sessionID:session.id) }
         return turn
+    }
+
+    private static let ferry = """
+    撑篙客是二十六岁的女子，左颊有梨涡。桥下等船的旅客望了过来。
+    <summary>时空与在场：晨间，旧埠，在场人物为访客（玩家）、撑篙客、桥下等船的旅客。</summary>
+    """
+    private static let reveal = """
+    程雪（撑篙客）报了名字。岸上的众人挥手。
+    <summary>在场角色：访客（玩家）、程雪（撑篙客）、岸上的众人。</summary>
+    """
+
+    private static func portrait(_ actor: StoryCharacterVisualSheet, sessionID: UUID, directory: URL,
+                                 automatic: Bool) async throws -> StoryCharacterVisualSheet {
+        if automatic {
+            _ = try StoryCharacterVisualStore.prepareFirstPortraits(sessionID: sessionID, changedIDs: [actor.id], turn: 1)
+        }
+        let current = try #require(StoryCharacterVisualStore.load(sessionID: sessionID).first { $0.id == actor.id })
+        let pixels = try EPUBTestSupport.pngData(width: 12, height: 14)
+        let response = try JSONSerialization.data(withJSONObject: ["data": [["b64_json": pixels.base64EncodedString()]]])
+        let endpoint = try #require(URL(string:"https://fixture.invalid/v1/images/generations"))
+        let delivery = try await StoryImageGenerator.generateCharacterPortrait(
+            for: current, stylePrompt: "春日", configuration: .init(endpoint: endpoint, model: "offline"),
+            sessionID: sessionID, effectiveTurnIndex: 1, directory: directory, automatic: automatic, fetch: { request in
+                #expect(request.httpMethod == "POST")
+                return response
+            })
+        #expect(try Data(contentsOf: URL(fileURLWithPath: delivery.savedPath)) == pixels)
+        return delivery.updatedSheet
+    }
+
+    // A first meeting without any person ID can share one paid slot with stage analysis.
+    // Revealing a name after reopening must preserve the same portrait and public history.
+    @Test func castReviewSharesTheFirstRequestAndKeepsOnePortraitThroughANameReveal() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await emptyFerry(f), id = session.id
+        defer { clearFixtures(id) }
+        let probe = Probe(), env = environment(policy(1))
+        try await play(f.service, session, count: 0, text: Self.ferry, probe: probe, environment: env, reply: .firstCast)
+        let first = try #require(await probe.requests.first)
+        #expect(first.purposes == [.people, .memory] && first.fillIDs.isEmpty)
+        #expect(first.instruction.contains("顶层 cast") && first.input.contains("桥下等船的旅客"))
+        #expect(first.input.components(separatedBy: "左颊有梨涡").count == 2)
+        #expect(try await f.service.pendingStoryAssistance(sessionID: id).isEmpty)
+        let introduced = StoryCharacterVisualStore.load(sessionID: id).filter { !$0.isProtagonist }
+        #expect(introduced.map(\.name) == ["撑篙客"])
+        let actor = try #require(introduced.first)
+        #expect(actor.provisionalName == actor.name && actor.dossier.firstSeenTurn == 1)
+        #expect(actor.hasPortraitBasics() && actor.dossier.age == "二十六岁" && actor.dossier.gender == "女")
+        #expect(actor.dossier.species.isEmpty && actor.dossier.likes == "赏花")
+        let saved = try await Self.portrait(actor, sessionID: id, directory: f.managed, automatic: true)
+        let photo = try #require(saved.portraitDisplayPath)
+        let reader = LibraryService(store: try LibraryStore(root: f.managed))
+        try await play(reader, session, count: 1, text: Self.reveal, probe: probe, environment: env,
+                       every: nil, reply: .revealCast)
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.people])
+        #expect(calls.last?.input.contains(actor.id.uuidString) == true)
+        let people = StoryCharacterVisualStore.load(sessionID: id).filter { !$0.isProtagonist }
+        #expect(people.map(\.id) == [actor.id])
+        let person = try #require(people.first)
+        #expect(person.name == "程雪" && person.aliases.contains("撑篙客") && person.provisionalName == nil)
+        #expect(person.dossier.likes == "赏花" && person.dossier.firstSeenTurn == 1)
+        #expect(person.portraitDisplayPath == photo && !person.canStartFirstPortrait)
+        let present = try #require(StoryWorldJournal.latest(id)?.state.present)
+        #expect(present.contains("程雪") && !present.contains("岸上的众人"))
+        #expect(try await reader.pendingStoryAssistance(sessionID: id).isEmpty)
+        #expect(await probe.main.count == 2)
+    }
+
+    // A fabricated link is never evidence. Neither a new turn nor a cold load
+    // authorizes buying another census for that old scene.
+    @Test func castReviewRejectsInventedLinksAndKeepsThePureAndDisabledPathsSilent() async throws {
+        enum Mode { case invalid, pure, disabled, lean }
+        for mode in [Mode.invalid, .pure, .disabled, .lean] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = mode == .pure ? try await room(f, pure: true) : try await emptyFerry(f)
+            let id = session.id
+            defer { clearFixtures(id) }
+            let probe = Probe()
+            let env = environment(policy(1, enabled: mode != .disabled), strategy: mode == .lean ? .lean : .balanced)
+            try await play(f.service, session, count: 0, text: Self.ferry, probe: probe,
+                           environment: env, every: nil, reply: .fakeCast)
+            let calls = await probe.requests
+            #expect(calls.count == (mode == .invalid ? 1 : 0))
+            if mode == .invalid {
+                #expect(StoryCharacterVisualStore.load(sessionID: id).allSatisfy { $0.isProtagonist })
+                #expect(try await f.service.pendingStoryAssistance(sessionID: id).map(\.kind) == [.people])
+                try await play(f.service, session, count: 1, text: "潮水渐退，天光大亮。", probe: probe, environment: env, every: nil)
+                #expect(await probe.requests.count == 1)
+                #expect(try await f.service.pendingStoryAssistance(sessionID: id).isEmpty)
+            }
+        }
+    }
+
+    // A generated photo may arrive before the companion's hobbies. Manual
+    // replacements still invalidate the outstanding review on that character.
+    @Test func portraitAndAutomaticIntroductionCheckTheSourceOfAnInterveningPhoto() async throws {
+        for automatic in [true, false] {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            let session = try await room(f), id = session.id, directory = f.managed
+            defer { clearFixtures(id) }
+            let probe = Probe(), env = environment(policy(1))
+            let arrival = """
+            林月踏入渡口。
+            <scene>{"present":["林月"],"people":[{"name":"林月","age":26,"gender":"女","face":"圆脸"}]}</scene>
+            """
+            try await play(f.service, session, count: 0, text: arrival, probe: probe, environment: env, every: nil) {
+                let actor = try #require(StoryCharacterVisualStore.load(sessionID:id).first { $0.name == "林月" })
+                _ = try await Self.portrait(actor, sessionID: id, directory: directory, automatic: automatic)
+            }
+            let actor = try #require(StoryCharacterVisualStore.load(sessionID:id).first { $0.name == "林月" })
+            #expect(actor.portraitDisplayPath != nil)
+            #expect(actor.dossier.likes == (automatic ? "桃花酥" : ""))
+            #expect(try await f.service.pendingStoryAssistance(sessionID: id).isEmpty == automatic)
+            #expect(await probe.requests.count == 1)
+        }
     }
 
     private static func annotate(_ store: LibraryStore, sessionID: UUID) async throws -> StoryTurn {

@@ -45,12 +45,20 @@ enum StorySceneCast {
         var portraitIDs = Set<UUID>()
     }
 
+    static func firstMention(_ terms: [String], in prose: String) -> Int? {
+        terms.compactMap { term -> Int? in
+            guard !term.isEmpty, let match = prose.range(of: term, options: .literal) else { return nil }
+            return prose.utf8.distance(from: prose.startIndex, to: match.lowerBound)
+        }.min()
+    }
+
     static func apply(_ stage: StorySceneRecorder.Result, to original: [StoryCharacterVisualSheet],
                       turn: Int, settings: StoryWorldSettings, session: StorySession? = nil) -> Delta {
         var result = Delta(sheets: original)
         guard settings.enabled, settings.people || settings.visualContinuity else { return result }
         guard !stage.changes.isEmpty || stage.present != nil else { return result }
         var sheets = session.map { StoryPeople.project(session: $0, sheets: original) } ?? original
+        let prose = stage.paragraphs.joined(separator: "\n")
         var changedBodies = [UUID: Int]()
         let hiddenNames = Set(original.filter { !$0.dossier.isKnown }.flatMap { [$0.name] + $0.aliases }.map(StoryPeople.key))
         if settings.people, let present = stage.present {
@@ -120,6 +128,7 @@ enum StorySceneCast {
             StoryPeople.apply(action, to: &sheets)
             guard let index = StoryPeople.uniqueIndex(id: id, name: change.name, in: sheets) else { continue }
             var current = sheets[index]
+            if before == nil { current.firstSeenOffset = firstMention([current.name] + current.aliases, in: prose) }
             if let identityKey { current.sceneIdentityKey = identityKey }
             if settings.visualContinuity {
                 current.appearanceTokens = StoryAppearance.updating(current.appearanceTokens, with: change.appearance, dossier: current.dossier)

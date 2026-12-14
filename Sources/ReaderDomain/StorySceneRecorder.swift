@@ -39,6 +39,10 @@ enum StorySceneRecorder {
     struct Result: Codable, Equatable, Sendable {
         var time = "", location = "", weather = "", summary = "", snapshot = "", closing = ""
         var present: [String]?
+        /// Public mentions awaiting the authorized people assessment. A
+        /// phrase or aside is never itself a new record in the hand.
+        var castHints: [String]?
+        var castWithheld: Bool?
         var items: [String]?
         var elapsed = 0
         var changes: [Person] = []
@@ -96,6 +100,7 @@ enum StorySceneRecorder {
             "vars": extraction.pluginVariables ? variables : [:], "tags": extraction.names,
             "excluded": Array(excluding), "summaries": extraction.presetSummaries,
             "labels": extraction.fieldMap, "paths": extraction.pathMap, "narration": extraction.narration,
+            "reviewCast": settings.people && settings.automaticPeople && settings.strategy != .lean,
             "names": try JSONSerialization.jsonObject(with: JSONEncoder().encode(names)),
             "calendar": ["year": settings.daysPerYear, "month": settings.daysPerMonth, "day": settings.hoursPerDay]
         ]
@@ -501,14 +506,14 @@ enum StorySceneRecorder {
         const plain = [];
         let last = "";
         for (const part of parts) {
-            const match = part.match(/^(时间|当前时间|时间\/天气|天气|地点|精确地点|当前地点|在场|在场人物|人物|在场角色)\s*[:：]\s*(.+)$/);
+            const match = part.replace(/^(在场人物|在场角色|出场人物)\s*(?:为|有|是)\s*[:：]?\s*/,"在场人物：").match(/^(时间|当前时间|时间\/天气|天气|地点|精确地点|当前地点|在场|在场人物|人物|在场角色)\s*[:：]\s*(.+)$/);
             if (match) {
                 last = match[1] === "人物" ? "present" : match[1] === "时间/天气" ? "time" : lookup(match[1]);
                 target[last] = clean(match[2].replace(/。$/,""));
             } else if (last === "present") target.present += "、"+part.replace(/。$/,"");
             else plain.push(part);
         }
-        if (plain.length && /(?:年|月|日|时|刻|清晨|早晨|夜|晚|午|黄昏|黎明|\d+:\d+)/.test(plain[0])) {
+        if (plain.length && /(?:年|月|日|时|刻|晨|夜|晚|午|黄昏|黎明|\d+:\d+)/.test(plain[0])) {
             target.time ||= plain.shift();
         }
         if (plain.length && /^(?:晴|阴|雨|雪|雾|多云|微风|小雨|大雨|风雪)/.test(plain[0])) target.weather ||= plain.shift();
@@ -550,8 +555,26 @@ enum StorySceneRecorder {
             } else if (validName(name)) peopleRows.push({origin,raw,name,terms});
         }
     }
+    if (hiddenPeople.size) result.castWithheld = true;
     if (all.present != null) {
-        const list = items(all.present).map(clean).map(v=>clean(v.replace(/[（(][^）)]*[）)]/g,"").replace(/。$/,""))).filter(v=>validName(v) && !hiddenPeople.has(key(v)));
+        const list = [];
+        const review = input.reviewCast && !own(plugin,"present");
+        const stated = new Set(peopleRows.flatMap(row=>row.terms));
+        for (const raw of items(all.present)) {
+            const clue = clean(raw.replace(/。$/,""));
+            const name = clean(clue.replace(/[（(][^）)]*[）)]/g,""));
+            if (!validName(name) || hiddenPeople.has(key(name))) continue;
+            // A literal name explicitly listed as a structured value and
+            // attested in the prose remains usable by immediate plugin events.
+            const named = Array.isArray(all.present) && clue===name && result.paragraphs.some(p=>p.includes(name));
+            if (review && !named && !aliases.has(key(name)) && !stated.has(key(name))) {
+                if (clue && !Array.from(hiddenPeople).some(term=>key(clue).includes(term))) {
+                    (result.castHints ||= []).push(clue);
+                }
+                continue;
+            }
+            list.push(name);
+        }
         if (list.length || (Array.isArray(all.present) && !all.present.length) || /^(?:无|无人|空|none|nobody)$/i.test(text(all.present))) result.present = unique(list);
     }
     const listed = new Map((result.present || []).map(name=>[key(name),name]));

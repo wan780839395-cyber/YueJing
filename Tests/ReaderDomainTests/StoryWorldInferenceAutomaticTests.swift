@@ -39,6 +39,54 @@ struct StoryWorldInferenceAutomaticTests {
             frame: frame, turn: turn, revision: 0, sheets: cast)
     }
 
+    @Test func castEvidenceRetainsSourceOrderAndDoesNotMergeSharedTitlesOrOldPhotos() throws {
+        let prose = "顾荷（引路人）先到，段竹（引路人）随后现身。"
+        var frame = scene(0, after: scene(0))
+        frame.stage.paragraphs = [prose]
+        frame.stage.castHints = ["顾荷（引路人）", "段竹（引路人）"]
+        let request = try prepare(frame, [])
+        let answer = """
+        {"cast":[
+            {"name":"段竹","named":true,"present":true,"aliases":["引路人"],"kind":"person","evidence":"段竹（引路人）"},
+            {"name":"顾荷","named":true,"present":true,"aliases":["引路人"],"kind":"person","evidence":"顾荷（引路人）"}
+        ]}
+        """
+        let result = try StoryWorldInference.mergeAutomatic(answer, for: request, frame: &frame, current: [])
+        let sheets = result.delta.sheets
+        #expect(Set(sheets.map(\.name)) == ["顾荷", "段竹"])
+        #expect(StoryPeople.uniqueIndex(name:"引路人", in:sheets) == nil)
+        let first = try #require(sheets.first { $0.name == "顾荷" }?.firstSeenOffset)
+        let last = try #require(sheets.first { $0.name == "段竹" }?.firstSeenOffset)
+        #expect(first == 0 && last > first)
+        var titled = actor("引路人")
+        titled.referenceImagePath = "first.png"
+        var named = actor("顾荷")
+        named.referenceImagePath = "second.png"
+        var locked = actor("卖茶人")
+        locked.provisionalName = locked.name
+        locked.dossier.setLocked(true, for: .identity)
+        var concealed = actor("老船工")
+        concealed.dossier.isKnown = false
+        let old = [titled, named, locked, concealed]
+        var later = scene(0, after: frame)
+        later.stage.castHints = ["顾荷（引路人）", "童若（卖茶人）", "老船工", "人群"]
+        let next = try prepare(later, Array(old.dropLast()))
+        let conflict = """
+        {"cast":[
+            {"name":"顾荷","named":true,"present":true,"aliases":["引路人"],"kind":"person","evidence":"顾荷（引路人）"},
+            {"name":"童若","named":true,"present":true,"aliases":["卖茶人"],"kind":"person","evidence":"童若（卖茶人）"},
+            {"name":"老船工","present":true,"kind":"person","evidence":"老船工"},
+            {"kind":"group","evidence":"人群"}
+        ]}
+        """
+        let resolved = try StoryWorldInference.mergeAutomatic(conflict, for: next, frame: &later, current: old)
+        #expect(resolved.delta.sheets.map(\.id) == old.map(\.id))
+        #expect(resolved.delta.sheets.map(\.referenceImagePath) == old.map(\.referenceImagePath))
+        #expect(resolved.delta.sheets.map(\.name) == old.map(\.name))
+        #expect(resolved.delta.sheets.allSatisfy { $0.aliases.isEmpty })
+        #expect(resolved.delta.portraitIDs.isEmpty)
+    }
+
     @Test func deferredIntroductionsUseCurrentAttendanceAndOnlyUnfilledPublicFacts() throws {
         let frame = scene(0, after: scene(0))
         let waiting = actor("晴岚")

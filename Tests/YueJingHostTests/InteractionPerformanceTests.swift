@@ -101,6 +101,63 @@ struct InteractionPerformanceTests {
         #expect(old.books.first?.lastReadAt == nil)
     }
 
+    // This is the session worker used by the theater. Notifications can
+    // overlap a slow response or arrive again after a player edits a sheet.
+    @Test func portraitQueueKeepsAppearanceOrderAcrossFailureAndOverlappingEdits() async throws {
+        func person(_ name: String, _ first: Int) -> StoryCharacterVisualSheet {
+            var value = StoryCharacterVisualSheet(name: name)
+            value.dossier.firstSeenTurn = first
+            return value
+        }
+        let queue = StoryFirstPortraitQueue()
+        let early = person("摆渡人", 1)
+        var next = person("商人", 3), companion = person("船工", 3)
+        next.firstSeenOffset = 0
+        companion.firstSeenOffset = 24
+        let later = person("画师", 4)
+        var sequence: [String] = []
+        var running = false
+        let task = queue.enqueue([later, early, companion, next]) { sheet in
+            #expect(!running)
+            running = true
+            defer { running = false }
+            sequence.append(sheet.name)
+            if sheet.id == early.id {
+                #expect(queue.contains(next.id))
+                var edited = next
+                edited.name = "行商"
+                queue.enqueue([early, edited, companion]) { _ in Issue.record("Second worker started") }
+                await Task.yield()
+                return // first job ended without a saved portrait
+            }
+            await Task.yield()
+        }
+        await task.value
+        #expect(sequence == ["摆渡人", "行商", "船工", "画师"])
+        #expect(!queue.contains(next.id))
+        let stopped = queue.enqueue([early, later]) { _ in Issue.record("Cancelled session resumed") }
+        queue.cancel()
+        await stopped.value
+        #expect(!queue.contains(later.id))
+    }
+
+    @Test func handFanFollowsActualTravelAndReversalWithoutProjectingAnotherCard() {
+        func drag(_ x: CGFloat, _ y: CGFloat = 0) -> StoryHandFanPosition {
+            .init(start: 3, count: 12, step: 80, translation: CGSize(width: x, height: y))
+        }
+        for distance in stride(from: -480, through: 240, by: 1) {
+            let value = drag(CGFloat(distance))
+            #expect(abs((3 - value.center) * 80 - CGFloat(distance)) < 0.001)
+            #expect(value.index == Int(value.center.rounded()))
+        }
+        #expect(drag(-33).index == 3 && drag(-51).index == 4)
+        #expect(drag(-285).index == 7 && drag(-85).index == 4)
+        #expect(drag(650).index == 0 && drag(-940).index == 11)
+        #expect(drag(-42, -95).drawsCard && drag(-42, -95).index == 3)
+        #expect(!drag(60, 135).drawsCard && drag(60, 135).index == 3)
+        #expect(!drag(105, -70).drawsCard && drag(105, -70).index == 2)
+    }
+
     @Test func indexedStoryTurnsPreservePositionsAndStableIDsWhenHistoryChanges() {
         let turns = [2, 5, 8].map {
             StoryTurn(id: UUID(), sequence: $0, action: "go", narration: "story")

@@ -156,6 +156,7 @@ extension StoryAutomaticPlanner {
                 try packet.verifyScene(environment:environment, fallback:fallback)
                 let outcome = try await store.finishAutomaticWorld(request, reply:raw, readSettings:environment.settings, batch:batch)
                 completed.formUnion(outcome.completedPeople.map(StoryAutomaticTicket.person))
+                if outcome.castReviewed { completed.insert(StoryAutomaticTicket.cast) }
                 if outcome.worldComplete { completed.insert("world") }
                 saved = !outcome.applied.isEmpty
             } catch { failure = error }

@@ -1123,6 +1123,44 @@ final class ReadingFlowUITests: XCTestCase {
         }
     }
 
+    @MainActor func testStoryHandFanTravelsToOneCardThenBackAndDrawsTheIndicatedPerson() {
+        withFixture(v1Fixture: "legacyHand") { app in
+            openHandFixtureStory(app)
+            let orb = app.buttons["story.floatingOrb.button"]
+            let open = app.buttons["story.floatingOrb.characterDeck"]
+            let draw = app.buttons["story.handDeck.drawFocused"]
+            waitHittable(orb)
+            orb.tap()
+            waitHittable(open)
+            open.tap()
+            waitHittable(draw)
+            @MainActor func expectIndex(_ index: Int) {
+                let value = NSPredicate(format: "value CONTAINS %@", "第 \(index) 张，共 3 张")
+                XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: value, object: draw)], timeout: 10), .completed)
+            }
+            @MainActor func drag(_ dx: CGFloat, _ dy: CGFloat) {
+                let center = draw.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                let start = center.withOffset(CGVector(dx: app.frame.midX - draw.frame.midX, dy: 165))
+                start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: dx, dy: dy)),
+                            withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            expectIndex(1)
+            drag(-78, 0)
+            expectIndex(2)
+            drag(78, 0)
+            expectIndex(1)
+            drag(-78, 0)
+            expectIndex(2)
+            drag(5, -110)
+            let flip = app.buttons["story.handDeck.flipDrawn"]
+            waitHittable(flip)
+            flip.tap()
+            let back = app.descendants(matching: .any)["story.handDeck.back"]
+            waitHittable(back)
+            XCTAssertTrue(back.label.contains("桥边旧识"))
+        }
+    }
+
     @MainActor func testStoryLegacyHandShowsUnclassifiedCardsAndRemembersCommonChoice() {
         withFixture(v1Fixture: "legacyHand") { app in
             openHandFixtureStory(app)

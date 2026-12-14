@@ -159,6 +159,9 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     public var bodyIdentity: UUID?
     var lastBodyEvidence: String?
     var sceneIdentityKey: String?
+    var provisionalName: String?
+    /// Byte position in the original public scene, independent of the card display order.
+    public internal(set) var firstSeenOffset: Int?
     /// Core recognizable identity (ethnicity/face/hair/eyes/permanent marks). Always kept consistent across scenes.
     public var appearanceTokens: String
     /// Current standing outfit; yields automatically when the scene prompt explicitly describes a different outfit or damage.
@@ -248,6 +251,8 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         bodyIdentity = try c.decodeIfPresent(UUID.self, forKey: .bodyIdentity)
         lastBodyEvidence = try c.decodeIfPresent(String.self, forKey: .lastBodyEvidence)
         sceneIdentityKey = try c.decodeIfPresent(String.self, forKey: .sceneIdentityKey)
+        provisionalName = try c.decodeIfPresent(String.self, forKey: .provisionalName)
+        firstSeenOffset = try c.decodeIfPresent(Int.self, forKey: .firstSeenOffset)
     }
 
     public func hasPortraitBasics(profile: StoryCharacterProfile? = nil) -> Bool {
@@ -479,9 +484,11 @@ public enum StoryCharacterVisualStore {
 
     public static func portraitCandidates(sessionID: UUID, profile: StoryCharacterProfile?,
                                           stylePreset: StoryImageStylePreset?, pendingOnly: Bool = true,
+                                          targetIDs: Set<UUID>? = nil,
                                           defaults: UserDefaults = .standard) -> [StoryCharacterVisualSheet] {
         lock.withLock {
             load(sessionID: sessionID, defaults: defaults).filter { sheet in
+                if let targetIDs, !targetIDs.contains(sheet.id) { return false }
                 let key = PortraitKey(session: sessionID, character: sheet.id)
                 if let active = reservations.active[key] {
                     if !sheet.isActivePortraitOwner(profile: profile) ||
@@ -608,7 +615,7 @@ public enum StoryCharacterVisualStore {
     static func finishPortrait(_ sheet: StoryCharacterVisualSheet, sessionID: UUID, profile: StoryCharacterProfile?,
                                stylePreset: StoryImageStylePreset?, wasStored: Bool, path: String, turn: Int,
                                method: StoryPortraitMethod = .redesign, prompt: String? = nil,
-                               receipt: StoryImageReferenceReceipt? = nil, asCandidate: Bool = false,
+                               receipt: StoryImageReferenceReceipt? = nil, asCandidate: Bool = false, automatic: Bool = false,
                                defaults: UserDefaults) throws -> StoryCharacterVisualSheet {
         try lock.withLock {
             try Task.checkCancellation()
@@ -619,7 +626,8 @@ public enum StoryCharacterVisualStore {
             var latest = index.map { list[$0] } ?? sheet
             let version = StoryPortraitVersion(path: path, bodyID: sheet.bodyIdentity, turn: max(turn, latest.effectiveTurnIndex),
                                                method: method, prompt: prompt, referenceReceipt: receipt,
-                                               fingerprint: sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset))
+                                               fingerprint: sheet.majorPortraitFingerprint(profile: profile, stylePreset: stylePreset),
+                                               automatic: automatic ? true : nil)
             if asCandidate {
                 latest.portrait.candidate = version
                 latest.portrait.firstRequest = .manualOnly
@@ -764,6 +772,7 @@ public enum StoryCharacterVisualStore {
             let key = storageKey(for: sessionID)
             var list = try editableList(sessionID: sessionID, defaults: defaults)
             var clean = replacement
+            if clean.name != expected?.name { clean.provisionalName = nil }
             clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.name.isEmpty else { throw EditFailure.invalidName }
             let index = list.firstIndex { $0.id == clean.id }

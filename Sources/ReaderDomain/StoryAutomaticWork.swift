@@ -147,9 +147,12 @@ struct StoryAutomaticTicket: Equatable, Sendable {
         (kind == .world || kind == .people) && status.isFailure
     }
 
+    // The current scene can have public mentions before it has a person
+    // ID. Its evidence expires with the scene, unlike a known person's gaps.
+    static let cast = "scene.cast"
     static func person(_ id: UUID) -> String { "person." + id.uuidString }
     var personID: UUID? { slot.hasPrefix("person.") ? UUID(uuidString: String(slot.dropFirst(7))) : nil }
-    var kind: StoryTaskKind { slot == "world" ? .world : personID == nil ? .memory : .people }
+    var kind: StoryTaskKind { slot == "world" ? .world : (slot == Self.cast || personID != nil ? .people : .memory) }
 
     // A fresh, unattempted need gets a turn ahead of a previously attempted one.
     // A failure cannot indefinitely consume the next allowance ahead of older work.
@@ -196,6 +199,7 @@ struct StoryAutomaticBatch: Sendable {
         }
         for job in work {
             if job.purposes.contains(.world) { wanted.insert("world") }
+            if job.reviewCast { wanted.insert(StoryAutomaticTicket.cast) }
             wanted.formUnion(job.targets.map(StoryAutomaticTicket.person))
         }
         let tickets = wanted.map { slot in

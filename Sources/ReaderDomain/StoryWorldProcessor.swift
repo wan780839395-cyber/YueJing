@@ -31,6 +31,8 @@ enum StoryWorldProcessor {
         if manual.contains("keyItems") { stage.items = anchor.keyItems }
         if manual.contains("presentCharacters") {
             stage.present = anchor.presentCharacters
+            stage.castHints = nil
+            stage.castWithheld = true
             stage.changes = stage.changes.compactMap { entry in
                 var update = entry
                 guard update.fields.removeValue(forKey: "presence") != nil else { return update }

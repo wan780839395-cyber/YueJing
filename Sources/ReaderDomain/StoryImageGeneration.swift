@@ -291,10 +291,10 @@ public enum StoryImageGenerator {
                                 onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                                 fetch: Fetch? = nil) async throws -> Data {
         if let fetch {
-            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch).imageData
+            return try await perform(prompt: prompt, configuration: configuration, fetch: fetch, save: { $0.imageData })
         }
         return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange) {
-            try await perform(prompt: prompt, configuration: configuration, fetch: nil).imageData
+            try await perform(prompt: prompt, configuration: configuration, fetch: nil, save: { $0.imageData })
         }
     }
 
@@ -343,7 +343,7 @@ public enum StoryImageGenerator {
                                      labels: referenceLabels, allowTextFallback: allowTextFallback,
                                      automatic: automatic, sessionID: sessionID, turn: turn,
                                      onQueueStateChange: onQueueStateChange,
-                                     admissionCheck: admissionCheck ?? preflight, sourceCheck: sourceCheck, beforeSend: preflight)
+                                     admissionCheck: admissionCheck ?? preflight, sourceCheck: sourceCheck, beforeSend: preflight, save: { $0 })
         }
         if fetch != nil || sessionID != nil { return try await operation() }
         return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange, operation)
@@ -408,7 +408,9 @@ public enum StoryImageGenerator {
                                                 onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                                                 onSubmission: (@Sendable () async -> Void)? = nil,
                                                 sourceCheck: (@Sendable () async throws -> Void)? = nil,
+                                                trace: StoryRequestTrace? = nil,
                                                 fetch: Fetch? = nil) async throws -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
+        trace?.step(.portraitPrepare)
         try Task.checkCancellation()
         if automatic && (!StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID, defaults: defaults) ||
                          profile?.pureTavernPreference == true || method != .redesign) {
@@ -427,7 +429,7 @@ public enum StoryImageGenerator {
                 throw StoryPortraitIssue.referencesDisabled
             }
         }
-        let operation: @Sendable () async throws -> StoryImageDelivery = {
+        do {
             try checkReferences()
             var paths: [String] = []
             if method.usesReference {
@@ -452,16 +454,15 @@ public enum StoryImageGenerator {
                 try StoryCharacterVisualStore.willSendPortrait(sheet, sessionID: sessionID, profile: profile,
                                                               stylePreset: stylePreset, wasStored: wasStored, automatic: automatic,
                                                               turn: effectiveTurnIndex, defaults: preferences.value)
+            }, portraitTrace: trace, save: { delivery in
+                trace?.step(.portraitOwner)
+                try Task.checkCancellation()
+                try await sourceCheck?()
+                return try publishPortrait(delivery.imageData, sheet: sheet, sessionID: sessionID, turn: effectiveTurnIndex,
+                                           directory: directory, defaults: preferences.value, profile: profile, stylePreset: stylePreset,
+                                           wasStored: wasStored, method: method, prompt: delivery.submittedPrompt,
+                                           receipt: delivery.referenceReceipt, asCandidate: asCandidate, automatic: automatic, trace: trace)
             })
-        }
-        do {
-            let delivery = try await operation()
-            try Task.checkCancellation()
-            try await sourceCheck?()
-            return try publishPortrait(delivery.imageData, sheet: sheet, sessionID: sessionID, turn: effectiveTurnIndex,
-                                       directory: directory, defaults: defaults, profile: profile, stylePreset: stylePreset,
-                                       wasStored: wasStored, method: method, prompt: delivery.submittedPrompt,
-                                       receipt: delivery.referenceReceipt, asCandidate: asCandidate)
         } catch {
             if wasStored {
                 StoryCharacterVisualStore.failPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset,
@@ -488,18 +489,21 @@ public enum StoryImageGenerator {
     private static func publishPortrait(_ data: Data, sheet: StoryCharacterVisualSheet, sessionID: UUID, turn: Int,
                                         directory: URL, defaults: UserDefaults, profile: StoryCharacterProfile?,
                                         stylePreset: StoryImageStylePreset?, wasStored: Bool, method: StoryPortraitMethod,
-                                        prompt: String?, receipt: StoryImageReferenceReceipt?, asCandidate: Bool) throws
+                                        prompt: String?, receipt: StoryImageReferenceReceipt?, asCandidate: Bool, automatic: Bool = false,
+                                        trace: StoryRequestTrace? = nil) throws
         -> (imageData: Data, savedPath: String, updatedSheet: StoryCharacterVisualSheet) {
         guard StoryPortraitFiles.isImage(data) else { throw StoryPortraitIssue.invalidImage }
+        trace?.step(.portraitFile)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Immutable filenames: a new portrait must never overwrite an earlier fork's image.
         let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(imageFormat(data))
         try data.write(to: url, options: .atomic)
         do {
+            trace?.step(.portraitLink)
             let updated = try StoryCharacterVisualStore.finishPortrait(sheet, sessionID: sessionID, profile: profile,
                                                                       stylePreset: stylePreset, wasStored: wasStored,
                                                                       path: url.path, turn: turn, method: method, prompt: prompt,
-                                                                      receipt: receipt, asCandidate: asCandidate, defaults: defaults)
+                                                                      receipt: receipt, asCandidate: asCandidate, automatic: automatic, defaults: defaults)
             return (data, url.path, updated)
         } catch {
             try? FileManager.default.removeItem(at: url) // Only our unpublished UUID-named file.
@@ -521,28 +525,32 @@ public enum StoryImageGenerator {
             let temporary = StoryImageModelVault.Record(configuration: configuration, apiKey: key, approvedLANEndpoint: approval)
             _ = try temporary.validated()
             _ = try await perform(prompt: "a simple warm lantern on a wooden desk", configuration: configuration,
-                                  fetch: nil, probeKey: key)
+                                  fetch: nil, probeKey: key, save: { $0 })
         }
     }
 
     /// Pause at the session scheduler first. A paused story must leave the image
     /// slots available to other stories and to explicit manual requests.
-    static func submitImage(sessionID: UUID, turn: Int?, portrait: Bool, automatic: Bool,
+    static func submitImage<Output: Sendable>(sessionID: UUID, turn: Int?, portrait: Bool, automatic: Bool,
                             scheduler: StoryTaskScheduler = .shared, limiter: StoryImageGenerationLimiter = .shared,
                             onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                             admissionCheck: (@Sendable () async throws -> Void)? = nil,
-                            operation: @escaping @Sendable () async throws -> Data) async throws -> Data {
-        try await scheduler.run(portrait ? .portrait : .illustration, sessionID: sessionID,
-                                turn: turn, automatic: automatic, admissionCheck: admissionCheck) {
+                            save: @Sendable (Data) async throws -> Output,
+                            operation: @escaping @Sendable () async throws -> Data) async throws -> Output {
+        // Release the image slot after download. Keep the task receipt open
+        // until the writer has associated this specific image with its owner.
+        try await scheduler.runPersisting(portrait ? .portrait : .illustration, sessionID: sessionID,
+                                          turn: turn, automatic: automatic, admissionCheck: admissionCheck,
+                                          operation: {
             try await limiter.run(onQueueStateChange: onQueueStateChange, operation)
-        }
+        }, save: { (try await save($0), nil) })
     }
 
     /// Only a rejected generation POST can authorize a second attempt.
     /// Never reinterpret a failed download or a bad response as a generation refusal.
     private enum AuthorizedFallback: Error { case text(Int), originalSize }
 
-    private static func perform(prompt: String, configuration: StoryImageModelConfiguration,
+    private static func perform<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,
                                 fetch: Fetch?, probeKey: String? = nil, referenceImageData: [Data] = [],
                                 referenceImagePaths: [String] = [], fallbackSize: String? = nil,
                                 labels: [String] = [], allowTextFallback: Bool = false, automatic: Bool = false,
@@ -551,7 +559,9 @@ public enum StoryImageGenerator {
                                 onSubmission: (@Sendable () async -> Void)? = nil,
                                 admissionCheck: (@Sendable () throws -> Void)? = nil,
                                 sourceCheck: (@Sendable () async throws -> Void)? = nil,
-                                beforeSend: (@Sendable () throws -> Void)? = nil) async throws -> StoryImageDelivery {
+                                beforeSend: (@Sendable () throws -> Void)? = nil,
+                                portraitTrace: StoryRequestTrace? = nil,
+                                save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
         guard endpoint.baseURL == nil, StoryImageModelVault.normalizedEndpoint(endpoint.absoluteString, preserveStoredPath: true) == endpoint.absoluteString
@@ -559,11 +569,12 @@ public enum StoryImageGenerator {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StoryModelTransportError.malformed }
         let needsApproval = endpoint.scheme?.lowercased() == "http"
         let send: Fetch = fetch ?? { request in
-            try await networkFetch(request, classifyMismatch: probeKey != nil && request.httpMethod == "POST")
+            try await networkFetch(request, classifyMismatch: probeKey != nil && request.httpMethod == "POST",
+                                   trace: request.httpMethod == "POST" ? portraitTrace : nil)
         }
         let requested = referenceImageData.count + referenceImagePaths.count
         let chat = endpoint.path.hasSuffix("/chat/completions")
-        func post(attach: Bool, size: String) async throws -> Data {
+        func post(attach: Bool, size: String, rejectedStatus: Int? = nil) async throws -> Output {
             let work: @Sendable () async throws -> Data = {
                 await onSubmission?()
                 try Task.checkCancellation()
@@ -588,6 +599,7 @@ public enum StoryImageGenerator {
                 try beforeSend?()
                 if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
                 let response: Data
+                portraitTrace?.dispatched()
                 do { response = try await send(request) }
                 catch StoryModelTransportError.http(let status) where attach && [400, 413, 415, 422].contains(status) {
                     guard allowTextFallback else { throw StoryPortraitIssue.rejected(status) }
@@ -597,11 +609,21 @@ public enum StoryImageGenerator {
                     throw AuthorizedFallback.originalSize
                 }
                 try Task.checkCancellation()
-                let image = try await decodeImage(response, endpoint: endpoint, chat: chat, probing: probeKey != nil, send: send)
+                portraitTrace?.imageResponse()
+                let image = try await decodeImage(response, endpoint: endpoint, chat: chat, probing: probeKey != nil,
+                                                  send: send, trace: portraitTrace)
                 guard !portrait || StoryPortraitFiles.isImage(image) else { throw StoryPortraitIssue.invalidImage }
                 return image
             }
-            guard let sessionID else { return try await work() }
+            @Sendable func persist(_ image: Data) async throws -> Output {
+                try Task.checkCancellation()
+                let receipt = StoryImageReferenceReceipt(requested: requested, sent: requested,
+                                                         accepted: requested > 0 && rejectedStatus == nil,
+                                                         rejectedStatus: rejectedStatus)
+                let submitted = attach ? ([prompt] + (0..<requested).map(label)).joined(separator: "\n") : prompt
+                return try await save(StoryImageDelivery(imageData: image, referenceReceipt: receipt, submittedPrompt: submitted))
+            }
+            guard let sessionID else { return try await persist(work()) }
             let queues: Queues
             if fetch == nil { queues = (.shared, .shared) }
             else { queues = transportQueues ?? (StoryTaskScheduler(policy: .init()), StoryImageGenerationLimiter()) }
@@ -611,7 +633,7 @@ public enum StoryImageGenerator {
                 if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
                 try await sourceCheck?()
                 try admissionCheck?()
-            }, operation: work)
+            }, save: persist, operation: work)
         }
         @Sendable func label(_ index: Int) -> String {
             if labels.indices.contains(index) { return "Reference #\(index + 1): \(labels[index])" }
@@ -641,28 +663,19 @@ public enum StoryImageGenerator {
             }
             return try JSONSerialization.data(withJSONObject: json)
         }
-        let image: Data
-        var rejectedStatus: Int?
-        do { image = try await post(attach: requested > 0, size: configuration.size) }
+        do { return try await post(attach: requested > 0, size: configuration.size) }
         catch AuthorizedFallback.text(let status) {
             try Task.checkCancellation()
-            rejectedStatus = status
-            image = try await post(attach: false, size: configuration.size)
+            return try await post(attach: false, size: configuration.size, rejectedStatus: status)
         } catch AuthorizedFallback.originalSize {
             try Task.checkCancellation()
-            image = try await post(attach: false, size: fallbackSize ?? configuration.size)
+            return try await post(attach: false, size: fallbackSize ?? configuration.size)
         }
-        try Task.checkCancellation()
-        let receipt = StoryImageReferenceReceipt(requested: requested, sent: requested,
-                                                 accepted: requested > 0 && rejectedStatus == nil,
-                                                 rejectedStatus: rejectedStatus)
-        let submitted = rejectedStatus == nil ? ([prompt] + (0..<requested).map(label)).joined(separator: "\n") : prompt
-        return StoryImageDelivery(imageData: image, referenceReceipt: receipt, submittedPrompt: submitted)
     }
 
     /// Keep the image slot and the original task alive through the provider's
     /// download, so a missing CDN asset cannot show up as a successful drawing.
-    private static func decodeImage(_ response: Data, endpoint: URL, chat: Bool, probing: Bool, send: Fetch) async throws -> Data {
+    private static func decodeImage(_ response: Data, endpoint: URL, chat: Bool, probing: Bool, send: Fetch, trace: StoryRequestTrace?) async throws -> Data {
         let item: Item
         if chat {
             guard let extracted = chatImage(in: response) else { throw StoryModelTransportError.malformed }
@@ -683,6 +696,7 @@ public enum StoryImageGenerator {
               url.scheme?.lowercased() == "https" || (!chat && endpoint.scheme?.lowercased() == "http" && url.absoluteString == endpoint.absoluteString)
         else { throw StoryModelTransportError.malformed }
         // A URL response is a separate GET (often a signed CDN URL), never a replay of the authorized POST.
+        trace?.step(.portraitDownload)
         var download = StoryModelSessionPolicy.request(to: url, key: "")
         download.timeoutInterval = 120
         let image: Data
@@ -738,7 +752,7 @@ public enum StoryImageGenerator {
         return nil
     }
 
-    private static func networkFetch(_ request: URLRequest, classifyMismatch: Bool) async throws -> Data {
+    private static func networkFetch(_ request: URLRequest, classifyMismatch: Bool, trace: StoryRequestTrace?) async throws -> Data {
         let netRequest: URLRequest = {
             var updated = request
             // Give real image endpoints up to 300s per request inside the 600s operation deadline so slower
@@ -749,6 +763,7 @@ public enum StoryImageGenerator {
         do {
             return try await StoryModelSessionPolicy.withDeadline(seconds: 600) {
                 let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: netRequest)
+                if let http = response as? HTTPURLResponse { trace?.received(http.statusCode) }
                 let task = bytes.task
                 defer { task.cancel() }
                 return try await withTaskCancellationHandler {

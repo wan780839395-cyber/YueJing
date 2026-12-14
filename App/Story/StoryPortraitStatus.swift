@@ -78,7 +78,7 @@ struct StoryPortraitStatusLine: View {
         if !sheet.canStartFirstPortrait { return "可在定妆室手动选图或绘制" }
         if !missing.isEmpty { return "待补资料 · " + missing.joined(separator: "、") }
         if configured == false { return "请先配置生图模型" }
-        if sheet.portrait.firstRequest == .pending { return "待定妆 · 多人待处理时可单独选择" }
+        if sheet.portrait.firstRequest == .pending { return "待定妆 · 同时就绪的人物按初次登场顺序排队" }
         return "尚无定妆照，可在定妆室单独绘制"
     }
 

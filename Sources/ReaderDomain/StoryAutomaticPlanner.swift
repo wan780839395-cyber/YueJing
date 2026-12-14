@@ -45,16 +45,17 @@ struct StoryAutomaticPlanner: Sendable {
             var job = original
             var purposes = job.purposes
             let targets = job.targets.filter { open.contains(StoryAutomaticTicket.person($0)) }
-            if targets.isEmpty { purposes.remove(.people) }
+            let review = job.reviewCast && open.contains(StoryAutomaticTicket.cast)
+            if !review && targets.isEmpty { purposes.remove(.people) }
             if !open.contains("world") { purposes.remove(.world) }
             guard !purposes.isEmpty, primary.kind == .memory || purposes.contains(primary.kind) else { continue }
             if let person = primary.personID, !targets.contains(person) { continue }
             job = .init(kind:purposes.contains(.world) ? .world : .people, purposes:purposes, targets:targets,
-                        origin:original.origin, deferredWorld:original.deferredWorld)
+                        origin:original.origin, deferredWorld:original.deferredWorld, reviewCast:review)
             results.append(job)
             if purposes.count > 1 {
                 if primary.kind != .world {
-                    results.append(.init(kind:.people, purposes:[.people], targets:targets, origin:job.origin))
+                    results.append(.init(kind:.people, purposes:[.people], targets:targets, origin:job.origin, reviewCast:review))
                 }
                 if primary.kind != .people {
                     results.append(.init(kind:.world, purposes:[.world], targets:[], origin:job.origin,
@@ -103,7 +104,7 @@ struct StoryAutomaticPlanner: Sendable {
                     if let analysis {
                         do { return try .init(stage:analysis, scene:request) }
                         catch StoryGenerationError.budget {
-                            if job.purposes == [.people], job.targets.count > 1,
+                            if job.purposes == [.people], job.targets.count + (job.reviewCast ? 1 : 0) > 1,
                                let smaller = try await fittingPeople(job, stage:analysis, requireStage:true) {
                                 return smaller
                             }
@@ -120,7 +121,7 @@ struct StoryAutomaticPlanner: Sendable {
                 failure = error
                 // A long guest list must not permanently block one otherwise
                 // eligible person. Use the current model's capacity, not a fixed cast limit.
-                if case StoryGenerationError.budget = error, job.purposes == [.people], job.targets.count > 1,
+                if case StoryGenerationError.budget = error, job.purposes == [.people], job.targets.count + (job.reviewCast ? 1 : 0) > 1,
                    let smaller = try await fittingPeople(job, stage:analysis, requireStage:mainIsStage) { return smaller }
             }
         }
@@ -130,14 +131,18 @@ struct StoryAutomaticPlanner: Sendable {
 
     private func fittingPeople(_ job: StoryWorldInference.Work, stage: StoryAutomaticStage?,
                                requireStage: Bool) async throws -> StoryAutomaticRequest? {
-        let ordered = batch.tickets.compactMap(\.personID).filter { job.targets.contains($0) }
+        let ordered = batch.tickets.filter {
+            if let person = $0.personID { return job.targets.contains(person) }
+            return job.reviewCast && $0.slot == StoryAutomaticTicket.cast
+        }
         var low = 1, high = ordered.count - 1
         var best: StoryAutomaticRequest?
         while low <= high {
             try Task.checkCancellation()
             let mid = low + (high - low) / 2
-            let part = StoryWorldInference.Work(kind:.people, purposes:[.people], targets:Set(ordered.prefix(mid)),
-                                                 origin:job.origin)
+            let slice = ordered.prefix(mid)
+            let part = StoryWorldInference.Work(kind:.people, purposes:[.people], targets:Set(slice.compactMap(\.personID)),
+                                                 origin:job.origin, reviewCast:slice.contains { $0.slot == StoryAutomaticTicket.cast })
             do {
                 let request = try await scene(part)
                 if let stage, let joined = try? StoryAutomaticRequest(stage:stage, scene:request) {

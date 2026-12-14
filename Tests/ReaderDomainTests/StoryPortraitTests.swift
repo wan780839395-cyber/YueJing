@@ -624,7 +624,7 @@ struct StoryPortraitTests {
         await scheduler.pause(true, sessionID: paused)
         let waiting = Task {
             try await Generator.submitImage(sessionID: paused, turn: 1, portrait: true, automatic: true,
-                                            scheduler: scheduler, limiter: limiter) { Data([1]) }
+                                            scheduler: scheduler, limiter: limiter, save: { $0 }) { Data([1]) }
         }
         defer { waiting.cancel() }
         let clock = ContinuousClock()
@@ -636,9 +636,9 @@ struct StoryPortraitTests {
         }
         try #require(await limiter.activeCount() == 0)
         let manual = try await Generator.submitImage(sessionID: paused, turn: 1, portrait: true, automatic: false,
-                                                     scheduler: scheduler, limiter: limiter) { Data([2]) }
+                                                     scheduler: scheduler, limiter: limiter, save: { $0 }) { Data([2]) }
         let otherStory = try await Generator.submitImage(sessionID: other, turn: 1, portrait: false, automatic: true,
-                                                         scheduler: scheduler, limiter: limiter) { Data([3]) }
+                                                         scheduler: scheduler, limiter: limiter, save: { $0 }) { Data([3]) }
         #expect(manual == Data([2]) && otherStory == Data([3]))
         #expect(await scheduler.snapshot(sessionID: paused, turn: 1).imageAttempts == 0)
         #expect(await scheduler.snapshot(sessionID: other, turn: 1).imageAttempts == 1)
@@ -646,6 +646,97 @@ struct StoryPortraitTests {
         #expect(try await waiting.value == Data([1]))
         #expect(await scheduler.snapshot(sessionID: paused, turn: 1).imageAttempts == 1)
         #expect(await limiter.activeCount() == 0)
+    }
+
+    @Test func firstPortraitBatchIsScopedToTheTriggerAndARejectedRequestNeverBlocksTheRest() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let stale = try f.queue(f.person("旧档待处理"))
+        let first = f.person("青衫客"), second = f.person("乐师"), last = f.person("商贩")
+        var chosen = f.person("旅人")
+        chosen.referenceImagePath = f.old.path
+        var locked = f.person("堂倌")
+        locked.locked = false
+        var changed = f.person("说书人")
+        changed.bodyIdentity = UUID()
+        let introduced = [first, second, last, chosen, locked, changed]
+        for person in introduced { Store.upsert(person, sessionID: f.id, defaults: f.defaults) }
+        let targets = try Store.prepareFirstPortraits(sessionID: f.id, changedIDs: Set(introduced.map(\.id)), turn: 2,
+                                                       defaults: f.defaults)
+        func ready(_ ids: Set<UUID>) -> [Sheet] {
+            Store.portraitCandidates(sessionID: f.id, profile: nil, stylePreset: nil, targetIDs: ids, defaults: f.defaults)
+        }
+        #expect(ready([]).isEmpty)
+        let group = ready(targets)
+        #expect(group.map(\.id) == [first.id, second.id, last.id])
+        for sheet in group {
+            do {
+                _ = try await f.generate(sheet, automatic: true, turn: 2, reject: sheet.id == first.id ? 503 : nil)
+                #expect(sheet.id != first.id)
+            } catch StoryModelTransportError.http(503) {
+                #expect(sheet.id == first.id)
+            }
+        }
+        #expect(await f.wire.submissions.count == 3)
+        #expect(try f.stored(first.id).portraitFailure != nil)
+        let paths = try [second, last].compactMap { try f.stored($0.id).portraitDisplayPath }
+        #expect(Set(paths).count == 2)
+        #expect(try f.stored(chosen.id).referenceImagePath == f.old.path)
+        #expect(try f.stored(locked.id).portraitDisplayPath == nil)
+        #expect(try f.stored(changed.id).portraitNeedsConsent)
+        #expect(ready(targets).isEmpty && ready([]).isEmpty)
+        #expect(try f.stored(stale.id) == stale)
+    }
+
+    // A provider can answer even when the player gets no portrait. The
+    // task receipt must follow the durable result, without another POST.
+    @Test func portraitReceiptsDistinguishDecodeDownloadFileAndLinkFailuresFromDelivery() async throws {
+        for expected in [StoryRequestDiagnostic.Stage.portraitDecode, .portraitDownload, .portraitFile, .portraitLink] {
+            let f = try Fixture()
+            defer { f.remove() }
+            let queued = try f.queue(f.person())
+            let trace = StoryRequestTrace()
+            let scheduler = StoryTaskScheduler(policy: .init())
+            let wire = f.wire
+            let result: Sheet?
+            do {
+                let output = try await Generator.$transportQueues.withValue((scheduler, StoryImageGenerationLimiter())) {
+                    try await Generator.generateCharacterPortrait(
+                        for: queued, stylePrompt: "海风", configuration: f.config, sessionID: f.id, effectiveTurnIndex: 1,
+                        directory: expected == .portraitFile ? f.old : f.dir, defaults: f.defaults, automatic: true, trace: trace,
+                        fetch: { request in
+                            if expected == .portraitDownload { return try await wire.brokenDownload(request) }
+                            let raw = try await wire.send(request)
+                            return expected == .portraitDecode ? Data("{}".utf8) : raw
+                        }
+                    )
+                }
+                result = output.updatedSheet
+                #expect(expected == .portraitLink)
+            } catch {
+                result = nil
+                #expect(expected != .portraitLink)
+                #expect(trace.evidence(for: error).stage == expected)
+            }
+            let receipt = await scheduler.snapshot(sessionID: f.id, turn: 1)
+            #expect(receipt.entries.count == 1 && receipt.imageAttempts == 1)
+            let entry = try #require(receipt.entries.first)
+            #expect(entry.phase == (expected == .portraitLink ? .succeeded : .failed))
+            #expect(trace.evidence().stage == expected && trace.evidence().delivery == .responded)
+            #expect(trace.evidence().httpStatus == nil)
+            #expect(await wire.submissions.count == 1)
+            #expect(await wire.downloads == (expected == .portraitDownload ? 1 : 0))
+            let saved = try f.stored(queued.id)
+            if expected == .portraitLink {
+                let path = try #require(saved.portraitDisplayPath)
+                #expect(result?.portraitDisplayPath == path)
+                #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == f.photo)
+            } else {
+                #expect(saved.portraitDisplayPath == nil && saved.portraitFailure != nil)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: f.dir.path) == ["previous.png"])
+            }
+            #expect(f.pending().isEmpty)
+        }
     }
 
     @Test func lateResponseCannotUndoDossierEditsOrARewindToIdenticalData() async throws {

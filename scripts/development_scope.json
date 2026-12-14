@@ -5,6 +5,42 @@
   "cases": [
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "castReviewSharesTheFirstRequestAndKeepsOnePortraitThroughANameReveal"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "castReviewRejectsInventedLinksAndKeepsThePureAndDisabledPathsSilent"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "portraitAndAutomaticIntroductionCheckTheSourceOfAnInterveningPhoto"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPortraitTests.swift",
+      "name": "firstPortraitBatchIsScopedToTheTriggerAndARejectedRequestNeverBlocksTheRest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPortraitTests.swift",
+      "name": "portraitReceiptsDistinguishDecodeDownloadFileAndLinkFailuresFromDelivery"
+    },
+    {
+      "file": "YueJingHostTests/InteractionPerformanceTests.swift",
+      "name": "portraitQueueKeepsAppearanceOrderAcrossFailureAndOverlappingEdits"
+    },
+    {
+      "file": "YueJingHostTests/InteractionPerformanceTests.swift",
+      "name": "handFanFollowsActualTravelAndReversalWithoutProjectingAnotherCard"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryHandFanTravelsToOneCardThenBackAndDrawsTheIndicatedPerson"
+    },
+    {
+      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "name": "castEvidenceRetainsSourceOrderAndDoesNotMergeSharedTitlesOrOldPhotos"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "illustrationAndAssistanceKeepBothResultsInEitherOrderAndAcrossAWait"
     },
     {
@@ -16,18 +52,6 @@
       "name": "oneSavedTurnOneCombinedRequestAndThreeSeparateReceipts"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "failedAssistanceCannotFollowAForkOrReplayAgainstChangedProse"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "queuedRegenerationRechecksTheReplyAndProtectsTheOriginalBranch"
-    },
-    {
-      "file": "ReaderDomainTests/StoryWorldServiceTests.swift",
-      "name": "deniedAuxiliaryRequestsKeepSavedProseAndLateRepliesCannotUndoManualChanges"
-    },
-    {
       "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
       "name": "webKitExplicitRetryRestoresTheChatAfterGatewayAndConnectionFailures"
     },
@@ -36,24 +60,8 @@
       "name": "webKitFirstTurnAfterOpeningUsesOneLiveProcessorForChoiceAndTypedInput"
     },
     {
-      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
-      "name": "webKitColdFirstTurnRestoresBuiltinsAfterProvisionalFailure"
-    },
-    {
-      "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
-      "name": "webKitGeminiNativeToolSurvivesOutputPreprocessingOnce"
-    },
-    {
       "file": "YueJingHostTests/InteractionPerformanceTests.swift",
       "name": "indexedStoryTurnsPreservePositionsAndStableIDsWhenHistoryChanges"
-    },
-    {
-      "file": "YueJingHostTests/StoryTheaterScrollTests.swift",
-      "name": "idleDragToEndSurvivesHeightEstimatesAndReversingStopsImmediately"
-    },
-    {
-      "file": "YueJingHostTests/StoryTheaterScrollTests.swift",
-      "name": "attachedScrollCorrectsSilentOffsetsReflowAndKeyboardUntilReaderLeaves"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -62,14 +70,6 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryFailureSheetsReopenOnePreviewBeforeSending"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst"
     },
     {
       "file": "YueJingHostTests/StoryTavernBrowserTests.swift",
@@ -92,12 +92,12 @@
       "name": "webKitSettingDraftsOnlyClearForTheirConfirmedEdit"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch"
+      "file": "ReaderDomainTests/StoryAutomaticVariablesTests.swift",
+      "name": "delayedRowsPreserveLockedClearedAndEstablishedFactsAndSkipAmbiguousNames"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry"
+      "file": "ReaderDomainTests/StoryAutomaticVariablesTests.swift",
+      "name": "scheduledReceiptsSurviveFurtherTurnsAndForksWithoutReplayingBodiesOrClocks"
     }
   ],
   "build_timeout_seconds": 900,

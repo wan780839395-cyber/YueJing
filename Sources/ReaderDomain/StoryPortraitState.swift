@@ -29,9 +29,11 @@ public final class StoryPortraitVersion: Codable, Equatable, Sendable, Identifia
     public let prompt: String?
     public let referenceReceipt: StoryImageReferenceReceipt?
     public let fingerprint: String?
+    let automatic: Bool?
 
     init(path: String, bodyID: UUID?, turn: Int, method: StoryPortraitMethod,
-         prompt: String? = nil, referenceReceipt: StoryImageReferenceReceipt? = nil, fingerprint: String? = nil) {
+         prompt: String? = nil, referenceReceipt: StoryImageReferenceReceipt? = nil, fingerprint: String? = nil,
+         automatic: Bool? = nil) {
         self.id = UUID()
         self.path = path
         self.bodyID = bodyID
@@ -40,6 +42,7 @@ public final class StoryPortraitVersion: Codable, Equatable, Sendable, Identifia
         self.prompt = prompt
         self.referenceReceipt = referenceReceipt
         self.fingerprint = fingerprint
+        self.automatic = automatic
     }
 
     public var displayPath: String { StoryPortraitFiles.currentPath(path) }
@@ -47,7 +50,7 @@ public final class StoryPortraitVersion: Codable, Equatable, Sendable, Identifia
     public static func == (lhs: StoryPortraitVersion, rhs: StoryPortraitVersion) -> Bool {
         lhs === rhs || (lhs.id == rhs.id && lhs.path == rhs.path && lhs.bodyID == rhs.bodyID &&
                         lhs.turn == rhs.turn && lhs.method == rhs.method && lhs.prompt == rhs.prompt &&
-                        lhs.referenceReceipt == rhs.referenceReceipt && lhs.fingerprint == rhs.fingerprint)
+                        lhs.referenceReceipt == rhs.referenceReceipt && lhs.fingerprint == rhs.fingerprint && lhs.automatic == rhs.automatic)
     }
 }
 

@@ -11,7 +11,8 @@ extension LibraryStore {
             throw StoryTaskProblem.changed
         }
         let work = StoryWorldInference.Work(kind:item.kind, purposes:[item.kind],
-            targets:Set(retry.tickets.compactMap(\.personID)), deferredWorld:item.kind == .world)
+            targets:Set(retry.tickets.compactMap(\.personID)), deferredWorld:item.kind == .world,
+            reviewCast:retry.tickets.contains { $0.slot == StoryAutomaticTicket.cast })
         let request = try prepareWorldRequest(work, sessionID:id, settings:settings,
             configuration:configuration, automatic:false, retry:retry)
         // Never truncate a preview or send an unseen extra packet.

@@ -2824,12 +2824,17 @@ extension LibraryStore {
                    !jobs.contains(where: { $0.purposes.contains(.world) }) { archived.insert(ticket.slot) }
             }
         }
+        // A description without an identity belongs only to the originating
+        // turn. Never retry it using a different scene's people or evidence.
+        if previous.contains(where: { $0.slot == StoryAutomaticTicket.cast && $0.origin != turn.id.uuidString }) {
+            archived.insert(StoryAutomaticTicket.cast)
+        }
         let enabledSlots = Set(due.map(\.slot))
         for ticket in previous where ticket.kind == .memory && !enabledSlots.contains(ticket.slot) {
             archived.insert(ticket.slot)
         }
         let batch = StoryAutomaticBatch.plan(owner:owner, turn:turn, revision:tip.revision, settings:settings,
-                                            rules:due, previous:previous, work:jobs)
+                                            rules:due, previous:previous.filter { !archived.contains($0.slot) }, work:jobs)
         guard !batch.tickets.isEmpty || !absent.isEmpty || !archived.isEmpty else { return nil }
         try queue.write { db in
             try Self.validateStoryAnalysis(owner:owner, revision:tip.revision, count:turn.sequence, in:db)

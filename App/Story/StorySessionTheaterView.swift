@@ -518,13 +518,6 @@ struct StorySessionTheaterView: View {
                         }
                         StoryPortraitBodyNotice(sessionID: session.id, appearance: appearance, store: model.service?.store)
                             .id(effectiveSession.profile?.cast?.personaID ?? session.id)
-                            .onReceive(NotificationCenter.default.publisher(for: StoryCharacterVisualStore.peopleDidChange)
-                                .receive(on: DispatchQueue.main)) { notification in
-                                guard notification.object as? UUID == session.id,
-                                      let ids = notification.userInfo?["portraitIDs"] as? Set<UUID>,
-                                      !ids.isEmpty, isViewActive, isRouteActive else { return }
-                                requestPendingPortraits(changedIDs: ids)
-                            }
                     }
                 }
             }
@@ -558,11 +551,11 @@ struct StorySessionTheaterView: View {
             .environment(\.storyCinemaDisplay, effectiveSession.isPureTavern ? nil : cinemaDisplayHost)
         .environment(\.storyWorldAccess, StoryWorldAccess(sessionID: session.id, service: model.service,
                                                          pure: effectiveSession.isPureTavern))
-        .onChange(of: effectiveSession.profile?.cast?.personaID) { _ in requestPendingPortraits() }
+        .onChange(of: effectiveSession.profile?.cast?.personaID) { _ in refreshPortraitContext() }
         .task(id: effectiveSession.isPureTavern) {
             let pure = effectiveSession.isPureTavern
             StoryCharacterAutoPortraitCoordinator.shared.setPureTavern(pure, sessionID: session.id)
-            if !pure { requestPendingPortraits() }
+            if !pure { refreshPortraitContext() }
         }
         // Navigation bars are hidden in the theater; let the presentation drive status bar contrast.
         // Leave system-following appearances unpinned so switching schemes still propagates.
@@ -6123,14 +6116,14 @@ struct StorySessionTheaterView: View {
         if !isEditingStateAnchor {
             syncStateAnchorDrafts(from: anchor)
         }
-        requestPendingPortraits()
+        refreshPortraitContext()
     }
 
-    private func requestPendingPortraits(changedIDs: Set<UUID> = []) {
+    private func refreshPortraitContext() {
         guard isViewActive, isRouteActive, !effectiveSession.isPureTavern, !isDeletingSession else { return }
         StoryCharacterAutoPortraitCoordinator.shared.enqueueAutoPortraits(
             sessionID: session.id, protagonistName: effectiveSession.roleName,
-            profile: effectiveSession.profile, worldGenre: resolvedWorldGenre, changedIDs: changedIDs
+            profile: effectiveSession.profile, worldGenre: resolvedWorldGenre
         )
     }
 

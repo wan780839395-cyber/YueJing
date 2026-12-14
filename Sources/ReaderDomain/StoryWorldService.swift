@@ -213,14 +213,24 @@ extension LibraryStore {
         let saved = StoryCharacterVisualStore.load(sessionID:id)
         let people = StoryPeople.project(session:session, sheets:saved)
         let byID = Dictionary(people.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for actor in request.actors.values {
+        if request.reviewCast, StoryContinuityLedgerStore.loadStateAnchor(sessionID: id)
+            .manuallyEditedFields.contains("presentCharacters") { throw StoryTaskProblem.changed }
+        for actor in request.actors.merging(request.knownCast, uniquingKeysWith: { first, _ in first }).values {
             guard let person = byID[actor.id], person.dossier == actor.dossier,
-                  person.aliases == actor.aliases, person.portraitDisplayPath == actor.portraitDisplayPath,
+                  person.aliases == actor.aliases,
+                  person.portraitDisplayPath == actor.portraitDisplayPath ||
+                    (actor.portraitDisplayPath == nil && person.activePortrait?.automatic == true &&
+                     person.activePortrait?.turn == request.turn),
                   person.portraitLocked == actor.portraitLocked, person.isProtagonist == actor.isProtagonist,
                   person.name == actor.name, person.bodyIdentity == actor.bodyIdentity,
                   person.appearanceTokens == actor.appearanceTokens, person.outfitTokens == actor.outfitTokens else {
                 throw StoryTaskProblem.changed
             }
+        }
+        // Keep undisclosed names reserved for local collision checks only.
+        // They never enter the wire projection or the visible roster.
+        if request.reviewCast {
+            return (saved, people + saved.filter { !$0.dossier.isKnown })
         }
         return (saved, people)
     }
@@ -244,8 +254,12 @@ extension LibraryStore {
                          target:target, cursor:cursor)
         }
         var frame = try editableWorld(id)
-        let delta = try StoryWorldInference.merge(StoryWorldReply.decode(reply), for: request,
-                                                 frame: &frame, current: projected)
+        let delta: StorySceneCast.Delta
+        if request.reviewCast {
+            delta = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: projected).delta
+        } else {
+            delta = try StoryWorldInference.merge(StoryWorldReply.decode(reply), for: request, frame: &frame, current: projected)
+        }
         try persistWorldResult(request, frame:frame, delta:delta, old:old)
         try? retireAutomaticScene(request, changed:delta.ids)
         return nil
@@ -253,9 +267,10 @@ extension LibraryStore {
 
     func finishAutomaticWorld(_ request: StoryWorldRequest, reply: String,
                               readSettings: @Sendable () -> StoryWorldSettings, batch: StoryAutomaticBatch) throws
-        -> (completedPeople: Set<UUID>, worldComplete: Bool, applied: Set<StoryTaskKind>) {
+        -> (completedPeople: Set<UUID>, castReviewed: Bool, worldComplete: Bool, applied: Set<StoryTaskKind>) {
         let (old, projected) = try validateWorldRequest(request, readSettings:readSettings)
         var slots = Set(request.targets.map(StoryAutomaticTicket.person))
+        if request.reviewCast { slots.insert(StoryAutomaticTicket.cast) }
         if request.includesWorld { slots.insert("world") }
         guard batch.sessionID == request.sessionID, slots.isSubset(of:try currentAutomaticWork(batch)) else {
             throw StoryTaskProblem.changed
@@ -267,10 +282,11 @@ extension LibraryStore {
             // Finish before the next turn can register. The projected dossier
             // and world clock also record success if the app exits between stores.
             var completed = Set(result.completedPeople.map(StoryAutomaticTicket.person))
+            if result.castReviewed { completed.insert(StoryAutomaticTicket.cast) }
             if result.worldComplete { completed.insert("world") }
             try settleAutomaticWork(batch, slots:completed, status:nil, attempted:true)
         }
-        return (result.completedPeople, result.worldComplete, result.applied)
+        return (result.completedPeople, result.castReviewed, result.worldComplete, result.applied)
     }
 
     private func persistWorldResult(_ request: StoryWorldRequest, frame next: StoryWorldFrame,
@@ -292,6 +308,9 @@ extension LibraryStore {
         try Task.checkCancellation()
         try StoryWorldJournal.stage(frame, sessionID:id, expected:request.cursor)
         try StoryCharacterVisualStore.commitScene(delta, replacing:old, sessionID:id, defaults:.standard)
+        if request.reviewCast, let present = frame.stage.present {
+            StoryContinuityLedgerStore.applyScene(.init(presentCharacters: present), sessionID: id, turn: request.turn, defaults: .standard)
+        }
         StoryWorldJournal.publish(frame.cursor, sessionID:id)
         StoryCharacterVisualStore.notifyChanges(sessionID:id, ids:delta.ids, portraitIDs:delta.portraitIDs, defaults:.standard)
     }

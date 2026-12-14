@@ -4,9 +4,16 @@ import Foundation
 /// strings, model identifiers, transport errors, tool names or payloads.
 public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
     public enum Stage: String, Codable, Sendable {
+        case portraitPrepare, portraitDecode, portraitDownload, portraitOwner, portraitFile, portraitLink
         case preview, hostBoot, beforeGeneration, worldInfo, handoff, adapt, network, response, tools, output, commit
         public var title: String {
             switch self {
+            case .portraitPrepare: "准备定妆"
+            case .portraitDecode: "解析定妆回复"
+            case .portraitDownload: "下载定妆图片"
+            case .portraitOwner: "核对定妆人物"
+            case .portraitFile: "写入定妆文件"
+            case .portraitLink: "关联人物定妆"
             case .preview: "准备预览"
             case .hostBoot: "网页初始化"
             case .beforeGeneration: "发送前脚本"
@@ -26,6 +33,7 @@ public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
         case navigationFailed, initializationTimeout, eventTimeout, hookMissing, outputChanged, scriptFailure, ticketExpired, busy
         case unrepresentable, malformed, incomplete, blocked, http, network, missingProfile, cancelled, other
         case unsupportedPreset, sizeLimit, invalidAction, localStorage, hearing, directApproval, providerError
+        case portraitStorage, portraitChanged, portraitInvalid
         case undeclared, unregistered, ambiguous, selection, invalidArguments, conflictingBatch, toolsOff
         case outputFailed, toolLimit, toolUnsupported, savedTextOnly, requestRejected, historyChanged, finished
 
@@ -66,6 +74,9 @@ public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
             case .unsupportedPreset: "无法按本局预设组装请求。"
             case .sizeLimit: "请求或回复超过大小限制。"
             case .invalidAction: "行动不能为空。"
+            case .portraitStorage: "未能写入定妆图片。"
+            case .portraitChanged: "人物或定妆状态已经改变。"
+            case .portraitInvalid: "没有读到可用的定妆图片。"
             case .localStorage: "本地回合读取或保存失败。"
             case .hearing: "当前讲者没有听到这段回复。"
             case .directApproval: "未获准直接发送。"
@@ -141,6 +152,10 @@ public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
         }
         let suggestion: String
         switch stage {
+        case .portraitPrepare: suggestion = "请核对人物资料和生图配置。"
+        case .portraitDecode, .portraitDownload: suggestion = "请核对生图服务的图片格式与下载地址是否可用。"
+        case .portraitFile: suggestion = "请检查本机可用空间，核对服务记录后再决定是否重画。"
+        case .portraitOwner, .portraitLink: suggestion = "请先查看当前人物的定妆状态，避免重复出图。"
         case .hostBoot, .beforeGeneration, .worldInfo, .handoff:
             suggestion = "请核对当前启用的预设和扩展，重新预览。"
         case .adapt: suggestion = "请核对协议、输出格式和工具需求，调整后重新预览。"
@@ -200,6 +215,15 @@ public final class StoryRequestTrace: @unchecked Sendable {
             if issue == nil { stage = .response }
         }
     }
+    // Injected image transports can return data without an HTTP status.
+    // Preserve a real POST status even if a subsequent download fails.
+    func imageResponse() {
+        lock.withLock {
+            delivery = .responded
+            if issue == nil { stage = .portraitDecode }
+        }
+    }
+
     public func evidence(for error: Error? = nil) -> StoryRequestDiagnostic {
         lock.withLock {
             var code = issue ?? .finished
@@ -241,6 +265,12 @@ public final class StoryRequestTrace: @unchecked Sendable {
                     case .toolRoundLimit: capturedStage = .tools; code = .toolLimit
                     default: code = .malformed
                     }
+                case let failure as StoryPortraitIssue:
+                    switch failure {
+                    case .invalidImage: code = .portraitInvalid
+                    case .stale, .locked, .differentBody: code = .portraitChanged
+                    default: code = .other
+                    }
                 case let failure as StoryGenerationError:
                     switch failure {
                     case .browserUnavailable: code = .hostMissing
@@ -251,7 +281,7 @@ public final class StoryRequestTrace: @unchecked Sendable {
                     case .unsupported: code = .unsupportedPreset
                     case .budget: code = .sizeLimit
                     }
-                default: code = .other
+                default: code = capturedStage == .portraitFile ? .portraitStorage : .other
                 }
             }
             return .init(stage: capturedStage, code: code, delivery: delivery, kind: kind, owner: owner, httpStatus: status)

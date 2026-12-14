@@ -17,6 +17,25 @@ const sample = (text,options={}) => {
     return JSON.parse(recorder(JSON.stringify(input)));
 };
 const note = '<summary>\n- 【时空与在场】：三月初六午后/小雨，青云宗·落霞峰，陆欢、林月。\n- 【本轮事件链】：重逢，一起下山。\n- 【当前状态快照】：林月：发色：白发，身穿青衫；陆欢：情绪：欣慰。\n- 【定格与伏笔】：并肩下山；伏笔：未读信。\n</summary>';
+// A prose roster may include a crowd, an aside or a title. Keep the
+// evidence for the enabled people analysis instead of minting local IDs.
+const review = {reviewCast:true};
+const arrivals = sample('<summary>时空与在场：晨间，旧埠，在场人物为陆欢（玩家）、撑篙客、桥头的林月，以及码头等船的旅人（前客已离开）。</summary>',review);
+check(arrivals.present,['陆欢']);
+check(arrivals.changes.map(p=>p.name),['陆欢']);
+check(arrivals.castHints,['撑篙客','桥头的林月','以及码头等船的旅人（前客已离开）']);
+const revealed = sample('<summary>在场角色：程雪（撑篙客）、林月</summary>',review);
+check(revealed.castHints,['程雪（撑篙客）']);
+check(revealed.changes.map(p=>p.name),['林月']);
+const authored = sample('<scene>{"present":["程雪"],"people":[{"name":"程雪","age":24}]}</scene>',review);
+check(authored.changes.map(p=>[p.name,p.fields.age,p.fields.presence]),[['程雪','24','present']]);
+check(authored.castHints,undefined);
+const owned = sample('<summary>在场人物：同行人群</summary>',{...review,vars:{scene:'{"present":["船娘"]}'}});
+check(owned.changes.map(p=>p.name),['船娘']);
+check(owned.castHints,undefined);
+const undisclosed = sample('<scene>{"people":[{"name":"旧东家","hidden":true}],"present":["旅客（旧东家）","小月"]}</scene>',review);
+check(undisclosed.castHints,undefined);
+check(undisclosed.changes.map(p=>p.name),['小月']);
 const cat = sample('林月下山了。\n'+note);
 check(cat.tags,['summary']);
 check(cat.present,['陆欢','林月']);

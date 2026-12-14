@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ReaderDomain
 import SwiftUI
@@ -98,7 +99,7 @@ enum StoryPortraitWork {
     }
 
     static func prepare(sessionID: UUID, name: String, profile: StoryCharacterProfile?, changedIDs: Set<UUID>,
-                        initialCast: Bool, opening: StorySession?) async throws -> [Sheet] {
+                        initialCast: Bool, opening: StorySession?, restoringConfiguration: Bool) async throws -> [Sheet] {
         guard StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID),
               opening?.isPureTavern != true, profile?.pureTavernPreference != true else { return [] }
         var targets = changedIDs
@@ -111,13 +112,11 @@ enum StoryPortraitWork {
             targets = try Store.prepareFirstPortraits(sessionID: sessionID, changedIDs: targets, turn: position,
                                                       openingSession: opening, newProtagonistName: name, profile: profile)
         }
-        guard try StoryImageModelVault.load() != nil else { return [] }
-        let pending = Store.portraitCandidates(sessionID: sessionID, profile: profile, stylePreset: portraitStyle())
-        // A selected opening roster is intentional. Reopening, restoring a model, or a batch
-        // of filled-in records cannot silently charge for an entire back catalogue.
-        if initialCast { return pending.filter { targets.contains($0.id) } }
-        let relevant = targets.isEmpty ? pending : pending.filter { targets.contains($0.id) }
-        return relevant.count <= 1 ? relevant : []
+        guard !targets.isEmpty || restoringConfiguration, try StoryImageModelVault.load() != nil else { return [] }
+        // Reopening and browsing only refresh context. A settings restoration
+        // can resume actual unsent first requests, never the whole archive.
+        return Store.portraitCandidates(sessionID: sessionID, profile: profile, stylePreset: portraitStyle(),
+                                        targetIDs: restoringConfiguration ? nil : targets)
     }
 
     static func portraitStyle() -> StoryImageStylePreset? {
@@ -131,7 +130,7 @@ enum StoryPortraitWork {
 
     static func draw(sessionID: UUID, sheet: Sheet, profile: StoryCharacterProfile?, genre: StoryWorldGenre,
                      method: StoryPortraitMethod, styling: String, automatic: Bool, asCandidate: Bool,
-                     allowFallback: Bool, onSubmission: @escaping @Sendable () async -> Void) async throws -> Sheet {
+                     allowFallback: Bool, trace: StoryRequestTrace, onSubmission: @escaping @Sendable () async -> Void) async throws -> Sheet {
         try Task.checkCancellation()
         guard sheet.hasPortraitBasics(profile: profile) else { throw StoryPortraitIssue.incomplete }
         guard let configuration = try StoryImageModelVault.load() else { throw StoryPortraitIssue.unconfigured }
@@ -154,7 +153,7 @@ enum StoryPortraitWork {
             sessionID: sessionID, effectiveTurnIndex: currentTurn, directory: StoryPortraitFiles.directory,
             profile: profile, stylePreset: portraitStyle(), automatic: automatic, method: method,
             styling: styling, asCandidate: asCandidate, allowTextFallback: allowFallback && method.usesReference,
-            allowSizeFallback: allowFallback && !method.usesReference, onSubmission: onSubmission, sourceCheck: checkOwner
+            allowSizeFallback: allowFallback && !method.usesReference, onSubmission: onSubmission, sourceCheck: checkOwner, trace: trace
         )
         return result.updatedSheet
     }
@@ -170,6 +169,57 @@ enum StoryPortraitWork {
             }
         }
         return StoryAuxiliaryModelFailure.safeMessage(for: error)
+    }
+}
+
+/// A session owns one drain. Repeated notifications replace waiting data
+/// in place, without moving the person or replaying an active submission.
+@MainActor
+final class StoryFirstPortraitQueue {
+    typealias Sheet = StoryCharacterVisualSheet
+    private var order: [UUID] = []
+    private var waiting: [UUID: Sheet] = [:]
+    private var current: UUID?
+    private var worker: Task<Void, Never>?
+
+    func contains(_ id: UUID) -> Bool { waiting[id] != nil }
+
+    @discardableResult
+    func enqueue(_ candidates: [Sheet], draw: @escaping @MainActor (Sheet) async -> Void) -> Task<Void, Never> {
+        // For equal turns prefer source positions. Keep insertion order
+        // when the public story gives no further ordering evidence.
+        order.reverse()
+        for person in candidates where person.id != current {
+            if waiting.updateValue(person, forKey: person.id) == nil { order.append(person.id) }
+        }
+        let roster = waiting
+        order.sort { lhs, rhs in
+            func first(_ id: UUID) -> (Int, Int) {
+                guard let person = roster[id] else { return (.max, .max) }
+                let turn = person.dossier.firstSeenTurn ?? (person.isProtagonist ? 0 : person.effectiveTurnIndex)
+                return (turn, person.firstSeenOffset ?? .max)
+            }
+            return first(lhs) < first(rhs)
+        }
+        order.reverse()
+        if let worker { return worker }
+        let task = Task { @MainActor in
+            defer { self.worker = nil }
+            while !Task.isCancelled, let id = self.order.popLast() {
+                guard let person = self.waiting.removeValue(forKey: id) else { continue }
+                self.current = id
+                await draw(person)
+                self.current = nil
+            }
+        }
+        worker = task
+        return task
+    }
+
+    func cancel() {
+        worker?.cancel()
+        waiting.removeAll()
+        order.removeAll()
     }
 }
 
@@ -194,6 +244,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         var ids = Set<UUID>()
         var initialCast = false
         var opening: StorySession?
+        var restoringConfiguration = false
     }
 
     @Published private(set) var lastUpdatedToken = 0
@@ -202,7 +253,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
     @Published private(set) var retryBySession: [UUID: StoryPortraitRetry] = [:]
     private var lastFailure: [UUID: UUID] = [:]
     private var plans: [UUID: Task<Void, Never>] = [:]
-    private var automaticJobs: [Key: Task<Void, Never>] = [:]
+    private var queues: [UUID: StoryFirstPortraitQueue] = [:]
     private var changes: [UUID: Changes] = [:]
     private var contexts: [UUID: Context] = [:]
     private struct StoreLink { weak var store: LibraryStore? }
@@ -211,13 +262,30 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
     func attach(_ store: LibraryStore, sessionID: UUID) { stores[sessionID] = StoreLink(store: store) }
     func store(for id: UUID) -> LibraryStore? { stores[id]?.store }
 
-    private init() {}
+    private var personChanges: AnyCancellable?
+
+    private init() {
+        // A saved auxiliary result can arrive while the player is already
+        // back at the menu. Follow that event, not a scan on the next open.
+        personChanges = NotificationCenter.default.publisher(for: StoryCharacterVisualStore.peopleDidChange)
+            .compactMap { note -> (UUID, Set<UUID>)? in
+                guard let id = note.object as? UUID, let ids = note.userInfo?["portraitIDs"] as? Set<UUID>,
+                      !ids.isEmpty else { return nil }
+                return (id, ids)
+            }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] event in
+                guard let self, let context = contexts[event.0], store(for: event.0) != nil else { return }
+                enqueueAutoPortraits(sessionID: event.0, protagonistName: context.name, profile: context.profile,
+                                     worldGenre: context.genre, changedIDs: event.1)
+            }
+    }
 
     var activeSessionID: UUID? { active.first { $0.value.automatic && $0.value.progress == .drawing }?.key.sessionID }
     var activeCharacterName: String? { active.first { $0.value.automatic && $0.value.progress == .drawing }?.value.name }
 
     func progress(sessionID: UUID, id: UUID) -> Progress? {
-        active[Key(sessionID: sessionID, personID: id)]?.progress
+        active[Key(sessionID: sessionID, personID: id)]?.progress ?? (queues[sessionID]?.contains(id) == true ? .waiting : nil)
     }
 
     func profile(sessionID: UUID) -> StoryCharacterProfile? { contexts[sessionID]?.profile }
@@ -232,7 +300,8 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
 
     func enqueueAutoPortraits(sessionID: UUID, protagonistName: String, profile: StoryCharacterProfile?,
                               worldGenre: StoryWorldGenre = .general, changedIDs: Set<UUID> = [],
-                              initialCast: Bool = false, openingSession: StorySession? = nil) {
+                              initialCast: Bool = false, openingSession: StorySession? = nil,
+                              restoringConfiguration: Bool = false) {
         guard openingSession?.isPureTavern != true, profile?.pureTavernPreference != true else {
             setPureTavern(true, sessionID: sessionID)
             return
@@ -247,7 +316,9 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         }
         let name = protagonistName.isEmpty ? (existing?.name ?? "") : protagonistName
         contexts[sessionID] = Context(name: name, profile: hero, genre: worldGenre)
+        guard !changedIDs.isEmpty || initialCast || openingSession != nil || restoringConfiguration else { return }
         var input = changes[sessionID] ?? Changes()
+        input.restoringConfiguration = input.restoringConfiguration || restoringConfiguration
         input.ids.formUnion(changedIDs)
         input.initialCast = input.initialCast || initialCast
         input.opening = openingSession ?? input.opening
@@ -259,20 +330,24 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
                 do {
                     let candidates = try await StoryPortraitWork.prepare(
                         sessionID: sessionID, name: context.name, profile: context.profile,
-                        changedIDs: current.ids, initialCast: current.initialCast, opening: current.opening
+                        changedIDs: current.ids, initialCast: current.initialCast, opening: current.opening,
+                        restoringConfiguration: current.restoringConfiguration
                     )
                     try Task.checkCancellation()
-                    if !current.ids.isEmpty || current.initialCast { updated() }
-                    // A second event arrived while reading the archive. The next scan sees all
-                    // durable pending entries and the most recent profile.
+                    defer { updated() }
                     if var next = changes[sessionID] {
                         next.ids.formUnion(current.ids)
+                        next.ids.formUnion(candidates.map(\.id))
                         next.initialCast = next.initialCast || current.initialCast
+                        next.restoringConfiguration = next.restoringConfiguration || current.restoringConfiguration
                         changes[sessionID] = next
                         continue
                     }
-                    for sheet in candidates {
-                        startAutomatic(sessionID: sessionID, sheet: sheet, context: context)
+                    guard !candidates.isEmpty else { continue }
+                    let queue = queues[sessionID] ?? StoryFirstPortraitQueue()
+                    queues[sessionID] = queue
+                    queue.enqueue(candidates) { [weak self] sheet in
+                        await self?.drawAutomatic(sessionID: sessionID, sheet: sheet)
                     }
                 } catch is CancellationError {
                     return
@@ -288,29 +363,26 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
     func resumePending(sessionID: UUID) {
         guard let context = contexts[sessionID] else { return }
         enqueueAutoPortraits(sessionID: sessionID, protagonistName: context.name, profile: context.profile,
-                             worldGenre: context.genre)
+                             worldGenre: context.genre, restoringConfiguration: true)
     }
 
-    private func startAutomatic(sessionID: UUID, sheet: Sheet, context: Context) {
+    private func drawAutomatic(sessionID: UUID, sheet: Sheet) async {
         let key = Key(sessionID: sessionID, personID: sheet.id)
-        guard automaticJobs[key] == nil, active[key] == nil else { return }
-        automaticJobs[key] = Task { @MainActor in
-            defer { if !Task.isCancelled { automaticJobs[key] = nil } }
-            do {
-                _ = try await draw(sessionID: sessionID, sheet: sheet, profile: sheet.isProtagonist ? context.profile : nil,
-                                   genre: context.genre, method: .redesign, automatic: true, asCandidate: false)
-            } catch StoryPortraitIssue.stale {
-                // An edit notification can arrive while the old reservation still owns the slot.
-                // Resume only that person's revised, never-submitted intent after releasing it.
-                guard !Task.isCancelled, let latest = await StoryPortraitWork.saved(sessionID, id: sheet.id),
-                      !Task.isCancelled, let now = contexts[sessionID],
-                      latest.replacesQueuedPortrait(sheet, sessionID: sessionID,
-                                                   priorProfile: context.profile, profile: now.profile) else { return }
-                enqueueAutoPortraits(sessionID: sessionID, protagonistName: now.name, profile: now.profile,
-                                     worldGenre: now.genre, changedIDs: [sheet.id])
-            } catch {
-                // Manual cancellation, transport failures and completed submissions never auto-replay.
-            }
+        guard let context = contexts[sessionID], active[key] == nil else { return }
+        do {
+            _ = try await draw(sessionID: sessionID, sheet: sheet, profile: sheet.isProtagonist ? context.profile : nil,
+                               genre: context.genre, method: .redesign, automatic: true, asCandidate: false)
+        } catch StoryPortraitIssue.stale {
+            // An edit notification can arrive while the old reservation still owns the slot.
+            // Resume only that person's revised, never-submitted intent after releasing it.
+            guard !Task.isCancelled, let latest = await StoryPortraitWork.saved(sessionID, id: sheet.id),
+                  !Task.isCancelled, let now = contexts[sessionID],
+                  latest.replacesQueuedPortrait(sheet, sessionID: sessionID,
+                                               priorProfile: context.profile, profile: now.profile) else { return }
+            enqueueAutoPortraits(sessionID: sessionID, protagonistName: now.name, profile: now.profile,
+                                 worldGenre: now.genre, changedIDs: [sheet.id])
+        } catch {
+            // Manual cancellation, transport failures and completed submissions never auto-replay.
         }
     }
 
@@ -333,6 +405,8 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         guard active[key] == nil else { throw StoryPortraitIssue.alreadyDrawing }
         active[key] = Active(name: sheet.name, automatic: automatic)
         let lifecycle = StoryActiveRequestLifecycle.shared.begin(reason: "story.portrait")
+        let trace = StoryRequestTrace()
+        trace.step(.portraitPrepare)
         let start = ProcessInfo.processInfo.systemUptime
         func duration() -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
         defer {
@@ -351,22 +425,22 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
             let result = try await StoryPortraitWork.draw(
                 sessionID: sessionID, sheet: subject, profile: profile, genre: genre,
                 method: method, styling: styling, automatic: automatic,
-                asCandidate: asCandidate, allowFallback: allowFallback
+                asCandidate: asCandidate, allowFallback: allowFallback, trace: trace
             ) {
                 await MainActor.run { StoryCharacterAutoPortraitCoordinator.shared.active[key]?.progress = .drawing }
             }
             if lastFailure[sessionID] == sheet.id { clearFailure(sessionID: sessionID) }
             StoryAuxiliaryModelNoticeCenter.shared.dismissPortraitFailures(sessionID: sessionID, for: sheet.id)
-            StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .portrait, durationMs: duration())
+            StoryRequestLogCenter.shared.recordSuccess(sessionID: sessionID, role: .portrait, durationMs: duration(), trace: trace)
             return result
         } catch is CancellationError {
-            StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: duration())
+            StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: duration(), trace: trace)
             throw CancellationError()
         } catch {
             guard !Task.isCancelled, error as? StoryPortraitIssue != .stale,
                   let current = await StoryPortraitWork.saved(sessionID, id: sheet.id),
                   current.bodyIdentity == sheet.bodyIdentity else {
-                StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: duration())
+                StoryRequestLogCenter.shared.recordCancelled(sessionID: sessionID, role: .portrait, durationMs: duration(), trace: trace)
                 throw error
             }
             let contextProfile = contexts[sessionID]?.profile ?? profile
@@ -376,7 +450,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
             lastFailure[sessionID] = sheet.id
             retryBySession[sessionID] = retry
             failureMessageBySession[sessionID] = "「\(current.name)」定妆未完成。\(StoryPortraitWork.message(error))"
-            StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .portrait, error: error, durationMs: duration())
+            StoryRequestLogCenter.shared.recordFailure(sessionID: sessionID, role: .portrait, error: error, durationMs: duration(), trace: trace)
             if automatic || approvingBody {
                 let center = StoryAuxiliaryModelNoticeCenter.shared
                 center.dismissPortraitFailures(sessionID: sessionID, for: sheet.id)
@@ -427,9 +501,7 @@ final class StoryCharacterAutoPortraitCoordinator: ObservableObject {
         changes[sessionID] = nil
         contexts[sessionID] = nil
         plans.removeValue(forKey: sessionID)?.cancel()
-        for key in automaticJobs.keys where key.sessionID == sessionID {
-            automaticJobs.removeValue(forKey: key)?.cancel()
-        }
+        queues.removeValue(forKey: sessionID)?.cancel()
         clearFailure(sessionID: sessionID)
     }
 }

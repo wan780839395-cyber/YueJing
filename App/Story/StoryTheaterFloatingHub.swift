@@ -494,6 +494,52 @@ struct StoryFateDiceRollOverlay: View {
 
 // MARK: - 2. Translucent Scrim + Poker Hand Fan Character Deck Overlay (遮罩手牌角色卡)
 
+// The live fan and the release use the same screen-space distance. Clamp
+// before rounding so dragging past either end never selects a phantom card.
+struct StoryHandFanPosition {
+    let center: CGFloat
+    let index: Int
+    let drawsCard: Bool
+
+    init(start: Int, count: Int, step: CGFloat, translation: CGSize) {
+        let vertical = abs(translation.height) > abs(translation.width)
+        let distance = vertical ? 0 : translation.width
+        center = min(CGFloat(count - 1), max(0, CGFloat(start) - distance / step))
+        index = Int(center.rounded())
+        drawsCard = vertical && translation.height < -48
+    }
+}
+
+// Keep continuous drag state out of the overlay and its mention/history
+// tasks. GestureState also resets if the system interrupts a touch.
+private struct StoryHandFanDrag<Content: View>: View {
+    let start: Int
+    let count: Int
+    let step: CGFloat
+    let settle: (StoryHandFanPosition) -> Void
+    let content: (StoryHandFanPosition) -> Content
+    @GestureState private var translation: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func position(_ offset: CGSize) -> StoryHandFanPosition {
+        StoryHandFanPosition(start: start, count: count, step: step, translation: offset)
+    }
+
+    var body: some View {
+        content(position(translation))
+            .gesture(
+                DragGesture(minimumDistance: 10)
+                    .updating($translation) { value, offset, transaction in
+                        transaction.disablesAnimations = true
+                        offset = value.translation
+                    }
+                    .onEnded { value in settle(position(value.translation)) }
+            )
+            .animation(reduceMotion || translation != .zero ? nil : .spring(response: 0.28, dampingFraction: 0.87),
+                       value: translation == .zero)
+    }
+}
+
 /// Floating character deck overlay presented directly above `StorySessionTheaterView`.
 /// Displays protagonist + supporting bond cards in a curved poker-hand arc at the lower half;
 /// swipe to fan-select, tap to draw a strict 3:4 portrait card to center, and flip 3D 180° in place.
@@ -602,7 +648,6 @@ struct StoryHandFanCharacterDeckOverlay: View {
     @State private var focusedIndex: Int = 0
     @State private var latestMention: [String: Int] = [:]
     @Namespace private var cardMotion
-    @State private var fanDragOffset: CGFloat = 0
     @State private var drawnCardID: String? = nil
     @State private var isDrawnCardFlipped: Bool = false
     @State private var fullscreenImage: UIImage? = nil
@@ -866,7 +911,6 @@ struct StoryHandFanCharacterDeckOverlay: View {
             guard !selected else { return }
             // Common is a prefix, so switching scope needs no linear search.
             if scope == .common, let inventory, focusedIndex >= inventory.common.count { focusedIndex = 0 }
-            fanDragOffset = 0
             StoryHaptics.selection()
         } label: {
             StoryFittingRow(spacing: 6, stackedSpacing: 2) {
@@ -958,8 +1002,7 @@ struct StoryHandFanCharacterDeckOverlay: View {
 
     private func handFanStage(availableSize: CGSize) -> some View {
         let cards = deckCards
-        let activeIdx = safeFocusedIndex
-        let window = max(0, activeIdx - 2)..<min(cards.count, activeIdx + 3)
+        let start = safeFocusedIndex
         let horizontal = verticalSizeClass == .compact
         let layout = horizontal ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 14))
         let reserved: CGFloat = horizontal ? 90 : 190
@@ -968,128 +1011,109 @@ struct StoryHandFanCharacterDeckOverlay: View {
         let miniHeight = miniWidth * (4.0 / 3.0)
         let fanWidth = horizontal ? availableSize.width * 0.5 : availableSize.width
         let spreadStep = min(84, max(54, (fanWidth - miniWidth) / CGFloat(max(2, min(cards.count, 5)))))
-        let dragDelta = fanDragOffset / max(spreadStep, 52)
+        // Keep the original fan spread after moving rotation to the centre.
+        // This way one point of horizontal drag moves the image one point.
+        let step = spreadStep + (reduceMotion ? 0 : miniHeight * sin(CGFloat.pi * 9.5 / 180) / 2)
 
-        return layout {
-            if cards.indices.contains(activeIdx) {
-                let focusedCard = cards[activeIdx]
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(focusedCard.displayName)
-                            .font(.system(.headline, design: .serif).weight(.bold))
-                            .foregroundStyle(Color.white)
-                            .lineLimit(deckTypeSize.isAccessibilitySize ? 2 : 1)
-                        let last = latestMention[focusedCard.id] ?? 0
-                        Text(last > 0 ? "\(cardBadgeTitle(for: focusedCard)) · 第 \(last) 幕提及" : cardSubtitle(for: focusedCard))
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.8))
-                            .lineLimit(1)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityValue("第 \(activeIdx + 1) 张，共 \(cards.count) 张")
-                    .accessibilityAdjustableAction { direction in
-                        switch direction {
-                        case .increment: selectFocusedIndex(activeIdx + 1)
-                        case .decrement: selectFocusedIndex(activeIdx - 1)
-                        @unknown default: break
-                        }
-                    }
-                    Spacer(minLength: 6)
-                    Button {
-                        drawCard(focusedCard)
-                    } label: {
-                        let label = Label("抽牌细看", systemImage: StorySafeSymbol.resolved("rectangle.portrait.and.arrow.right", fallback: "arrow.up"))
-                        ViewThatFits(in: .horizontal) {
-                            label
-                            label.labelStyle(.iconOnly)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.black.opacity(0.92))
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .background(controlAccent, in: Capsule())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(StoryDeckButtonStyle())
-                    .accessibilityLabel("抽牌细看")
-                    .accessibilityValue("\(focusedCard.displayName)，第 \(activeIdx + 1) 张，共 \(cards.count) 张")
-                    .accessibilityIdentifier("story.handDeck.drawFocused")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(controlAccent.opacity(0.45), lineWidth: 0.8)
-                        .allowsHitTesting(false)
-                }
-                .padding(.horizontal, 20)
+        return StoryHandFanDrag(start: start, count: cards.count, step: step, settle: { landing in
+            if landing.drawsCard {
+                drawCard(cards[start])
+            } else {
+                selectFocusedIndex(landing.index)
             }
+        }) { position in
+            layout {
+                fanHeader(cards, activeIdx: position.index)
+                let window = max(0, position.index - 2)..<min(cards.count, position.index + 3)
+                ZStack {
+                    ForEach(window, id: \.self) { index in
+                        let card = cards[index]
+                        let delta = CGFloat(index) - position.center
+                        let distance = abs(delta)
+                        let isFocused = index == position.index
+                        let lift = max(0, 1 - distance)
+                        let scale = max(0.82, 0.96 - distance * 0.045) + lift * 0.12
 
-            // Curved Poker-Hand Arc
-            ZStack {
-                ForEach(window, id: \.self) { index in
-                    let card = cards[index]
-                    let delta = CGFloat(index - activeIdx) + dragDelta
-                    let absDelta = abs(delta)
-                    let isFocused = (index == activeIdx)
-                    let angle = Double(delta) * 9.5
-                    let xShift = delta * spreadStep
-                    let yArc = absDelta * absDelta * 14.0 + (isFocused ? -26 : 0)
-                    let scale = isFocused ? 1.08 : max(0.82, 0.96 - absDelta * 0.045)
-                    let opacity = absDelta > 3.5 ? max(0.0, 1.0 - Double(absDelta - 3.5)) : 1.0
-
-                    fanMiniCard(card, width: miniWidth, height: miniHeight, isFocused: isFocused, leading: index < activeIdx)
-                        .matchedGeometryEffect(id: card.id, in: cardMotion, properties: reduceMotion ? [] : .frame)
-                        .scaleEffect(scale)
-                        .rotationEffect(.degrees(reduceMotion ? 0 : angle), anchor: .bottom)
-                        .offset(x: xShift, y: yArc)
-                        .opacity(opacity)
-                        .zIndex(isFocused ? 100 : Double(50 - abs(index - activeIdx)))
-                        .onTapGesture {
-                            if isFocused {
-                                drawCard(card)
-                            } else {
-                                selectFocusedIndex(index)
+                        fanMiniCard(card, width: miniWidth, height: miniHeight, isFocused: isFocused, leading: index < position.index)
+                            .matchedGeometryEffect(id: card.id, in: cardMotion, properties: reduceMotion ? [] : .frame)
+                            .scaleEffect(scale)
+                            .rotationEffect(.degrees(reduceMotion ? 0 : Double(delta) * 9.5))
+                            .offset(x: delta * step, y: distance * distance * 14 - lift * 26)
+                            .zIndex(-Double(distance))
+                            .onTapGesture {
+                                if isFocused {
+                                    drawCard(card)
+                                } else {
+                                    selectFocusedIndex(index)
+                                }
                             }
-                        }
-                        .accessibilityIdentifier("story.handDeck.card.\(index)")
+                            .accessibilityIdentifier("story.handDeck.card.\(index)")
+                    }
                 }
+                .frame(maxWidth: .infinity)
+                .frame(height: miniHeight + 68)
+                .contentShape(Rectangle())
+                .padding(.bottom, 22)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: miniHeight + 68)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 10)
-                    .onChanged { value in
-                        if !reduceMotion { fanDragOffset = min(spreadStep, max(-spreadStep, value.translation.width)) }
+        }
+        .id((choice ?? inventory?.initialScope)?.rawValue)
+    }
+
+    @ViewBuilder private func fanHeader(_ cards: [DeckCard], activeIdx: Int) -> some View {
+        if cards.indices.contains(activeIdx) {
+            let focusedCard = cards[activeIdx]
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(focusedCard.displayName)
+                        .font(.system(.headline, design: .serif).weight(.bold))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(deckTypeSize.isAccessibilitySize ? 2 : 1)
+                    let last = latestMention[focusedCard.id] ?? 0
+                    Text(last > 0 ? "\(cardBadgeTitle(for: focusedCard)) · 第 \(last) 幕提及" : cardSubtitle(for: focusedCard))
+                        .font(.caption2)
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityValue("第 \(activeIdx + 1) 张，共 \(cards.count) 张")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: selectFocusedIndex(activeIdx + 1)
+                    case .decrement: selectFocusedIndex(activeIdx - 1)
+                    @unknown default: break
                     }
-                    .onEnded { value in
-                        if value.translation.height < -48, abs(value.translation.height) > abs(value.translation.width),
-                           cards.indices.contains(activeIdx) {
-                            fanDragOffset = 0
-                            drawCard(cards[activeIdx])
-                            return
-                        }
-                        let stepThreshold = max(36, spreadStep * 0.72)
-                        let predicted = value.predictedEndTranslation.width * 0.55 + value.translation.width * 0.45
-                        let rawShift = Int((-predicted / stepThreshold).rounded())
-                        let clampedShift = max(-2, min(2, rawShift))
-                        let nextIndex = min(max(0, activeIdx + clampedShift), max(0, cards.count - 1))
-                        if nextIndex != activeIdx { StoryHaptics.cardTick() }
-                        if reduceMotion {
-                            focusedIndex = nextIndex
-                            fanDragOffset = 0
-                        } else {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                                focusedIndex = nextIndex
-                                fanDragOffset = 0
-                            }
-                        }
+                }
+                Spacer(minLength: 6)
+                Button {
+                    drawCard(focusedCard)
+                } label: {
+                    let label = Label("抽牌细看", systemImage: StorySafeSymbol.resolved("rectangle.portrait.and.arrow.right", fallback: "arrow.up"))
+                    ViewThatFits(in: .horizontal) {
+                        label
+                        label.labelStyle(.iconOnly)
                     }
-            )
-            .padding(.bottom, 22)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.black.opacity(0.92))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(controlAccent, in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(StoryDeckButtonStyle())
+                .accessibilityLabel("抽牌细看")
+                .accessibilityValue("\(focusedCard.displayName)，第 \(activeIdx + 1) 张，共 \(cards.count) 张")
+                .accessibilityIdentifier("story.handDeck.drawFocused")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(controlAccent.opacity(0.45), lineWidth: 0.8)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 20)
         }
     }
 
