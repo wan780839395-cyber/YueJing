@@ -402,7 +402,11 @@ struct StoryTavernBrowserTests {
                 ]},"finish_reason":"tool_calls"}]}
                 """#.utf8))
             }
-            host.attach(to: controller.view, interactive: false)
+            let theater = StoryHostPageMount(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+            controller.view.addSubview(theater)
+            defer { theater.removeFromSuperview() }
+            host.attachIfNotPresented(to: theater.document)
+            #expect(theater.window != nil && host.webView.window == nil)
             let requestID = UUID()
             defer {
                 host.finishGeneration(requestID: requestID)
@@ -810,36 +814,81 @@ struct StoryTavernBrowserTests {
         shared.isInteractivePresented = true
         shared.attach(to: sheet, interactive: true)
         let late = try #require(shared.reclaimToBackgroundIfNeeded(temporary: true))
-        let otherSheet = UIView()
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let panel = StoryHostPageMount(frame: controller.view.bounds)
+        controller.view.addSubview(panel)
+        let otherSheet = panel.document
         shared.isInteractivePresented = true
         shared.attach(to: otherSheet, interactive: true)
+        panel.showOriginal(true)
         await late.value
         #expect(pool.existingHost(for: id) === shared && shared.webView.superview === otherSheet)
-        let theater = UIView()
+        let anchor = StoryHostPageMount(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        controller.view.addSubview(anchor)
+        let theater = anchor.document
         shared.attachIfNotPresented(to: theater)
         #expect(shared.webView.superview === otherSheet)
+        let page = shared.webView
+        try #require(page.window === window)
+        // Keep one real document through the handoffs. A surviving Swift
+        // reference alone cannot prove that listeners and timers still work.
+        let ready = Probe(), receipt = Probe()
+        page.navigationDelegate = nil
+        page.configuration.userContentController.add(ready, name: "mountReady")
+        page.configuration.userContentController.add(receipt, name: "mountReceipt")
+        defer {
+            page.configuration.userContentController.removeScriptMessageHandler(forName: "mountReady")
+            page.configuration.userContentController.removeScriptMessageHandler(forName: "mountReceipt")
+        }
+        page.loadHTMLString("""
+        <!doctype html><input value="in progress"><script>
+        window.invocations = 0;
+        window.addEventListener('shore', () => setTimeout(() => {
+          window.invocations++;
+          window.webkit.messageHandlers.mountReceipt.postMessage(document.querySelector('input').value);
+        }, 25));
+        window.webkit.messageHandlers.mountReady.postMessage('ready');
+        </script>
+        """, baseURL: nil)
+        let boot = await XCTWaiter.fulfillment(of: [ready.finished], timeout: 60)
+        try #require(boot == .completed && ready.status == "ready")
         let relinquished = shared.reclaimToBackgroundIfNeeded(temporary: true)
         #expect(relinquished == nil && pool.existingHost(for: id) === shared && shared.webView.superview === theater)
         // A parked page must not appear in the theater's reading order.
         // Presenting the original panel must retain that page and expose its controls.
-        let page = shared.webView
         #expect(theater.isHidden && theater.accessibilityElementsHidden && !page.isUserInteractionEnabled)
-        #expect(page.isHidden)
+        #expect(page.isHidden && page.window == nil && anchor.window === window)
+        try await requireInlineJS(page, "window.dispatchEvent(new Event('shore'))")
+        let triggered = await XCTWaiter.fulfillment(of: [receipt.finished], timeout: 10)
+        try #require(triggered == .completed && receipt.status == "in progress")
         shared.isInteractivePresented = true
         shared.attach(to: otherSheet, interactive: true)
+        panel.showOriginal(true)
         #expect(shared.webView === page && page.superview === otherSheet)
-        #expect(!otherSheet.isHidden && !page.isHidden)
+        #expect(!otherSheet.isHidden && !page.isHidden && page.window === window)
         #expect(!otherSheet.accessibilityElementsHidden && !page.accessibilityElementsHidden && page.isUserInteractionEnabled)
+        try await requireInlineJS(page, "window.invocations === 1")
         _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
         #expect(page.superview === theater && theater.isHidden && theater.accessibilityElementsHidden)
-        #expect(page.isHidden)
+        #expect(page.isHidden && page.window == nil)
         shared.isInteractivePresented = true
+        panel.showOriginal(false)
         shared.attach(to: otherSheet, interactive: true, covered: true)
         #expect(page.superview === otherSheet && page.isHidden && otherSheet.accessibilityElementsHidden)
+        #expect(page.window == nil)
         _ = shared.reclaimToBackgroundIfNeeded(temporary: false)
         shared.isInteractivePresented = true
         shared.attach(to: otherSheet, interactive: true)
+        panel.showOriginal(true)
         #expect(page.superview === otherSheet && !page.isHidden && !otherSheet.accessibilityElementsHidden)
+        #expect(page.window === window)
+        try await requireInlineJS(page, "window.invocations === 1 && document.querySelector('input').value === 'in progress'")
     }
 
     @Test func webKitMountsPanelToolsOnProjectedMessagesOnly() async throws {

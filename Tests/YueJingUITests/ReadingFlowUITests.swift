@@ -794,6 +794,8 @@ final class ReadingFlowUITests: XCTestCase {
         let edit = app.buttons["story.plugin.options.yj-settings-wren"]
         revealForTap(edit, in: app.scrollViews["story.tavern.plugins.list"], timeout: 20)
         edit.tap()
+        XCTAssertTrue(app.scrollViews["story.plugin.options.form"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.webViews.firstMatch.exists, "原生设置不应同时读出下方的网页控件")
     }
 
     // A real extension vetoes the first edit and rejects the next Promise.
@@ -837,7 +839,9 @@ final class ReadingFlowUITests: XCTestCase {
                         let back = app.segmentedControls["story.plugin.options.mode"].buttons["阅境设置"]
                         waitHittable(back)
                         requireGone(input)
+                        XCTAssertTrue(app.webViews.buttons["近岸"].firstMatch.waitForExistence(timeout: 10))
                         back.tap()
+                        requireGone(app.webViews.firstMatch)
                     }
                     revealForTap(input, in: form, timeout: 20)
                     XCTAssertTrue(count.exists)

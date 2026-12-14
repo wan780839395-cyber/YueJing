@@ -734,24 +734,44 @@ final class StoryPersistentWebHostPool {
     }
 }
 
-/// Invisible 1x1 WebKit host anchor embedded inside `StorySessionTheaterView` so iOS keeps the
-/// persistent `WKWebView` alive across turns without blocking layout or touches.
+/// WebKit can export a remote accessibility tree even under hidden UIKit
+/// ancestors. Keep the document alive and sized, but only put it in a
+/// window when the player is actually using the original panel.
+@MainActor
+final class StoryHostPageMount: UIView {
+    let document = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if document.frame != bounds { document.frame = bounds }
+    }
+
+    func showOriginal(_ requested: Bool) {
+        if requested && !document.isHidden {
+            guard document.superview == nil else { return }
+            document.frame = bounds
+            addSubview(document)
+        } else if document.superview != nil {
+            document.removeFromSuperview()
+        }
+    }
+}
+
+/// The theater owns the background document for its lifetime. Opening
+/// another theater view must not pull a page out of a presented sheet.
 @MainActor
 struct StoryPersistentWebHostMountView: UIViewRepresentable {
     let sessionID: UUID
 
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        container.backgroundColor = .clear
-        container.isUserInteractionEnabled = false
-        let host = StoryPersistentWebHostPool.shared.host(for: sessionID)
-        host.attach(to: container, interactive: false)
-        return container
+    func makeUIView(context: Context) -> StoryHostPageMount {
+        let mount = StoryHostPageMount(frame: .zero)
+        mount.isUserInteractionEnabled = false
+        return mount
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: StoryHostPageMount, context: Context) {
         let host = StoryPersistentWebHostPool.shared.host(for: sessionID)
-        host.attachIfNotPresented(to: uiView)
+        host.attachIfNotPresented(to: uiView.document)
     }
 }
 
@@ -991,9 +1011,9 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView(frame: .zero)
-        container.backgroundColor = .clear
+    func makeUIView(context: Context) -> StoryHostPageMount {
+        let mount = StoryHostPageMount(frame: .zero)
+        let container = mount.document
         // Never flash the previous speaker's page or an isolated preview
         // while the current chat and its visibility rules are being read.
         container.isHidden = true
@@ -1006,7 +1026,7 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
                 onStatus("本局扩展面板已在其他窗口打开。关闭后再试。")
                 onDocument(.loaded(false))
             }
-            return container
+            return mount
         }
         if host.interactiveFiles !== files { host.revokeSharedPersonas() }
         host.interactiveFiles = files
@@ -1014,48 +1034,50 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
         host.interactiveNoticeHandler = onStatus
         host.interactiveDocumentHandler = nil
         host.attach(to: container, interactive: true, covered: native)
-        coordinator.loading = Task { @MainActor [weak container, weak coordinator] in
-            guard let container, !Task.isCancelled, host.interactiveFiles === files,
+        coordinator.loading = Task { @MainActor [weak mount, weak coordinator] in
+            guard let mount, !Task.isCancelled, host.interactiveFiles === files,
                   host.webView.superview === container else { return }
             let canPresent = await host.ensureBootstrappedForInteractiveSheet(service: service, owner: container)
-            guard !Task.isCancelled, host.interactiveFiles === files, host.isInteractivePresented else { return }
+            guard let coordinator, !Task.isCancelled, host.interactiveFiles === files, host.isInteractivePresented else { return }
             if canPresent, host.webView.superview === container {
                 container.isHidden = false
-                coordinator?.ready = true
-                if coordinator?.native == false, let originalPlugin { host.revealPluginSettings(originalPlugin) }
-                // A SwiftUI overlay alone does not make a WKWebView invisible
-                // to the native foreground permission gate.
-                host.interactiveDocumentHandler = { [weak container] event in
-                    guard let container else { return }
+                coordinator.ready = true
+                mount.showOriginal(!coordinator.native)
+                if !coordinator.native, let originalPlugin { host.revealPluginSettings(originalPlugin) }
+                host.interactiveDocumentHandler = { [weak mount, weak coordinator] event in
+                    guard let mount, let coordinator else { return }
                     switch event {
-                    case .retired: container.isHidden = true
-                    case .resumed: container.isHidden = false
+                    case .retired: mount.document.isHidden = true
+                    case .resumed: mount.document.isHidden = false
                     case .loaded: return
                     }
+                    mount.showOriginal(!coordinator.native)
                     onDocument(event)
                 }
             }
             onDocument(.loaded(canPresent && host.webView.superview === container))
         }
-        return container
+        return mount
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: StoryHostPageMount, context: Context) {
         guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
-              host.interactiveFiles === files, host.webView.superview === uiView else { return }
+              host.interactiveFiles === files, host.webView.superview === uiView.document else { return }
         // Opacity alone would keep foreground-only grants available to a covered page.
         let coordinator = context.coordinator
         let switched = coordinator.native != native
         coordinator.native = native
-        uiView.accessibilityElementsHidden = native
+        uiView.document.accessibilityElementsHidden = native
         host.webView.isHidden = native
+        uiView.showOriginal(!native)
         if switched, coordinator.ready {
             host.updateOriginalPanelVisibility()
             if !native, let originalPlugin { host.revealPluginSettings(originalPlugin) }
         }
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: StoryHostPageMount, coordinator: Coordinator) {
+        uiView.showOriginal(false)
         coordinator.loading?.cancel()
         coordinator.loading = nil
     }
