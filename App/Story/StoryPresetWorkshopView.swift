@@ -407,6 +407,7 @@ struct StoryPresetWorkshopView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .yuePaper(appearance, selected: isSelected)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.preset.row.\(Self.shortHash(summary.id))")
     }
 
@@ -1349,6 +1350,7 @@ struct StoryPresetDetailView: View {
                 .allowsHitTesting(false)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: entry.enabled)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("story.preset.entry.\(index)")
     }
 

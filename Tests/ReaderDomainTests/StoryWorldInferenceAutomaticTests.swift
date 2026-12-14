@@ -63,19 +63,22 @@ struct StoryWorldInferenceAutomaticTests {
         var named = actor("顾荷")
         named.referenceImagePath = "second.png"
         var locked = actor("卖茶人")
-        locked.provisionalName = locked.name
+        locked.firstPublicTitle = locked.name
         locked.dossier.setLocked(true, for: .identity)
         var concealed = actor("老船工")
         concealed.dossier.isKnown = false
-        let old = [titled, named, locked, concealed]
+        let gone = actor("班主", away: true)
+        let old = [titled, named, locked, gone, concealed]
         var later = scene(0, after: frame)
-        later.stage.castHints = ["顾荷（引路人）", "童若（卖茶人）", "老船工", "人群"]
+        later.stage.castHints = ["顾荷（引路人）", "童若（卖茶人）", "老船工", "班主刚刚离开", "人群"]
+        later.stage.changes = [.init(id: gone.id, name: gone.name, fields: ["presence":"away"], paragraph: 0, origin: .plugin)]
         let next = try prepare(later, Array(old.dropLast()))
         let conflict = """
         {"cast":[
             {"name":"顾荷","named":true,"present":true,"aliases":["引路人"],"kind":"person","evidence":"顾荷（引路人）"},
             {"name":"童若","named":true,"present":true,"aliases":["卖茶人"],"kind":"person","evidence":"童若（卖茶人）"},
             {"name":"老船工","present":true,"kind":"person","evidence":"老船工"},
+            {"name":"班主","present":true,"kind":"person","evidence":"班主刚刚离开"},
             {"kind":"group","evidence":"人群"}
         ]}
         """
@@ -84,6 +87,8 @@ struct StoryWorldInferenceAutomaticTests {
         #expect(resolved.delta.sheets.map(\.referenceImagePath) == old.map(\.referenceImagePath))
         #expect(resolved.delta.sheets.map(\.name) == old.map(\.name))
         #expect(resolved.delta.sheets.allSatisfy { $0.aliases.isEmpty })
+        #expect(resolved.delta.sheets.first { $0.id == gone.id } == gone)
+        #expect(later.stage.present?.contains("班主") == false)
         #expect(resolved.delta.portraitIDs.isEmpty)
     }
 

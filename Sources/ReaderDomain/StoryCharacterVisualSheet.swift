@@ -159,7 +159,9 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     public var bodyIdentity: UUID?
     var lastBodyEvidence: String?
     var sceneIdentityKey: String?
-    var provisionalName: String?
+    /// Only the first public title of a story-discovered person. A verified
+    /// name reveal keeps it as an alias. A manual rename clears the link.
+    var firstPublicTitle: String?
     /// Byte position in the original public scene, independent of the card display order.
     public internal(set) var firstSeenOffset: Int?
     /// Core recognizable identity (ethnicity/face/hair/eyes/permanent marks). Always kept consistent across scenes.
@@ -251,7 +253,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
         bodyIdentity = try c.decodeIfPresent(UUID.self, forKey: .bodyIdentity)
         lastBodyEvidence = try c.decodeIfPresent(String.self, forKey: .lastBodyEvidence)
         sceneIdentityKey = try c.decodeIfPresent(String.self, forKey: .sceneIdentityKey)
-        provisionalName = try c.decodeIfPresent(String.self, forKey: .provisionalName)
+        firstPublicTitle = try c.decodeIfPresent(String.self, forKey: .firstPublicTitle)
         firstSeenOffset = try c.decodeIfPresent(Int.self, forKey: .firstSeenOffset)
     }
 
@@ -262,7 +264,8 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     /// A race guard for work in progress, never an automatic redraw trigger.
     public func majorPortraitFingerprint(profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil) -> String {
         let identity = portraitIdentity(profile: profile)
-        var fields = [name, identity.gender, identity.age, identity.species, dossier.apparentAge,
+        let subject = firstPublicTitle.flatMap { $0 == name || aliases.contains($0) ? $0 : nil } ?? name
+        var fields = [subject, identity.gender, identity.age, identity.species, dossier.apparentAge,
                       identity.appearance, outfitTokens, weaponAndPropsTokens, roleTag,
                       bodyIdentity?.uuidString ?? "original", stylePreset?.id ?? "default", stylePreset?.promptTokens ?? ""]
         if let profile = portraitProfile(profile) {
@@ -745,6 +748,7 @@ public enum StoryCharacterVisualStore {
             clean.name = name
             clean.aliases = sheet.aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             if let index = list.firstIndex(where: { $0.id == clean.id }) {
+                if name != list[index].name { clean.firstPublicTitle = nil }
                 list[index] = clean
             } else {
                 if clean.isProtagonist {
@@ -772,7 +776,7 @@ public enum StoryCharacterVisualStore {
             let key = storageKey(for: sessionID)
             var list = try editableList(sessionID: sessionID, defaults: defaults)
             var clean = replacement
-            if clean.name != expected?.name { clean.provisionalName = nil }
+            if clean.name != expected?.name { clean.firstPublicTitle = nil }
             clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.name.isEmpty else { throw EditFailure.invalidName }
             let index = list.firstIndex { $0.id == clean.id }

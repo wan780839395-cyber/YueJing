@@ -40,7 +40,13 @@ class WorkshopUI(unittest.TestCase):
         self.assertLess(root.index("let report = await Self.analyze"), root.index("guard !Task.isCancelled else"))
         self.assertLess(root.index("guard !Task.isCancelled else"), root.index("analyzed = (input, report)"))
         panel = source("PresetDependencyPanel")
-        self.assertIn("guard inspected != input || report == nil", panel)
+        self.assertIn("guard failed || inspected != input || report == nil else { return }", panel)
+        self.assertLess(panel.index("let value = try await Report.analyze("), panel.index("try Task.checkCancellation()"))
+        self.assertLess(panel.index("try Task.checkCancellation()"), panel.index("inspected = input"))
+        for block in [root, panel]:
+            for marker in [".opacity(updating ? 0 : 1)", ".allowsHitTesting(!updating)",
+                           ".accessibilityHidden(updating)", ".overlay(alignment: .topLeading)"]:
+                self.assertIn(marker, block)
         self.assertIn("StoryPresetTriggerProbe(", panel)
 
     def test_world_book_has_one_filter_pass_and_accessible_scope_controls(self):

@@ -740,25 +740,37 @@ struct StoryPortraitTests {
     }
 
     @Test func lateResponseCannotUndoDossierEditsOrARewindToIdenticalData() async throws {
-        for rewind in [false, true] {
+        enum Interruption: Sendable { case rewind, manualRename, appearance }
+        for interruption in [Interruption.rewind, .manualRename, .appearance] {
             let f = try Fixture()
             defer { f.remove() }
-            let queued = try f.queue(f.person())
+            var actor = f.person("领航员")
+            actor.firstPublicTitle = actor.name
+            let queued = try f.queue(actor)
+            let trace = StoryRequestTrace()
             let sessionID = f.id, suite = f.suite
             Store.save([queued], sessionID: sessionID, defaults: f.defaults)
             let wire = f.wire
             do {
                 _ = try await Generator.generateCharacterPortrait(
                     for: queued, stylePrompt: "雨夜", configuration: f.config, sessionID: sessionID, effectiveTurnIndex: 1,
-                    directory: f.dir, defaults: f.defaults, automatic: true,
+                    directory: f.dir, defaults: f.defaults, automatic: true, trace: trace,
                     fetch: { request in
                         let other = try #require(UserDefaults(suiteName: suite))
-                        if rewind {
+                        if interruption == .rewind {
                             Store.restoreAfterStoryEdit([queued], sessionID: sessionID, defaults: other)
                         } else {
                             var edited = try #require(Store.load(sessionID: sessionID, defaults: other).first)
-                            edited.dossier.hairColor = "银发"
-                            Store.upsert(edited, sessionID: sessionID, defaults: other)
+                            if interruption == .manualRename {
+                                var replacement = edited
+                                replacement.aliases.append(edited.name)
+                                replacement.name = "改名"
+                                _ = try Store.editPerson(sessionID: sessionID, expected: edited, replacement: replacement,
+                                                         turn: 1, defaults: other)
+                            } else {
+                                edited.dossier.hairColor = "银发"
+                                Store.upsert(edited, sessionID: sessionID, defaults: other)
+                            }
                         }
                         return try await wire.send(request)
                     }
@@ -768,9 +780,12 @@ struct StoryPortraitTests {
             #expect(await wire.submissions.count == 1)
             let state = try f.stored(queued.id)
             #expect(state.referenceImagePath == nil)
-            if rewind {
+            #expect(trace.evidence().stage == .portraitLink && trace.evidence().delivery == .responded)
+            if interruption == .rewind {
                 #expect(state.dossier == queued.dossier && state.portrait.firstRequest == .restored)
                 #expect(f.pending().isEmpty)
+            } else if interruption == .manualRename {
+                #expect(state.name == "改名" && state.firstPublicTitle == nil)
             } else { #expect(state.dossier.hairColor == "银发") }
             #expect(try FileManager.default.contentsOfDirectory(atPath: f.dir.path) == ["previous.png"])
         }

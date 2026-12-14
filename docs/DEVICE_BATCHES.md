@@ -2,6 +2,13 @@
 
 `scripts/device_batches.json` 管理 028–030 和后续 **device-only** 批次；更早的专用发布和 native qualification 不在此合同内。`active: null` 表示当前没有批准的新设备包。工作树的四项开发计划不是 030 已冻结的两项计划，开发作业成功也不是打包凭据。
 
+## Build 67 预登记
+
+2026-12-15　[story-device-095](BUILD67_DEVICE_PENDING.json) 绑定 0.5.5、Build 67 和开发计划的 SHA-256。预登记不含产品提交，不能派发设备构建。开发选测按 57 组、1,307 次登记。分区调整后重新核对计划原始字节和展开清单，保留原始通过及失败证据。上一批登记不作回填。
+
+- 离线核对用 `python -B scripts/check_device_registry.py --pending docs/BUILD67_DEVICE_PENDING.json`。
+- 完整核验覆盖清单、历史组来源和各分区环境后才允许冻结。设备构建不重跑开发测试，验包单列。详见[本批记录](BUILD67_LOCAL.md)。
+
 ## Build 66 预登记
 
 2026-12-14　本地候选为 [story-device-094](BUILD66_DEVICE_PENDING.json)，版本 0.5.4，Build 66。预登记绑定工程版本与[开发计划](../scripts/development_scope.json)的原始字节。离线复核命令为 `python -B scripts/check_device_registry.py --pending docs/BUILD66_DEVICE_PENDING.json`。该文件只给预检使用，没有产品 SHA，不能派发。修改选测清单后重新计算摘要。完整清单含 52 组、1,289 次。首轮编译修复后，预登记对应 41 组、211 次实跑计划及 11 组、1,078 次待核实的历史结果。画布仅纳入组合编译，未计入本次执行。摘要和候选清单见[本地记录](BUILD66_LOCAL.md)。
@@ -12,7 +19,9 @@
 
 带封面 EPUB 冷开已通过。分开两组宿主的冷启动环境，实跑 14 组 71 次，保留已有的 38 组 1,218 次原始来源待复核。预登记 SHA-256 为 `6676fc95f3f370d1b6fb496205ba3fb4087aad266a9d7f0236eea72921ca5bdb`。
 
-最近冻结的是 Build 65 的 `story-device-093`。保留旧批次原文。得到本批真实产品提交后，先按 Git 对象复核计划与预登记，再单独追加新批次。开发验证、冻结和设备构建分别确认。
+## Build 66 冻结与验包
+
+2026-12-14　[开发验证 49313660507](https://github.com/wan780839395-cyber/YueJing/actions/runs/49313660507)核对完整 52 组 1,289 次后，按上方最终预登记追加 `story-device-094`，保留 Build 65 的 `story-device-093` 及全部 77 条旧登记。产品 `2c82c61e3e84679e9caa946bf79da77b6b768e12`，唯一登记差异提交 `b476926b09721068e06a11d99fa23f60411cb1f6`。[设备构建 49320961881](https://github.com/wan780839395-cyber/YueJing/actions/runs/49320961881)使用该批次，已回放验包并核对原包摘要。[交付登记](CURRENT_STATUS.md#build-66-交付记录)单列实跑、复用、验包与真机待验项。
 
 ## 冻结步骤
 

@@ -1796,6 +1796,13 @@ struct StoryTavernBrowserTests {
     root.querySelector('[aria-controls="frost"]').click();
     snap=await query();
     check(row('晨霜').tab===page('霜').id && switches===2,'lazy mounting only on explicit original action');
+    const strip=root.querySelector('[role="tablist"]'), next=strip.nextElementSibling, frost=page('霜').id;
+    check(snap.tabs.map(t=>t.title).join()==='书页,书签,手札,朝,夕,霜','mixed tabs in document order');
+    root.prepend(strip);
+    snap=await query();
+    check(snap.tabs.map(t=>t.title).join()==='朝,夕,霜,书页,书签,手札' && row('晨霜').tab===frost &&
+          switches===2 && edits===1,'moving a strip preserves links and does not click anything');
+    root.insertBefore(strip,next);
     """#
 
     private static let interleavedForms = #"""

@@ -2917,7 +2917,14 @@ extension LibraryStore {
 
     func pendingStoryAssistance(sessionID id: UUID, failuresOnly: Bool = false) throws -> [StoryPendingAssistance] {
         let rows = try queue.read { db -> [StoryAutomaticTicket] in
-            let all = try StoryAutomaticRows.load(id, in:db)
+            var all = try StoryAutomaticRows.load(id, in:db)
+            // A local message or a turn with automation off need not register
+            // another batch. Never preview its text under an old cast ticket.
+            if all.contains(where: { $0.slot == StoryAutomaticTicket.cast }) {
+                let tip = try String.fetchOne(db, sql: "SELECT id FROM storyTurns WHERE sessionID=? ORDER BY sequence DESC LIMIT 1",
+                                              arguments: [id.uuidString])
+                all.removeAll { $0.slot == StoryAutomaticTicket.cast && $0.origin != tip }
+            }
             if failuresOnly && !all.contains(where:\.isSceneFailure) { return [] }
             let owner = try StoryWorldBookOwnership.session(id, in:db)
             guard try owner.firstRestrictedSequence(in:db) == nil else { return [] }

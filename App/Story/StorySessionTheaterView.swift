@@ -3721,6 +3721,7 @@ struct StorySessionTheaterView: View {
                         .strokeBorder(style.sealAccent.opacity(0.32), lineWidth: 0.7)
                         .allowsHitTesting(false)
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("story.action.banner")
             } else if queuedFailureCount > 0 {
                 HStack(spacing: 8) {

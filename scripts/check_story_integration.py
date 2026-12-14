@@ -95,6 +95,27 @@ class Integration(unittest.TestCase):
             self.sql(finish, ('p', 'world', 'r2'))
         self.assertEqual(self.sql(read, ('p',)).fetchall(), [])
 
+    def test_scene_ticket_is_bound_to_the_saved_tip_without_retargeting_a_paid_reply(self):
+        tip = self.store_query('pendingStoryAssistance', 'SELECT id FROM storyTurns')
+        put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
+        read = production('AutomaticWork', 'SELECT w.slot, w.status')
+        finish = production('AutomaticWork', 'DELETE FROM storyAutomaticWork WHERE sessionID=? AND slot=? AND review=')
+        with self.db:
+            self.sql(history.TURN, ('t3', 'p', 3, '登船', '遇到船主', '船主'))
+            self.sql(put, ('p', 'scene.cast', 't3', 'partial', 'initial'))
+            self.assertEqual(self.sql(tip, ('p',)).fetchone(), ('t3',))
+            self.sql(history.TURN, ('t4', 'p', 4, '渡江', '到岸', '到岸'))
+            self.assertEqual(self.sql(tip, ('p',)).fetchone(), ('t4',))
+            self.assertEqual(self.sql(read, ('p',)).fetchall(), [('scene.cast', 'partial', None, 3, 't3', 'initial')])
+            self.assertIn('$0.slot == StoryAutomaticTicket.cast && $0.origin != tip',
+                          self.store_method('pendingStoryAssistance'))
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.sql("UPDATE storyAutomaticWork SET turnID='t4' WHERE sessionID='p'")
+            self.assertEqual(self.sql(finish, ('p', 'scene.cast', 'initial')).rowcount, 1)
+            self.sql(put, ('p', 'scene.cast', 't4', 'queued', 'next'))
+            self.assertEqual(self.sql(finish, ('p', 'scene.cast', 'initial')).rowcount, 0)
+            self.assertEqual(self.sql(read, ('p',)).fetchall(), [('scene.cast', 'queued', None, 4, 't4', 'next')])
+
     def test_capacity_skip_protects_newer_reviews_siblings_and_committed_story(self):
         put = production('AutomaticWork', 'INSERT INTO storyAutomaticWork(')
         skip = production('AutomaticWork', 'DELETE FROM storyAutomaticWork WHERE status=?')
@@ -217,7 +238,15 @@ class Integration(unittest.TestCase):
         self.assertIsNone(self.sql(position, ('q',)).fetchone())
 
     def test_stage_analysis_uses_the_original_revision_and_entire_committed_tail(self):
-        validation = self.store_query('validateStoryAnalysis', 'SELECT historyRevision')
+        validation = self.store_query('analysisRevision', 'SELECT historyRevision')
+        self.assertIn('owner.isSameCast(as: try StoryWorldBookOwnership.session(owner.id, in: db))',
+                      self.store_method('analysisRevision'))
+        self.assertIn('analysisRevision(owner: owner, count: count, in: db) == revision',
+                      self.store_method('validateStoryAnalysis'))
+        pending = self.store_method('currentAutomaticWork')
+        self.assertIn('Self.analysisRevision(owner: batch.owner, count: batch.turn.sequence, in: db)', pending)
+        self.assertIn('StoryWorldJournal.isDirectorAnnotation(tip, in: frame, sessionID: batch.sessionID,', pending)
+        self.assertIn(r'return slots.subtracting(batch.rules.map(\.slot))', pending)
         self.sql(history.INSERT, ('j', None, None, '整理', 'original', '小满', '', '', 3))
         self.sql(history.TURN, ('j1', 'j', 1, '过桥', '雨桥', '雨桥'))
         self.sql(history.TURN, ('j2', 'j', 2, '歇息', '山门', '山门'))

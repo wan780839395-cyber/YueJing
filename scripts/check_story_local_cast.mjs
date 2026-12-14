@@ -12,9 +12,10 @@ const rewrite=read('Sources/ReaderDomain/StoryTavernLiveImport.swift');
 const runtimeJS=new vm.Script(browser.split('static let javascript = #"""')[1].split('"""#')[0]);
 const receipt=host.indexOf('const phaseResult=');
 const boot=host.indexOf('let bootPromise;',receipt);
-const start=host.indexOf('window.__stDispatchHostPhase = async function');
+const start=host.indexOf('let announcedUser=null,',boot);
+const dispatch=host.indexOf('window.__stDispatchHostPhase = async function',start);
 const end=host.indexOf('let outputTurn=null;',start);
-assert.ok(receipt>0 && boot>receipt && start>boot && end>start);
+assert.ok(receipt>0 && boot>receipt && start>boot && dispatch>start && end>dispatch);
 const dispatchJS=new vm.Script(host.slice(receipt,boot)+host.slice(start,end));
 const binding=rewrite.match(/bindings\.append\("([^"\r\n]+)"\)/)[1];
 function declaration(key,alias=key,source='__stScriptModule') {
@@ -38,7 +39,7 @@ async function page(solo=false) {
     SillyTavern:{getContext:()=>ctx},__stScriptModule:{},__stOpenAIModule:{oai_settings:{}},__stEventSource:bus,
     TavernHelper:{getVariables:()=>({}),replaceVariables(){},setChatMessages(){},substituteParams:()=>ctx.name2},
     initialChat,stEventSource:bus,stEventTypes:types,postBridge:entry=>posts.push(entry),bootPromise:Promise.resolve(),
-    syncPresetEntriesToHost(){},flushPendingStorage(){},outputTurn:null,announcedUser:null,projecting:false,presetName:'P'};
+    syncPresetEntriesToHost(){},flushPendingStorage(){},outputTurn:null,presetName:'P'};
   world.window=world;
   vm.createContext(world);
   runtimeJS.runInContext(world);
@@ -140,7 +141,7 @@ async function page(solo=false) {
   s.cancelDebouncedChatSave();
   check(!(await queued) && !w.captured().saving && !s.isChatSaving,'queued write cancellation is visible');
   select(peer);
-  await phase('pre_generation',{generationType:'normal',pendingUserJSON:'[]',groupGenerationID:'old',generationID:'old'});
+  await phase('pre_generation',{chatID:'room',generationType:'normal',pendingUserJSON:'[]',groupGenerationID:'old',generationID:'old'});
   check(events.some(([key,busy,id])=>key==='commands' && busy && id===1),'real host command hook sees active speaker');
   check(w.captured().busy && group.is_group_generating,'group busy throughout request');
   w.runtime.beginGroupGeneration('next');w.runtime.endGroupGeneration('old');
@@ -149,11 +150,15 @@ async function page(solo=false) {
   check(!w.captured().busy,'matching completion clears busy');
   await phase('post_reply',{groupReply:true,turnID:'last'});
   check(events.some(([key,busy])=>key==='end' && busy) && !w.captured().busy,'reply handlers run before group clears');
-  await phase('pre_generation',{generationType:'quiet',pendingUserJSON:'[]'});
+  await phase('pre_generation',{chatID:'room',generationType:'quiet',pendingUserJSON:'[]'});
   check(!w.captured().busy,'quiet hooked requests are not group generation');
+  check(events.filter(([type])=>type==='change').length===1 &&
+    events.findIndex(([type])=>type==='change')<events.findIndex(([type])=>type==='commands'),
+    'one initial chat change before commands, none for the same initialized room');
   w.runtime.beginGroupGeneration('leaving');select(peer);
   await phase('chat_changed',{chatID:'room'});
   check(!w.captured().busy && w.captured().id===1,'chat change resets both local selections and activity');
+  check(events.filter(([type])=>type==='change').length===2,'an explicit change still reaches listeners');
   const done=posts.filter(row=>row.type==='hookDone');
   check(done.length===4 && done.every(row=>row.phaseID==='phase' && row.failedPhase===false &&
     typeof row.requestWork==='boolean' && typeof row.output==='boolean' && Array.isArray(row.tools)),

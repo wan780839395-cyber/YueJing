@@ -9713,13 +9713,14 @@ enum StoryTavernBrowserRuntime {
         // Use explicit tab relationships or a matching Vue v-show strip.
         // Never activate a plugin, inspect component data or probe it with clicks.
         function discoverTabs(root,tabs,panels) {
+          const found=[];
           const register=(button,pane,selected)=>{
             if(!visible(button,root) || (pane && panels.has(pane)))return;
             const title=clean(button.getAttribute('aria-label') || text(button) || button.title);
             if(!title || secret.test(title) || privateText.test(title))return;
             if(!tabIDs.has(button))tabIDs.set(button,'tab-'+(++serial));
             const tab={id:tabIDs.get(button),title,selected,disabled:disabled(button)};
-            tabs.push(tab);
+            found.push({button,tab});
             if(pane)panels.set(pane,tab);
           };
           for(const strip of root.querySelectorAll('[role="tablist"]')) {
@@ -9752,6 +9753,10 @@ enum StoryTavernBrowserRuntime {
             }
             if(match)buttons.forEach((button,i)=>register(button,match[i],match[i].style.display!=='none'));
           }
+          // Mixed tab systems share the original panel's reading order.
+          found.sort((a,b)=>a.button===b.button?0:
+            (a.button.compareDocumentPosition(b.button)&Node.DOCUMENT_POSITION_FOLLOWING)?-1:1);
+          for(const {tab} of found)tabs.push(tab);
         }
         function description(node,root,field,pane) {
           const aria=key=>(node.getAttribute(key) || '').split(/\s+/).map(id=>{

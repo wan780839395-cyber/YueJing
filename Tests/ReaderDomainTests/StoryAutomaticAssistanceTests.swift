@@ -103,8 +103,11 @@ struct StoryAutomaticAssistanceTests {
     }
 
     private func emptyFerry(_ fixture: EPUBLibraryFixture) async throws -> StorySession {
-        try await fixture.service.startStory(book:nil, roleKind:.original, roleName:"访客", premise:"",
-                                             profile:.init(), title:"渡口")
+        let cast = StoryCast(playerName:"访客", isPureTavern:false)
+        let session = try await fixture.service.startStory(book:nil, roleKind:.original, roleName:"访客", premise:"",
+                                                           profile:cast.applying(to:.init()), title:"渡口")
+        #expect(!session.isPureTavern && session.profile?.cast?.members.isEmpty == true)
+        return session
     }
 
     private func room(_ fixture: EPUBLibraryFixture, pure: Bool = false) async throws -> StorySession {
@@ -179,7 +182,8 @@ struct StoryAutomaticAssistanceTests {
     """
 
     private static func portrait(_ actor: StoryCharacterVisualSheet, sessionID: UUID, directory: URL,
-                                 automatic: Bool) async throws -> StoryCharacterVisualSheet {
+                                 automatic: Bool,
+                                 beforeImage: (@Sendable () async throws -> Void)? = nil) async throws -> StoryCharacterVisualSheet {
         if automatic {
             _ = try StoryCharacterVisualStore.prepareFirstPortraits(sessionID: sessionID, changedIDs: [actor.id], turn: 1)
         }
@@ -191,6 +195,7 @@ struct StoryAutomaticAssistanceTests {
             for: current, stylePrompt: "春日", configuration: .init(endpoint: endpoint, model: "offline"),
             sessionID: sessionID, effectiveTurnIndex: 1, directory: directory, automatic: automatic, fetch: { request in
                 #expect(request.httpMethod == "POST")
+                try await beforeImage?()
                 return response
             })
         #expect(try Data(contentsOf: URL(fileURLWithPath: delivery.savedPath)) == pixels)
@@ -200,6 +205,10 @@ struct StoryAutomaticAssistanceTests {
     // A first meeting without any person ID can share one paid slot with stage analysis.
     // Revealing a name after reopening must preserve the same portrait and public history.
     @Test func castReviewSharesTheFirstRequestAndKeepsOnePortraitThroughANameReveal() async throws {
+        for inFlight in [false, true] { try await revealAfterFirstAppearance(inFlight: inFlight) }
+    }
+
+    private func revealAfterFirstAppearance(inFlight: Bool) async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
         let session = try await emptyFerry(f), id = session.id
@@ -214,21 +223,25 @@ struct StoryAutomaticAssistanceTests {
         let introduced = StoryCharacterVisualStore.load(sessionID: id).filter { !$0.isProtagonist }
         #expect(introduced.map(\.name) == ["撑篙客"])
         let actor = try #require(introduced.first)
-        #expect(actor.provisionalName == actor.name && actor.dossier.firstSeenTurn == 1)
+        #expect(actor.firstPublicTitle == actor.name && actor.dossier.firstSeenTurn == 1)
         #expect(actor.hasPortraitBasics() && actor.dossier.age == "二十六岁" && actor.dossier.gender == "女")
         #expect(actor.dossier.species.isEmpty && actor.dossier.likes == "赏花")
-        let saved = try await Self.portrait(actor, sessionID: id, directory: f.managed, automatic: true)
-        let photo = try #require(saved.portraitDisplayPath)
         let reader = LibraryService(store: try LibraryStore(root: f.managed))
-        try await play(reader, session, count: 1, text: Self.reveal, probe: probe, environment: env,
-                       every: nil, reply: .revealCast)
+        let reveal: @Sendable () async throws -> Void = {
+            try await self.play(reader, session, count: 1, text: Self.reveal, probe: probe, environment: env,
+                                every: nil, reply: .revealCast)
+        }
+        let saved = try await Self.portrait(actor, sessionID: id, directory: f.managed, automatic: true,
+                                            beforeImage: inFlight ? reveal : nil)
+        let photo = try #require(saved.portraitDisplayPath)
+        if !inFlight { try await reveal() }
         let calls = await probe.requests
         #expect(calls.count == 2 && calls.last?.purposes == [.people])
         #expect(calls.last?.input.contains(actor.id.uuidString) == true)
         let people = StoryCharacterVisualStore.load(sessionID: id).filter { !$0.isProtagonist }
         #expect(people.map(\.id) == [actor.id])
         let person = try #require(people.first)
-        #expect(person.name == "程雪" && person.aliases.contains("撑篙客") && person.provisionalName == nil)
+        #expect(person.name == "程雪" && person.aliases.contains("撑篙客") && person.firstPublicTitle == "撑篙客")
         #expect(person.dossier.likes == "赏花" && person.dossier.firstSeenTurn == 1)
         #expect(person.portraitDisplayPath == photo && !person.canStartFirstPortrait)
         let present = try #require(StoryWorldJournal.latest(id)?.state.present)
@@ -240,8 +253,8 @@ struct StoryAutomaticAssistanceTests {
     // A fabricated link is never evidence. Neither a new turn nor a cold load
     // authorizes buying another census for that old scene.
     @Test func castReviewRejectsInventedLinksAndKeepsThePureAndDisabledPathsSilent() async throws {
-        enum Mode { case invalid, pure, disabled, lean }
-        for mode in [Mode.invalid, .pure, .disabled, .lean] {
+        enum Mode { case invalid, suspendedAfterFailure, pure, disabled, lean }
+        for mode in [Mode.invalid, .suspendedAfterFailure, .pure, .disabled, .lean] {
             let f = try EPUBLibraryFixture()
             defer { f.remove() }
             let session = mode == .pure ? try await room(f, pure: true) : try await emptyFerry(f)
@@ -252,15 +265,58 @@ struct StoryAutomaticAssistanceTests {
             try await play(f.service, session, count: 0, text: Self.ferry, probe: probe,
                            environment: env, every: nil, reply: .fakeCast)
             let calls = await probe.requests
-            #expect(calls.count == (mode == .invalid ? 1 : 0))
-            if mode == .invalid {
+            let didReview = mode == .invalid || mode == .suspendedAfterFailure
+            #expect(calls.count == (didReview ? 1 : 0))
+            if didReview {
                 #expect(StoryCharacterVisualStore.load(sessionID: id).allSatisfy { $0.isProtagonist })
-                #expect(try await f.service.pendingStoryAssistance(sessionID: id).map(\.kind) == [.people])
-                try await play(f.service, session, count: 1, text: "潮水渐退，天光大亮。", probe: probe, environment: env, every: nil)
+                let pending = try await f.service.pendingStoryAssistance(sessionID: id)
+                #expect(pending.map(\.kind) == [.people])
+                let stale = try #require(pending.first)
+                if mode == .suspendedAfterFailure { await env.scheduler.configure(policy(1, enabled: false)) }
+                let next = mode == .suspendedAfterFailure ? Self.reveal : "潮水渐退，天光大亮。"
+                try await play(f.service, session, count: 1, text: next, probe: probe, environment: env, every: nil)
+                do {
+                    _ = try await f.service.previewStoryAssistanceRetry(stale, sessionID: id, environment: env)
+                    Issue.record("An earlier receipt offered later prose for review")
+                } catch StoryTaskProblem.changed {}
                 #expect(await probe.requests.count == 1)
                 #expect(try await f.service.pendingStoryAssistance(sessionID: id).isEmpty)
             }
         }
+    }
+
+    // A missing first roster is independently retryable from the saved task.
+    // The preview carries no stage work, and a second tap cannot spend twice.
+    @Test func firstCastRetryFromASavedTaskOnlySendsTheReviewedSceneOnce() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await emptyFerry(f), id = session.id
+        defer { clearFixtures(id) }
+        let probe = Probe(), env = environment(policy(1))
+        let turn = try await play(f.service, session, count: 0, text: Self.ferry, probe: probe,
+                                  environment: env, reply: .fakeCast)
+        let reader = LibraryService(store: try LibraryStore(root: f.managed))
+        let item = try #require(try await reader.failedStoryAssistance(sessionID: id).first)
+        #expect(item.canRetry && item.kind == .people)
+        let preview = try await reader.previewStoryAssistanceRetry(item, sessionID: id, environment: env)
+        #expect(preview.reviewCast && preview.targets.isEmpty && preview.input.contains("撑篙客"))
+        #expect(await probe.requests.count == 1)
+        let answer: StoryCompletion = { model, body in
+            try await probe.respond(.firstCast, config: model, body: body)
+        }
+        let done = try await reader.retryStoryAssistance(preview, environment: env, completion: answer)
+        #expect(done)
+        do {
+            _ = try await reader.retryStoryAssistance(preview, environment: env, completion: answer)
+            Issue.record("A stale preview was authorized twice")
+        } catch StoryTaskProblem.changed {}
+        let calls = await probe.requests
+        #expect(calls.count == 2 && calls.last?.purposes == [.people])
+        #expect(calls.last?.input == preview.input && calls.last?.instruction == preview.instructions)
+        #expect(await probe.main.count == 1)
+        #expect(try await reader.savedStorySummaries(sessionID: id).map(\.turnID) == [turn.id])
+        #expect(try await reader.pendingStoryAssistance(sessionID: id).isEmpty)
+        #expect(StoryCharacterVisualStore.load(sessionID: id).filter { !$0.isProtagonist }.map(\.name) == ["撑篙客"])
     }
 
     // A generated photo may arrive before the companion's hobbies. Manual

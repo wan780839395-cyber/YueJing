@@ -51,6 +51,10 @@ extension StoryWorldInference {
     // public scene. Missing, private and ambiguous rows do not erase siblings.
     static func applyCast(_ rows: [Any], request: StoryWorldRequest, frame: inout StoryWorldFrame,
                           people: inout StorySceneCast.Delta, filled: inout Set<UUID>) -> Bool {
+        let reserved = Set(people.sheets.lazy.filter {
+            !$0.dossier.isKnown || $0.dossier.isArchived || $0.isProtagonist
+        }.flatMap { [$0.name] + $0.aliases }.map(StoryPeople.key))
+        let stated = frame.stage.changes.filter { $0.fields["presence"] != nil }
         var accepted = rows.isEmpty
         let prose = frame.stage.paragraphs.joined(separator: "\n")
         var present = frame.stage.present ?? (frame.stage.castHints == nil ? frame.state.present ?? [] : [])
@@ -67,10 +71,7 @@ extension StoryWorldInference {
             guard attested(name) else { continue }
             let aliases = (data["aliases"] as? [String] ?? []).filter(attested)
             let keys = Set(([name] + aliases).map(StoryPeople.key))
-            if people.sheets.contains(where: { person in
-                (!person.dossier.isKnown || person.dossier.isArchived || person.isProtagonist) &&
-                ([person.name] + person.aliases).contains { keys.contains(StoryPeople.key($0)) }
-            }) { continue }
+            guard keys.isDisjoint(with: reserved) else { continue }
             let matches = people.sheets.filter { person in
                 // A shared occupation is not a link between two different
                 // named people. Either an exact name or a disclosed title
@@ -90,6 +91,12 @@ extension StoryWorldInference {
                 guard previous.dossier.isKnown, !previous.isProtagonist, !previous.dossier.isArchived,
                       previous.dossier.life != .deceased, previous.effectiveTurnIndex <= request.turn,
                       request.knownCast[previous.id] != nil || people.ids.contains(previous.id) else { continue }
+                // A scene or plugin may explicitly say that a mentioned person
+                // left. A prose review never reverses that record.
+                if previous.dossier.presence != .present, stated.contains(where: { record in
+                    if let owner = record.id { return owner == previous.id }
+                    return StoryPeople.matches(StoryPeople.key(record.name), previous)
+                }) { continue }
             }
             let id = previous?.id ?? UUID()
             let locked = previous?.dossier.isLocked(.identity) == true
@@ -109,14 +116,13 @@ extension StoryWorldInference {
                     ?? StorySceneCast.firstMention(aliases, in: prose)
             }
             if previous == nil, data["named"] as? Bool == false {
-                actor.provisionalName = name
-            } else if !locked, data["named"] as? Bool == true, actor.provisionalName == actor.name,
+                actor.firstPublicTitle = name
+            } else if !locked, data["named"] as? Bool == true, actor.firstPublicTitle == actor.name,
                       actor.sceneIdentityKey == nil, name != actor.name {
                 let prior = actor.name
                 actor.aliases.removeAll { StoryPeople.key($0) == StoryPeople.key(name) }
                 if !actor.aliases.contains(prior) { actor.aliases.append(prior) }
                 actor.name = name
-                actor.provisionalName = nil
                 actor.dossier.remember(turn: request.turn, origin: .story, changes: ["姓名揭示 · " + name], reason: quote)
             }
             people.sheets[index] = actor
