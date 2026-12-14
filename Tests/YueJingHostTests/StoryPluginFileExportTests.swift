@@ -223,6 +223,17 @@ struct StoryPluginFileExportTests {
         </script></body></html>
         """
         let address = StoryTavernBrowserRuntime.pageAddress(hasBundles: packagePage)
+        // Ask the mounted, still empty page to respond before timing the
+        // actual navigation. Starting WebKit on a new simulator can itself
+        // take longer than the entire navigation + download budget.
+        let start = ContinuousClock.now
+        let blank = try await web.evaluateJavaScript(
+            "document.nodeType === 9 && typeof window.requestDownload === 'undefined' && !document.querySelector('a,iframe')"
+        )
+        try #require(blank as? Bool == true)
+        try #require(!delegate.pageReady && !delegate.clicked && delegate.decisions.isEmpty)
+        try #require(delegate.downloads == 0 && delegate.files.offer == nil && delegate.failure == nil)
+        print("PluginExport stage=load initialDocument=\(start.duration(to: ContinuousClock.now))")
         web.loadHTMLString(script, baseURL: URL(string: address))
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         let permitted = active && (mode == .panel || source == .main) && (!packagePage || source == .main)

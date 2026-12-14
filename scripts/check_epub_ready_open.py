@@ -51,18 +51,28 @@ def main():
     for token in ['isRegularFile', 'isSymbolicLink', 'fileSize == resource.byteCount',
                   'data.count == resource.byteCount', 'digest(data) == resource.sha256', 'EPUBResourcePath.canonical']:
         require(token in resources, 'resource verifier missing: ' + token)
-    for token in ['verifyNodes(package:', 'verifyManifest(folder:', 'verifyResourcesConcurrently(publication)', 'sourceDigest(archive)']:
-        require(token in pool, 'Ready open missing full verification: ' + token)
+    acquire = pool.split('func acquireReady', 1)[1].split('func upgradeAuthorStyles', 1)[0]
+    measured = 'try await EPUBPublicationCache.verifyResourcesConcurrentlyMeasured(publication)'
+    for token in ['try EPUBReadyArtifact.verifyNodes(package:', 'try EPUBReadyArtifact.verifyManifest(folder:',
+                  measured, 'try EPUBResourceStore.sourceDigest(archive)']:
+        require(token in acquire, 'Ready open missing full verification: ' + token)
     require('count == reference.nodeBytes, digest == reference.nodeSHA256' in ready,
             'all node bytes must be checked before opening')
-    require('min(4, resources.count)' in verifier and 'by: 4' in verifier and 'try await group.waitForAll()' in verifier,
-            'resource concurrency must be bounded and joined')
-    require('Task.checkCancellation()' in verifier and 'EPUBResourceStore.data(resource: resources[index]' in verifier,
+    lanes = verifier.split('func verifyResourcesConcurrentlyMeasured(', 1)[1].split('func copyVerified(', 1)[0]
+    require('0..<min(4, resources.count)' in lanes and 'stride(from: lane, to: resources.count, by: 4)' in lanes,
+            'resource lanes must cover every index with bounded concurrency')
+    # The timing collector drains all children before surfacing the first failure.
+    drain = ' '.join(lanes.split())
+    require('while !group.isEmpty { do { while let result = try await group.next() { results.append(result) } '
+            '} catch { if firstError == nil { firstError = error } } } if let firstError { throw firstError } '
+            'return results.sorted' in drain,
+            'drain every lane, preserve the first error and propagate it before returning')
+    worker = lanes.split('group.addTask {', 1)[1].split('return timings!', 1)[0]
+    require('try Task.checkCancellation()' in worker and 'try EPUBResourceStore.data(resource: resources[index]' in worker,
             'parallel lanes must use original verifier and cancellation')
     rows.append('full source/manifest/nodepack/resource SHA and bounded joined resource lanes')
 
-    acquire = pool.split('func acquireReady', 1)[1].split('func rebuildReady', 1)[0]
-    require(acquire.index('let lease = grant(') < acquire.index('try await EPUBPublicationCache.verifyResourcesConcurrently'),
+    require(acquire.index('let lease = grant(') < acquire.index(measured) < acquire.index('return (lease, true, timings)'),
             'resource version must be pinned before actor suspension')
     require('await lease.release()' in acquire, 'failed verify must release its pin')
     require('!referenced.contains(folder.lastPathComponent), entries[folder] == nil' in pool,
@@ -88,17 +98,28 @@ def main():
     rows.append('all node consumers routed by chapter; unchanged renderer budgets and pixel-preserving park rollback')
 
     report = inventory.validate_source(ROOT)
-    require(report['selected'] == 236 and report['selected_executions'] == 237, 'inventory mismatch')
-    require(len(inventory.FILES['ReaderDomainTests/EPUBReadyTests.swift'].split()) == 7, 'seven new native declarations required')
-    for name in ['legacyMigrationPreservesProgressPreferencesAndOriginal',
-                 'readyUnvisitedNodeDamageIsDetectedBeforeOpenAndRepairedWithLeaseIsolation',
-                 'readyPublicationRollbackAndReconciliationProtectLiveVersions',
-                 'readyManifestMutationCannotBeBlessedByRepair',
-                 'boundedParallelVerificationMatchesSerialIntegrityAndCancellation']:
-        require('@Test func ' + name in read('Tests/ReaderDomainTests/EPUBReadyTests.swift'), 'missing native declaration: ' + name)
+    require(report['selected'] == sum(inventory.COUNTS.values()) and
+            report['selected_executions'] == sum(inventory.EXECUTION_COUNTS.values()), 'reviewed inventory mismatch')
+    ready_tests = {
+        'readyNodePackKeepsExactNodesWithSmallManifest',
+        'readyImportColdReaderDoesNotDependOnParkedLease',
+        'legacyMigrationPreservesProgressPreferencesAndOriginal',
+        'readyUnvisitedNodeDamageIsDetectedBeforeOpenAndRepairedWithLeaseIsolation',
+        'readyPublicationRollbackAndReconciliationProtectLiveVersions',
+        'readyManifestMutationCannotBeBlessedByRepair',
+        'boundedParallelVerificationMatchesSerialIntegrityAndCancellation',
+        'resourceVerificationTimingsAreBoundedAndIdentityFree',
+        'measuredResourceVerificationMatchesSerialFailuresAndCancellation',
+        'readyResourceTimingsDistinguishDiskRegistrationFromVerifiedReuse',
+    }
+    require(set(inventory.FILES['ReaderDomainTests/EPUBReadyTests.swift'].split()) == ready_tests,
+            'all ten Ready declarations must remain registered')
+    suite = read('Tests/ReaderDomainTests/EPUBReadyTests.swift')
+    for name in sorted(ready_tests):
+        require('@Test func ' + name + '(' in suite, 'missing native declaration: ' + name)
     for path in ['scripts/check_epub_ready_open.py', 'scripts/task3_test_inventory.py']:
         ast.parse(read(path), filename=path)
-    rows.append('236 declaration identities / 237 expansions; seven new native declarations (NOT executed)')
+    rows.append(f"{report['selected']} declaration identities / {report['selected_executions']} expansions, ten Ready declarations (NOT executed)")
     print(json.dumps(dict(kind='SOURCE_CONTRACTS_NOT_NATIVE',passed=True,checks=rows,
                          swift_compiled=False,native_executed=0,phone_performance_verified=False),ensure_ascii=False,indent=2))
 

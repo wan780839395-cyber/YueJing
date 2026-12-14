@@ -320,7 +320,21 @@ final class EPUBWebViewController: UIViewController, WKNavigationDelegate, WKUID
     private enum ReadinessPhase: String {
         case preparing, navigating, rebasing, configuring, restoringWindow, awaitingPresentation, ready
     }
+    #if DEBUG && targetEnvironment(simulator)
+    // Compare the fixed readiness budget with WebKit's own process timings.
+    // The synthetic fixture records phases only, never a book, URL or locator.
+    private var fixtureReadinessStart = ContinuousClock.now
+    private var readinessPhase = ReadinessPhase.preparing {
+        didSet {
+            guard EPUBUITestFixture.isRequested else { return }
+            let now = ContinuousClock.now
+            if readinessPhase == .preparing { fixtureReadinessStart = now }
+            print("EPUB_FIXTURE_PHASE state=\(readinessPhase.rawValue) elapsed=\(fixtureReadinessStart.duration(to: now))")
+        }
+    }
+    #else
     private var readinessPhase = ReadinessPhase.preparing
+    #endif
     private(set) var lastReadinessFailure: String?
     private(set) var documentLoadCount = 0
     private(set) var renderedChapterPaths: Set<String> = []

@@ -33,16 +33,25 @@ require('case preparing, navigating, rebasing, configuring, restoringWindow, awa
         'diagnostic stage distinguishes business acknowledgement from DOM restore')
 require('try await Task.sleep(for: .seconds(15))' in web,
         'readiness deadline is not enlarged')
-confirmed = between(model, '                    guard marked else', '                    if let started = self.openingStarted')
-require('guard self.webView.controller?.acknowledgePresentation(for: expectedToken) != false' in confirmed and
-        confirmed.find('acknowledgePresentation(for:') < confirmed.index('self.currentPosition = position') and
-        'await ' not in confirmed,
+marked = between(model, 'let marked = try await activeReader.markReady(expectedToken)', 'self.loading = false')
+require('self.generation == gen' in marked and 'self.currentToken == expectedToken' in marked and
+        'guard marked else' in marked and 'self.rejectUnconfirmedPosition(expectedToken)' in marked,
+        'reject false or stale business readiness before publishing the position')
+confirmed = between(marked, 'guard marked else', 'self.ready = true')
+require('self.ready = true' in marked and 'let acknowledged = self.webView.controller?.acknowledgePresentation(for: expectedToken)' in confirmed and
+        'guard acknowledged == true || (acknowledged == nil && self.searchReturn.pendingNavigation == nil) else' in confirmed and
+        'self.handleLoadFailure(EPUBError.invalidPosition, token: expectedToken)' in confirmed and
+        confirmed.index('acknowledgePresentation(for:') < confirmed.index('guard acknowledged') <
+        confirmed.index('self.currentPosition = position') and 'await ' not in marked,
         'after gated markReady, accepted presentation and ready publication share one non-suspending main-actor turn')
 error = between(model, '        case .error:', '        case .ready:')
 require('generation = UUID()' in error and 'currentToken = nil' in error,
         'locator error synchronously invalidates queued markReady and late ready')
-require('self.webView.controller?.rejectPresentation(for: expectedToken)' in model and
-        'webView.controller?.rejectPresentation(for: token)' in model,
+reject = between(model, 'private func rejectUnconfirmedPosition(', 'func suspend()')
+invalid = between(model, 'guard let position = try? EPUBLocationScript.makeValidatedPosition(', 'return')
+require('webView.controller?.rejectPresentation(for: token)' in reject and
+        'handleLoadFailure(EPUBError.invalidPosition, token: token)' in reject and
+        'webView.controller?.rejectPresentation(for: token)' in invalid and 'currentToken = nil' in invalid,
         'invalid position and failed current business readiness release/revoke presentation')
 require('!request.preserveViewport, loadedDocumentPath != nil, transitionSnapshot == nil' in web and
         'transitionSnapshot.isUserInteractionEnabled = false' in web,
