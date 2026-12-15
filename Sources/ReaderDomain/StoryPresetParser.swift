@@ -981,7 +981,8 @@ enum StoryPresetParser {
         return task
     }
 
-    static func regexProjection(_ root: Object, preferBound: Bool = false) -> (rules: [StoryRegexRule], conflicts: Int) {
+    static func regexProjection(_ root: Object, preferBound: Bool = false,
+                                legacyPlacement: Bool = false) -> (rules: [StoryRegexRule], conflicts: Int) {
         let ext = root["extensions"]?.object
         let base = ext?["regex_scripts"]?.array ?? []
         let bound = ext?["SPreset"]?.object?["RegexBinding"]?.object?["regexes"]?.array ?? []
@@ -996,15 +997,31 @@ enum StoryPresetParser {
             if rule["markdownOnly"]?.bool == true { stages.append(.display) }
             // Neither flag means a source edit in ST, not a display or history filter.
             if stages.isEmpty { stages.append(.source) }
-            let placement = rule["placement"]?.array?.compactMap(\.integer) ?? []
-            let minDepth = rule["minDepth"]?.integer
-            let maxDepth = rule["maxDepth"]?.integer
-            return .init(name: displayName(rule["scriptName"]?.string) ?? "未命名规则", pattern: pattern,
-                         replacement: replacement, trimStrings: rule["trimStrings"]?.array?.compactMap(\.string) ?? [],
-                         substituteRegex: rule["substituteRegex"]?.integer ?? 0, enabled: rule["disabled"]?.bool != true,
-                         stages: stages, placement: placement, minDepth: minDepth, maxDepth: maxDepth,
-                         runOnEdit: rule["runOnEdit"]?.bool, scriptID: rule["id"]?.string,
-                         explicitEmptyPlacement: rule["placement"]?.array?.isEmpty)
+            let targets = rule["placement"]?.array
+            let positions: [Int]?
+            if legacyPlacement {
+                // Reproduce the stored projection for comparison during an upgrade.
+                let old = targets?.compactMap(\.integer) ?? []
+                positions = old.isEmpty ? nil : old
+            } else {
+                // Tavern compares numeric targets. Keep 2.0 equivalent to 2 without
+                // turning booleans or strings into player-input or reply targets.
+                positions = targets?.compactMap { item -> Int? in
+                    guard case let .number(raw) = item, let number = Double(raw) else { return nil }
+                    return Int(exactly: number)
+                }
+            }
+            let name = displayName(rule["scriptName"]?.string) ?? "未命名规则"
+            let trims = rule["trimStrings"]?.array?.compactMap(\.string) ?? []
+            let substitution = rule["substituteRegex"]?.integer ?? 0
+            return StoryRegexRule(
+                name: name, pattern: pattern, replacement: replacement, trimStrings: trims,
+                substituteRegex: substitution, enabled: rule["disabled"]?.bool != true,
+                stages: stages, placement: positions ?? [],
+                minDepth: rule["minDepth"]?.integer, maxDepth: rule["maxDepth"]?.integer,
+                runOnEdit: rule["runOnEdit"]?.bool, scriptID: rule["id"]?.string,
+                explicitEmptyPlacement: positions?.isEmpty
+            )
         }
         // Treat mirrors as references to the same rule, except when their effective
         // settings diverge. Preserve the primary list's order and append unique extras.

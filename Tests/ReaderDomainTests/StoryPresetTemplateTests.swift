@@ -424,6 +424,38 @@ struct StoryPresetTemplateTests {
         #expect(StoryCardJSONWriter.portableRule(legacy)["placement"] == nil)
     }
 
+    // A controller can export 2 as 2.0 and leave holes in its target list.
+    // Only the reply may change, even after the preset is saved and reopened.
+    @Test func mixedPresetRegexTargetsStayScopedInDisplayAndTheSentChat() throws {
+        let raw = #"""
+        {"prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"regex_scripts":[
+           {"id":"unset","findRegex":"/NEXT/g","replaceString":"wrong","placement":[null,true,"2",1.5],
+            "promptOnly":true,"markdownOnly":true}],
+          "SPreset":{"RegexBinding":{"regexes":[
+           {"id":"reply","findRegex":"/NEXT/g","replaceString":"reply","placement":[false,2.0,null],
+            "promptOnly":true,"markdownOnly":true}]}}}}
+        """#
+        let parsed = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Mixed targets")
+        let allowed = parsed.authorizingPresetRegex(true)
+        let restored = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(allowed))
+        let rules = restored.activePresetRegexRules
+        #expect(rules.map(\.placement) == [[], [2]])
+        let projected = StoryTavernRegexBridge.imported(rules, scope: "preset")
+        #expect(projected.first?["empty_placement"] as? Bool == true)
+        #expect(projected.last?["placement"] as? [Int] == [2])
+        let pipeline = StoryRegexPipeline().addingPresetRules(rules)
+        #expect(pipeline.inspect(.display, to: "NEXT", placement: .action).text == "NEXT")
+        #expect(pipeline.displayText("NEXT") == "reply")
+
+        let history = [StoryTurn(id: UUID(), sequence: 1, action: "NEXT", narration: "NEXT")]
+        let sent = try prepare(restored, type: .normal, session: session(), turns: history)
+        #expect(sent.filter { $0.role == "user" }.map(\.content) == ["NEXT", "NEXT"])
+        #expect(sent.filter { $0.role == "assistant" }.map(\.content) == ["reply"])
+        #expect(try restored.exportSillyTavernJSON() == Data(raw.utf8))
+    }
+
     @Test func completeRegexScriptsUseBareJSFirstMatchAndExplicitEditScope() throws {
         let raw = #"""
         {"prompts":[{"identifier":"chatHistory","marker":true}],

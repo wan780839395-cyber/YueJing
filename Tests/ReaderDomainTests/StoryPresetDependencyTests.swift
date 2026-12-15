@@ -135,6 +135,70 @@ struct StoryPresetDependencyTests {
         #expect(String(decoding: bytes, as: UTF8.self).contains("UPLOAD_ONLY"))
     }
 
+    // The original file is also the import identity. Opening its old snapshot
+    // or reimporting it must keep the player's edits and local regex choice.
+    @Test func oldPresetTargetsNarrowOnReopenOrSameFileImportWithoutRestoringOtherSettings() async throws {
+        let raw = #"""
+        {"prompts":[{"identifier":"lamp","content":"by author"},{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"lamp","enabled":true},{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"regex_scripts":[
+          {"id":"shared","findRegex":"/NEXT/g","replaceString":"base","placement":[1],"promptOnly":true},
+          {"id":"hole","findRegex":"/NO/g","replaceString":"bad","placement":[null,"2",true],"promptOnly":true},
+          {"id":"off","disabled":true,"findRegex":"/OFF/g","replaceString":"on","placement":[2],"markdownOnly":true},
+          {"id":"write","findRegex":"/NEXT/g","replaceString":"edit","placement":[2.0],"runOnEdit":true}],
+          "SPreset":{"RegexBinding":{"regexes":[
+          {"id":"shared","findRegex":"/NEXT/g","replaceString":"reply","placement":[2.0],"promptOnly":true}]}}}}
+        """#
+        let input = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Archive")
+        let cases: [(Bool?, Bool, Bool)] = [(nil, false, false), (true, true, false), (false, false, false), (true, false, true)]
+        for (grant, reimport, partial) in cases {
+            let f = try EPUBLibraryFixture()
+            defer { f.remove() }
+            var saved = try await f.store.saveStoryPreset(input)
+            saved = try saved.selectingRegexBinding(true)
+            saved.presetRegexAuthorization = grant
+            saved.entries[0].enabled = false
+            saved.entries[0].content = "player edit"
+            let id = saved.summary.id
+            let encoded = try JSONEncoder().encode(saved)
+            var archive = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            archive.removeValue(forKey: "promptExtensionFields")
+            var rules = try #require(archive["regexRules"] as? [[String: Any]])
+            // Build 67 retained integer tokens only and had no empty-list marker.
+            for i in rules.indices where rules[i]["scriptID"] as? String != "off" {
+                rules[i]["placement"] = [Int]()
+                rules[i].removeValue(forKey: "explicitEmptyPlacement")
+            }
+            if partial { rules.removeLast() }
+            archive["regexRules"] = rules
+            let legacy = try JSONSerialization.data(withJSONObject: archive)
+            let queue = try DatabaseQueue(path: f.managed.appendingPathComponent("library.sqlite").path)
+            try await queue.write { db in
+                try db.execute(sql: "UPDATE storyPresetVersions SET snapshot=? WHERE id=?", arguments: [legacy, id])
+            }
+            let store = try LibraryStore(root: f.managed)
+            let restored: StoryPresetVersion
+            if reimport { restored = try await store.saveStoryPreset(input) }
+            else { restored = try await store.storyPreset(id: id) }
+            #expect(restored.presetRegexAuthorization == grant && restored.prefersBoundRegex)
+            #expect(restored.entries == saved.entries && restored.sourceDocument == saved.sourceDocument)
+            #expect(restored.regexRules.first { $0.scriptID == "off" }?.enabled == false)
+            #expect(restored.activePresetRegexRules.isEmpty == (grant != true))
+            if partial {
+                let original = try JSONDecoder().decode(StoryPresetVersion.self, from: legacy)
+                #expect(restored.regexRules == original.regexRules)
+            } else {
+                let pipeline = StoryRegexPipeline().addingPresetRules(restored.authorizingPresetRegex(true).activePresetRegexRules)
+                #expect(pipeline.inspect(.promptHistory, to: "NEXT NO", placement: .action).text == "NEXT NO")
+                #expect(pipeline.inspect(.promptHistory, to: "NEXT NO", placement: .narration).text == "reply NO")
+                #expect(pipeline.editedSource("NEXT", placement: .narration) == "NEXT")
+            }
+            let again = try LibraryStore(root: f.managed)
+            #expect(try await again.storyPreset(id: id) == restored)
+            #expect(try await again.saveStoryPreset(input) == restored)
+        }
+    }
+
     @Test func oldUploadMirrorIsCleanedOnDiskWithoutResettingOrderEditsOrOriginalFile() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }

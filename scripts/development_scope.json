@@ -70,6 +70,23 @@
   "total_timeout_seconds": 3000,
   "swift_groups": [
     [
+      "ReaderDomainTests/StoryPresetDependencyTests.swift",
+      "ReaderDomainTests/StoryPresetDirectiveTests.swift",
+      "ReaderDomainTests/StoryPresetDisplayTests.swift",
+      "ReaderDomainTests/StoryPresetImportTests.swift",
+      "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "ReaderDomainTests/StoryPresetSwitchTests.swift",
+      "ReaderDomainTests/StoryPresetTemplateTests.swift",
+      "ReaderDomainTests/StoryQuickReplyGenerationTests.swift",
+      "ReaderDomainTests/StoryQuickReplySetTests.swift",
+      "ReaderDomainTests/StoryRegexSpeakerTests.swift",
+      "ReaderDomainTests/StoryWorldBookAccessTests.swift",
+      "ReaderDomainTests/StoryWorldBookExportTests.swift",
+      "ReaderDomainTests/StoryWorldBookOwnershipTests.swift",
+      "ReaderDomainTests/StoryWorldBookTimingTests.swift"
+    ],
+    [
       "ReaderDomainTests/StoryBookConnectionTests.swift",
       "ReaderDomainTests/StoryBranchAccessTests.swift",
       "ReaderDomainTests/StoryCastTests.swift",
@@ -111,23 +128,6 @@
     ],
     [
       "ReaderDomainTests/StoryTimelineTests.swift"
-    ],
-    [
-      "ReaderDomainTests/StoryPresetDependencyTests.swift",
-      "ReaderDomainTests/StoryPresetDirectiveTests.swift",
-      "ReaderDomainTests/StoryPresetDisplayTests.swift",
-      "ReaderDomainTests/StoryPresetImportTests.swift",
-      "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "ReaderDomainTests/StoryPresetSwitchTests.swift",
-      "ReaderDomainTests/StoryPresetTemplateTests.swift",
-      "ReaderDomainTests/StoryQuickReplyGenerationTests.swift",
-      "ReaderDomainTests/StoryQuickReplySetTests.swift",
-      "ReaderDomainTests/StoryRegexSpeakerTests.swift",
-      "ReaderDomainTests/StoryWorldBookAccessTests.swift",
-      "ReaderDomainTests/StoryWorldBookExportTests.swift",
-      "ReaderDomainTests/StoryWorldBookOwnershipTests.swift",
-      "ReaderDomainTests/StoryWorldBookTimingTests.swift"
     ],
     [
       "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
@@ -276,7 +276,7 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "ff970b11bbeb4dff8f685b2d1860fc68bf63522b0bdb8216e273c438f0281836",
+  "expanded_sha256": "ce365da0065823098a859cce7f309d04728c311458afc22183888daaa3e71ee7",
   "schedule": {
     "history": [],
     "jobs": {
@@ -295,34 +295,34 @@
         17
       ],
       "YueJingUI": [
-        8,
         10,
-        11,
-        21,
-        22,
-        23,
-        24,
-        26,
-        30,
-        32,
-        34,
-        35,
-        36
-      ],
-      "YueJingUI-2": [
-        9,
         13,
-        18,
         19,
-        20,
+        21,
+        24,
         25,
+        26,
         27,
         28,
+        30,
+        34,
+        35,
+        38
+      ],
+      "YueJingUI-2": [
+        8,
+        9,
+        11,
+        18,
+        20,
+        22,
+        23,
         29,
         31,
+        32,
         33,
-        37,
-        38
+        36,
+        37
       ]
     }
   }

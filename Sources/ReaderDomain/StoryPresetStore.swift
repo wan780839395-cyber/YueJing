@@ -132,10 +132,32 @@ enum StoryPresetRows {
         // once on the store actor, without resetting any edited entries or grants.
         if value.promptExtensionFields == nil, let source = value.sourceDocument,
            var reader = try? StoryPresetJSONReader(source), let root = try? reader.read().object {
+            restoreRegexTargets(in: &value, from: root)
             value.capturePromptExtensions(from: root)
             changed = true
         }
         return (value, changed ? data : nil)
+    }
+
+    // Older imports collapsed an empty or non-integer target list into the
+    // default input/reply scope. Use the already decoded archive once. Match
+    // the complete old projection including order, switches and binding choice.
+    private static func restoreRegexTargets(in value: inout StoryPresetVersion, from root: StoryPresetParser.Object) {
+        guard value.regexRules.contains(where: { $0.placement.isEmpty }) else { return }
+        let bound = value.prefersBoundRegex
+        let prior = StoryPresetParser.regexProjection(root, preferBound: bound, legacyPlacement: true)
+        guard prior.rules == value.regexRules else { return }
+        let current = StoryPresetParser.regexProjection(root, preferBound: bound)
+        let defaults = [StoryRegexPipeline.Placement.action.rawValue, StoryRegexPipeline.Placement.narration.rawValue]
+        for (index, rule) in zip(prior.rules.indices, current.rules) {
+            let old = prior.rules[index]
+            // An upgrade may narrow a display or prompt filter. It must never
+            // start writing to stored text or add targets to an existing rule.
+            guard old.placement.isEmpty, !old.stages.contains(.source),
+                  rule.placement.allSatisfy(defaults.contains) else { continue }
+            value.regexRules[index] = rule
+        }
+        if value.regexRules == current.rules { value.regexConflictCount = current.conflicts }
     }
 
     static func insert(_ incoming: StoryPresetVersion, in db: Database) throws -> StoryPresetVersion {
