@@ -10083,12 +10083,12 @@ enum StoryTavernBrowserRuntime {
             if(watch)post({type:'pluginSettingsChanged'});
           },60);
         }
-        function stop() {
+        function disconnect() {
+          if(observer) {
+            mutationsChanged(observer.takeRecords());
+            observer.disconnect();
+          }
           watch=null;
-          watchedRoots=[];
-          tickets=new WeakMap();
-          observer?.disconnect();
-          observer=null;
           if(scheduled!=null)clearTimeout(scheduled);
           scheduled=null;
           window.document?.removeEventListener?.('input',inputChanged,true);
@@ -10096,6 +10096,21 @@ enum StoryTavernBrowserRuntime {
         }
         const privacyAttributes=['inert','data-private','data-sensitive','data-native-settings','contenteditable','type','autocomplete'];
         const ownerAttributes=['id','data-extension','data-plugin-id','data-extension-id'];
+        function pause() {
+          if(!watch)return;
+          disconnect();
+          // The original panel uses the same document. Keep unchanged controls
+          // identifiable, but retire edits across even brief privacy/owner changes.
+          if(observer)for(const parent of document.querySelectorAll(containers))observer.observe(parent,{
+            subtree:true,attributes:true,attributeOldValue:true,attributeFilter:[...ownerAttributes,...privacyAttributes]
+          });
+        }
+        function stop() {
+          disconnect();
+          observer=null;
+          watchedRoots=[];
+          tickets=new WeakMap();
+        }
         function mutationsChanged(mutations) {
           let dirty=false;
           const expired=new Set();
@@ -10122,9 +10137,10 @@ enum StoryTavernBrowserRuntime {
         }
         function observe(id) {
           if(watch===id)return;
-          stop();watch=id;
+          disconnect();watch=id;
+          watchedRoots=[];
           if(typeof MutationObserver==='function') {
-            observer=new MutationObserver(mutations=>{
+            observer??=new MutationObserver(mutations=>{
               // Ignore animation or log activity in other extensions.
               if(mutationsChanged(mutations))changed();
             });
@@ -10478,7 +10494,7 @@ enum StoryTavernBrowserRuntime {
           for(const root of roots())if(!before.has(root) && !owners.has(root))owners.set(root,item);
           return result;
         }
-        return {register,stop,exchange,reveal,during,
+        return {register,pause,stop,exchange,reveal,during,
           after(item) { if(item && !item.library && !item.disabled)loaded.add(item); }};
       }
       // END live extension settings
@@ -10682,7 +10698,8 @@ enum StoryTavernBrowserRuntime {
       }
       if (config.manual || !items.length) installPanelAPI();
       const runtime={boot,runTask,runDue,execute,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
-        pluginSettings:settingsPanel.exchange,stopSettings:settingsPanel.stop,revealSettings:settingsPanel.reveal,
+        pluginSettings:settingsPanel.exchange,pauseSettings:settingsPanel.pause,
+        stopSettings:settingsPanel.stop,revealSettings:settingsPanel.reveal,
         drainWrites,savePreferences:()=>savePreferences(),stagePending,lockPending,resumeSetup,announceExtras,announceSettings,refreshHostBindings,
         beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,receiveCharacterEpoch,
         beginHostTransfer,endHostTransfer,recordHostStatus,

@@ -917,8 +917,12 @@ struct StoryTavernBrowserTests {
             triggerTiming: "manual", disabled: false, buttonActivated: false, autoEnabled: false,
             extractRegex: "", scaffold: []
         )
-        let presetJSON = #"{"name":"Brook","prompts":[{"identifier":"chatHistory","marker":true}]}"#
+        let presetJSON = #"""
+        {"name":"Brook","prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
+        """#
         var preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "Brook")
+        try #require(preset.summary.canSelect)
         preset.scheduledTasks = [task]
         let closed = XCTestExpectation(description: "Task panel finished its saves before dismissal")
         var atClose: Data?
@@ -1560,6 +1564,13 @@ struct StoryTavernBrowserTests {
         })();
         </script></body></html>
         """
+        // Separate simulator process startup from the 15 s navigation and
+        // scenario deadline. The mounted view still has its empty document.
+        let start = ContinuousClock.now
+        try #require(web.window === window)
+        try await requireInlineJS(web, "document.nodeType === 9 && typeof window.__yjInstall === 'undefined'")
+        try #require(probe.status == nil && probe.paths.isEmpty)
+        print("TAVERN_FIXTURE stage=navigate webContent=\(start.duration(to: ContinuousClock.now))")
         // Matches the resident document's base. No URLRequest is loaded.
         web.loadHTMLString(document, baseURL: URL(string: pageAddress))
         let done = await XCTWaiter.fulfillment(of: [probe.finished], timeout: 15)
@@ -2305,6 +2316,28 @@ struct StoryTavernBrowserTests {
     const previous=same.rows[0];
     const moved=await query({id:previous.id,revision:previous.revision,values:['outdated']});
     check(moved.result==='stale' && edits===1 && input.value==='morning','a change of panel owner retires previous edits');
+    step='borrow the document for the original panel';
+    const returned=moved.rows[0];
+    runtime.pauseSettings();
+    runtime.setPanelPresented(true);
+    runtime.revealSettings('orchard-47');
+    runtime.setPanelPresented(false);
+    const unchanged=(await query()).rows[0];
+    check(unchanged.id===returned.id && unchanged.revision===returned.revision && edits===1,'unchanged control keeps its draft');
+    const previousEdit={id:returned.id,revision:returned.revision,values:['outdated']};
+    runtime.pauseSettings();
+    input.setAttribute('data-private','');input.removeAttribute('data-private');
+    const privateAgain=await query(previousEdit);
+    check(privateAgain.result==='stale' && edits===1 && input.value==='morning','privacy round trip while paused retires the draft');
+    const last=privateAgain.rows[0];
+    root.dataset.pluginId='elsewhere';delete root.dataset.pluginId;
+    runtime.pauseSettings();
+    const reassigned=await query({id:last.id,revision:last.revision,values:['late']});
+    check(reassigned.result==='stale' && edits===1,'pending owner mutations are drained before detaching');
+    const final=reassigned.rows[0];
+    runtime.stopSettings();
+    const closed=await query({id:final.id,revision:final.revision,values:['late']});
+    check(closed.result==='stale' && edits===1 && input.value==='morning','closing the panel ends the prior edit');
     """#
 
     private static let tabbedForms = #"""

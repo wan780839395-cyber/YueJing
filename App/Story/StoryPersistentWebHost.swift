@@ -6886,7 +6886,8 @@ extension StoryPersistentWebHost {
         guard interactiveFiles === owner, settingsObserver === model else { return }
         settingsObserver = nil
         observedDocument = nil
-        if isPageLoaded { runScriptIgnoringResult("window.__yjRuntime?.stopSettings?.();") }
+        // Changing modes detaches the form. Reclaiming the panel ends its draft lifetime.
+        if isPageLoaded { runScriptIgnoringResult("window.__yjRuntime?.pauseSettings?.();") }
     }
 
     private func invalidateConflictingSettings() {

@@ -62,8 +62,15 @@ def settings_fixture():
         check(field(wave).note==='留言提交 '+attempt+' 次','one submission per click '+attempt);
         if(attempt<3) {
           check(form.result==='refused' && field(note).values[0]==='' && saves.length===1,'veto and async failure retain old value');
+          if(attempt===2) {
+            runtime.pauseSettings();
+            runtime.setPanelPresented(true);
+            runtime.revealSettings(plugin);
+            runtime.setPanelPresented(false);
+          }
           form=await query();
-          check(field(note).revision===original.revision && flushes.length===attempt+2,'reread never replays');
+          check(field(note).id===original.id && field(note).revision===original.revision &&
+                flushes.length===attempt+2 && saves.length===1,'reread or panel switch keeps the same draft without replay');
         }
       }
       check(form.result==='applied' && field(note).values[0]==='ferry' && saves.length===2,'explicit retry saved');
@@ -82,7 +89,7 @@ def settings_fixture():
 
 def page(scenario, persisted=None):
     suite = source("Tests/YueJingHostTests/StoryTavernBrowserTests.swift")
-    shell = extract(suite, 'let document = """\n        <!doctype html>', '        """\n        // Matches the resident')
+    shell = extract(suite, 'let document = """\n        <!doctype html>', '\n        """')
     runtime = extract(source("App/Story/StoryTavernBrowserRuntime.swift"), 'static let javascript = #"""', '"""#')
     # The Swift literal is a plain multiline string. Only Swift escape sequences are unquoted.
     shim = source("App/Story/StoryGameplayEnhancementSheets.swift").split(

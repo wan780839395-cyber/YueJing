@@ -836,7 +836,11 @@ final class ReadingFlowUITests: XCTestCase {
         XCTAssertFalse(app.webViews.firstMatch.exists, "后台网页不应出现在纯文字剧场的读屏树中")
         settings.tap()
         let workshop = app.buttons["story.settings.extensionsWorkshop"]
-        revealForTap(workshop, in: app.scrollViews["story.settings.scroll"])
+        // On small screens the workshop is more than one gesture below the
+        // fold. Follow the settings scroll until the actual button is hittable.
+        let scroll = app.scrollViews["story.settings.scroll"]
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+        revealSetting(workshop, app, in: scroll)
         workshop.tap()
         let plugins = app.buttons["story.settings.pluginOptions"]
         waitHittable(plugins)
@@ -1458,9 +1462,20 @@ final class ReadingFlowUITests: XCTestCase {
             let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
             let composer = app.descendants(matching: .any)["story.action.input"]
             let options = app.webViews.buttons
+            @MainActor func waitForChoice() {
+                // A WebView can be in the AX tree while WebContent is still
+                // launching. Require the real card to finish layout first.
+                XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
+                let progress = app.staticTexts.matching(NSPredicate(format: "label == %@", "正在排版前端视图…")).firstMatch
+                let laidOut = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: progress)
+                let start = ContinuousClock.now
+                XCTAssertEqual(XCTWaiter.wait(for: [laidOut], timeout: 60), .completed)
+                print("INLINE_CHOICE stage=layout elapsed=\(start.duration(to: ContinuousClock.now))")
+                XCTAssertTrue(options["听潮"].waitForExistence(timeout: 10))
+            }
             waitHittable(composer)
             XCTAssertTrue(app.buttons["story.action.configureModel"].waitForExistence(timeout: 10))
-            XCTAssertTrue(options["听潮"].waitForExistence(timeout: 10))
+            waitForChoice()
             let tide = "我停在岸边听潮。"
             let lighthouse = "我沿石阶走向灯塔。"
             let select: (String, String) -> Void = { title, expected in
@@ -1517,7 +1532,7 @@ final class ReadingFlowUITests: XCTestCase {
             XCTAssertEqual(row.identifier, originalID)
             XCTAssertEqual(row.value as? String, "序幕")
             row.tap()
-            XCTAssertTrue(options["听潮"].waitForExistence(timeout: 10))
+            waitForChoice()
             waitHittable(composer)
             XCTAssertEqual(composer.value as? String, edited + "\n" + lighthouse)
             for id in ["story.turns.loading", "story.turns.error", "story.turns.list",
