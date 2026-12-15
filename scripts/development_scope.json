@@ -275,32 +275,48 @@
           "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
           "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
           "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
-          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
-          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3"
+        }
+      },
+      {
+        "source": "7ffa4e4c9c4358ee1ae7c3967124fa11f7ae85f6",
+        "run_id": "49496355842",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "81504d105b36682e33a817e1d4e6329e984286baf2d06edbdff8c66b81d693b4",
+        "evidence_sha256": "b3b496a2c56860d3d3f484715146de67c60578a0a3dc654701239b1f96e3eeb4",
+        "groups": {
+          "1": "577b8f7c63ac6e6186889e47cb6889c0fe435e546c4cfed53cbee3574d6e3a39"
+        }
+      },
+      {
+        "source": "7ffa4e4c9c4358ee1ae7c3967124fa11f7ae85f6",
+        "run_id": "49496355842",
+        "partition": "YueJingUI",
+        "artifact_sha256": "a5a867315595a70f9153d5995bd1f4b0c3ff1bf0e36bf3b08c5907aa31f905b5",
+        "evidence_sha256": "4f8822bb211637ab8bca9dc6a523c17068197292b2b3fc6ae95772a1f0cf4c1d",
+        "groups": {
+          "1": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
+          "2": "d1cca4afa0c442cf85d5b5ca4759f31f17ad2e57d75fc2e9808a647ec0b2acf5",
+          "3": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
+          "4": "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391",
+          "5": "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b",
+          "6": "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7",
+          "7": "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204",
+          "8": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
+          "9": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "10": "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4"
         }
       }
     ],
     "jobs": {
       "ReaderDomain": [
-        2
+        17
       ],
       "YueJingUI": [
-        26,
-        8,
-        30,
-        31,
-        33,
-        9,
-        10,
-        11,
-        22,
-        23
-      ],
-      "YueJingUI-2": [
-        25,
         27,
         28,
         29,
+        25,
         32,
         13,
         18,
